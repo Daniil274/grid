@@ -54,7 +54,9 @@ class Config:
         self._workspace_binding = self._validated_workspace_binding(workspace_binding)
         self.project_tools_loader = None
         self._working_directory = working_directory or os.getcwd()
+        self._source_stamps: dict = {}
         self._load_config()
+        self._refresh_source_stamps()
 
     @staticmethod
     def _validated_workspace_binding(binding: Optional[str]) -> Optional[str]:
@@ -337,6 +339,8 @@ class Config:
         self._load_config()
         # Clear cached properties
         self._clear_cache()
+        # The files this config was loaded from are watched for the next edit.
+        self._refresh_source_stamps()
     
     def _clear_cache(self) -> None:
         """Clear cached method results if any callables expose ``cache_clear``."""
@@ -352,6 +356,65 @@ class Config:
         if cleared:
             logger.debug("Cleared %s cached accessor(s) after config reload", cleared)
     
+    def _refresh_source_stamps(self) -> None:
+        """Remember the files this config was loaded from as they are now.
+
+        A reload re-reads the config file and the catalog files it expands
+        from (``catalog/models.yaml`` and friends), so those are watched too:
+        an edit of a model binding applies as soon as this runs again.
+        """
+        from core.model_registry import loaded_registry_files
+
+        self._source_stamps = {}
+        for path in (self.config_path, *loaded_registry_files()):
+            try:
+                stat = Path(path).stat()
+            except OSError:
+                continue
+            self._source_stamps[Path(path)] = (stat.st_mtime_ns, stat.st_size)
+
+    def _sources_changed(self) -> bool:
+        """Whether a file this config was loaded from changed on disk.
+
+        A file seen for the first time becomes the baseline, not a change: the
+        registry cache names files other configs read as well, and a file this
+        config never read cannot have fed it.
+        """
+        from core.model_registry import loaded_registry_files
+
+        for path in (self.config_path, *loaded_registry_files()):
+            try:
+                stat = Path(path).stat()
+            except OSError:
+                continue
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            known = self._source_stamps.get(Path(path))
+            if known == stamp:
+                continue
+            if known is None:
+                self._source_stamps[Path(path)] = stamp
+                continue
+            return True
+        return False
+
+    def maybe_reload(self) -> bool:
+        """Reload when a file this config was loaded from changed.
+
+        Each turn is served from the config as it is on disk now, so an
+        edited model list or catalog applies to the next turn, not to the
+        next restart. A reload that fails - a broken edit - is logged and the
+        last validated configuration keeps serving, so one bad edit never
+        stops the turns; the next good edit applies as soon as it lands.
+        """
+        if not self._sources_changed():
+            return False
+        try:
+            self.reload()
+        except Exception as exc:  # noqa: BLE001 - a broken edit must not stop the turns
+            logger.warning("Config reload skipped, the last edit is not valid: %s", exc)
+            return False
+        return True
+
     @property
     def config(self) -> GridConfig:
         """Get validated configuration."""

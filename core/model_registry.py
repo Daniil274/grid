@@ -54,6 +54,15 @@ MAX_REGISTRY_BYTES = 2 * 1024 * 1024
 _FILE_CACHE: Dict[Path, Tuple[int, int, Dict[str, Dict[str, Any]]]] = {}
 
 
+def loaded_registry_files() -> List[Path]:
+    """Every registry file this process has read, as it was last seen.
+
+    A config that watches for edits (``Config.maybe_reload``) checks these
+    beside its own file, so an edited catalog applies without a restart.
+    """
+    return list(_FILE_CACHE)
+
+
 @dataclass(frozen=True)
 class ModelRegistry:
     """Loaded provider and model definitions from one or more YAML files."""

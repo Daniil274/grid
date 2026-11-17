@@ -2,9 +2,11 @@
 Unit tests for core/agent_factory.py module.
 """
 
+import copy
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+import yaml
 import pytest
 
 from core.agent_factory import AgentFactory
@@ -341,6 +343,84 @@ class TestAgentFactory:
         with pytest.raises(AgentError, match="No credential for provider 'openai'") as error:
             await factory.create_agent("test_agent")
         assert isinstance(error.value.__cause__, CredentialError)
+
+    @pytest.mark.asyncio
+    async def test_an_edited_models_list_applies_to_the_next_turn(self, config_file, sample_config):
+        """A cached agent must not outlive its config: a turn runs the chain on disk."""
+        config = Config(str(config_file))
+        factory = AgentFactory(config, str(config_file.parent))
+
+        with patch('core.factory.models.VisionChatCompletionsModel') as chat_model, \
+             patch('core.agent_factory.Agent') as agent_class, \
+             patch.dict('os.environ', {'OPENAI_API_KEY': 'test-key'}), \
+             patch.object(factory, '_get_agent_tools', return_value=[], new_callable=AsyncMock), \
+             patch.object(factory, '_build_agent_instructions', return_value="Test instructions"), \
+             patch.object(factory.mcp, 'for_tools', return_value=[], new_callable=AsyncMock):
+            agent_class.return_value = Mock()
+            await factory.create_agent("test_agent")
+            await factory.create_agent("test_agent")
+            assert agent_class.call_count == 1  # unchanged config: one cached agent
+
+            edited = copy.deepcopy(sample_config)
+            edited["models"]["gpt-4-backup"] = {
+                "name": "gpt-4-backup",
+                "provider": "openai",
+                "temperature": 0.7,
+                "max_tokens": 4000,
+                "use_responses_api": False,
+            }
+            edited["agents"]["test_agent"]["model"] = ["gpt-4", "gpt-4-backup"]
+            config_file.write_text(yaml.dump(edited), encoding="utf-8")
+
+            await factory.create_agent("test_agent")
+
+        assert agent_class.call_count == 2  # the edit rebuilt the agent
+        chain = agent_class.call_args.kwargs["model"].candidates
+        assert [candidate.key for candidate in chain] == ["gpt-4", "gpt-4-backup"]
+
+    @pytest.mark.asyncio
+    async def test_an_edited_model_binding_applies_to_the_next_turn(self, config_file, sample_config):
+        """The slug a model sends follows its entry on disk, not the one at process start."""
+        config = Config(str(config_file))
+        factory = AgentFactory(config, str(config_file.parent))
+
+        with patch('core.factory.models.VisionChatCompletionsModel') as chat_model, \
+             patch('core.agent_factory.Agent') as agent_class, \
+             patch.dict('os.environ', {'OPENAI_API_KEY': 'test-key'}), \
+             patch.object(factory, '_get_agent_tools', return_value=[], new_callable=AsyncMock), \
+             patch.object(factory, '_build_agent_instructions', return_value="Test instructions"), \
+             patch.object(factory.mcp, 'for_tools', return_value=[], new_callable=AsyncMock):
+            agent_class.return_value = Mock()
+            await factory.create_agent("test_agent")
+
+            edited = copy.deepcopy(sample_config)
+            edited["models"]["gpt-4"]["name"] = "gpt-4-edited"
+            config_file.write_text(yaml.dump(edited), encoding="utf-8")
+
+            await factory.create_agent("test_agent")
+
+        assert agent_class.call_count == 2
+        assert chat_model.call_args.kwargs["model"] == "gpt-4-edited"
+
+    @pytest.mark.asyncio
+    async def test_a_broken_edit_keeps_the_last_good_agent_running(self, config_file):
+        """An invalid edit is refused and logged; the running chain never stops."""
+        config = Config(str(config_file))
+        factory = AgentFactory(config, str(config_file.parent))
+
+        with patch('core.factory.models.VisionChatCompletionsModel') as chat_model, \
+             patch('core.agent_factory.Agent') as agent_class, \
+             patch.dict('os.environ', {'OPENAI_API_KEY': 'test-key'}), \
+             patch.object(factory, '_get_agent_tools', return_value=[], new_callable=AsyncMock), \
+             patch.object(factory, '_build_agent_instructions', return_value="Test instructions"), \
+             patch.object(factory.mcp, 'for_tools', return_value=[], new_callable=AsyncMock):
+            agent_class.return_value = Mock()
+            await factory.create_agent("test_agent")
+
+            config_file.write_text("providers: [this is not yaml", encoding="utf-8")
+            await factory.create_agent("test_agent")
+
+        assert agent_class.call_count == 1  # no rebuild and no crash: the cached agent serves on
 
     @pytest.mark.asyncio
     async def test_create_dynamic_agent_passes_model_config_flags(self, config_file):

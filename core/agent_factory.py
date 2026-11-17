@@ -8,6 +8,7 @@ auto-run tools, the policy wiring). This module keeps what ties them
 together: construction, the agent builders, caches and the context API.
 """
 
+import json
 import logging
 import os
 import threading
@@ -187,6 +188,7 @@ class AgentFactory(
         logs_directory: Optional[str] = None,
         confine_tools: bool = False,
         model_access: Optional[ModelAccess] = None,
+        review_listener: Optional[Callable[[dict], None]] = None,
     ):
         """
         Initialize Agent Factory.
@@ -213,6 +215,11 @@ class AgentFactory(
                 user's side - their container or their workspace
                 (utils.tool_isolation). A space that must isolate its agents
                 sets it; an undeclared tool is withheld.
+            review_listener: Called with a call's metadata when the action
+                policy holds it for the user's answer (core.action_policy
+                ActionGate.review_listener). The web chat tells the user's
+                phone there, where no page can (web_chat.push); it must not
+                block - the telling is scheduled.
         """
         if tracing_level is not None:
             self._configure_tracing_once(tracing_level)
@@ -288,7 +295,7 @@ class AgentFactory(
 
         # Caches
         self._agent_cache: Dict[str, Agent] = {}
-        self._access_signature: Optional[str] = None
+        self._access_signature: Optional[tuple] = None
         self._tool_cache: Dict[str, List[Any]] = {}
 
         # Session management for agent memory (per agent/context pair)
@@ -299,6 +306,10 @@ class AgentFactory(
 
         # One policy gate per factory, snapshotted from operator configuration.
         self.action_gate = self._build_action_gate(policy_config)
+        # Who hears that a call is held - the web chat tells the user's phone
+        # (web_chat.push): a page asleep in a pocket cannot.
+        if self.action_gate is not None:
+            self.action_gate.review_listener = review_listener
 
         # Track logged agents to log prompt only once
         self._logged_agents: set[str] = set()
@@ -422,13 +433,18 @@ class AgentFactory(
             AgentError: If agent creation fails
             ConfigError: If configuration is invalid
         """
+        # A turn runs the chain its config names on disk now: an edited model
+        # list or catalog applies to this turn, not to the next restart.
+        self._reload_config_if_changed()
         # Use agent_key only for caching to ensure consistent sessions
         cache_key = agent_key
-        # Agents are built for what the user's plan allows; a changed plan rebuilds them.
+        # Agents are built for what the user's plan allows and for the model
+        # chain its config names now; a change of either rebuilds them.
         signature = self.models.access.signature()
-        if self._access_signature is not None and signature != self._access_signature:
+        chain = self._models_chain_signature(agent_key)
+        if self._access_signature is not None and (signature, chain) != self._access_signature:
             self._agent_cache.clear()
-        self._access_signature = signature
+        self._access_signature = (signature, chain)
 
         if not force_reload and cache_key in self._agent_cache:
             return self._agent_cache[cache_key]
@@ -521,6 +537,47 @@ class AgentFactory(
         except Exception as e:
             error_msg = f"Failed to create agent '{agent_key}': {e}"
             raise AgentError(error_msg, details={"agent_key": agent_key}) from e
+
+
+    def _reload_config_if_changed(self) -> None:
+        """Read the config files again when they changed since the last build."""
+        maybe_reload = getattr(self.config, "maybe_reload", None)
+        if callable(maybe_reload):
+            maybe_reload()
+
+    def _models_chain_signature(self, agent_key: str) -> str:
+        """Changes when the agent's model list or a model's binding changes.
+
+        The access signature covers the plan and the vault; a cached agent also
+        runs the ``models:`` its config named when it was built, each entry
+        with its provider binding. An edit of either must reach the next turn,
+        not the next restart - space.py makes the same promise for vault keys.
+        """
+        try:
+            keys = self.config.get_agent(agent_key).model_keys()
+        except Exception:  # noqa: BLE001 - an agent the config does not name fails where it always did
+            return ""
+        parts = [",".join(keys)]
+        for key in keys:
+            try:
+                model = self.config.get_model(key)
+                provider = self.config.get_provider(getattr(model, "provider", ""))
+            except Exception:  # noqa: BLE001 - an unresolved entry still takes part in the signature
+                parts.append(f"{key}:unresolved")
+                continue
+            parts.append(f"{key}:{self._stable_dump(model)}@{self._stable_dump(provider)}")
+        return ";".join(parts)
+
+    @staticmethod
+    def _stable_dump(value: Any) -> str:
+        """A deterministic text for a config object, whatever its type."""
+        dump = getattr(value, "model_dump", None)
+        if callable(dump):
+            try:
+                return json.dumps(dump(), sort_keys=True, default=str)
+            except Exception:  # noqa: BLE001 - a repr stays deterministic enough
+                pass
+        return repr(value)
 
 
     # Dynamic agents (not declared in config.yaml)
