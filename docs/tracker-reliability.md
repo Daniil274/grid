@@ -9,6 +9,11 @@ Code: `core/tracker_operations.py` (the journal), `tools/beads_tools.py` (the
 tools), `web_chat/tasks_api.py` and `web_chat/plan_board.py` (the page and the
 plan card). The physical-database gate itself is `core/tracker_gateway.py`.
 
+The guarantees below are about the *tools*, not about bd: they hold word for
+word when a project's tracker is the built-in one (`core/tracker`, see
+[tracker-native.md](tracker-native.md)), where the same journal proves the same
+writes. With the native backend the gateway is used by bd only.
+
 ## The journal
 
 Every write (`beads_create`, `beads_update`, `beads_close`, `beads_plan`) is an

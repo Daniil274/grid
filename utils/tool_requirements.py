@@ -21,7 +21,10 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+
+if TYPE_CHECKING:  # a declaration only: probing lives in core.tool_backends
+    from core.tool_backends.contract import Backend
 
 #: A reachability probe must not hold up startup.
 SERVICE_PROBE_TIMEOUT_SECONDS = 1.5
@@ -36,6 +39,11 @@ _service_cache: dict[str, Tuple[float, Optional[str]]] = {}
 class Requires:
     """Environment a tool needs. Every field is optional; all given ones must hold."""
 
+    #: The executors a tool can run on (core.tool_backends.Backend), best first.
+    #: When given, the fields below describe the *external* executor and only
+    #: matter when no backend works at all: another backend having a way to do
+    #: the work is the tool being available.
+    backends: Tuple["Backend", ...] = ()
     #: Programs that must all be on PATH.
     programs: Tuple[str, ...] = ()
     #: Alternatives: at least one of these programs must be on PATH.
@@ -56,6 +64,14 @@ class Requires:
 
 def unmet(requires: Requires) -> List[str]:
     """Reasons *requires* does not hold in this process; empty when it does."""
+    if requires.backends:
+        # A tool is available when any executor can do the work - not when the
+        # one external program it used to need happens to be installed.
+        problems = [(backend.name, backend.reason()) for backend in requires.backends]
+        if any(reason is None for _, reason in problems):
+            return []
+        return ["no backend works: " + "; ".join(
+            f"{name}: {reason}" for name, reason in problems)]
     reasons: List[str] = []
     if requires.platform and not sys.platform.startswith(requires.platform):
         wanted = _PLATFORM_NAMES.get(requires.platform, requires.platform)

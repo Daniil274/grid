@@ -38,8 +38,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from core import tracker_lifecycle, tracker_service
-from tools.beads_tools import BEAD_ID as _ID, _bd_problem, _init_args, run_bd
+from core.tracker import selection as tracker_selection
+from tools.beads_tools import BEAD_ID as _ID, _init_args, run_bd
 from web_chat.plan_board import latest_plan
+
+#: Why no tracker can run at all. The tracker is built in (core.tracker), so
+#: this no longer means "bd is missing": it reports a broken installation.
+_bd_problem = tracker_selection.problem
 
 logger = logging.getLogger("grid.web_chat.tasks_api")
 
@@ -553,12 +558,14 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         project the request names must be the space's - a task meant for one
         never lands in the user's own tracker.
         """
-        problem = _bd_problem()
+        # The tracker is built in (core.tracker): only a broken installation
+        # makes it unavailable, never a missing external program.
+        problem = tracker_selection.problem()
         if problem:
             raise HTTPException(status_code=503, detail=f"The tracker is unavailable: {problem}")
         project = (body.project_id or "").strip() or None
         directory = _project_directory(space, project) if project else Path(space.workspace_path)
-        if not (directory / ".beads").is_dir():
+        if not tracker_selection.present(directory):
             # A project's (or the user's) first task starts its tracker: the
             # user asked for it, and the write below needs somewhere to land.
             started = await run_bd(_init_args(str(directory)), cwd=str(directory))

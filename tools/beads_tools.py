@@ -27,6 +27,9 @@ from utils.path_utils import (
 from utils.tool_requirements import Requires
 
 from core import tracker_gateway, tracker_lifecycle, tracker_operations
+from core.tool_backends import Backend, register as _register_backend
+from core.tracker import commands as tracker_commands
+from core.tracker import selection as tracker_selection
 
 logger = logging.getLogger(__name__)
 
@@ -754,6 +757,31 @@ async def run_bd(args: List[str], cwd: Optional[str] = None) -> Dict[str, Any]:
     return await asyncio.to_thread(_run_bd_command, args, cwd=cwd)
 
 
+def _run_native_command(
+    argv: List[str],
+    directory: str,
+    env: Optional[Dict[str, str]],
+    context: Any,
+) -> Dict[str, Any]:
+    """One tracker command answered in this process by core.tracker.
+
+    Runs on the host path of the project even when the run has a container: the
+    tracker file lies inside the workspace the container sees, and answering it
+    here costs no process, no mount and no gate. The actor comes from the same
+    ``BEADS_ACTOR`` the bd backend records, so who wrote what is unchanged.
+    """
+    actor = (env or {}).get("BEADS_ACTOR")
+    try:
+        result = tracker_commands.execute(argv, directory, actor=actor)
+    except tracker_commands.CommandError as exc:
+        return _bd_failure(f"the native tracker refused: {exc}", context)
+    except Exception as exc:  # the tools answer, they do not raise
+        logger.warning("The native tracker command %s failed", argv[:1], exc_info=True)
+        return _bd_failure(exc, context)
+    logger.debug("Native tracker answered %s in %s", argv[:1], directory)
+    return _bd_answer(result, argv, context)
+
+
 def _run_bd_command(
     args: List[str],
     cwd: Optional[str] = None,
@@ -768,9 +796,16 @@ def _run_bd_command(
     This is the one place bd is started, for the agent tools and the web UI
     alike: the gateway serializes every command on the physical database,
     checks the backend/version and stops a timed-out command by id.
+
+    A project whose tracker is the native one (core.tracker) is answered here
+    instead, without a process: the command surface is the same, so nothing
+    above this function can tell which executor ran it.
     """
     argv = _with_json(args)
     directory = cwd or os.path.abspath(".")
+
+    if tracker_selection.use_native(directory):
+        return _run_native_command(argv, directory, env, context)
 
     workdir = None
     if container_id:
@@ -853,7 +888,7 @@ def _resolve_directory(context: RunContextWrapper, directory: str) -> str:
         # A parent of the bound tracker is not the bound tracker either; bd
         # would find this run's tracker by walking up only by accident.
         return resolved
-    if (Path(here) / ".beads").exists():
+    if tracker_selection.present(here):
         raise ValueError(
             f"this run's tracker is {pinned}, and {here} is a tracker of its own; "
             f"a bead path may not switch the run to another database. Use directory='.'."
@@ -2281,15 +2316,17 @@ async def plan(
     container_id = _get_container_id(context)
     keys = [task.key.strip() for task in tasks]
 
-    if not (Path(directory) / ".beads").is_dir():
+    if not tracker_selection.present(directory):
         return _plan_error("tracker_missing", "No tracker here: call beads_init first. Nothing was created.")
 
     # Keep the graph input beside the actual tracker. A redirect alias is not
-    # mounted in the temporary Docker backend; its target workspace is.
-    try:
-        directory = str(tracker_gateway.storage_identity(directory).beads.parent)
-    except tracker_gateway.TrackerError as exc:
-        return _plan_error(exc.code, f"{exc} Nothing was created.")
+    # mounted in the temporary Docker backend; its target workspace is. The
+    # native tracker has no aliases: its directory is the project's own.
+    if not tracker_selection.use_native(directory):
+        try:
+            directory = str(tracker_gateway.storage_identity(directory).beads.parent)
+        except tracker_gateway.TrackerError as exc:
+            return _plan_error(exc.code, f"{exc} Nothing was created.")
 
     try:
         # The fingerprint covers the whole plan, not just its keys: the same
@@ -2317,9 +2354,10 @@ async def plan(
 
     # bd reads a plan from a file; it lives beside the tracker, which the
     # container sees too, for as long as the command runs.
-    beads_dir = Path(directory) / ".beads"
-    plan_file = beads_dir / f"plan-{uuid.uuid4().hex[:8]}.json"
+    graph_dir = tracker_selection.workdir(directory)
+    plan_file = graph_dir / f"plan-{uuid.uuid4().hex[:8]}.json"
     try:
+        graph_dir.mkdir(parents=True, exist_ok=True)
         plan_file.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
     except OSError as exc:
         await _conclude(operation, tracker_operations.FAILED,
@@ -2329,8 +2367,9 @@ async def plan(
             f"The graph input could not be written ({exc}). Nothing was created.",
         )
     try:
+        graph_arg = str(plan_file.relative_to(directory)).replace(os.sep, "/")
         res = await _bd(
-            ["create", "--graph", f".beads/{plan_file.name}", "--json"],
+            ["create", "--graph", graph_arg, "--json"],
             cwd=directory,
             container_id=container_id,
             context=context,
@@ -2653,12 +2692,39 @@ def _bd_problem() -> Optional[str]:
     return "bd is not installed (BEADS_BD_PATH, ~/.local/bin/bd, PATH); docker fallback is disabled"
 
 
-_BD = Requires(check=_bd_problem, hint="Install beads (bd) or set BEADS_BD_PATH to its executable")
-# beads_log_append/beads_log_read only touch files under .beads/ and need nothing.
-TOOL_REQUIREMENTS = {name: _BD for name in (
+def _tracker_backends(tool: str):
+    """The executors of one tracker tool: the native tracker first, bd as the fallback.
+
+    The native one needs nothing but the standard library, so the tools are
+    available on a machine without bd, without Docker and without Go - which is
+    what lets them run on a user's own device. bd stays declared: while a
+    project is not migrated, its commands go there (core.tracker.selection).
+    """
+    return (
+        Backend(tool=tool, name="sqlite", kind="native",
+                probe=tracker_selection.problem, call=tracker_commands,
+                note="in-process tracker: no bd, no Docker"),
+        Backend(tool=tool, name="bd", kind="external", probe=_bd_problem,
+                note="needs the bd binary, or Docker for the fallback"),
+    )
+
+
+_TRACKER_TOOL_NAMES = (
     "beads_init", "beads_ready", "beads_list", "beads_create", "beads_show",
     "beads_update", "beads_close", "beads_sync", "beads_dep", "beads_plan",
-)}
+)
+_BACKEND_CHAINS = {name: _tracker_backends(name) for name in _TRACKER_TOOL_NAMES}
+for _chain in _BACKEND_CHAINS.values():
+    _register_backend(*_chain)
+
+_HINT = ("Nothing to install: the tracker is built in (core.tracker). "
+         "GRID_TRACKER_BACKEND=native uses it for an existing project too")
+# beads_log_append/beads_log_read only touch files under .beads/ and need nothing.
+TOOL_REQUIREMENTS = {name: Requires(backends=_BACKEND_CHAINS[name], hint=_HINT)
+                     for name in _TRACKER_TOOL_NAMES}
+
+#: Which executor each tool falls back through - read by the health report.
+TOOL_BACKENDS = dict(_BACKEND_CHAINS)
 
 
 BEADS_TOOLS = {
