@@ -20,6 +20,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.managers.mcp_manager import ResilientMCPServerStdio
+from utils.path_utils import server_roots
 
 logger = logging.getLogger("grid.agent_factory")
 
@@ -32,6 +33,10 @@ class McpServers:
         self.context_manager = context_manager
         self.container_id = container_id
         self._container_workdir = container_workdir
+        # The factory whose spaces these servers reach, bound by the run
+        # (web_chat.space) after the factory is built. Its roots reach the
+        # servers as GRID_RUN_ROOTS below (utils.path_utils.server_roots).
+        self.roots_factory: Any = None
         self._servers: Dict[str, Any] = {}
         # The task that owns each server, and the event that tells it to close.
         self._owners: Dict[str, Tuple["asyncio.Task[None]", asyncio.Event]] = {}
@@ -127,6 +132,13 @@ class McpServers:
             args.insert(0, "-y")
 
         env = {**package_env, **dict(tool_config.env_vars or {})}
+
+        # Tell the server every space its run reaches - the workspace and the
+        # spaces beside it - in this server's own coordinates: container paths
+        # in a container, host paths without one. The code index answers over
+        # all of them (core.codeindex.mcp); a server that does not read the
+        # variable is unaffected by it.
+        env.setdefault("GRID_RUN_ROOTS", os.pathsep.join(server_roots(self.roots_factory)))
 
         # Add working directory to args if configured (CRITICAL FIX for filesystem MCP)
         if getattr(tool_config, "add_working_directory", False):

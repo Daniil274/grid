@@ -41,8 +41,12 @@ class _Config:
         return self._working_directory
 
 
-def _context(working_directory: Path, container_id=None):
-    factory = SimpleNamespace(config=_Config(working_directory), container_id=container_id)
+def _context(working_directory: Path, container_id=None, extra_roots=None):
+    factory = SimpleNamespace(
+        config=_Config(working_directory),
+        container_id=container_id,
+        extra_roots=dict(extra_roots or {}),
+    )
     return SimpleNamespace(
         context=SimpleNamespace(factory=factory, container_id=container_id),
         tool_name="init_codegraph",
@@ -90,11 +94,106 @@ def test_an_explicit_directory_is_used(tmp_path):
     assert (tmp_path / "pkg" / ".grid" / "codeindex.db").is_file()
 
 
+def test_the_default_indexes_every_space_the_run_reaches(tmp_path):
+    """A chat works in its own workspace and reaches its project's and its
+    user's spaces: the default indexes all of them, so the agent starts in
+    context of the whole filesystem it can see."""
+    project, user = tmp_path / "project", tmp_path / "user"
+    for space in (project, user):
+        space.mkdir()
+    (tmp_path / "app.py").write_text(PYTHON)
+    (project / "core.py").write_text("def plan():\n    return 1\n")
+    (user / "web.py").write_text("def page():\n    return 2\n")
+
+    context = _context(tmp_path, extra_roots={"/project": str(project), "/user": str(user)})
+
+    result = _invoke(context)
+
+    assert result.startswith("✅") and "3 spaces" in result and "3 files" in result
+    assert "/project" in result and "/user" in result
+    for space in (tmp_path, project, user):
+        assert (space / ".grid" / "codeindex.db").is_file()
+
+
+def test_the_workspace_named_explicitly_still_reaches_every_space(tmp_path):
+    """``${working_directory}``` substitutes to the workspace; naming it is the
+    default, not a pin to the workspace alone."""
+    project, user = tmp_path / "project", tmp_path / "user"
+    for space in (project, user):
+        space.mkdir()
+    (project / "core.py").write_text("def plan():\n    return 1\n")
+    (user / "web.py").write_text("def page():\n    return 2\n")
+
+    context = _context(
+        tmp_path, container_id="c", extra_roots={"/project": str(project), "/user": str(user)})
+
+    result = _invoke(context, directory="/workspace")
+
+    assert result.startswith("✅") and "3 spaces" in result
+    assert (project / ".grid" / "codeindex.db").is_file()
+    assert (user / ".grid" / "codeindex.db").is_file()
+
+
+def test_an_explicit_other_space_is_indexed_alone(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (tmp_path / "app.py").write_text(PYTHON)
+    (project / "core.py").write_text("def plan():\n    return 1\n")
+    context = _context(tmp_path, extra_roots={"/project": str(project)})
+
+    result = _invoke(context, directory="/project")
+
+    assert result.startswith("✅") and "1 files (1 parsed, 0 scanned)" in result
+    assert "spaces" not in result
+    assert (project / ".grid" / "codeindex.db").is_file()
+    # the workspace is not indexed with it
+    assert not (tmp_path / ".grid" / "codeindex.db").exists()
+
+
 def test_an_empty_directory_is_not_reported_as_ready(tmp_path):
     result = _invoke(_context(tmp_path))
 
     assert not result.startswith("✅") and "ready" not in result
     assert "is empty: 0 files indexed" in result and "grep_tool" in result
+
+
+def test_an_empty_run_names_the_spaces_it_searched(tmp_path):
+    """The empty answer says where it looked, so the agent knows what it does
+    not cover instead of guessing."""
+    project = tmp_path / "project"
+    project.mkdir()
+    context = _context(tmp_path, extra_roots={"/project": str(project)})
+
+    result = _invoke(context)
+
+    assert "is empty: 0 files indexed in 2 spaces (., /project)" in result
+    assert "grep_tool" in result
+
+
+def test_a_space_still_being_written_is_named_not_failed(tmp_path, monkeypatch):
+    """Another run may still hold an index's write; the answer says so instead
+    of calling the space empty or failed."""
+    import sqlite3
+
+    from core.codeindex import store as index_store
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (tmp_path / "app.py").write_text(PYTHON)
+    real_open = index_store.open_for
+
+    def locked(directory):
+        if Path(directory).resolve() == project.resolve():
+            raise sqlite3.OperationalError("database is locked")
+        return real_open(directory)
+
+    monkeypatch.setattr(index_store, "open_for", locked)
+    context = _context(tmp_path, extra_roots={"/project": str(project)})
+
+    result = _invoke(context)
+
+    assert result.startswith("✅") and "1 files (1 parsed, 0 scanned)" in result
+    assert "still being written" in result and "/project" in result
 
 
 def test_a_scan_only_project_carries_the_approximate_mark(tmp_path):

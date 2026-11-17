@@ -836,6 +836,13 @@ class UserSpace:
         sections = [FILE_LINKS_SECTION]
         if roots is not None:
             factory.extra_roots = {path: str(host) for path, host in roots.mounts().items()}
+            # The code index reaches every space too: init_codegraph's default
+            # reads the factory's roots (tools/codegraph_tools), and the MCP
+            # servers are told them (core.factory.mcp), so an agent starts in
+            # context of the whole filesystem it can see.
+            mcp = getattr(factory, "mcp", None)
+            if mcp is not None:
+                mcp.roots_factory = factory
             # A project's chats plan in its tracker; the others in the user's.
             factory.tracker_directory = str(roots.project or roots.user)
             factory.memory_root = str(roots.user)

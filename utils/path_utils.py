@@ -80,6 +80,35 @@ def extra_roots(factory: Any) -> List[Tuple[str, Path]]:
     return [("/" + prefix.strip("/"), Path(host).resolve()) for prefix, host in roots.items()]
 
 
+def run_roots(factory: Any) -> List[Path]:
+    """Every directory a run reaches: its workspace first, then the spaces
+    beside it (:func:`extra_roots`), each only while it is there.
+
+    That set is an agent's whole filesystem - what ``init_codegraph`` indexes
+    by default and ``workspace_overview`` lists: nothing above it, nothing the
+    run was not given.
+    """
+    working = _sandbox_root(factory)
+    roots = [working]
+    for _prefix, host in extra_roots(factory):
+        if host not in roots and host.is_dir():
+            roots.append(host)
+    return roots
+
+
+def server_roots(factory: Any) -> List[str]:
+    """The run's roots as a server started for it sees them.
+
+    A server in the run's container is mounted at the agent's own paths
+    (``/workspace``, ``/project``, ``/user``); a server on the host opens the
+    host directories. Passed to MCP servers as ``GRID_RUN_ROOTS``
+    (core.factory.mcp) and read by the code index (core.codeindex.mcp).
+    """
+    if factory is not None and getattr(factory, "container_id", None):
+        return [CONTAINER_WORKDIR] + [prefix for prefix, _host in extra_roots(factory)]
+    return [str(root) for root in run_roots(factory)]
+
+
 def _resolve_inside_working_dir(
     file_path: str, working_dir: Path, container_id: Any, extras: Sequence[Tuple[str, Path]] = ()
 ) -> Path:
