@@ -21,7 +21,6 @@ around real bd claims/closes (skipped when ``bd`` is not installed).
 
 import asyncio
 import json
-import shutil
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -544,24 +543,22 @@ def test_binding_views_are_read_from_the_journal_only(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# real temporary bd: the journal around real claims and closes
+# a real tracker: the journal around real claims and closes
 # ---------------------------------------------------------------------------
 
-bd_required = pytest.mark.skipif(shutil.which("bd") is None, reason="bd is not available here")
+def _tracker(argv, directory, actor="grid:alice"):
+    """One built-in tracker command, answered in this process."""
+    from core.tracker import commands
+
+    result = commands.execute(argv, directory=directory, actor=actor)
+    assert result.success, f"{argv}: {result.error}"
+    return result.output
 
 
-@bd_required
 def test_a_real_interrupted_claim_is_recoverable_and_closes_once(tmp_path):
-    from core.tracker_gateway import Backend, execute
-
-    bd = shutil.which("bd")
-    backend = Backend.host(bd)
-    env = {"BEADS_ACTOR": "grid:alice"}
 
     def bd_run(argv):
-        result = execute(argv, directory=tmp_path, backend=backend, env=env)
-        assert result.success, f"{argv}: {result.error}"
-        return result.output
+        return _tracker(argv, tmp_path)
 
     def shown_issue(argv):
         data = json.loads(bd_run(argv))
@@ -611,14 +608,8 @@ def test_a_real_interrupted_claim_is_recoverable_and_closes_once(tmp_path):
     assert "claimed" in phases and "finished" in phases
 
 
-@bd_required
 def test_a_real_tracker_shares_one_journal_through_a_subdirectory(tmp_path):
-    from core.tracker_gateway import Backend, execute
-
-    bd = shutil.which("bd")
-    backend = Backend.host(bd)
-    execute(["init", "--prefix", "t"], directory=tmp_path, backend=backend,
-            env={"BEADS_ACTOR": "grid:alice"})
+    _tracker(["init", "--prefix", "t"], tmp_path)
     sub = tmp_path / "src"
     sub.mkdir()
 

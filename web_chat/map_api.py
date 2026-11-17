@@ -12,29 +12,22 @@ Every route acts for the identified user in that user's own space
 (``404``). The route only reads - it creates no folder and no tracker - and
 what it reads stays bounded:
 
-* tasks come from the project's **own** tracker only: the ``.beads`` of the
-  project's space. A project without one answers ``available: false``; the
-  user's tracker is never opened in its place. Only a self-contained local
-  database is admitted, explicitly pinned with --db in a clean environment.
-  Every returned id must additionally carry the project's prefix. bd opens a
-  bounded temporary copy of that tracker, with its home in the same temporary
-  tree - embedded Dolt writes lock and journal files even for a ``--readonly``
-  list - so neither bd nor Dolt writes inside the project. Without a host bd
-  that copy is streamed to the isolation image as a bounded tar archive on
-  stdin and unpacked there into the container's own writable temporary
-  directory: no host path is mounted and the daemon never needs to see the
-  server's /tmp (which ``PrivateTmp=true`` makes private to the server). If bd
-  explicitly refuses historical SQLite, a bounded read-only SQLite adapter
-  reads the admitted
-  copy without migrating it. The project is never opened for writing;
+* tasks come from the project's **own** tracker only: the built-in tracker's
+  database inside the project's space, read in this process through
+  :func:`tools.beads_tools.run_tracker`. A project without one of its own
+  answers ``available: false``; the tracker is found by the exact project
+  directory, never by walking up to a neighbour's or to the user's own, and
+  every returned id must carry the project's prefix. What the tracker answers
+  is what the map shows: a refusal is repeated in its own words, bounded and
+  without a path, and no cause is classified for it;
 * processes are the chats of the project, with the run state the rail shows;
 * files are the top level of the project's space, without the tool state
   that lives there (``.beads``, ``.git``, ``.codegraph``, ``.grid``, every
   other hidden entry). A file is a file on disk, not a verified result.
 
 No message text beyond a chat's title, no task notes or descriptions, no link
-target and no absolute filesystem path leaves this route. bd and the folder
-listing run off the event loop, each under its own deadline.
+target and no absolute filesystem path leaves this route. The tracker read and
+the folder listing run off the event loop, each under its own deadline.
 
 The answer is stable JSON with an ETag (sha256 of its bytes), so a browser
 that already has this map revalidates it with ``If-None-Match`` and gets
@@ -51,26 +44,19 @@ import logging
 import math
 import os
 import re
-import shutil
-import sqlite3
 import stat
-import subprocess
-import tarfile
-import tempfile
-import time
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
-import yaml
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import Response
 
-from tools.beads_tools import _docker_fallback_enabled, _find_bd, _get_isolation_image
+from core.tracker import store as tracker_store
+from tools.beads_tools import run_tracker
 from web_chat.build_info import SHORT as BUILD_COMMIT_SHORT
 from web_chat.build_info import UNKNOWN, read_build_info
 from web_chat.explorer_api import list_folder
@@ -121,42 +107,20 @@ _DETAIL_KINDS = {
     "agent_response": "agent_response",
 }
 
-#: How long bd and the folder listing may take before the map says so.
-BD_TIMEOUT_SECONDS = 20.0
+#: How long the tracker read and the folder listing may take before the map
+#: says so.
+TRACKER_TIMEOUT_SECONDS = 20.0
 FOLDER_TIMEOUT_SECONDS = 10.0
 
-#: What of the server's environment bd may inherit; everything else is dropped.
-INHERITED_ENV = ("PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TMPDIR")
-
-#: The bounds of the tracker copy one read is allowed to make.
-MAX_TRACKER_COPY_BYTES = 128 * 1024 * 1024
-MAX_TRACKER_COPY_ENTRIES = 20_000
-
-#: Where the streamed copy is unpacked inside the isolation image. The container
-#: has a temporary tree of its own; nothing of the host is mounted into it.
-CONTAINER_TRACKER_DIR = "/tmp/grid-map-tracker"
-
-#: What the isolation image runs before bd: unpack the archive it is given on
-#: stdin into that tree, keep every entry readable only by the image's own user,
-#: then exec bd in that directory with the pinned database and the read's args.
-#: ``$1`` is the database path inside the container; the rest is bd's argv.
-CONTAINER_UNPACK_SCRIPT = """\
-set -eu
-pinned=$1
-shift
-root=${pinned%/.beads/*}
-mkdir -p "$root"
-tar -xf - --no-same-owner -C "$root"
-chmod -R u+rwX "$root"
-cd "$root"
-exec /usr/local/bin/bd --db "$pinned" "$@"
-"""
-
-#: How much of bd's own message a log line keeps.
+#: How much of a tracker message a log line, and a refusal the map shows, keeps.
 LOG_LIMIT = 800
 
 #: What the map reads of a tracker: a list, and nothing that writes.
-BD_LIST_ARGS = ("--readonly", "list", "--limit", "0", "--all", "--json", "--sort", "created")
+TRACKER_LIST_ARGS = ("list", "--limit", "0", "--all", "--json", "--sort", "created")
+
+#: An absolute path of this server, as a message might spell one out. The map
+#: repeats a tracker's refusal but never says where the server keeps its files.
+_ABSOLUTE_PATH = re.compile(r"(?:[A-Za-z]:)?[\\/][^\s'\"(),;]*")
 
 #: The task fields the map shows: what places a task, never what it says.
 TASK_FIELDS = (
@@ -193,133 +157,25 @@ class ReasonCode(str, Enum):
     NO_SPACE = "no_space"
     NO_TRACKER = "no_tracker"
     FOREIGN_TRACKER = "foreign_tracker"
-    BD_UNAVAILABLE = "bd_unavailable"
-    BD_FAILED = "bd_failed"
+    TRACKER_REFUSED = "tracker_refused"
     TIMEOUT = "timeout"
     INVALID_ANSWER = "invalid_answer"
-    TRACKER_TOO_LARGE = "tracker_too_large"
-    # The sections the map reads without bd name their own causes.
+    # The sections the map reads without a tracker name their own causes.
     NO_CHATS = "no_chats"
     UNREADABLE = "unreadable"
     NOT_A_FOLDER = "not_a_folder"
     FILES_TIMEOUT = "files_timeout"
 
 
-class Diagnosis(str, Enum):
-    """A safe explanation of a failed bd/docker run: a code and fixed prose.
-
-    bd's own stderr may name absolute paths, registry credentials or tokens, so
-    it never leaves this process. What the browser gets is one of these members
-    and the allowlisted sentence of :data:`DIAGNOSIS_TEXT`; classification reads
-    stderr here, the payload never carries it.
-    """
-
-    DOCKER_IMAGE_MISSING = "docker_image_missing"
-    DOCKER_PERMISSION = "docker_permission"
-    DOCKER_UNAVAILABLE = "docker_unavailable"
-    BD_MISSING = "bd_missing"
-    DATABASE_LOCKED = "database_locked"
-    DATABASE_ERROR = "database_error"
-    LEGACY_SQLITE = "legacy_sqlite"
-    PERMISSION_DENIED = "permission_denied"
-    EXIT_UNKNOWN = "exit_unknown"
-
-
-#: What each diagnosis tells a user who has only the website. Fixed sentences:
-#: no stderr, no path, no command and no exit text is ever interpolated here.
-DIAGNOSIS_TEXT = {
-    Diagnosis.DOCKER_IMAGE_MISSING: (
-        "The isolation image is missing on this server; pull or build it, then reload the map."
-    ),
-    Diagnosis.DOCKER_PERMISSION: (
-        "This server's user may not use the Docker daemon; grant Docker access to that user."
-    ),
-    Diagnosis.DOCKER_UNAVAILABLE: (
-        "Docker is not reachable on this server, so the isolation image cannot run."
-    ),
-    Diagnosis.BD_MISSING: (
-        "bd is not installed where the read looks for it; install bd or rebuild the isolation image."
-    ),
-    Diagnosis.DATABASE_LOCKED: (
-        "The tracker database is locked by another process; stop it or retry later."
-    ),
-    Diagnosis.DATABASE_ERROR: (
-        "The tracker database could not be opened. This alone does not establish corruption; check the server diagnostic."
-    ),
-    Diagnosis.LEGACY_SQLITE: (
-        "This bd version cannot open the legacy SQLite tracker, and the map could not read its schema. The tracker has not been migrated."
-    ),
-    Diagnosis.PERMISSION_DENIED: (
-        "The tracker copy cannot be opened by the user bd runs as; check the copy's ownership."
-    ),
-    Diagnosis.EXIT_UNKNOWN: (
-        "bd failed for a cause the map cannot classify; the server log has bd's own message."
-    ),
-}
-
-
-#: How a run's stderr is folded into one allowlisted diagnosis, most specific
-#: first. Matching is case-insensitive and only decides *which* fixed sentence
-#: is used - the matched text itself is never returned.
-DIAGNOSIS_PATTERNS = (
-    (Diagnosis.DOCKER_IMAGE_MISSING, (
-        "unable to find image",
-        "no such image",
-        "manifest unknown",
-        "pull access denied",
-        "image not found",
-    )),
-    (Diagnosis.DOCKER_PERMISSION, (
-        "permission denied while trying to connect",
-        "docker.sock: permission denied",
-        "got permission denied while trying",
-    )),
-    (Diagnosis.DOCKER_UNAVAILABLE, (
-        "cannot connect to the docker daemon",
-        "is the docker daemon running",
-        "docker daemon is not running",
-        "error during connect",
-    )),
-    (Diagnosis.BD_MISSING, (
-        "executable file not found",
-        "bd: not found",
-        'exec: "bd"',
-        "/usr/local/bin/bd: no such file",
-        "stat /usr/local/bin/bd",
-    )),
-    (Diagnosis.DATABASE_LOCKED, (
-        "database is locked",
-        "database locked",
-        "another process is using",
-    )),
-    (Diagnosis.PERMISSION_DENIED, (
-        "permission denied",
-        "eacces",
-        "operation not permitted",
-    )),
-    (Diagnosis.LEGACY_SQLITE, (
-        "historical sqlite workspace detected",
-    )),
-    (Diagnosis.DATABASE_ERROR, (
-        "failed to open database",
-        "error opening database",
-        "corrupt",
-        "no such table",
-        "migration",
-    )),
-)
-
-
-#: What the map tells the browser about each cause: no paths, no bd stderr.
+#: What the map tells the browser about each cause it names itself. A tracker
+#: that refused speaks its own words instead (see :func:`_public_refusal`).
 REASON_TEXT = {
     ReasonCode.NO_SPACE: "This project has no space of its own on this server.",
     ReasonCode.NO_TRACKER: "This project has no tracker of its own yet.",
-    ReasonCode.FOREIGN_TRACKER: "The tracker bd found is not this project's own; its tasks are not shown.",
-    ReasonCode.BD_UNAVAILABLE: "No issue tracker runtime is available on this server.",
-    ReasonCode.BD_FAILED: "The project's local tracker could not be read.",
+    ReasonCode.FOREIGN_TRACKER: "The tracker holds tasks that are not this project's own; they are not shown.",
+    ReasonCode.TRACKER_REFUSED: "The project's own tracker could not read its tasks.",
     ReasonCode.TIMEOUT: "The tracker did not answer in time.",
     ReasonCode.INVALID_ANSWER: "The project's local tracker answered with something the map cannot read.",
-    ReasonCode.TRACKER_TOO_LARGE: "The project's tracker is too large to read on the map.",
     ReasonCode.NO_CHATS: "This project's chats cannot be listed on this server.",
     ReasonCode.UNREADABLE: "This project's space cannot be read.",
     ReasonCode.NOT_A_FOLDER: "This project's space is not a folder; it is not read.",
@@ -436,562 +292,52 @@ def _project_space(space: Any, project_id: str) -> Optional[Path]:
 
 
 def _own_tracker(directory: Optional[Path]) -> Optional[Path]:
-    """An existing local database, or None *before* bd may discover anything.
+    """The database the project keeps for itself, or None when it keeps none.
 
-    Support embedded Dolt and legacy SQLite, not redirects or remote/shared
-    servers. A nonempty .beads (even metadata alone) is not a database pin.
-    Configuration is deliberately fail-closed: unknown selector-bearing
-    settings must not silently turn a project read into a different read.
+    Only the project's **own** file counts. :func:`core.tracker.store.identity`
+    walks up to the nearest tracker, which is right for an agent working in a
+    subdirectory and wrong for a map: a project without a tracker would read
+    its space's or the user's. Asking for the exact directory's file is what
+    keeps one project's tasks off another project's map.
+
+    Nothing is created and nothing is opened here: a missing file is the honest
+    ``no_tracker`` and not an error.
     """
     if directory is None:
         return None
     directory = directory.absolute()
-    beads = directory / ".beads"
+    database = tracker_store.db_path(directory)
     try:
-        # A user-config root in the project would be read through HOME/XDG.
-        # Do not admit one: the read binds its own home outside the project.
-        if os.path.lexists(directory / ".config") or os.path.lexists(beads / "bd"):
+        # A link is not this project's space, and a database that is not a file
+        # of it is read by the tracker as no tracker at all: say so here.
+        if directory.resolve() != directory:
             return None
-        if directory.resolve() != directory or not stat.S_ISDIR(os.lstat(directory).st_mode):
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):
             return None
-        if not stat.S_ISDIR(os.lstat(beads).st_mode):
+        if not stat.S_ISREG(os.lstat(database).st_mode):
             return None
-        # bd follows redirects and loads .env before opening its store.
-        if any(os.path.lexists(beads / name) for name in ("redirect", ".env", "config.json", "config.local.yaml")):
-            return None
-        config = beads / "config.yaml"
-        # Required even when empty: otherwise bd's config search climbs above
-        # this project independently of the explicit database selection.
-        if not stat.S_ISREG(os.lstat(config).st_mode):
-            return None
-        settings = yaml.safe_load(config.read_text(encoding="utf-8")) or {}
-        if not isinstance(settings, dict) or set(settings) - {"issue-prefix", "actor", "json", "no-color"}:
-            return None
-        metadata = beads / "metadata.json"
-        if os.path.lexists(metadata):
-            if not stat.S_ISREG(os.lstat(metadata).st_mode):
-                return None
-            data = json.loads(metadata.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                return None
-            if data.get("backend") == "dolt":
-                # bd normalizes SQL database names independently of issue IDs.
-                db_name = directory.name.replace("-", "_")
-                if (set(data) - {"database", "backend", "dolt_mode", "dolt_database", "project_id"}
-                        or data.get("database") != "dolt"
-                        or data.get("dolt_mode") != "embedded"
-                        or data.get("dolt_database") != db_name):
-                    return None
-                database = beads / "embeddeddolt"
-                witness = database / db_name / ".dolt"
-                if not stat.S_ISDIR(os.lstat(witness).st_mode):
-                    return None
-            elif set(data) <= {"database", "jsonl_export"} and data.get("database") == "beads.db":
-                database = beads / "beads.db"
-            else:
-                return None
-        else:
-            database = beads / "beads.db"
-        if database.name == "beads.db":
-            if not stat.S_ISREG(os.lstat(database).st_mode):
-                return None
-            for suffix in ("-wal", "-shm", "-journal"):
-                if os.path.lexists(str(database) + suffix) and not stat.S_ISREG(os.lstat(str(database) + suffix).st_mode):
-                    return None
-        else:
-            if not stat.S_ISDIR(os.lstat(database).st_mode):
-                return None
-            # A linked Dolt data directory is just as foreign as a linked .beads.
-            for root, dirs, files in os.walk(database, followlinks=False):
-                for name in dirs + files:
-                    if stat.S_ISLNK(os.lstat(Path(root) / name).st_mode):
-                        return None
-        if database.resolve() != database:
-            return None
-    except (OSError, ValueError, yaml.YAMLError):
+    except (OSError, ValueError):
         return None
     return database
 
 
-def _failure(code: ReasonCode,
-             diagnosis: Optional[DiagnosisReport] = None) -> dict[str, Any]:
-    """A typed refusal: the code branches, the text is all the browser sees.
+def _public_refusal(answer: dict[str, Any]) -> str:
+    """What the tracker said when it refused: one bounded line, no path of ours.
 
-    *diagnosis*, when a subprocess failed, is the safe cause derived from its
-    result; it carries fixed prose, never stderr.
+    The tracker answers in this process, so its words are already about the
+    project and are shown as they come - there is no process boundary to
+    explain and no cause to classify. A refusal may still spell out where a
+    file lives; the map says that something failed without saying where the
+    server keeps it.
     """
-    return {"success": False, "code": code, "error": REASON_TEXT[code],
-            "diagnosis": diagnosis}
+    words = " ".join(str(answer.get("error") or answer.get("output") or "").split())
+    return _ABSOLUTE_PATH.sub("...", words)[:LOG_LIMIT]
 
 
 def _logged(text: Optional[str]) -> str:
-    """bd's own message, one line and bounded: a log line, never a payload."""
+    """A tracker message, one line and bounded: a log line, never a payload."""
     collapsed = " ".join((text or "").split())
     return collapsed[:LOG_LIMIT] + ("..." if len(collapsed) > LOG_LIMIT else "")
-
-
-def _bd_executable() -> Optional[str]:
-    """The host's bd when it is a real executable, else None (fallback territory).
-
-    ``_find_bd`` answers bare ``bd`` when nothing is installed; that string is
-    not a program, and asking subprocess for it is how the map used to lose the
-    tracker on a server without bd.
-    """
-    found = _find_bd()
-    if os.path.isfile(found) and os.access(found, os.X_OK):
-        return found
-    return shutil.which(found)
-
-
-def _docker_bd_available() -> bool:
-    """Whether bd may be run in the isolation image instead of on this host."""
-    return _docker_fallback_enabled() and shutil.which("docker") is not None
-
-
-@dataclass(frozen=True)
-class Runner:
-    """Which bd runtime one read uses, and the fact that chose it.
-
-    ``kind`` is ``"host"`` when this server has a real bd, ``"docker"`` when
-    the isolation image runs it, and ``None`` when there is no runtime at all.
-    A diagnostic prints this; the map itself never does.
-    """
-
-    kind: Optional[str]
-    executable: Optional[str] = None
-    image: Optional[str] = None
-    why: str = ""
-
-
-@dataclass
-class ReadTrace:
-    """What one read did, for a human at a terminal - never for the browser."""
-
-    runner: Runner = Runner(None, why="no runtime has been chosen yet")
-    command: Optional[List[str]] = None
-    returncode: Optional[int] = None
-    stderr: str = ""
-    reason: Optional[ReasonCode] = None
-    diagnosis: Optional[DiagnosisReport] = None
-
-    def record(self, code: Optional[ReasonCode], **fields: Any) -> None:
-        """Keep the cause of a refusal and what the run reported."""
-        self.reason = code
-        for name, value in fields.items():
-            setattr(self, name, value)
-
-
-@dataclass(frozen=True)
-class DiagnosisReport:
-    """One safe diagnosis: an allowlisted code, its fixed sentence, an exit code.
-
-    ``exit_code`` is a bare process status (a small integer), which names no
-    path and carries no message; it is omitted when the status is not one.
-    """
-
-    code: Diagnosis
-    exit_code: Optional[int] = None
-
-    def payload(self) -> dict[str, Any]:
-        return {"code": self.code.value, "message": DIAGNOSIS_TEXT[self.code],
-                "exit_code": self.exit_code}
-
-
-def _exit_code(result: Any) -> Optional[int]:
-    """The process status when it is a plain small integer, else None."""
-    code = getattr(result, "returncode", None)
-    if isinstance(code, int) and not isinstance(code, bool) and 0 < code <= 255:
-        return code
-    return None
-
-
-def _diagnose(result: Any, runner_kind: Optional[str]) -> DiagnosisReport:
-    """Classify a failed run into one allowlisted diagnosis; never echo stderr.
-
-    *result* is the ``subprocess.run`` answer; only its exit status and stderr
-    are read, and only to choose a member of :class:`Diagnosis`. The text is
-    not returned, logged here, or stored in the report.
-    """
-    text = str(getattr(result, "stderr", "") or "").lower()
-    for code, patterns in DIAGNOSIS_PATTERNS:
-        if any(pattern in text for pattern in patterns):
-            # A docker-socket refusal is about Docker even when its text also
-            # says "permission denied"; the order above keeps that specific.
-            if code is Diagnosis.DOCKER_PERMISSION and runner_kind != "docker" and "docker" not in text:
-                continue
-            return DiagnosisReport(code, _exit_code(result))
-    return DiagnosisReport(Diagnosis.EXIT_UNKNOWN, _exit_code(result))
-
-
-def _os_error_diagnosis(exc: OSError) -> DiagnosisReport:
-    """A local ``OSError`` as one allowlisted diagnosis: the exception is not shown."""
-    if isinstance(exc, FileNotFoundError):
-        return DiagnosisReport(Diagnosis.BD_MISSING)
-    if isinstance(exc, PermissionError):
-        return DiagnosisReport(Diagnosis.PERMISSION_DENIED)
-    return DiagnosisReport(Diagnosis.EXIT_UNKNOWN)
-
-
-def _resolve_runner() -> Runner:
-    """Choose the bd runtime of one read, and say why, in one place.
-
-    Both the map and ``python -m web_chat.map_check`` go through here, so a
-    diagnostic cannot disagree with what the server would do.
-    """
-    host = _bd_executable()
-    if host is not None:
-        return Runner("host", executable=host, why=f"an executable bd on this host: {host}")
-    if not _docker_bd_available():
-        if not _docker_fallback_enabled():
-            why = "no executable bd on PATH and the docker fallback is disabled (BEADS_DISABLE_DOCKER_FALLBACK)"
-        else:
-            why = "no executable bd on PATH and no docker on PATH to run the isolation image"
-        return Runner(None, why=why)
-    image = _get_isolation_image(None) or ""
-    if not image:
-        return Runner(None, why="no executable bd on PATH and the isolation image is not configured")
-    return Runner("docker", image=image,
-                  why=f"no executable bd on PATH; bd runs in the isolation image {image}")
-
-
-def _tracker_env(home: Path, database: Path) -> dict[str, str]:
-    """The environment of one read: the tracker pinned, every home in *home*."""
-    env = {key: value for key, value in os.environ.items() if key in INHERITED_ENV}
-    env.update({
-        "BEADS_DIR": str(database.parent),
-        "BEADS_DB": str(database),
-        "BEADS_DAEMON": "0",
-        "BD_DISABLE_METRICS": "1",
-        "BD_DISABLE_EVENT_FLUSH": "1",
-        "HOME": str(home),
-        "XDG_CONFIG_HOME": str(home),
-        "APPDATA": str(home),
-        "USERPROFILE": str(home),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-    })
-    return env
-
-
-def _tracker_copy(directory: Path, beads: Path, work: Path) -> tuple[Optional[Path], Optional[ReasonCode]]:
-    """A bounded copy of *beads*, in a work dir named as the project.
-
-    Embedded Dolt opens its store for writing even for a ``--readonly`` read:
-    measured on bd 1.3.0, a list run creates ``.beads.gate.lock`` in its cwd
-    and rewrites ``last-touched`` and the noms journal. A read-only mount is
-    not an option either - Dolt then cannot open the database at all
-    (``openat LOCK: permission denied``). So bd opens this copy, and runs with
-    its cwd in the same temporary tree: the project's own files never change.
-
-    The work dir keeps the project's name, because bd normalizes the database
-    name from the directory it sits in and the copy must validate as the same
-    self-contained store.
-    """
-    total = 0
-    entries = 0
-    try:
-        for parent, dirs, files in os.walk(beads, followlinks=False):
-            for name in dirs + files:
-                entries += 1
-                info = os.lstat(Path(parent) / name)
-                if stat.S_ISLNK(info.st_mode):
-                    # A link is not a byte of this tracker: refuse, never follow it.
-                    return None, ReasonCode.BD_FAILED
-                total += info.st_size
-                if entries > MAX_TRACKER_COPY_ENTRIES or total > MAX_TRACKER_COPY_BYTES:
-                    return None, ReasonCode.TRACKER_TOO_LARGE
-        copied = work / directory.name
-        shutil.copytree(beads, copied / ".beads", symlinks=True)
-        # The copy is ours: Dolt may write to it whatever the source mode was.
-        for parent, dirs, files in os.walk(copied):
-            for name in dirs + files:
-                path = Path(parent) / name
-                try:
-                    os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IRUSR | stat.S_IWUSR)
-                except OSError as exc:
-                    logger.warning("map: tracker copy of %s is not writable: %s", directory.name, exc)
-                    return None, ReasonCode.BD_FAILED
-        return copied, None
-    except OSError as exc:
-        logger.warning("map: could not copy the tracker of %s: %s", directory.name, exc)
-        return None, ReasonCode.BD_FAILED
-
-
-def _tracker_archive(copied: Path) -> BinaryIO:
-    """The copy as a streamed tar archive, positioned at its first byte.
-
-    The isolation image gets this on stdin and unpacks it itself, so no host
-    path goes to the daemon: with ``PrivateTmp=true`` the server's ``/tmp`` is a
-    different view from the daemon's, and a bind mount of the copy would point
-    at nothing. Streaming keeps the read bounded - the copy is already checked
-    against :data:`MAX_TRACKER_COPY_BYTES` - and never builds the archive in
-    memory.
-
-    Only what :func:`_tracker_copy` admitted goes in: relative names under the
-    copy, no link and no absolute path. Modes are owner-only (0700 directories,
-    0600 files) and owners are reset, so the unpacked tree belongs to whatever
-    user the image runs as.
-    """
-    stream = tempfile.TemporaryFile(prefix="grid-map-archive-")
-    try:
-        with tarfile.open(fileobj=stream, mode="w", format=tarfile.GNU_FORMAT) as archive:
-            for parent, dirs, files in os.walk(copied):
-                dirs.sort()
-                for name in dirs + sorted(files):
-                    path = Path(parent) / name
-                    arcname = "/".join(path.relative_to(copied).parts)
-                    info = archive.gettarinfo(str(path), arcname=arcname)
-                    if not info.isdir() and not info.isreg():
-                        # _tracker_copy refuses links already; never ship else.
-                        raise OSError(f"refusing to archive {name}: not a plain file")
-                    info.uid, info.gid = 0, 0
-                    info.uname = info.gname = ""
-                    info.mode = 0o700 if info.isdir() else 0o600
-                    if info.isreg():
-                        with open(path, "rb") as handle:
-                            archive.addfile(info, handle)
-                    else:
-                        archive.addfile(info)
-        stream.seek(0)
-        return stream
-    except BaseException:
-        stream.close()
-        raise
-
-
-def _answer(result: Any, trace: Optional[ReadTrace] = None,
-            runner_kind: Optional[str] = None) -> dict[str, Any]:
-    """bd's exit as a typed answer; the real failure goes to the log, not out.
-
-    A non-zero exit gains a safe :class:`DiagnosisReport`, classified from the
-    run's own result. Its sentence is allowlisted; bd's stderr is only logged.
-    """
-    if trace is not None:
-        trace.record(None, returncode=result.returncode, stderr=result.stderr or "")
-    if result.returncode:
-        # bd errors may contain absolute paths or remote credentials.
-        logger.warning("map: bd exited %s: %s", result.returncode, _logged(result.stderr))
-        diagnosis = _diagnose(result, runner_kind)
-        if trace is not None:
-            trace.reason = ReasonCode.BD_FAILED
-            trace.diagnosis = diagnosis
-        return _failure(ReasonCode.BD_FAILED, diagnosis)
-    try:
-        return {"success": True, "data": json.loads(result.stdout)}
-    except ValueError:
-        logger.warning("map: bd answered with what is not JSON: %s", _logged(result.stdout))
-        if trace is not None:
-            trace.reason = ReasonCode.INVALID_ANSWER
-        return _failure(ReasonCode.INVALID_ANSWER)
-
-
-def _legacy_sqlite_answer(answer: dict[str, Any], database: Path,
-                          trace: Optional[ReadTrace]) -> dict[str, Any]:
-    """Read only a rejected legacy SQLite *copy*, never migrate the workspace.
-
-    bd 1.3 explicitly rejects historical SQLite even for readonly list. Only
-    that specific refusal enables this adapter, not an arbitrary bd failure.
-    Unknown schemas fail closed. No descriptions, notes or extension code are
-    loaded, and the existing project-prefix check still validates every id.
-    """
-    diagnosis = answer.get("diagnosis")
-    if (database.name != "beads.db" or not isinstance(diagnosis, DiagnosisReport)
-            or diagnosis.code is not Diagnosis.LEGACY_SQLITE):
-        return answer
-    fields = ("id", "title", "status", "priority", "issue_type", "assignee",
-              "created_at", "updated_at", "close_reason")
-    deadline = time.monotonic() + BD_TIMEOUT_SECONDS
-    try:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True,
-                                     timeout=1)) as connection:
-            connection.execute("PRAGMA trusted_schema=OFF")
-            connection.execute("PRAGMA query_only=ON")
-            connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-            tables = {row[0]: row[1] for row in connection.execute(
-                "SELECT name, sql FROM sqlite_master WHERE name IN ('issues', 'dependencies')"
-            )}
-            if ("issues" not in tables or
-                    any(not str(sql).lstrip().upper().startswith("CREATE TABLE") for sql in tables.values())):
-                return answer
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(issues)")}
-            if not {"id", "title", "status"} <= columns:
-                return answer
-            selected = [field for field in fields if field in columns]
-            order = '"created_at", "id"' if "created_at" in columns else '"id"'
-            rows = connection.execute(
-                'SELECT ' + ', '.join(f'"{field}"' for field in selected)
-                + f' FROM issues ORDER BY {order} LIMIT ?', (MAX_TRACKER_COPY_ENTRIES + 1,)
-            ).fetchall()
-            if len(rows) > MAX_TRACKER_COPY_ENTRIES:
-                return _failure(ReasonCode.TRACKER_TOO_LARGE)
-            issues = [dict(zip(selected, row)) for row in rows]
-            if (any(not all(value is None or isinstance(value, (str, int)) for value in issue.values())
-                    or not all(isinstance(issue[key], str) for key in ("id", "title", "status"))
-                    for issue in issues)
-                    or len({issue["id"] for issue in issues}) != len(issues)):
-                return answer
-            if "dependencies" in tables:
-                dep_columns = {row[1] for row in connection.execute("PRAGMA table_info(dependencies)")}
-                if not {"issue_id", "depends_on_id", "type"} <= dep_columns:
-                    return answer
-                deps = connection.execute(
-                    'SELECT issue_id, depends_on_id, type FROM dependencies LIMIT ?',
-                    (MAX_TRACKER_COPY_ENTRIES + 1,),
-                ).fetchall()
-                if len(deps) > MAX_TRACKER_COPY_ENTRIES:
-                    return _failure(ReasonCode.TRACKER_TOO_LARGE)
-                by_id = {issue["id"]: issue for issue in issues}
-                for issue_id, depends_on_id, kind in deps:
-                    if not all(isinstance(value, str) for value in (issue_id, depends_on_id, kind)):
-                        return answer
-                    if issue_id in by_id:
-                        by_id[issue_id].setdefault("dependencies", []).append(
-                            {"depends_on_id": depends_on_id, "type": kind})
-    except (sqlite3.Error, OSError, ValueError, TypeError):
-        return answer
-    if trace is not None:
-        # Keep the subprocess exit/stderr as evidence; the adapter resolved it.
-        trace.record(None, diagnosis=None)
-    return {"success": True, "data": issues}
-
-
-def _run_on_host(bd: str, cwd: Path, database: Path, args: List[str], home: Path,
-                 trace: Optional[ReadTrace] = None) -> dict[str, Any]:
-    """One pinned read with the host's bd, against the copy in *cwd*."""
-    command = [bd, "--db", str(database), *args]
-    if trace is not None:
-        trace.command = command
-    try:
-        result = subprocess.run(command, cwd=cwd, check=False,
-                                env=_tracker_env(home, database), capture_output=True, text=True,
-                                timeout=BD_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        logger.warning("map: bd %s did not answer in %ss", " ".join(args), BD_TIMEOUT_SECONDS)
-        if trace is not None:
-            trace.reason = ReasonCode.TIMEOUT
-        return _failure(ReasonCode.TIMEOUT)
-    except OSError as exc:
-        logger.warning("map: bd could not run: %s", exc)
-        diagnosis = _os_error_diagnosis(exc)
-        if trace is not None:
-            trace.record(ReasonCode.BD_UNAVAILABLE, stderr=str(exc), diagnosis=diagnosis)
-        return _failure(ReasonCode.BD_UNAVAILABLE, diagnosis)
-    answer = _answer(result, trace, "host")
-    return _legacy_sqlite_answer(answer, database, trace) if tuple(args) == BD_LIST_ARGS else answer
-
-
-def _run_in_container(image: str, cwd: Path, database: Path, archive: BinaryIO,
-                      args: List[str], trace: Optional[ReadTrace] = None) -> dict[str, Any]:
-    """One pinned read in the isolation image, when this host has no bd.
-
-    The command mounts nothing. The admitted copy arrives on stdin as the tar
-    archive of :func:`_tracker_archive`; :data:`CONTAINER_UNPACK_SCRIPT` unpacks
-    it into the container's own writable temporary directory, narrows the modes
-    and execs the pinned bd. So a host ``/tmp`` that the Docker daemon cannot
-    see (``PrivateTmp=true``) cannot break the read, and the project is never
-    mounted at all.
-    """
-    pinned = Path(CONTAINER_TRACKER_DIR) / database.relative_to(cwd)
-    command = [
-        "docker", "run", "--rm", "-i",
-        # Only these values reach the container: no ambient BEADS/BD selectors.
-        "-e", "BEADS_DAEMON=0",
-        "-e", "BD_DISABLE_METRICS=1",
-        "-e", "BD_DISABLE_EVENT_FLUSH=1",
-        "-e", f"BEADS_DIR={Path(CONTAINER_TRACKER_DIR) / '.beads'}",
-        "-e", f"BEADS_DB={pinned}",
-        "-e", "HOME=/tmp",
-        image,
-        # Stopping the client alone would leave bd running, holding the database.
-        "timeout", "-k", "5", str(int(BD_TIMEOUT_SECONDS)),
-        "/bin/sh", "-c", CONTAINER_UNPACK_SCRIPT, "grid-map", str(pinned), *args,
-    ]
-    if trace is not None:
-        trace.command = command
-    try:
-        logger.debug("map: reading the tracker via docker: %s", " ".join(command))
-        result = subprocess.run(command, stdin=archive, capture_output=True,
-                                text=True, encoding="utf-8",
-                                check=False, timeout=BD_TIMEOUT_SECONDS + 10)
-    except subprocess.TimeoutExpired:
-        logger.warning("map: bd in the isolation image did not answer in %ss", BD_TIMEOUT_SECONDS)
-        if trace is not None:
-            trace.reason = ReasonCode.TIMEOUT
-        return _failure(ReasonCode.TIMEOUT)
-    except OSError as exc:
-        logger.warning("map: docker could not run: %s", exc)
-        diagnosis = _os_error_diagnosis(exc)
-        if trace is not None:
-            trace.record(ReasonCode.BD_UNAVAILABLE, stderr=str(exc), diagnosis=diagnosis)
-        return _failure(ReasonCode.BD_UNAVAILABLE, diagnosis)
-    answer = _answer(result, trace, "docker")
-    return _legacy_sqlite_answer(answer, database, trace) if tuple(args) == BD_LIST_ARGS else answer
-
-
-def _read_tracker(directory: Path, args: List[str],
-                  trace: Optional[ReadTrace] = None) -> dict[str, Any]:
-    """Read the project's tracker through bd, writing nothing into the project.
-
-    Only an explicitly pinned read runs, and it runs on a temporary copy:
-
-    Do not use run_bd here: it inherits BEADS/BD selectors and user config.
-    --db alone is insufficient: bd 1.3 treats a missing path as a DB *name*.
-
-    *trace*, when given, collects what a terminal diagnostic needs: the runner
-    and why it was chosen, the command, the exit, bd's own stderr and the
-    reason code. The route never passes one.
-    """
-    database = _own_tracker(directory)
-    if database is None:
-        if trace is not None:
-            trace.record(ReasonCode.NO_TRACKER)
-        return _failure(ReasonCode.NO_TRACKER)
-    runner = _resolve_runner()
-    if trace is not None:
-        trace.runner = runner
-    if runner.kind is None:
-        logger.warning("map: no bd on this host and no docker fallback for %s", directory.name)
-        if trace is not None:
-            trace.record(ReasonCode.BD_UNAVAILABLE)
-        return _failure(ReasonCode.BD_UNAVAILABLE)
-    try:
-        with tempfile.TemporaryDirectory(prefix="grid-map-") as root:
-            base = Path(root).resolve()
-            home, work = base / "home", base / "work"
-            home.mkdir()
-            work.mkdir()
-            copied, code = _tracker_copy(directory, database.parent, work)
-            if copied is None:
-                logger.warning("map: tracker of %s was not copied (%s)",
-                               directory.name, code.value if code else "?")
-                if trace is not None:
-                    trace.record(code or ReasonCode.BD_FAILED)
-                return _failure(code or ReasonCode.BD_FAILED)
-            pinned = _own_tracker(copied)
-            if pinned is None:
-                logger.warning("map: the copy of %s is not a self-contained local database", directory.name)
-                if trace is not None:
-                    trace.record(ReasonCode.BD_FAILED)
-                return _failure(ReasonCode.BD_FAILED)
-            if runner.kind == "host":
-                return _run_on_host(runner.executable or "", copied, pinned, args, home, trace)
-            image = runner.image or ""
-            # The copy goes in as a stream on stdin, never as a host mount: the
-            # daemon sees no path of this server, so PrivateTmp cannot hide it.
-            with _tracker_archive(copied) as archive:
-                return _run_in_container(image, copied, pinned, archive, args, trace)
-    except OSError as exc:
-        logger.warning("map: the tracker read of %s could not start: %s", directory.name, exc)
-        diagnosis = _os_error_diagnosis(exc)
-        if trace is not None:
-            trace.record(ReasonCode.BD_FAILED, stderr=str(exc), diagnosis=diagnosis)
-        return _failure(ReasonCode.BD_FAILED, diagnosis)
-
-
-async def _bd_in(directory: Path, args: List[str],
-                 trace: Optional[ReadTrace] = None) -> dict[str, Any]:
-    """One bd read in *directory*, off the event loop; it never raises."""
-    return await asyncio.to_thread(_read_tracker, directory, args, trace)
 
 
 @dataclass(frozen=True)
@@ -1004,64 +350,51 @@ class TasksSlice:
 
     payload: dict[str, Any]
     reason: Optional[ReasonCode] = None
-    diagnosis: Optional[DiagnosisReport] = None
 
 
-def _no_tasks(code: ReasonCode,
-              diagnosis: Optional[DiagnosisReport] = None) -> dict[str, Any]:
-    return {"available": False, "reason": REASON_TEXT[code], "reason_code": code.value,
-            "diagnosis": diagnosis.payload() if diagnosis is not None else None,
+def _no_tasks(code: ReasonCode, message: Optional[str] = None) -> dict[str, Any]:
+    """An empty tasks section: the map's own sentence, or the tracker's words."""
+    return {"available": False, "reason": message or REASON_TEXT[code],
+            "reason_code": code.value,
             "items": [], "total": 0,
             "truncated": False, "counts": _counts([])}
 
 
-async def _tasks(space: Any, project_id: str, trace: Optional[ReadTrace] = None) -> TasksSlice:
+async def _tasks(space: Any, project_id: str) -> TasksSlice:
     """The project's own tracker as the map's task items, bounded and sorted by age."""
     directory = _project_space(space, project_id)
     if directory is None:
-        if trace is not None:
-            trace.record(ReasonCode.NO_SPACE)
         return TasksSlice(_no_tasks(ReasonCode.NO_SPACE), ReasonCode.NO_SPACE)
-    tracker = await asyncio.to_thread(_own_tracker, directory)
-    if tracker is None:
-        if trace is not None:
-            trace.record(ReasonCode.NO_TRACKER)
+    if await asyncio.to_thread(_own_tracker, directory) is None:
         return TasksSlice(_no_tasks(ReasonCode.NO_TRACKER), ReasonCode.NO_TRACKER)
     try:
-        if trace is None:
-            read = _bd_in(directory, list(BD_LIST_ARGS))
-        else:
-            read = _bd_in(directory, list(BD_LIST_ARGS), trace)
-        answer = await asyncio.wait_for(read, BD_TIMEOUT_SECONDS + 1)
+        answer = await asyncio.wait_for(
+            run_tracker(list(TRACKER_LIST_ARGS), cwd=str(directory)),
+            TRACKER_TIMEOUT_SECONDS + 1,
+        )
     except asyncio.TimeoutError:
-        if trace is not None:
-            trace.record(ReasonCode.TIMEOUT)
+        logger.warning("map: the tracker of %s did not answer in %ss",
+                       project_id, TRACKER_TIMEOUT_SECONDS)
         return TasksSlice(_no_tasks(ReasonCode.TIMEOUT), ReasonCode.TIMEOUT)
     if not answer.get("success"):
-        code = answer.get("code")
-        if not isinstance(code, ReasonCode):
-            code = ReasonCode.BD_FAILED
-        diagnosis = answer.get("diagnosis")
-        if not isinstance(diagnosis, DiagnosisReport):
-            diagnosis = None
-        if trace is not None:
-            trace.reason = code
-            trace.diagnosis = diagnosis
-        return TasksSlice(_no_tasks(code, diagnosis), code, diagnosis)
+        logger.warning("map: the tracker of %s refused: %s", project_id,
+                       _logged(answer.get("error") or answer.get("output")))
+        refusal = _public_refusal(answer)
+        if not refusal:
+            # An answer with no words at all is not a refusal but a lost one:
+            # "the tracker refused" would be a guess about a database nobody read.
+            return TasksSlice(_no_tasks(ReasonCode.INVALID_ANSWER), ReasonCode.INVALID_ANSWER)
+        return TasksSlice(_no_tasks(ReasonCode.TRACKER_REFUSED, refusal),
+                          ReasonCode.TRACKER_REFUSED)
     try:
         issues = _issues(answer)
     except HTTPException:
-        # bd's own words are not a task list; they were logged where bd ran.
-        logger.warning("map: bd answered without a task list for %s", project_id)
-        if trace is not None:
-            trace.reason = ReasonCode.INVALID_ANSWER
+        logger.warning("map: the tracker of %s answered without a task list", project_id)
         return TasksSlice(_no_tasks(ReasonCode.INVALID_ANSWER), ReasonCode.INVALID_ANSWER)
     # Defense in depth, not discovery isolation: the local database may have
     # been populated with issues belonging to a different project.
     prefix = f"{project_id}-"
     if any(not str(issue.get("id") or "").startswith(prefix) for issue in issues):
-        if trace is not None:
-            trace.reason = ReasonCode.FOREIGN_TRACKER
         return TasksSlice(_no_tasks(ReasonCode.FOREIGN_TRACKER), ReasonCode.FOREIGN_TRACKER)
     statuses = {issue.get("id"): issue.get("status") for issue in issues}
     mapped = [_task(issue, statuses) for issue in issues]
@@ -1072,7 +405,6 @@ async def _tasks(space: Any, project_id: str, trace: Optional[ReadTrace] = None)
         "available": True,
         "reason": None,
         "reason_code": None,
-        "diagnosis": None,
         "items": items[:TASKS_LIMIT],
         "total": len(items),
         "truncated": len(items) > TASKS_LIMIT,

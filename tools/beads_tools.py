@@ -1,17 +1,17 @@
 """
-Beads Tools - Integration with the Beads (bd) issue tracker.
+Tracker Tools - the project's tasks, edges and history, kept by GRID itself.
 
-This module provides tools for Grid agents to interact with Beads,
-a git-backed, dependency-aware graph issue tracker.
+The tools speak one command language (the one agents' prompts, plans and
+receipts already use) and :mod:`core.tracker` answers it in process, from one
+SQLite file per project. Nothing here starts a process, needs a binary, a
+container or a particular operating system.
 """
 
 import asyncio
 import logging
-import subprocess
 import json
 import os
 import re
-import shutil
 import time
 import uuid
 from pathlib import Path
@@ -19,21 +19,19 @@ from typing import List, Dict, Any, Optional
 from agents import function_tool, RunContextWrapper
 from pydantic import BaseModel, ConfigDict, Field
 from utils.path_utils import (
-    CONTAINER_WORKDIR,
-    container_path,
     resolve_agent_path,
     sanitize_text_for_agent_from_ctx,
 )
 from utils.tool_requirements import Requires
 
-from core import tracker_gateway, tracker_lifecycle, tracker_operations
+from core import tracker_lifecycle, tracker_operations
 from core.tool_backends import Backend, register as _register_backend
 from core.tracker import commands as tracker_commands
 from core.tracker import selection as tracker_selection
 
 logger = logging.getLogger(__name__)
 
-#: bd commands whose answer the tools read as JSON.
+#: Tracker commands whose answer the tools read as JSON.
 _JSON_COMMANDS = ("ready", "create", "show", "update", "list", "search", "close",
                   "agent", "mol", "wisp", "pour")
 
@@ -43,8 +41,8 @@ def _factory_of(context: Any) -> Any:
 
     A caller that built its context without the factory (a dynamic agent
     started from a bare init_tools context) must still resolve paths and the
-    container through the running factory: otherwise the same tool reaches a
-    different bd on the host.
+    workspace through the running factory: otherwise the same tool acts on a
+    different project than the run's own.
     """
     factory = getattr(getattr(context, "context", None), "factory", None)
     if factory is None:
@@ -53,46 +51,24 @@ def _factory_of(context: Any) -> Any:
         factory = get_current_factory()
     return factory
 
-def _get_isolation_image(context: Any) -> str:
-    """
-    Best-effort resolve Docker image to run bd in.
-    Priority:
-    - config.yaml isolation.image (if available via AgentFactory in context)
-    - env GRID_ISOLATION_IMAGE / GRID_AGENT_IMAGE
-    - default "grid-agent:latest"
-    """
-    try:
-        factory = None
-        raw = getattr(context, "context", None)
-        factory = getattr(raw, "factory", None) if raw else None
-        cfg = getattr(factory, "config", None) if factory else None
-        isolation_cfg = getattr(getattr(cfg, "config", None), "isolation", None) if cfg else None
-        if isolation_cfg:
-            img = getattr(isolation_cfg, "image", None) if not isinstance(isolation_cfg, dict) else isolation_cfg.get("image")
-            if img:
-                return str(img)
-    except Exception:
-        pass
-    return os.environ.get("GRID_ISOLATION_IMAGE") or os.environ.get("GRID_AGENT_IMAGE") or "grid-agent:latest"
-
 def _get_container_id(context: Any) -> Optional[str]:
-    """The container the run's commands go to: the run's own, else its factory's.
+    """The container the run works in: the run's own, else its factory's.
 
-    Every agent of a factory must reach the same tracker. A run context that
-    lacks the container (an older caller) would otherwise send bd to the host,
-    where a different bd build opens the same mounted database.
+    The tracker no longer depends on it - it is answered in this process from
+    the workspace the run can see - but the run's identity is still read from
+    one place, so a caller never has to guess which run it serves.
     """
     container_id = getattr(getattr(context, "context", None), "container_id", None)
     if container_id:
         return container_id
     return getattr(_factory_of(context), "container_id", None)
 
-#: A bead id as bd mints them (``grid-a1b``, a child ``grid-a1b.1``). It never
-#: starts with ``-``, so bd cannot read an id as a flag.
+#: A task id as the tracker mints them (``grid-a1b``, a child ``grid-a1b.1``).
+#: It never starts with ``-``, so an id is never read as a flag.
 BEAD_ID = re.compile(r"^\w[\w.-]{0,63}$")
 
 
-def bd_flag(name: str, value: Any) -> str:
+def flag_arg(name: str, value: Any) -> str:
     """``--name=value`` in one argument: a value starting with ``-`` stays a value."""
     return f"--{name}={value}"
 
@@ -104,31 +80,6 @@ def _bad_ids(*bead_ids: Any) -> Optional[str]:
             return _error_text("tracker_args", f"not a bead id: {bead_id!r}")
     return None
 
-def _map_path_to_container(path: Optional[str], context: Any) -> str:
-    """The container path of a host path :func:`_resolve_directory` returned.
-
-    The factory comes from the run, else from the task's bound one - the same
-    fallback :func:`_get_container_id` uses. Without it a context that lost
-    its factory cannot map the path its command must run in.
-    """
-    return container_path(path, _factory_of(context))
-
-
-def _find_bd(container_id: Optional[str] = None) -> str:
-    """
-    Resolve path to bd CLI. In container use fixed path; on host use
-    BEADS_BD_PATH, ~/.local/bin/bd, or bd from PATH (works on Windows when bd is in PATH).
-    """
-    if container_id:
-        return "/usr/local/bin/bd"
-    path = os.environ.get("BEADS_BD_PATH")
-    if path and os.path.isfile(path):
-        return path
-    home_bd = Path.home() / ".local" / "bin" / "bd"
-    if home_bd.exists():
-        return str(home_bd)
-    return shutil.which("bd") or "bd"
-
 def _with_json(args: List[str]) -> List[str]:
     """The command with ``--json`` when bd supports it and the caller did not ask."""
     argv = list(args)
@@ -137,7 +88,7 @@ def _with_json(args: List[str]) -> List[str]:
     return argv
 
 
-def _bd_failure(problem: Any, context: Any) -> Dict[str, Any]:
+def _command_refusal(problem: Any, context: Any) -> Dict[str, Any]:
     """The tools' error answer: a refusal or a reason, never a fake success.
 
     ``code`` is the stable name of the refusal (a gateway ``TrackerError``
@@ -157,7 +108,7 @@ def _bd_failure(problem: Any, context: Any) -> Dict[str, Any]:
     }
 
 
-def _bd_answer(result: "tracker_gateway.ExecutionResult", argv: List[str], context: Any) -> Dict[str, Any]:
+def _answer(result: "tracker_commands.Result", argv: List[str], context: Any) -> Dict[str, Any]:
     """The gateway's result in the shape every bd caller already reads."""
     data = None
     if "--json" in argv and result.output:
@@ -271,7 +222,7 @@ def _actor_executor(context: Any) -> tuple:
     return actor, "|".join(parts) or None
 
 
-def _bd_env(context: Any) -> Optional[Dict[str, str]]:
+def _actor_env(context: Any) -> Optional[Dict[str, str]]:
     """The environment bd runs with: the actor it records on what it writes."""
     actor, _ = _actor_executor(context)
     return {"BEADS_ACTOR": actor} if actor else None
@@ -694,67 +645,21 @@ async def _durable_write(
     )
 
 
-def _run_bd_via_docker_run(args: List[str], cwd: str, context: Any) -> Dict[str, Any]:
-    """
-    Run bd inside a short-lived container (no Docker SDK required).
-    Mounts the provided cwd at the container's workspace.
-
-    The container is named by the gateway, so a timeout stops that one
-    container and nothing else; when this server runs as root the container
-    writes as the project's owner, so the tracker stays the user's. The
-    physical database, not the container, is the serialization key.
-    """
-    image = _get_isolation_image(context)
-    host_cwd = os.path.abspath(cwd) if cwd else os.path.abspath(".")
-    argv = _with_json(args)
-    try:
-        logger.debug("Running beads via docker image %s: %s", image, argv)
-        result = tracker_gateway.execute(
-            argv,
-            directory=host_cwd,
-            backend=tracker_gateway.Backend.docker(image),
-            container_workdir=CONTAINER_WORKDIR,
-            timeout=BD_TIMEOUT_SECONDS,
-        )
-    except tracker_gateway.TrackerError as exc:
-        return _bd_failure(exc, context)
-    except Exception as exc:  # the tools answer, they do not raise
-        logger.warning("Running bd in a container failed", exc_info=True)
-        return _bd_failure(exc, context)
-
-    # Friendly error when isolation image isn't built locally.
-    if not result.success:
-        err_low = (result.error or "").lower()
-        if ("unable to find image" in err_low) or ("no such image" in err_low) or ("pull access denied" in err_low):
-            build_hint = (
-                f"Docker image '{image}' not found locally.\n"
-                f"Build it in repo root:\n"
-                f"  docker build -t {image} -f Dockerfile .\n"
-                f"Or set GRID_ISOLATION_IMAGE to an existing image name."
-            )
-            result.error = build_hint + (f"\n\nDocker error: {result.error}" if result.error else "")
-    return _bd_answer(result, argv, context)
-
-
-#: How long one bd command may run.
-BD_TIMEOUT_SECONDS = tracker_gateway.DEFAULT_TIMEOUT_SECONDS
-
-
 async def _bd(args: List[str], **kwargs: Any) -> Dict[str, Any]:
-    """:func:`_run_bd_command` in a worker thread: the tools are coroutines on
-    the server's event loop, which must not wait for a process."""
-    return await asyncio.to_thread(_run_bd_command, args, **kwargs)
+    """:func:`_run_command` off the event loop: preparing an answer reads
+    and writes a database, which must not block the server's coroutines."""
+    return await asyncio.to_thread(_run_command, args, **kwargs)
 
 
-async def run_bd(args: List[str], cwd: Optional[str] = None) -> Dict[str, Any]:
-    """One bd command on the host, for callers outside an agent run.
+async def run_tracker(args: List[str], cwd: Optional[str] = None) -> Dict[str, Any]:
+    """One tracker command for callers outside an agent run.
 
-    The web UI's tracker page (web_chat.tasks_api) uses this: the same command
-    shaping, JSON parsing and physical-database gate as the agent tools,
-    without a run's context or container - the host's bd against the
-    directory it is pointed at.
+    The web UI's tracker pages (web_chat.tasks_api) use this: the same command
+    shaping, JSON parsing and answer shaping as the agent tools, without a
+    run's context - the project's own tracker against the directory it is
+    pointed at.
     """
-    return await asyncio.to_thread(_run_bd_command, args, cwd=cwd)
+    return await asyncio.to_thread(_run_command, args, cwd=cwd)
 
 
 def _run_native_command(
@@ -763,88 +668,41 @@ def _run_native_command(
     env: Optional[Dict[str, str]],
     context: Any,
 ) -> Dict[str, Any]:
-    """One tracker command answered in this process by core.tracker.
+    """One tracker command answered in this process by :mod:`core.tracker`.
 
-    Runs on the host path of the project even when the run has a container: the
-    tracker file lies inside the workspace the container sees, and answering it
-    here costs no process, no mount and no gate. The actor comes from the same
-    ``BEADS_ACTOR`` the bd backend records, so who wrote what is unchanged.
+    Runs on the project's own path even when the run has a container: the
+    tracker file lies inside the workspace the run sees, and answering it here
+    costs no process, no mount and no gate. The actor travels the same way it
+    always did, so who wrote what is unchanged.
     """
     actor = (env or {}).get("BEADS_ACTOR")
     try:
         result = tracker_commands.execute(argv, directory, actor=actor)
     except tracker_commands.CommandError as exc:
-        return _bd_failure(f"the native tracker refused: {exc}", context)
+        return _command_refusal(f"the tracker refused: {exc}", context)
     except Exception as exc:  # the tools answer, they do not raise
-        logger.warning("The native tracker command %s failed", argv[:1], exc_info=True)
-        return _bd_failure(exc, context)
-    logger.debug("Native tracker answered %s in %s", argv[:1], directory)
-    return _bd_answer(result, argv, context)
+        logger.warning("The tracker command %s failed", argv[:1], exc_info=True)
+        return _command_refusal(exc, context)
+    logger.debug("Tracker answered %s in %s", argv[:1], directory)
+    return _answer(result, argv, context)
 
 
-def _run_bd_command(
+def _run_command(
     args: List[str],
     cwd: Optional[str] = None,
     container_id: Optional[str] = None,
     context: Any = None,
     env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """
-    Run a 'bd' command through the tracker gateway and return the result.
-    Always adds --json for machine-readable output when possible.
+    """Run one tracker command and return the result in the tools' shape.
 
-    This is the one place bd is started, for the agent tools and the web UI
-    alike: the gateway serializes every command on the physical database,
-    checks the backend/version and stops a timed-out command by id.
-
-    A project whose tracker is the native one (core.tracker) is answered here
-    instead, without a process: the command surface is the same, so nothing
-    above this function can tell which executor ran it.
+    This is the one place a command is answered, for the agent tools and the
+    web UI alike. It needs nothing from the machine: no program to install, no
+    container to mount, no operating system to be the right one.
     """
     argv = _with_json(args)
     directory = cwd or os.path.abspath(".")
-
-    if tracker_selection.use_native(directory):
-        return _run_native_command(argv, directory, env, context)
-
-    workdir = None
-    if container_id:
-        try:
-            workdir = _map_path_to_container(directory, context)
-        except ValueError as exc:
-            return _bd_failure(f"The tracker is outside this run's workspace: {exc}", context)
-        backend = tracker_gateway.Backend.container(container_id)
-    else:
-        backend = tracker_gateway.Backend.host(_find_bd())
-
-    try:
-        logger.debug("Running beads command: %s in %s (%s)", argv, directory, backend.label)
-        result = tracker_gateway.execute(
-            argv,
-            directory=directory,
-            backend=backend,
-            container_workdir=workdir,
-            env=env,
-            timeout=BD_TIMEOUT_SECONDS,
-        )
-    except tracker_gateway.TrackerError as exc:
-        return _bd_failure(exc, context)
-    except Exception as exc:  # the tools answer, they do not raise
-        logger.warning("The tracker gateway failed for %s", argv[0] if argv else "?", exc_info=True)
-        return _bd_failure(exc, context)
-
-    if result.missing_executable and not container_id and _docker_fallback_enabled():
-        # bd is not installed on the host: run it in a short-lived container
-        # mounted at the same directory, so the same physical database stays
-        # the serialization key.
-        try:
-            return _run_bd_via_docker_run(args, cwd=directory, context=context)
-        except Exception as fallback_error:
-            return _bd_failure(
-                f"bd is not installed ({result.error}) and running it in Docker failed: {fallback_error}",
-                context,
-            )
-    return _bd_answer(result, argv, context)
+    return _run_native_command(argv, directory, env, context)
 
 
 def _resolve_directory(context: RunContextWrapper, directory: str) -> str:
@@ -857,10 +715,10 @@ def _resolve_directory(context: RunContextWrapper, directory: str) -> str:
     A run bound to a tracker (a chat space's project) keeps that tracker. The
     default stays the bound one, as it always did; a path the caller spells
     out is resolved in the run's workspace as before, but it may not name a
-    *different* tracker: a path that is itself a tracker (it has a ``.beads``
-    of its own) is refused rather than quietly opening another database, and a
-    subdirectory of the bound tracker is that same tracker, so bd runs at its
-    root.
+    *different* tracker: a path that is itself a tracker (it has one of its
+    own) is refused rather than quietly opening another database, and a
+    subdirectory of the bound tracker is that same tracker, so the command
+    runs at its root.
     """
     factory = _factory_of(context)
     tracker = getattr(factory, "tracker_directory", None)
@@ -927,12 +785,17 @@ def _safe_filename(name: str) -> str:
 
 
 def _log_root(directory: str) -> Path:
-    """Return path to the shared log root inside .beads/."""
+    """The shared log root, inside the project's own .grid directory."""
     base = Path(directory)
-    beads_dir = base / ".beads"
-    beads_dir.mkdir(parents=True, exist_ok=True)
-    root = beads_dir / _LOG_ROOT_DIRNAME
+    root = base / ".grid" / _LOG_ROOT_DIRNAME
     root.mkdir(parents=True, exist_ok=True)
+    # A project that kept its logs beside an old tracker keeps them: the move
+    # happens once, and only when there is nothing to overwrite.
+    legacy = base / ".beads" / _LOG_ROOT_DIRNAME
+    if legacy.is_dir() and legacy != root and not any(root.iterdir()):
+        for entry in legacy.iterdir():
+            entry.rename(root / entry.name)
+        legacy.rmdir()
     return root
 
 
@@ -1152,14 +1015,10 @@ async def beads_log_read(
 
 
 def _init_args(directory: str) -> List[str]:
-    """`bd init` that adds the tracker and nothing else to the user's project.
+    """The arguments that start a project's tracker, and nothing else.
 
-    By default bd also writes AGENTS.md, CLAUDE.md and Claude/Codex/Cursor
-    settings and hooks, installs git hooks and stages its files in the user's
-    git index; the agents reach the tracker through these tools and need none
-    of that. --setup-exclude keeps .beads/ out of git through .git/info/exclude.
-    The issue prefix is the project's own name: in a container bd would take
-    it from the mount point ("workspace").
+    The command is idempotent and asks for no setup beside the tracker itself;
+    the prefix is the project's own name, so a task's id says whose it is.
     """
     args = ["init", "--init-if-missing", "--non-interactive",
             "--skip-agents", "--skip-hooks", "--setup-exclude"]
@@ -1172,8 +1031,8 @@ def _init_args(directory: str) -> List[str]:
 @function_tool
 async def beads_init(context: RunContextWrapper, directory: str = ".") -> str:
     """
-    Initialize beads (bd) in the given directory. Idempotent: safe to call if already initialized.
-    Creates .beads/ and its database so beads_ready, beads_create, etc. work in this directory.
+    Start the project's task tracker. Idempotent: safe to call if it already exists.
+    Creates the tracker file so beads_ready, beads_create, etc. work in this directory.
 
     Args:
         directory: Path to the project directory (default: ".")
@@ -1333,7 +1192,7 @@ async def _create_bead(
     # args ends with ("--", title): the marker is a flag of bd's, so it goes
     # before the "--" that makes a title text.
     argv = list(args[:-2]) + ["--external-ref", tracker_operations.marker(operation.operation_id), "--", title]
-    res = await _bd(argv, cwd=directory, container_id=container_id, context=context, env=_bd_env(context))
+    res = await _bd(argv, cwd=directory, container_id=container_id, context=context, env=_actor_env(context))
 
     data = res.get("data")
     if res.get("success") and isinstance(data, dict) and isinstance(data.get("id"), str):
@@ -1412,16 +1271,16 @@ async def create_bead(
     
     # Values ride inside their flags and the title follows "--": a title or a
     # description starting with "-" is text, never an option of bd's.
-    args = ["create", "--json", bd_flag("priority", priority), bd_flag("type", type)]
+    args = ["create", "--json", flag_arg("priority", priority), flag_arg("type", type)]
     if description:
-        args.append(bd_flag("description", description))
+        args.append(flag_arg("description", description))
     if acceptance:
-        args.append(bd_flag("acceptance", acceptance))
+        args.append(flag_arg("acceptance", acceptance))
     if assignee:
-        args.append(bd_flag("assignee", assignee))
+        args.append(flag_arg("assignee", assignee))
     deps = [dep for dep in (depends_on or []) if isinstance(dep, str) and BEAD_ID.match(dep)]
     if deps:
-        args.append(bd_flag("deps", ",".join(deps)))
+        args.append(flag_arg("deps", ",".join(deps)))
     args += ["--", title]
     detail = {
         "title": title, "priority": priority, "type": type, "description": description,
@@ -1648,29 +1507,29 @@ async def update_bead(
         # The marker is part of the same bd command as the change, so the
         # tracker records both in one transaction: reading it back is proof
         # that *this* update committed, not that the task happens to look right.
-        args = ["update", bead_id, "--json", bd_flag("set-metadata", f"grid_op={operation.operation_id}")]
+        args = ["update", bead_id, "--json", flag_arg("set-metadata", f"grid_op={operation.operation_id}")]
         if claim:
             args.append("--claim")
             # The run that holds the claim, visible in the tracker itself; bd
             # keeps its own status and assignee untouched by this metadata.
-            args.append(bd_flag("set-metadata", f"grid_run={run_id}"))
+            args.append(flag_arg("set-metadata", f"grid_run={run_id}"))
         if status:
-            args.append(bd_flag("status", status))
+            args.append(flag_arg("status", status))
         if title:
-            args.append(bd_flag("title", title))
+            args.append(flag_arg("title", title))
         if description:
-            args.append(bd_flag("description", description))
+            args.append(flag_arg("description", description))
         if acceptance:
-            args.append(bd_flag("acceptance", acceptance))
+            args.append(flag_arg("acceptance", acceptance))
         if priority is not None:
-            args.append(bd_flag("priority", priority))
+            args.append(flag_arg("priority", priority))
         if type:
-            args.append(bd_flag("type", type))
+            args.append(flag_arg("type", type))
         if assignee and not claim:
-            args.append(bd_flag("assignee", assignee))
+            args.append(flag_arg("assignee", assignee))
         if notes:
-            args.append(bd_flag("notes", notes))
-        res = await _bd(args, cwd=directory, container_id=container_id, context=context, env=_bd_env(context))
+            args.append(flag_arg("notes", notes))
+        res = await _bd(args, cwd=directory, container_id=container_id, context=context, env=_actor_env(context))
         if claim and not res.get("success"):
             await _release_unconfirmed(context, directory, bead_id, run_id, res)
         return res
@@ -1836,11 +1695,11 @@ async def close_bead(
         # along, so a repeat can tell whose close it reads.
         marked = f"{reason} {_close_stamp(operation.operation_id, run_id)}"
         res = await _bd(
-            ["close", bead_id, bd_flag("reason", marked), "--json"],
+            ["close", bead_id, flag_arg("reason", marked), "--json"],
             cwd=directory,
             container_id=container_id,
             context=context,
-            env=_bd_env(context),
+            env=_actor_env(context),
         )
         if res.get("success"):
             await _settle_after_write(context, directory, bead_id, "closed", reason)
@@ -1987,7 +1846,7 @@ async def dep_bead(
             cwd=directory,
             container_id=container_id,
             context=context,
-            env=_bd_env(context),
+            env=_actor_env(context),
         )
 
     async def reconcile(operation: "tracker_operations.Operation") -> Optional[Dict[str, Any]]:
@@ -2319,15 +2178,6 @@ async def plan(
     if not tracker_selection.present(directory):
         return _plan_error("tracker_missing", "No tracker here: call beads_init first. Nothing was created.")
 
-    # Keep the graph input beside the actual tracker. A redirect alias is not
-    # mounted in the temporary Docker backend; its target workspace is. The
-    # native tracker has no aliases: its directory is the project's own.
-    if not tracker_selection.use_native(directory):
-        try:
-            directory = str(tracker_gateway.storage_identity(directory).beads.parent)
-        except tracker_gateway.TrackerError as exc:
-            return _plan_error(exc.code, f"{exc} Nothing was created.")
-
     try:
         # The fingerprint covers the whole plan, not just its keys: the same
         # request id with different briefs, priorities or edges is a conflict.
@@ -2373,7 +2223,7 @@ async def plan(
             cwd=directory,
             container_id=container_id,
             context=context,
-            env=_bd_env(context),
+            env=_actor_env(context),
         )
     except Exception as exc:  # noqa: BLE001 - the answer was lost, not the plan
         logger.warning("The plan command did not answer", exc_info=True)
@@ -2638,7 +2488,7 @@ async def beads_list(
     if all:
         args.append("--all")
     if status:
-        args.append(bd_flag("status", status))
+        args.append(flag_arg("status", status))
 
     res = await _bd(args, cwd=directory, container_id=container_id, context=context)
     if not res["success"]:
@@ -2676,36 +2526,17 @@ async def beads_list(
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 # Registry for easy integration
-def _docker_fallback_enabled() -> bool:
-    return os.environ.get("BEADS_DISABLE_DOCKER_FALLBACK", "0") not in ("1", "true", "yes")
-
-
-def _bd_problem() -> Optional[str]:
-    """Why bd cannot run on this host, following the same lookup as _find_bd."""
-    bd = _find_bd()
-    if os.path.isfile(bd) or shutil.which(bd):
-        return None
-    if _docker_fallback_enabled() and shutil.which("docker"):
-        return None  # bd runs inside the isolation image instead
-    if _docker_fallback_enabled():
-        return "bd is not installed (BEADS_BD_PATH, ~/.local/bin/bd, PATH) and docker for the fallback is missing"
-    return "bd is not installed (BEADS_BD_PATH, ~/.local/bin/bd, PATH); docker fallback is disabled"
-
-
 def _tracker_backends(tool: str):
-    """The executors of one tracker tool: the native tracker first, bd as the fallback.
+    """The executor of one tracker tool: the tracker that is part of GRID.
 
-    The native one needs nothing but the standard library, so the tools are
-    available on a machine without bd, without Docker and without Go - which is
-    what lets them run on a user's own device. bd stays declared: while a
-    project is not migrated, its commands go there (core.tracker.selection).
+    It needs nothing but the standard library and its own database file, so the
+    tools work on any device and operating system - and there is no second
+    executor to fall back to, or to disagree with.
     """
     return (
         Backend(tool=tool, name="sqlite", kind="native",
                 probe=tracker_selection.problem, call=tracker_commands,
-                note="in-process tracker: no bd, no Docker"),
-        Backend(tool=tool, name="bd", kind="external", probe=_bd_problem,
-                note="needs the bd binary, or Docker for the fallback"),
+                note="in-process tracker: one SQLite file per project"),
     )
 
 
@@ -2717,9 +2548,8 @@ _BACKEND_CHAINS = {name: _tracker_backends(name) for name in _TRACKER_TOOL_NAMES
 for _chain in _BACKEND_CHAINS.values():
     _register_backend(*_chain)
 
-_HINT = ("Nothing to install: the tracker is built in (core.tracker). "
-         "GRID_TRACKER_BACKEND=native uses it for an existing project too")
-# beads_log_append/beads_log_read only touch files under .beads/ and need nothing.
+_HINT = "Nothing to install: the tracker is built in (core.tracker)."
+# beads_log_append/beads_log_read only touch files under .grid/ and need nothing.
 TOOL_REQUIREMENTS = {name: Requires(backends=_BACKEND_CHAINS[name], hint=_HINT)
                      for name in _TRACKER_TOOL_NAMES}
 

@@ -85,6 +85,7 @@ from core.factory.policy import POLICY_FILTER_KEY
 from core.managers.container_manager import ContainerManager
 from core.model_access import ModelAccess
 from core.system_store import BuilderAccess, SystemStore
+from core.tracker import store as tracker_store
 from web_chat.deployment import Deployment, isolation_enabled
 from web_chat.entitlements import Entitlement, OwnCredentials, UserCredentials
 from web_chat.limits import TurnCounter, TurnLimits
@@ -1197,13 +1198,13 @@ class UserSpace:
         return self.workspace_path
 
     def project_trackers(self) -> Dict[str, Path]:
-        """The projects whose space holds a tracker, by id."""
+        """The projects whose space holds a tracker of its own, by id."""
         if not self.chat_spaces or self.layout.project_spaces is None:
             return {}
         found = {}
         for project in self.project_store.list():
             directory = self.layout.project_spaces / project.id
-            if (directory / ".beads").is_dir():
+            if tracker_store.is_native(directory):
                 found[project.id] = directory.resolve()
         return found
 

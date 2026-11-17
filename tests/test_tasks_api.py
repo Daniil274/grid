@@ -2,7 +2,7 @@
 scope each route acts in - the asking user's own workspace, never another's.
 
 bd itself is stubbed at the one seam every caller shares
-(``tools.beads_tools._run_bd_command``): the reads are answered with canned
+(``tools.beads_tools._run_command``): the reads are answered with canned
 issues, the writes by a small stateful tracker, so the routes' own behaviour is
 what these tests see - the commands they shape, the answers they make of bd's,
 the journal and ownership a write is reported from, and the auth/scope they
@@ -30,7 +30,7 @@ def _stub_host_bd(monkeypatch):
     """Every test runs on a host where bd runs; a test's own stub replaces it."""
     global _patch
     _patch = monkeypatch
-    monkeypatch.setattr(tasks_api, "_bd_problem", lambda: None)
+    monkeypatch.setattr(tasks_api, "_tracker_problem", lambda: None)
 
 
 def issue(task_id, *, status="open", **extra):
@@ -48,7 +48,7 @@ def ok(data=None, output=None):
 
 
 class Bd:
-    """A stand-in for ``_run_bd_command``: canned answers, and what was asked."""
+    """A stand-in for ``_run_command``: canned answers, and what was asked."""
 
     def __init__(self, answer):
         self.answer = answer
@@ -184,7 +184,7 @@ class Tracker:
 
 def make_app(bd, *, workspace="/tmp/anon", require_user=False, space=None):
     """An app with the tracker routes over *bd*, and a scoped current_space."""
-    _patch.setattr(beads_tools, "_run_bd_command", bd)
+    _patch.setattr(beads_tools, "_run_command", bd)
     app = FastAPI()
     api = APIRouter()
 
@@ -269,7 +269,7 @@ def test_each_user_asks_bd_in_their_own_workspace():
 def test_a_host_without_bd_answers_that_the_tracker_is_unavailable():
     bd = Bd({"success": True, "data": []})
     app = make_app(bd)
-    _patch.setattr(tasks_api, "_bd_problem", lambda: "bd is not installed")
+    _patch.setattr(tasks_api, "_tracker_problem", lambda: "bd is not installed")
     response = TestClient(app).get("/api/tasks")
     assert response.status_code == 503 and "unavailable" in response.json()["detail"]
     assert bd.calls == []  # bd was never asked to run
@@ -582,7 +582,7 @@ def test_a_real_tracker_creates_one_task_for_a_repeated_request(tmp_path, monkey
         pytest.skip("bd is not installed")
     monkeypatch.chdir(tmp_path)
     space = SimpleNamespace(workspace_path=str(tmp_path))
-    client = TestClient(make_app(beads_tools._run_bd_command, space=space))
+    client = TestClient(make_app(beads_tools._run_command, space=space))
     arguments = {"title": "Real task", "request_id": "real-ui-1", "acceptance": "it is there"}
 
     first = client.post("/api/tasks", json=arguments)
@@ -591,7 +591,7 @@ def test_a_real_tracker_creates_one_task_for_a_repeated_request(tmp_path, monkey
     assert first.status_code == 201, first.text
     assert second.status_code == 201, second.text
     assert first.json()["id"] == second.json()["id"]
-    listing = beads_tools._run_bd_command(
+    listing = beads_tools._run_command(
         ["list", "--json", "--limit", "0", "--all"], cwd=str(tmp_path)
     )
     [task] = listing["data"]

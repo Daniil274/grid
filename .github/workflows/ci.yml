@@ -125,9 +125,6 @@ jobs:
 
       # The same claim as tests, so a regression names the tool that broke.
       - name: Executor chains and the built-in tracker
-        env:
-          GRID_TRACKER_BACKEND: native
-          BEADS_DISABLE_DOCKER_FALLBACK: "1"
         run: >-
           python -m pytest -o addopts="" -ra --strict-markers --timeout=300
           tests/test_tracker_native.py
@@ -191,9 +188,6 @@ jobs:
           docker run --rm --cap-drop ALL --security-opt no-new-privileges=true grid-agent:ci sh -euc '
             test "$(id -un)" = agent
             test "$(pwd)" = /workspace
-            codegraph --version
-            bd --version
-            dolt version
             rg --version
             git --version
           '

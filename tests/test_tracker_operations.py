@@ -154,25 +154,27 @@ def test_two_spellings_of_one_project_share_one_journal(tmp_path):
     assert len(read_all(real)) == 1
 
 
-def test_a_subdirectory_and_a_redirect_share_the_workspace_journal(tmp_path):
+def test_a_subdirectory_shares_the_workspace_journal(tmp_path):
     project = tmp_path / "project"
-    (project / ".beads").mkdir(parents=True)
-    (project / ".beads" / "config.yaml").write_text("", encoding="utf-8")
+    project.mkdir()
+    from core.tracker import store
+
+    store.open_for(project).close()
     sub = project / "src"
     sub.mkdir()
 
-    # bd run in a subdirectory opens the same tracker: one journal.
+    # A command issued in a subdirectory belongs to the project's tracker: one journal.
     assert ops.journal_path(sub) == ops.journal_path(project)
     started = ops.begin(str(sub), "create", request_id="sub")
     assert started.is_new and started.directory == str(project)
     assert ops.lookup(project, request_id="sub") is not None
 
-    # A .beads/redirect aliases another directory onto the same tracker.
+    # Another project is another journal, not a quiet share of this one.
     other = tmp_path / "other"
-    (other / ".beads").mkdir(parents=True)
-    (other / ".beads" / "redirect").write_text(str(project / ".beads"), encoding="utf-8")
-    assert ops.journal_path(other) == ops.journal_path(project)
-    assert ops.lookup(other, request_id="sub") is not None
+    other.mkdir()
+    store.open_for(other).close()
+    assert ops.journal_path(other) != ops.journal_path(project)
+    assert ops.lookup(other, request_id="sub") is None
 
 
 @pytest.mark.parametrize("value", ["has space", "x" * 200, "-leading"])

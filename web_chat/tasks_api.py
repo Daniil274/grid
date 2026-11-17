@@ -1,22 +1,23 @@
-"""The tracker page's API: the tasks of the user's workspace, live from bd.
+"""The tracker page's API: the tasks of the user's workspace, live from the tracker.
 
 The chat's plan card follows the tracker calls a conversation's turns made
-(web_chat.plan_board); this page asks the tracker itself, through the same bd
-the agent tools run (tools.beads_tools), so it also sees what no conversation
+(web_chat.plan_board); this page asks the tracker itself, through the same
+tools the agent uses (tools.beads_tools), so it also sees what no conversation
 touched. Every route acts for the identified user in that user's own space
 (web_chat.space): one user never sees or changes another's tasks. Writes go
-through bd only - no tracker file is touched by hand - and a server whose bd
-cannot run answers that the tracker is unavailable instead of pretending.
+through the tracker only - no file is touched by hand - and a server whose
+tracker cannot start answers that the tracker is unavailable instead of
+pretending.
 
-Reads answer ``200`` with ``available: false`` and the reason when bd or the
-tracker is missing, so the page can degrade; writes are refused (``503`` for
-a missing bd, ``400`` for bd's own refusal). The board's task states are the
-plan card's (web_chat.plan_board.STATES): an open task is ``ready`` without
-unfinished dependencies and ``waiting`` with them.
+Reads answer ``200`` with ``available: false`` and the reason when the tracker
+is missing, so the page can degrade; writes are refused (``503`` when no
+tracker can run at all, ``400`` for the tracker's own refusal). The board's
+task states are the plan card's (web_chat.plan_board.STATES): an open task is
+``ready`` without unfinished dependencies and ``waiting`` with them.
 
 With chat spaces (web_chat.space) a project keeps a tracker of its own, in its
-space, beside the user's: the chats of a project plan there. bd names a
-tracker's tasks after its directory, so a task's id says whose it is
+space, beside the user's: the chats of a project plan there. A tracker names
+its tasks after its directory, so a task's id says whose it is
 (``prj-1a2b3c4d-x7q``): the routes on one task find its tracker by it, a new
 task goes to the project the request names, and the list without a project is
 every tracker's tasks together, each with its ``project_id``.
@@ -39,20 +40,20 @@ from pydantic import BaseModel, Field
 
 from core import tracker_lifecycle, tracker_service
 from core.tracker import selection as tracker_selection
-from tools.beads_tools import BEAD_ID as _ID, _init_args, run_bd
+from tools.beads_tools import BEAD_ID as _ID, _init_args, run_tracker
 from web_chat.plan_board import latest_plan
 
 #: Why no tracker can run at all. The tracker is built in (core.tracker), so
-#: this no longer means "bd is missing": it reports a broken installation.
-_bd_problem = tracker_selection.problem
+#: this never means "a program is missing": it reports a broken installation.
+_tracker_problem = tracker_selection.problem
 
 logger = logging.getLogger("grid.web_chat.tasks_api")
 
-#: A task of a project's own tracker: bd prefixes its ids with the tracker
+#: A task of a project's own tracker: the tracker prefixes ids with the
 #: directory's name (tools.beads_tools._init_args), the project's id.
 PROJECT_TASK = re.compile(r"^(prj-[0-9a-f]{8})-")
 
-#: bd's statuses; ``closed`` is not one of them: a task closes with its reason
+#: The tracker's statuses; ``closed`` is not one of them: a task closes with its reason
 #: through its own route, never as a quiet status change.
 _STATUSES = ("open", "in_progress", "blocked", "deferred")
 
@@ -77,7 +78,7 @@ class TaskUpdateRequest(BaseModel):
     title: Optional[str] = Field(default=None, min_length=1, max_length=500)
     description: Optional[str] = Field(default=None, max_length=20000)
     acceptance: Optional[str] = Field(default=None, max_length=20000)
-    # bd replaces the notes with what an update brings, as the agent tool does.
+    # An update replaces the notes with what it brings, as the agent tool does.
     notes: Optional[str] = Field(default=None, max_length=20000)
     priority: Optional[int] = Field(default=None, ge=0, le=4)
     type: Optional[Literal["task", "bug", "feature", "epic", "chore", "decision", "spike", "story", "milestone"]] = None
@@ -105,9 +106,9 @@ def _issue_id(bead_id: str) -> str:
 
 
 def _reason(res: dict[str, Any]) -> str:
-    """What bd said when it refused: its error, else its output, clipped.
+    """What the tracker said when it refused: its error, else its output, clipped.
 
-    An answer with no text at all is not a refusal but a lost answer: bd was
+    An answer with no text at all is not a refusal but a lost answer: the tracker was
     stopped on a timeout or died, so the write may already be in the tracker.
     Saying "the tracker refused" there would be a guess about a database
     nobody read.
@@ -115,9 +116,9 @@ def _reason(res: dict[str, Any]) -> str:
     text = (res.get("error") or res.get("output") or "").strip()
     if not text:
         text = (
-            "bd did not answer: the change may or may not have been applied"
+            "the tracker did not answer: the change may or may not have been applied"
             if not res.get("success")
-            else "bd did not answer"
+            else "the tracker did not answer"
         )
     return text[:500]
 
@@ -128,9 +129,9 @@ def _unconfirmed(res: dict[str, Any]) -> bool:
 
 
 def _refused_write(res: dict[str, Any]) -> JSONResponse:
-    """The page's answer for a write bd did not confirm.
+    """The page's answer for a write the tracker did not confirm.
 
-    A refusal with bd's own words is a ``400`` - nothing was written and the
+    A refusal in the tracker's own words is a ``400`` - nothing was written and the
     reader can fix the request. An answer that never came is ``202`` with
     ``committed: null``: the page must not tell the user nothing happened when
     nobody can know, and must not offer a blind retry for it.
@@ -209,7 +210,7 @@ def _ring_reason(names: dict[str, str], child: str, parent: str, ring: List[str]
 
 
 def _task(issue: dict[str, Any], statuses: Optional[dict[str, str]] = None) -> dict[str, Any]:
-    """One bd issue as the page's task: the plan card's fields and states."""
+    """One task as the page's card: the plan card's fields and states."""
     statuses = statuses or {}
     depends_on = _dep_ids(issue)
     waits = [dep for dep in depends_on if statuses.get(dep) != "closed"]
@@ -242,7 +243,7 @@ def _task(issue: dict[str, Any], statuses: Optional[dict[str, str]] = None) -> d
         "depends_on": depends_on,
         "waits_for": [titles.get(dep) or dep for dep in waits],
         # What the run that took the task reported, when the source carried it
-        # (a bd issue does not; a plan snapshot does).
+        # (a tracker task does not; a plan snapshot does).
         "report": issue.get("report") if isinstance(issue.get("report"), dict) else None,
     }
 
@@ -313,19 +314,26 @@ def _tracker(space: Any, project: Optional[str] = None, task_id: Optional[str] =
         return _project_directory(space, project)
     if task_id:
         match = PROJECT_TASK.match(task_id)
-        if match and match.group(1) in _project_trackers(space):
-            return _project_trackers(space)[match.group(1)]
+        if match:
+            # A task's id says whose it is: a project this space holds is
+            # found by it, tracker started or not - the read of a task in a
+            # project without one simply answers that there is none to read.
+            trackers = _project_trackers(space)
+            if match.group(1) in trackers:
+                return trackers[match.group(1)]
+            if _project_known(space, match.group(1)):
+                return _project_directory(space, match.group(1))
     return Path(space.workspace_path)
 
 
 async def _bd_for(
     space: Any, args: List[str], *, project: Optional[str] = None, task_id: Optional[str] = None
 ) -> dict[str, Any]:
-    """Run one bd command in the tracker meant (:func:`_tracker`); 503 when bd cannot run."""
-    problem = _bd_problem()
+    """Run one tracker command in the tracker meant (:func:`_tracker`); 503 when none can run."""
+    problem = _tracker_problem()
     if problem:
         raise HTTPException(status_code=503, detail=f"The tracker is unavailable: {problem}")
-    return await run_bd(args, cwd=str(_tracker(space, project, task_id)))
+    return await run_tracker(args, cwd=str(_tracker(space, project, task_id)))
 
 
 def _project_trackers(space: Any) -> Dict[str, Path]:
@@ -377,7 +385,7 @@ class _HostDirectory:
 
     ``tools.beads_tools`` resolves its directory and its own workspace through
     the run's factory; a page request has no agent run, so this stands in for
-    one: the tracker of the user (or project) the request names, bd on the host
+    one: the tracker of the user (or project) the request names, answered in process
     (the page works in the user's own space, not inside an agent's container),
     and the signed-in user as the actor every write is journaled under.
     """
@@ -451,7 +459,7 @@ async def _release_bindings(context: Any) -> None:
 def _refusal(receipt: Any) -> JSONResponse:
     """The page's answer for a write the service refused or could not confirm.
 
-    A refusal the journal or bd recorded is a ``400`` with what was refused;
+    A refusal the journal or the tracker recorded is a ``400`` with what was refused;
     one whose answer never came is ``202`` with ``committed: null`` - the page
     must not say nothing happened when nobody can know.
     """
@@ -510,7 +518,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         answers = await asyncio.gather(*(_bd_for(space, args, project=source) for source in sources))
         res = answers[0]
         if not any(answer.get("success") for answer in answers):
-            # No tracker in this workspace yet, or bd refused to read it: the
+            # No tracker in this workspace yet, or the tracker refused to read it: the
             # page still opens, with the reason and a way to start one.
             return JSONResponse({"available": False, "reason": _reason(res), "tasks": [], "total": 0})
         tasks = []
@@ -524,7 +532,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
                 if source is not None:
                     task["project_id"] = source
                 tasks.append(task)
-        # The chats that planned a task, so a bd-only board still points back.
+        # The chats that planned a task, so a board without plan snapshots still points back.
         sources = _chat_sources(space)
         for task in tasks:
             chat_ids = sources.get(task["id"])
@@ -568,7 +576,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         if not tracker_selection.present(directory):
             # A project's (or the user's) first task starts its tracker: the
             # user asked for it, and the write below needs somewhere to land.
-            started = await run_bd(_init_args(str(directory)), cwd=str(directory))
+            started = await run_tracker(_init_args(str(directory)), cwd=str(directory))
             if not started.get("success") and "already" not in (
                 started.get("error") or started.get("output") or ""
             ).lower():
@@ -606,7 +614,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
     ) -> JSONResponse:
         """Change one task through the tracker service, and answer with what it holds."""
         bead_id = _issue_id(bead_id)
-        problem = _bd_problem()
+        problem = _tracker_problem()
         if problem:
             raise HTTPException(status_code=503, detail=f"The tracker is unavailable: {problem}")
         changes = {
@@ -642,7 +650,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
     ) -> JSONResponse:
         """Close a task: the receipt names the reason only once the tracker holds it."""
         bead_id = _issue_id(bead_id)
-        problem = _bd_problem()
+        problem = _tracker_problem()
         if problem:
             raise HTTPException(status_code=503, detail=f"The tracker is unavailable: {problem}")
         request_id = _action_key(idempotency_key, body.request_id)
@@ -691,7 +699,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         that keeps a lease.
         """
         bead_id = _issue_id(bead_id)
-        problem = _bd_problem()
+        problem = _tracker_problem()
         if problem:
             raise HTTPException(status_code=503, detail=f"The tracker is unavailable: {problem}")
         request_id = _action_key(idempotency_key, None)
@@ -707,7 +715,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         issue = await _shown(space, bead_id)
         status = (issue or {}).get("status")
         if status != "in_progress":
-            # bd accepted the write but the tracker does not show it: not a
+            # The write was accepted but the tracker does not show it: not a
             # confirmation, so no receipt is issued.
             return JSONResponse(
                 {
@@ -715,7 +723,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
                     "isError": True,
                     "code": "tracker_unconfirmed",
                     "committed": None,
-                    "reason": "bd answered, but the task does not read back in progress.",
+                    "reason": "the tracker answered, but the task does not read back in progress.",
                 },
                 status_code=202,
             )
@@ -737,15 +745,15 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         space: Any = Depends(current_space),
     ) -> JSONResponse:
         """Add or remove one dependency edge, through the journaled tracker service."""
-        # bd dep add/remove <blocked> <blocker>: this task waits for the parent.
+        # dep add/remove <blocked> <blocker>: this task waits for the parent.
         child = _issue_id(bead_id)
         parent = _issue_id(body.parent_id)
-        problem = _bd_problem()
+        problem = _tracker_problem()
         if problem:
             raise HTTPException(status_code=503, detail=f"The tracker is unavailable: {problem}")
         directory = _tracker(space, task_id=child)
         if body.action == "add":
-            # bd does not refuse a ring itself, so the graph is checked here
+            # A ring is not refused by the storage itself, so the graph is checked here
             # first: a task that already waits, through the chain, for *child*
             # cannot also become its blocker. The reason names the would-be ring.
             if child == parent:

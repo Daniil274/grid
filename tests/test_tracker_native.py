@@ -7,8 +7,6 @@ of answers, and the promise that a plan is all or nothing.
 
 import json
 import os
-import shutil
-import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -147,7 +145,8 @@ def test_json_answers_are_what_the_tools_parse(project):
     listed = json.loads(run(project, "list", "--limit", "0", "--all", "--json").output)
     assert [item["id"] for item in listed] == [created["id"]]
     shown = json.loads(run(project, "show", created["id"], "--json").output)
-    assert shown["id"] == created["id"]
+    # One task in a one-element list: the shape every `show --json` caller reads.
+    assert isinstance(shown, list) and [item["id"] for item in shown] == [created["id"]]
 
 
 def test_a_marker_lookup_by_external_reference_works(project):
@@ -226,9 +225,7 @@ def test_a_difference_is_reported_not_smoothed_over(tmp_path):
 # ── the tools, end to end, without bd ─────────────────────────────────────
 @pytest.mark.asyncio
 async def test_create_and_plan_through_the_tools(monkeypatch, tmp_path):
-    monkeypatch.setenv("GRID_TRACKER_BACKEND", "native")
     monkeypatch.chdir(tmp_path)
-    assert selection.use_native(tmp_path)
     assert run(tmp_path, "init", "--prefix", "demo").success
 
     created = await beads_tools.create_bead(context_in(), "a task", priority=1)
@@ -247,16 +244,6 @@ async def test_create_and_plan_through_the_tools(monkeypatch, tmp_path):
     tracker = native(tmp_path)
     assert sorted(titles(tracker)) == ["First", "a task"]
     tracker.disconnect()
-
-
-@pytest.mark.asyncio
-async def test_the_tools_stay_on_bd_until_a_project_is_migrated(monkeypatch, tmp_path):
-    """A bd project must not change its tracker just because native exists."""
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / ".beads").mkdir()
-    assert not selection.use_native(tmp_path)
-    monkeypatch.setenv("GRID_TRACKER_BACKEND", "native")
-    assert selection.use_native(tmp_path)
 
 
 # ── several processes, one file ───────────────────────────────────────────
@@ -281,60 +268,3 @@ def test_two_processes_write_one_tracker_without_a_gate(project):
     tracker = native(project)
     assert len(list(tracker.issue_ids())) == 20
     tracker.disconnect()
-
-
-# ── parity with bd, when bd is here ───────────────────────────────────────
-BD = shutil.which("bd")
-
-
-def _bd(directory, *argv):
-    env = dict(os.environ, BEADS_DISABLE_DOCKER_FALLBACK="1")
-    done = subprocess.run(["bd", *argv], cwd=str(directory), capture_output=True,
-                          text=True, env=env, timeout=120)
-    assert done.returncode == 0, done.stderr
-    return done.stdout
-
-
-@pytest.mark.skipif(not BD, reason="bd is not installed here")
-def test_the_same_script_gives_the_same_ready_set_in_bd_and_native(tmp_path):
-    """Parity that matters: which tasks are ready, and their statuses."""
-    bd_dir = tmp_path / "with-bd"
-    native_dir = tmp_path / "with-native"
-    bd_dir.mkdir()
-    native_dir.mkdir()
-    _bd(bd_dir, "init", "--non-interactive", "--skip-agents", "--skip-hooks", "--prefix", "p")
-    run(native_dir, "init", "--prefix", "p")
-
-    def script(create, dep, close, ready):
-        first = create("first")
-        second = create("second")
-        third = create("third")
-        dep(second, first)
-        dep(third, second)
-        close(first)
-        return sorted(row["title"] for row in ready())
-
-    def bd_create(title):
-        return json.loads(_bd(bd_dir, "create", "--json", "--", title))["id"]
-
-    bd_ready_titles = script(
-        bd_create,
-        lambda child, parent: _bd(bd_dir, "dep", "add", child, parent),
-        lambda issue: _bd(bd_dir, "close", issue, "--reason", "done"),
-        lambda: json.loads(_bd(bd_dir, "ready", "--json")),
-    )
-
-    tracker_holder = {}
-
-    def native_create(title):
-        tracker_holder.setdefault("t", native(native_dir))
-        return tracker_holder["t"].create(title)["id"]
-
-    native_ready_titles = script(
-        native_create,
-        lambda child, parent: tracker_holder["t"].dep("add", child, parent),
-        lambda issue: tracker_holder["t"].close(issue),
-        lambda: tracker_holder["t"].ready(),
-    )
-    tracker_holder["t"].disconnect()
-    assert native_ready_titles == bd_ready_titles

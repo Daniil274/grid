@@ -1,17 +1,18 @@
 """Where a project's tracker lives, and what its file looks like.
 
-One SQLite file per project, kept out of ``.beads`` (which belongs to bd) and out
-of the way of git checkpoints: ``.grid/tracker/tracker.sqlite3``.
+One SQLite file per project, kept out of the way of git checkpoints:
+``.grid/tracker/tracker.sqlite3``.
 
-SQLite in WAL mode gives what bd's embedded Dolt cannot: many readers and one
-writer from *several processes* on one host, and the same behaviour on Linux,
-macOS, Windows and Android. That is why the native backend needs no lock gate,
-no version agreement and no container: the database serialises itself.
+SQLite in WAL mode gives many readers and one writer from *several processes*
+on one host, with the same behaviour on Linux, macOS, Windows and Android. That
+is why the tracker needs no lock gate, no version agreement and no container:
+the database serialises itself.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 
 #: Directory of a project's tracker, relative to the project.
@@ -87,6 +88,69 @@ def export_path(directory: str | Path) -> Path:
 def is_native(directory: str | Path) -> bool:
     """Whether *directory* already keeps its tasks in the native tracker."""
     return db_path(directory).is_file()
+
+
+#: The one file a legacy project may leave behind for the importer to read.
+LEGACY_EXPORT = "issues.jsonl"
+
+
+@dataclass(frozen=True)
+class Identity:
+    """One project root and the tracker that belongs to it.
+
+    ``directory`` is the workspace root every spelling of the path resolves to
+    (a subdirectory names the same tracker), ``tracker`` is where this
+    tracker's files live, and ``key`` is a stable name for a journal: two
+    spellings of one project must share it, two projects must not.
+    """
+
+    directory: Path
+    tracker: Path
+    key: str
+
+
+class ScopeError(Exception):
+    """A directory that cannot name a tracker; the caller refuses to guess."""
+
+
+def identity(directory: str | Path) -> Identity:
+    """The tracker *directory* belongs to, found the way the tools find it.
+
+    Walking up matters: a command issued in a subdirectory must reach the
+    project's own tracker, not create a second one beside it. A relative path
+    is refused rather than resolved against the server's working directory -
+    a caller that lost its scope must not silently pick another project.
+    """
+    import hashlib
+    import os
+
+    if directory is None or str(directory).strip() == "":
+        raise ScopeError("No tracker directory was given.")
+    raw = str(directory)
+    if not os.path.isabs(raw):
+        raise ScopeError(f"Tracker directory must be an absolute path, not {raw!r}.")
+    # Resolved, not merely absolute: a symlinked spelling of a project is the
+    # same project, and two journals for one tracker would be two owners.
+    here = Path(os.path.realpath(raw))
+    if not here.exists():
+        raise ScopeError(f"Tracker directory does not exist: {here}")
+    if not here.is_dir():
+        raise ScopeError(f"Tracker directory is not a directory: {here}")
+
+    for candidate in (here, *here.parents):
+        if is_native(candidate):
+            tracker = candidate / TRACKER_DIR
+            key = hashlib.sha256(str(tracker.resolve()).encode("utf-8")).hexdigest()
+            return Identity(directory=candidate, tracker=tracker, key=key)
+    # No tracker yet: this directory is the project, and init will live here.
+    tracker = here / TRACKER_DIR
+    key = hashlib.sha256(str(tracker.resolve()).encode("utf-8")).hexdigest()
+    return Identity(directory=here, tracker=tracker, key=key)
+
+
+def root(directory: str | Path) -> Path:
+    """The workspace root of the tracker *directory* is in."""
+    return identity(directory).directory
 
 
 def connect(path: str | Path) -> sqlite3.Connection:

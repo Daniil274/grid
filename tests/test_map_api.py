@@ -1,24 +1,19 @@
 """The visual GRID's map API (web_chat/map_api.py) and its page route.
 
-The tracker is stubbed where a test is about the route's own behaviour (the
-items it makes of bd's issues, the bounds it holds, what it does when bd is
-gone); the project's space is a real directory, so the files are listed by
-the same code the files page uses. Two spaces stand behind one app for the
-isolation test: a project of one is not found by the other.
+The tracker is a real one, made in ``tmp_path`` by the built-in tracker itself
+(``tools.beads_tools.run_tracker``), and only the *answer* is stubbed where a
+test is about the route's own behaviour (the items it makes of the tasks, the
+bounds it holds, what it does when the tracker refuses). The project's space is
+a real directory, so the files are listed by the same code the files page uses.
+Two spaces stand behind one app for the isolation test: a project of one is not
+found by the other.
 """
 
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import logging
-import os
-import shutil
-import stat
-import subprocess
-import sys
-import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,6 +21,8 @@ import pytest
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
+from core.tracker import store as tracker_store
+from tools import beads_tools
 from web_chat import map_api
 from web_chat.map_api import register_map_routes
 from web_chat.projects import ProjectStore
@@ -102,20 +99,20 @@ def view(chat_id: str, project_id, *, title=None, updated_at="2026-01-01T00:00:0
     }
 
 
-class Bd:
-    """A stand-in for bd execution: canned answers, what was asked."""
+class TrackerAnswers:
+    """A stand-in for one tracker read: canned answers, and what was asked."""
 
     def __init__(self, answer):
         self.answer = answer
         self.calls = []
 
-    async def __call__(self, directory, args):
-        self.calls.append((list(args), Path(directory)))
-        return self.answer(args, Path(directory)) if callable(self.answer) else self.answer
+    async def __call__(self, args, cwd=None):
+        self.calls.append((list(args), Path(cwd)))
+        return self.answer(args, Path(cwd)) if callable(self.answer) else self.answer
 
 
 def issue(task_id, *, created_at="2026-01-01T00:00:00Z", status="open", **extra):
-    """One bd issue, with the secret fields the map must never pass on."""
+    """One tracker issue, with the secret fields the map must never pass on."""
     return {
         "id": task_id,
         "title": f"Task {task_id}",
@@ -158,9 +155,10 @@ def state(root: Path) -> dict[str, tuple]:
 
 
 @pytest.fixture
-def bd(monkeypatch):
-    stub = Bd({"success": True, "data": []})
-    monkeypatch.setattr(map_api, "_bd_in", stub)
+def tracker(monkeypatch):
+    """The map's tracker read, answered from here instead of from the database."""
+    stub = TrackerAnswers({"success": True, "data": []})
+    monkeypatch.setattr(map_api, "run_tracker", stub)
     return stub
 
 
@@ -170,23 +168,30 @@ def space(tmp_path):
 
 
 @pytest.fixture
-def client(space, bd):
+def client(space, tracker):
     return TestClient(make_app({"u1": space}))
 
 
+def make_tracker(directory: Path, project_id: str) -> None:
+    """A real tracker of the project's own, made by the tracker itself."""
+    directory.mkdir(parents=True, exist_ok=True)
+    answer = asyncio.run(
+        beads_tools.run_tracker(["init", "--prefix", project_id], cwd=str(directory))
+    )
+    assert answer["success"], answer
+
+
 def project(space, title="Grid", parent_id=None, description=""):
-    result = space.project_store.create(title, parent_id=parent_id, description=description)
-    tracker = space.layout.project_spaces / result.id / ".beads"
-    tracker.mkdir(parents=True, exist_ok=True)
-    (tracker / "beads.db").touch()  # local database witness; bd itself is stubbed
-    (tracker / "config.yaml").write_text("# Local config blocks ancestor lookup\n")
-    return result
+    """A project of *space* whose own directory holds a real tracker."""
+    record = space.project_store.create(title, parent_id=parent_id, description=description)
+    make_tracker(space.layout.project_spaces / record.id, record.id)
+    return record
 
 
 # -- the map ---------------------------------------------------------------------
 
 
-def test_the_map_has_the_page_contract(client, space, bd):
+def test_the_map_has_the_page_contract(client, space, tracker):
     root = project(space, "GRID", description="the app")
     child = project(space, "Chats", parent_id=root.id)
     archived = project(space, "Archived", parent_id=root.id)
@@ -196,7 +201,7 @@ def test_the_map_has_the_page_contract(client, space, bd):
         view("chat-2", root.id, title="Second chat", updated_at="2026-01-01T00:00:00Z"),
         view("chat-other", "prj-other", title="Elsewhere"),
     ]
-    bd.answer = {"success": True, "data": [issue(f"{root.id}-a", status="in_progress", dependencies=[
+    tracker.answer = {"success": True, "data": [issue(f"{root.id}-a", status="in_progress", dependencies=[
         {"depends_on_id": f"{root.id}-b", "type": "blocks", "title": "Other"},
     ])]}
     (space.space_dir(root.id) / "notes.md").write_text("hi", encoding="utf-8")
@@ -215,7 +220,6 @@ def test_the_map_has_the_page_contract(client, space, bd):
 
     tasks = body["tasks"]
     assert tasks["available"] is True and tasks["reason"] is None
-    assert tasks["diagnosis"] is None
     assert tasks["total"] == 1 and tasks["truncated"] is False
     task = tasks["items"][0]
     assert set(task) == set(map_api.TASK_FIELDS)
@@ -239,13 +243,14 @@ def test_the_map_has_the_page_contract(client, space, bd):
     assert [item["name"] for item in files["items"]] == ["notes.md"]
     assert files["items"][0]["kind"] == "file" and files["items"][0]["size"] == 2
 
-    # bd ran in the project's tracker, not the user's.
-    assert bd.calls[0][1] == space.layout.project_spaces / root.id
-    assert bd.calls[0][0][0] == "--readonly"
+    # The read was one list of this project's own tracker, and nothing that writes.
+    assert tracker.calls[0][1] == space.layout.project_spaces / root.id
+    assert tuple(tracker.calls[0][0]) == map_api.TRACKER_LIST_ARGS
+    assert "--all" in tracker.calls[0][0] and "--json" in tracker.calls[0][0]
     assert body["files_url"] == "/files?context=chat-1&path=project"
 
 
-def test_the_map_names_the_running_commit_and_nothing_more(space, bd):
+def test_the_map_names_the_running_commit_and_nothing_more(space, tracker):
     root = project(space)
     full = "abcdef0" + "1" * 33
     build = {"version": "1.2.3", "commit": "abcdef0", "commit_full": full, "source": "git"}
@@ -262,7 +267,7 @@ def test_the_map_names_the_running_commit_and_nothing_more(space, bd):
     assert full not in response.text
 
 
-def test_an_unknown_build_carries_a_typed_reason(space, bd):
+def test_an_unknown_build_carries_a_typed_reason(space, tracker):
     root = project(space)
     build = {"version": "1.2.3", "commit": "unknown", "commit_full": "unknown", "source": "unknown"}
     app = make_app({"u1": space}, build=lambda: build)
@@ -275,7 +280,7 @@ def test_an_unknown_build_carries_a_typed_reason(space, bd):
     assert server["version"] == "1.2.3"
 
 
-def test_a_build_value_that_is_not_a_commit_is_never_shown(space, bd):
+def test_a_build_value_that_is_not_a_commit_is_never_shown(space, tracker):
     """An environment stamp is not trusted as a hash: no paths or secrets leak."""
     root = project(space)
     build = {"version": "1.2.3", "commit": "/srv/secret", "commit_full": "/srv/secret", "source": "env"}
@@ -305,7 +310,7 @@ def test_an_unknown_project_is_not_found(client):
     assert response.json() == {"detail": "Project not found"}
 
 
-def test_another_users_project_is_not_found(tmp_path, bd, space):
+def test_another_users_project_is_not_found(tmp_path, tracker, space):
     theirs = FakeSpace(tmp_path / "u2")
     project(theirs, "Theirs")
     client = TestClient(make_app({"u1": space, "u2": theirs}))
@@ -320,9 +325,9 @@ def test_another_users_project_is_not_found(tmp_path, bd, space):
 # -- bounds ----------------------------------------------------------------------
 
 
-def test_tasks_are_bounded_and_come_oldest_first(client, space, bd):
+def test_tasks_are_bounded_and_come_oldest_first(client, space, tracker):
     root = project(space)
-    bd.answer = {
+    tracker.answer = {
         "success": True,
         "data": [issue(f"{root.id}-t{index:03d}", created_at=f"2026-01-01T00:{index // 60:02d}:{index % 60:02d}Z")
                  for index in range(map_api.TASKS_LIMIT + 5)],
@@ -339,7 +344,7 @@ def test_tasks_are_bounded_and_come_oldest_first(client, space, bd):
     assert created == sorted(created)
 
 
-def test_chats_are_bounded_and_running_chats_come_first(client, space, bd):
+def test_chats_are_bounded_and_running_chats_come_first(client, space, tracker):
     root = project(space)
     space._views = [
         view(f"chat-{index:02d}", root.id, updated_at=f"2026-01-{index + 1:02d}T00:00:00Z")
@@ -413,7 +418,7 @@ def file_ref(detail, label=None):
 
 
 def test_an_idle_chat_links_its_plans_tasks_and_keeps_its_trace_in_the_detail(
-    client, space, bd
+    client, space, tracker
 ):
     root = project(space)
     space._views = [view("chat-1", root.id)]
@@ -468,7 +473,7 @@ def test_an_idle_chat_links_its_plans_tasks_and_keeps_its_trace_in_the_detail(
     assert "prj-other" not in detail_response.text
 
 
-def test_a_running_chats_live_plan_replaces_the_stored_one(client, space, bd):
+def test_a_running_chats_live_plan_replaces_the_stored_one(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [traced(
@@ -505,7 +510,7 @@ def test_a_running_chats_live_plan_replaces_the_stored_one(client, space, bd):
     assert "SECRET" not in response.text
 
 
-def test_the_map_carries_no_activity_of_a_stored_or_a_live_turn(client, space, bd):
+def test_the_map_carries_no_activity_of_a_stored_or_a_live_turn(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [traced(activity_step(
@@ -541,7 +546,7 @@ def test_the_map_carries_no_activity_of_a_stored_or_a_live_turn(client, space, b
 
 
 def test_the_chat_detail_keeps_the_hierarchy_and_the_map_has_no_activity(
-    client, space, bd
+    client, space, tracker
 ):
     root = project(space)
     space._views = [view("chat-1", root.id)]
@@ -596,7 +601,7 @@ def test_the_chat_detail_keeps_the_hierarchy_and_the_map_has_no_activity(
     assert "SECRET" not in response.text
 
 
-def test_the_detail_hides_reasoning_payloads_and_unsafe_file_refs(client, space, bd):
+def test_the_detail_hides_reasoning_payloads_and_unsafe_file_refs(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [traced(
@@ -663,7 +668,7 @@ def test_the_detail_hides_reasoning_payloads_and_unsafe_file_refs(client, space,
     assert "outside.py" not in response.text
 
 
-def test_the_detail_keeps_a_traces_order_four_files_and_one_title(client, space, bd):
+def test_the_detail_keeps_a_traces_order_four_files_and_one_title(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     steps = [
@@ -690,7 +695,7 @@ def test_the_detail_keeps_a_traces_order_four_files_and_one_title(client, space,
     assert "x" * (map_api.ACTIVITY_TITLE_LIMIT + 1) not in json.dumps(operations)
 
 
-def test_a_messages_summary_is_the_only_public_narration(client, space, bd):
+def test_a_messages_summary_is_the_only_public_narration(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [traced(activity_step(
@@ -708,7 +713,7 @@ def test_a_messages_summary_is_the_only_public_narration(client, space, bd):
     assert len(entry["summary"]) == map_api.ACTIVITY_SUMMARY_LIMIT
 
 
-def test_task_links_are_bounded_while_the_total_counts_all(client, space, bd):
+def test_task_links_are_bounded_while_the_total_counts_all(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     plan = {"tasks": [
@@ -736,7 +741,7 @@ def test_task_links_are_bounded_while_the_total_counts_all(client, space, bd):
     }
 
 
-def test_duplicate_plan_links_count_once_and_keep_the_stronger_relation(client, space, bd):
+def test_duplicate_plan_links_count_once_and_keep_the_stronger_relation(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     repeated = f"{root.id}-same"
@@ -755,7 +760,7 @@ def test_duplicate_plan_links_count_once_and_keep_the_stronger_relation(client, 
     assert item["task_link_counts"] == {"turn": 1, "plan": 0}
 
 
-def test_an_empty_or_a_foreign_plan_is_counted_as_no_link(client, space, bd):
+def test_an_empty_or_a_foreign_plan_is_counted_as_no_link(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id), view("chat-2", root.id)]
     # A chat that left no plan at all, and one whose plan names only tasks of
@@ -777,7 +782,7 @@ def test_an_empty_or_a_foreign_plan_is_counted_as_no_link(client, space, bd):
     assert [item["task_links_total"] for item in items] == [0, 0]
 
 
-def test_a_chat_whose_history_cannot_be_read_still_has_a_map(tmp_path, bd):
+def test_a_chat_whose_history_cannot_be_read_still_has_a_map(tmp_path, tracker):
     space = FakeSpace(tmp_path / "u1")
     root = project(space)
     space._views = [view("chat-1", root.id)]
@@ -802,7 +807,7 @@ def test_a_chat_whose_history_cannot_be_read_still_has_a_map(tmp_path, bd):
     assert item["chat_id"] == "chat-1"
 
 
-def test_files_are_bounded_hidden_entries_excluded(client, space, bd):
+def test_files_are_bounded_hidden_entries_excluded(client, space, tracker):
     root = project(space)
     directory = space.space_dir(root.id)
     for index in range(map_api.FILES_LIMIT + 1):
@@ -816,7 +821,7 @@ def test_files_are_bounded_hidden_entries_excluded(client, space, bd):
     assert len(files["items"]) == map_api.FILES_LIMIT
 
 
-def test_files_are_the_projects_space_without_tool_state(client, space, bd):
+def test_files_are_the_projects_space_without_tool_state(client, space, tracker):
     root = project(space)
     directory = space.space_dir(root.id)
     for name in (".beads", ".git", ".codegraph", ".grid"):
@@ -835,7 +840,7 @@ def test_files_are_the_projects_space_without_tool_state(client, space, bd):
     assert all(not str(item["path"]).startswith("/") for item in files["items"])
 
 
-def test_a_project_without_a_space_answers_no_files(tmp_path, bd):
+def test_a_project_without_a_space_answers_no_files(tmp_path, tracker):
     space = FakeSpace(tmp_path / "u1", project_spaces=False)
     root = project(space)
     client = TestClient(make_app({"u1": space}))
@@ -848,69 +853,67 @@ def test_a_project_without_a_space_answers_no_files(tmp_path, bd):
 
 
 @pytest.mark.parametrize("kind", [
-    "missing-space", "missing", "empty", "marker", "beads-link", "space-link",
-    "db-link", "redirect", "env", "config", "metadata", "remote", "dolt-link",
-    "missing-config", "local-config", "legacy-config", "wal-link",
+    "missing-space", "missing", "empty", "beads-only", "space-link", "db-link",
+    "tracker-parent",
 ])
-def test_unsafe_or_absent_tracker_never_invokes_bd(space, client, bd, tmp_path, kind):
-    root = space.project_store.create("No safe local tracker")
+def test_a_project_without_its_own_tracker_reads_nothing(space, client, tracker, tmp_path, kind):
+    """No tracker of its own means no tasks - and no read of anyone else's."""
+    root = space.project_store.create("No tracker of its own")
     directory = space.layout.project_spaces / root.id
-    target = tmp_path / "foreign"
-    target.mkdir()
-    (target / "beads.db").touch()
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    make_tracker(foreign, root.id)
     if kind != "missing-space":
         directory.mkdir(parents=True)
-    beads = directory / ".beads"
     if kind == "space-link":
         directory.rmdir()
-        directory.symlink_to(target, target_is_directory=True)
-    elif kind == "beads-link":
-        beads.symlink_to(target, target_is_directory=True)
-    elif kind not in {"missing", "missing-space"}:
-        beads.mkdir()
-        if kind not in {"empty", "marker"}:
-            (beads / "config.yaml").write_text("# Local config\n")
-        if kind == "marker":
-            (beads / "marker").touch()
-        elif kind == "db-link":
-            (beads / "beads.db").symlink_to(target / "beads.db")
-        elif kind not in {"empty"}:
-            (beads / "beads.db").touch()
-            if kind == "redirect":
-                (beads / "redirect").write_text(str(target))
-            elif kind == "env":
-                (beads / ".env").write_text(f"BEADS_DIR={target}\n")
-            elif kind == "config":
-                (beads / "config.yaml").write_text(f"db: {target}\n")
-            elif kind == "metadata":
-                (beads / "metadata.json").write_text("not json")
-            elif kind in {"remote", "dolt-link"}:
-                (beads / "metadata.json").write_text(json.dumps({
-                    "backend": "dolt", "database": "dolt", "dolt_database": root.id,
-                    "dolt_mode": "server" if kind == "remote" else "embedded",
-                }))
-                if kind == "dolt-link":
-                    (beads / "embeddeddolt").symlink_to(target, target_is_directory=True)
-            elif kind == "missing-config":
-                (beads / "config.yaml").unlink()
-            elif kind == "local-config":
-                (beads / "config.local.yaml").write_text(f"db: {target}\n")
-            elif kind == "legacy-config":
-                (beads / "config.json").write_text(json.dumps({"database": str(target)}))
-            elif kind == "wal-link":
-                (beads / "beads.db-wal").symlink_to(target / "beads.db")
+        directory.symlink_to(foreign, target_is_directory=True)
+    elif kind == "beads-only":
+        # Another tool's state beside the project is not this project's tracker.
+        (directory / ".beads").mkdir()
+        (directory / ".beads" / "beads.db").touch()
+    elif kind == "db-link":
+        make_tracker(directory, root.id)
+        database = tracker_store.db_path(directory)
+        database.unlink()
+        database.symlink_to(tracker_store.db_path(foreign))
+    elif kind == "tracker-parent":
+        # The tracker walks up to the nearest database; the map must not.
+        make_tracker(directory.parent, root.id)
+        created = asyncio.run(
+            beads_tools.run_tracker(["create", "THE SPACE'S OWN TASK"], cwd=str(directory.parent))
+        )
+        assert created["success"], created
 
     body = client.get(f"/api/projects/{root.id}/map").json()
+
     assert body["tasks"] == map_api._no_tasks(map_api.ReasonCode.NO_TRACKER)
-    assert bd.calls == [], "Reject unsafe discovery BEFORE executing any bd command"
+    assert "THE SPACE'S OWN TASK" not in json.dumps(body)
+    assert tracker.calls == [], "a project without its own tracker must read nothing"
     if kind == "missing-space":
         assert not directory.exists(), "GET must not create a space"
 
 
-def test_foreign_or_mixed_ids_are_not_exposed(client, space, bd):
+def test_a_tracker_of_a_space_directory_is_not_read_by_its_project(space, client, tracker):
+    """The user's own tracker holds tasks; a project without one shows none of them."""
+    directory = space.layout.project_spaces
+    directory.mkdir(parents=True, exist_ok=True)
+    make_tracker(directory, "prj-space")
+    created = asyncio.run(beads_tools.run_tracker(["create", "NOT THIS PROJECT'S"], cwd=str(directory)))
+    assert created["success"], created
+    root = project(space)  # a real tracker of its own, and the stub answers for it
+    tracker.answer = {"success": True, "data": [issue(f"{root.id}-a")]}
+
+    body = TestClient(make_app({"u1": space})).get(f"/api/projects/{root.id}/map").json()
+
+    assert [item["id"] for item in body["tasks"]["items"]] == [f"{root.id}-a"]
+    assert "NOT THIS PROJECT'S" not in json.dumps(body)
+
+
+def test_foreign_or_mixed_ids_are_not_exposed(client, space, tracker):
     root = project(space)
     for issues in ([issue("foreign-secret")], [issue(f"{root.id}-own"), issue("foreign-secret")]):
-        bd.answer = {"success": True, "data": issues}
+        tracker.answer = {"success": True, "data": issues}
         tasks = client.get(f"/api/projects/{root.id}/map").json()["tasks"]
         assert tasks == map_api._no_tasks(map_api.ReasonCode.FOREIGN_TRACKER)
 
@@ -923,436 +926,99 @@ def test_tracker_lstat_failure_is_closed(space, monkeypatch):
     assert map_api._own_tracker(space.layout.project_spaces / root.id) is None
 
 
-def test_tracker_process_pins_a_copy_and_strips_ambient_selectors(space, monkeypatch):
-    root = project(space)
+def test_a_real_tracker_is_read_and_the_project_is_left_alone(tmp_path):
+    """The built-in tracker, read for real: its tasks, and nothing added to the space."""
+    space = FakeSpace(tmp_path / "u1")
+    root = space.project_store.create("Real")
     directory = space.layout.project_spaces / root.id
-    monkeypatch.setenv("BEADS_DIR", "/not-the-project")
-    monkeypatch.setenv("BEADS_DOLT_SERVER_DATABASE", "foreign")
-    monkeypatch.setenv("BD_DB", "/foreign")
-    monkeypatch.setattr(map_api, "_bd_executable", lambda: "/usr/bin/bd")
-    seen = {}
-    def run(command, **kwargs):
-        copied = Path(kwargs["cwd"])
-        database = copied / ".beads" / "beads.db"
-        seen["copied"] = copied
-        assert command[0] == "/usr/bin/bd"
-        assert command[1:3] == ["--db", str(database)]
-        # The database read is a copy of the project's, never the project's own.
-        assert database.is_file()
-        assert directory not in database.parents
-        env = kwargs["env"]
-        assert env["BEADS_DIR"] == str(database.parent)
-        assert env["BEADS_DB"] == str(database)
-        assert "BD_DB" not in env and "BEADS_DOLT_SERVER_DATABASE" not in env
-        # Every home bd and Dolt may write to is the temporary tree, not the project.
-        home = Path(env["HOME"])
-        assert home == Path(env["XDG_CONFIG_HOME"]) == Path(env["APPDATA"]) == Path(env["USERPROFILE"])
-        assert not home.is_relative_to(directory) and not home.is_relative_to(copied)
-        return SimpleNamespace(returncode=0, stdout="[]")
-    monkeypatch.setattr(map_api.subprocess, "run", run)
-    assert map_api._read_tracker(directory, list(map_api.BD_LIST_ARGS)) == {"success": True, "data": []}
-    assert not seen["copied"].exists(), "the copy is temporary and goes with the read"
+    make_tracker(directory, root.id)
+    created = asyncio.run(
+        beads_tools.run_tracker(["create", "ONLY THIS TASK", "--json"], cwd=str(directory))
+    )
+    assert created["success"], created
+    before = set(state(directory))
 
+    body = TestClient(make_app({"u1": space})).get(f"/api/projects/{root.id}/map").json()
 
-def test_real_bd_discovery_and_project_isolation(tmp_path, monkeypatch):
-    """Exercise the installed CLI, exclusively within a synthetic git boundary."""
-    parent = tmp_path / "synthetic-repo"
-    parent.mkdir()
-    home = tmp_path / "home"
-    home.mkdir()
-    env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG", "SYSTEMROOT", "WINDIR"}}
-    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), BD_DISABLE_METRICS="1",
-               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    subprocess.run(["git", "init", str(parent)], env=env, check=True, capture_output=True)
-    def run(directory, *args):
-        # Pin config discovery during init too: no inherited ancestor config/remote.
-        selected_env = env | {"BEADS_DIR": str(directory / ".beads")} if args[0] == "init" else env
-        result = subprocess.run([map_api._find_bd(), *args], cwd=directory, env=selected_env, check=False,
-                                capture_output=True, text=True, timeout=40)
-        assert result.returncode == 0, result.stderr
-        return result.stdout
-    def init(directory, prefix):
-        run(directory, "init", "--prefix", prefix, "--skip-agents", "--skip-hooks")
-    init(parent, "synthetic")
-    run(parent, "create", "SYNTHETIC PARENT ONLY", "--json")
-    space = FakeSpace(parent / "space")
-    root = space.project_store.create("Synthetic project")
-    directory = space.space_dir(root.id)
-    # Prove the real danger: a plain child cwd discovers the synthetic parent.
-    discovered = json.loads(run(directory, "--readonly", "list", "--json"))
-    assert discovered[0]["title"] == "SYNTHETIC PARENT ONLY"
-    client = TestClient(make_app({"u1": space}))
-    for marker in (None, "empty", "marker"):
-        if marker:
-            (directory / ".beads").mkdir(exist_ok=True)
-        if marker == "marker":
-            (directory / ".beads" / "marker").touch()
-        assert client.get(f"/api/projects/{root.id}/map").json()["tasks"] == map_api._no_tasks(
-            map_api.ReasonCode.NO_TRACKER
-        )
-    # A project git boundary lets bd init create a new tracker, not reuse its parent.
-    subprocess.run(["git", "init", str(directory)], env=env, check=True, capture_output=True)
-    init(directory, root.id)
-    created = json.loads(run(directory, "create", "SYNTHETIC PROJECT ONLY", "--json"))
-    monkeypatch.setenv("BEADS_DIR", str(parent / ".beads"))
-    monkeypatch.setenv("BEADS_DOLT_SERVER_DATABASE", "synthetic")
-    tasks = client.get(f"/api/projects/{root.id}/map").json()["tasks"]
-    assert tasks["available"] is True, tasks
-    assert [item["id"] for item in tasks["items"]] == [created["id"]]
-    assert tasks["items"][0]["title"] == "SYNTHETIC PROJECT ONLY"
+    assert body["tasks"]["available"] is True, body["tasks"]
+    assert [item["title"] for item in body["tasks"]["items"]] == ["ONLY THIS TASK"]
+    assert [item["id"] for item in body["tasks"]["items"]] == [created["data"]["id"]]
+    assert set(state(directory)) == before, "the map added nothing to the project"
 
 
 # -- the tracker's own failures --------------------------------------------------
 
 
-def test_a_bd_refusal_answers_generically(client, space, bd):
+def test_a_refusal_is_the_trackers_own_words(client, space, tracker):
+    """A refusal is repeated, not classified: no diagnosis code, no fixed sentence."""
     root = project(space)
-    bd.answer = {"success": False, "code": map_api.ReasonCode.BD_FAILED,
-                 "error": "SECRET /srv/private: token=abc"}
+    tracker.answer = {"success": False, "error": "the tracker refused: no command given"}
 
     response = client.get(f"/api/projects/{root.id}/map")
 
     assert response.status_code == 200
-    assert response.json()["tasks"] == map_api._no_tasks(map_api.ReasonCode.BD_FAILED)
-    # bd's own message may name paths or credentials: it never reaches the browser.
-    assert "SECRET" not in response.text and "token" not in response.text
-
-
-def test_a_docker_read_streams_the_copy_and_mounts_no_host_path(space, monkeypatch):
-    root = project(space)
-    directory = space.layout.project_spaces / root.id
-    monkeypatch.setattr(map_api, "_bd_executable", lambda: None)
-    monkeypatch.setattr(map_api, "_docker_bd_available", lambda: True)
-    monkeypatch.setattr(map_api, "_get_isolation_image", lambda context=None: "grid-agent:test")
-    seen = {}
-
-    def run(command, **kwargs):
-        seen["command"], seen["kwargs"] = list(command), kwargs
-        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
-
-    monkeypatch.setattr(map_api.subprocess, "run", run)
-    assert map_api._read_tracker(directory, list(map_api.BD_LIST_ARGS)) == {"success": True, "data": []}
-
-    command = seen["command"]
-    assert command[:4] == ["docker", "run", "--rm", "-i"]
-    assert "grid-agent:test" in command
-    # Nothing of this server is mounted, named or made the workdir: the copy
-    # arrives on stdin, so a PrivateTmp /tmp the daemon cannot see is fine.
-    for forbidden in ("-v", "--volume", "--mount", "-w", "--workdir", "--user"):
-        assert forbidden not in command, f"the docker command still carries {forbidden}"
-    assert not any(str(directory) in argument for argument in command)
-    assert map_api.CONTAINER_UNPACK_SCRIPT in command
-    pinned = command[command.index("grid-map") + 1]
-    assert pinned == f"{map_api.CONTAINER_TRACKER_DIR}/.beads/beads.db"
-    # The copy is a streamed archive on stdin - not a bytes buffer in memory.
-    stream = seen["kwargs"]["stdin"]
-    assert hasattr(stream, "fileno") and not isinstance(stream, (bytes, bytearray))
-    # The command carries only explicit values; the server's environment stays home.
-    assert "env" not in seen["kwargs"] and "cwd" not in seen["kwargs"]
-
-
-def _streamed_archive(space, monkeypatch, directory=None):
-    """Run one docker read and return the directory and the tar stdin carried."""
-    if directory is None:
-        directory = space.layout.project_spaces / project(space).id
-    monkeypatch.setattr(map_api, "_bd_executable", lambda: None)
-    monkeypatch.setattr(map_api, "_docker_bd_available", lambda: True)
-    monkeypatch.setattr(map_api, "_get_isolation_image", lambda context=None: "grid-agent:test")
-    seen = {}
-
-    def run(command, **kwargs):
-        seen["archive"] = kwargs["stdin"].read()
-        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
-
-    monkeypatch.setattr(map_api.subprocess, "run", run)
-    assert map_api._read_tracker(directory, list(map_api.BD_LIST_ARGS)) == {"success": True, "data": []}
-    return directory, seen["archive"]
-
-
-def test_the_streamed_archive_is_the_tracker_only_with_safe_names_and_modes(space, monkeypatch):
-    """The archive holds relative, owner-only entries of .beads and nothing else."""
-    root = project(space)
-    directory = space.layout.project_spaces / root.id
-    (directory / "notes.md").write_text("a project file", encoding="utf-8")
-    before = state(directory)
-    directory, data = _streamed_archive(space, monkeypatch, directory)
-    # The read is read-only towards the project it serves.
-    assert state(directory) == before
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
-        members = archive.getmembers()
-        names = {member.name for member in members}
-
-    assert members, "the archive is empty"
-    for member in members:
-        name = member.name
-        assert not name.startswith("/") and "\\" not in name, name
-        assert ".." not in Path(name).parts, name
-        assert name.split("/")[0] == ".beads", name
-        # No link of any kind leaves this process, and no owner leaks either.
-        assert not member.issym() and not member.islnk()
-        assert member.uid == 0 and member.gid == 0
-        assert member.uname == "" and member.gname == ""
-        expected = 0o700 if member.isdir() else 0o600
-        assert stat.S_IMODE(member.mode) == expected, f"{name} is not {expected:o}"
-    # Only the tracker tree: the project's own files and tool state stay home.
-    beads = directory / ".beads"
-    assert names == {path.relative_to(directory).as_posix()
-                     for path in [beads, *beads.rglob("*")]}
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="the unpack script runs in the Linux image")
-def test_the_unpack_script_needs_only_stdin_and_then_runs_bd(space, monkeypatch, tmp_path):
-    """The container-side contract, without Docker: stdin -> temp tree -> bd.
-
-    The shipped script itself runs on a fresh directory, with a stub standing in
-    for bd. That is everything the daemon has to deliver, so a host /tmp the
-    daemon cannot see cannot matter here either - the PrivateTmp regression.
-    """
-    real_run = subprocess.run  # the helper patches map_api.subprocess.run itself
-    _directory, data = _streamed_archive(space, monkeypatch)
-    stub = tmp_path / "bd"
-    stub.write_text(
-        '#!/bin/sh\nprintf \'{"cwd":"%s","args":"%s"}\' "$PWD" "$*"\n',
-        encoding="utf-8",
-    )
-    stub.chmod(0o755)
-    root = tmp_path / "container"
-    pinned = root / ".beads" / "beads.db"
-    script = map_api.CONTAINER_UNPACK_SCRIPT.replace("/usr/local/bin/bd", str(stub))
-
-    done = real_run(
-        ["sh", "-c", script, "grid-map", str(pinned), *map_api.BD_LIST_ARGS],
-        input=data, capture_output=True, check=False,
+    assert response.json()["tasks"] == map_api._no_tasks(
+        map_api.ReasonCode.TRACKER_REFUSED, "the tracker refused: no command given"
     )
 
-    assert done.returncode == 0, done.stderr
-    seen = json.loads(done.stdout)
-    assert seen["cwd"] == str(root)
-    args = seen["args"].split()
-    assert args[:2] == ["--db", str(pinned)]
-    assert args[2:] == list(map_api.BD_LIST_ARGS)
-    # The database really was unpacked there, owner-only, from the stream alone.
-    assert pinned.is_file()
-    assert stat.S_IMODE(pinned.stat().st_mode) == 0o600
-    for path in root.rglob("*"):
-        assert path.stat().st_uid == os.geteuid()
 
-
-@pytest.mark.skipif(shutil.which("docker") is None, reason="docker is not available here")
-def test_a_real_isolation_image_reads_the_ephemeral_copy(tmp_path, monkeypatch):
-    """End to end through Docker: build a tracker, then read its temporary copy.
-
-    This is the regression itself where Docker exists: the copy reaches the
-    image only as the stdin archive, unpacked into the container's own /tmp.
-    """
-    image = map_api._get_isolation_image(None)
-    if not image or map_api._bd_executable() is None:
-        pytest.skip("needs the isolation image and a host bd to build a tracker")
-    if subprocess.run(["docker", "image", "inspect", image],
-                      capture_output=True, check=False).returncode:
-        pytest.skip(f"the isolation image {image} is not available locally")
-    directory = tmp_path / "prjreal"
-    directory.mkdir()
-    env = _bd_env(tmp_path)
-    created = _real_tracker(directory, "prjreal", env, ["Docker copy read"])
-
-    monkeypatch.setattr(map_api, "_bd_executable", lambda: None)  # force the docker runner
-    monkeypatch.setattr(map_api, "_docker_bd_available", lambda: True)
-    monkeypatch.setattr(map_api, "_get_isolation_image", lambda context=None: image)
-    answer = map_api._read_tracker(directory, list(map_api.BD_LIST_ARGS))
-
-    assert answer.get("success") is True, answer
-    assert {issue["id"] for issue in answer["data"]} == {task["id"] for task in created}
-
-
-def test_a_bd_failure_is_logged_but_never_returned(space, monkeypatch, caplog):
+def test_a_refusal_never_carries_a_path_of_this_server(client, space, tracker):
+    """The tracker's words are the project's, but never where the server keeps it."""
     root = project(space)
-    directory = space.layout.project_spaces / root.id
-    monkeypatch.setattr(map_api, "_bd_executable", lambda: "/usr/bin/bd")
+    tracker.answer = {
+        "success": False,
+        "error": "cannot open /srv/private/space/.grid/tracker/tracker.sqlite3",
+    }
 
-    def run(command, **kwargs):
-        return SimpleNamespace(returncode=3, stdout="", stderr="Error: /home/secret/tracker: token=abc\n")
+    body = client.get(f"/api/projects/{root.id}/map").json()
 
-    monkeypatch.setattr(map_api.subprocess, "run", run)
+    tasks = body["tasks"]
+    assert tasks["available"] is False
+    assert tasks["reason_code"] == map_api.ReasonCode.TRACKER_REFUSED.value
+    assert tasks["reason"] == "cannot open ..."
+    for leak in ("/srv", "private", "sqlite3"):
+        assert leak not in json.dumps(body)
+
+
+def test_a_tracker_that_answers_nothing_is_not_called_a_refusal(client, space, tracker):
+    """Silence is a lost answer, not a refusal: the map does not guess."""
+    root = project(space)
+    tracker.answer = {"success": False, "error": "", "output": ""}
+
+    tasks = client.get(f"/api/projects/{root.id}/map").json()["tasks"]
+
+    assert tasks == map_api._no_tasks(map_api.ReasonCode.INVALID_ANSWER)
+
+
+def test_a_task_list_that_is_not_a_list_is_not_shown(client, space, tracker):
+    root = project(space)
+    tracker.answer = {"success": True, "data": {"not": "a list"}}
+
+    tasks = client.get(f"/api/projects/{root.id}/map").json()["tasks"]
+
+    assert tasks == map_api._no_tasks(map_api.ReasonCode.INVALID_ANSWER)
+
+
+def test_a_refusal_is_logged_with_the_trackers_words(client, space, tracker, caplog):
+    root = project(space)
+    tracker.answer = {"success": False, "error": "the tracker refused: no command given"}
+
     with caplog.at_level(logging.WARNING, logger="web_chat.map_api"):
-        answer = map_api._read_tracker(directory, list(map_api.BD_LIST_ARGS))
+        client.get(f"/api/projects/{root.id}/map")
 
-    assert answer["code"] is map_api.ReasonCode.BD_FAILED
-    assert answer["error"] == map_api.REASON_TEXT[map_api.ReasonCode.BD_FAILED]
-    assert "secret" not in json.dumps(answer, default=str).lower()
     logged = [record.getMessage() for record in caplog.records]
-    assert any("exited 3" in line and "/home/secret/tracker" in line for line in logged)
-
-
-# Each case is a real shape of bd/docker failure, carrying a secret, a token and
-# absolute paths. The map may name only the allowlisted code and its sentence.
-_FAILURE_CASES = [
-    (
-        "docker: Error response from daemon: pull access denied for grid-agent, "
-        "repository does not exist or may require authorization: token=abc\n"
-        "Unable to find image 'grid-agent:38236e2' locally\n",
-        map_api.Diagnosis.DOCKER_IMAGE_MISSING,
-    ),
-    (
-        "permission denied while trying to connect to the Docker daemon socket at "
-        "unix:///var/run/docker.sock: Post \"http://%2Fvar%2Frun%2Fdocker.sock\": "
-        "dial unix /var/run/docker.sock: connect: permission denied token=abc\n",
-        map_api.Diagnosis.DOCKER_PERMISSION,
-    ),
-    (
-        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
-        "Is the docker daemon running? /srv/secret\n",
-        map_api.Diagnosis.DOCKER_UNAVAILABLE,
-    ),
-    (
-        "OCI runtime create failed: exec: \"/usr/local/bin/bd\": stat "
-        "/usr/local/bin/bd: no such file or directory: unknown token=abc\n",
-        map_api.Diagnosis.BD_MISSING,
-    ),
-    (
-        "Error: opening database: database is locked (/srv/secret/beads.db) token=abc\n",
-        map_api.Diagnosis.DATABASE_LOCKED,
-    ),
-    (
-        "Error: failed to open database: dolt: invalid chunk at /srv/secret token=abc\n",
-        map_api.Diagnosis.DATABASE_ERROR,
-    ),
-    (
-        "Error: openat LOCK: permission denied: /home/secret/tracker token=abc\n",
-        map_api.Diagnosis.PERMISSION_DENIED,
-    ),
-    (
-        "Dolt failed to open database: permission denied at /srv/secret token=abc\n",
-        map_api.Diagnosis.PERMISSION_DENIED,
-    ),
-    (
-        "Error: token=abc rejected at /home/secret/tracker\n",
-        map_api.Diagnosis.EXIT_UNKNOWN,
-    ),
-]
-
-
-@pytest.mark.parametrize("stderr,expected", _FAILURE_CASES)
-def test_a_failed_read_names_only_a_safe_diagnosis(space, monkeypatch, stderr, expected):
-    """Every representative failure gets an actionable code, never its own text."""
-    root = project(space)
-    directory = space.layout.project_spaces / root.id
-    monkeypatch.setattr(map_api, "_bd_executable", lambda: "/usr/bin/bd")
-
-    def run(command, **kwargs):
-        return SimpleNamespace(returncode=125, stdout="", stderr=stderr)
-
-    monkeypatch.setattr(map_api.subprocess, "run", run)
-    answer = map_api._read_tracker(directory, list(map_api.BD_LIST_ARGS))
-
-    assert answer["code"] is map_api.ReasonCode.BD_FAILED
-    diagnosis = answer["diagnosis"]
-    assert diagnosis.code is expected
-    assert diagnosis.exit_code == 125
-    body = json.dumps(answer, default=str).lower()
-    for leak in ("secret", "token=abc", "/home", "/srv", "unix://", "docker.sock", "grid-agent"):
-        assert leak not in body, f"{leak!r} leaked into the map answer"
-    # The prose is the allowlisted sentence for the code, nothing derived from stderr.
-    assert diagnosis.payload()["message"] == map_api.DIAGNOSIS_TEXT[expected]
-
-
-def test_an_unrecognized_failure_keeps_its_bare_exit_code():
-    """A signal end has no safe status to show; an ordinary exit keeps its number."""
-    unknown = map_api._diagnose(SimpleNamespace(returncode=3, stderr="odd"), "host")
-    assert unknown.code is map_api.Diagnosis.EXIT_UNKNOWN
-    assert unknown.exit_code == 3
-    killed = map_api._diagnose(SimpleNamespace(returncode=-9, stderr="Killed"), "host")
-    assert killed.code is map_api.Diagnosis.EXIT_UNKNOWN
-    assert killed.exit_code is None
-
-
-def test_the_map_response_names_a_safe_cause_for_a_failed_read(space, monkeypatch):
-    """The route itself, not only the runner: the browser gets a typed diagnosis."""
-    root = project(space)
-    monkeypatch.setattr(map_api, "_bd_executable", lambda: "/usr/bin/bd")
-
-    def run(command, **kwargs):
-        return SimpleNamespace(returncode=125, stdout="",
-                               stderr="Unable to find image 'grid-agent:38236e2' locally token=abc\n")
-
-    monkeypatch.setattr(map_api.subprocess, "run", run)
-    response = TestClient(make_app({"u1": space})).get(f"/api/projects/{root.id}/map")
-
-    assert response.status_code == 200
-    tasks = response.json()["tasks"]
-    assert tasks["reason_code"] == map_api.ReasonCode.BD_FAILED.value
-    assert tasks["diagnosis"]["code"] == map_api.Diagnosis.DOCKER_IMAGE_MISSING.value
-    assert tasks["diagnosis"]["exit_code"] == 125
-    assert "token" not in response.text and "grid-agent" not in response.text
-
-
-def test_a_read_on_this_host_writes_nothing_into_the_project(tmp_path):
-    """The real CLI, on a synthetic tracker: the project's tree is untouched."""
-    bd = map_api._bd_executable()
-    if bd is None:
-        pytest.skip("bd is not installed on this host")
-    directory = tmp_path / "synthetic" / "prjtest"
-    directory.mkdir(parents=True)
-    home = tmp_path / "home"
-    home.mkdir()
-    env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG", "SYSTEMROOT", "WINDIR"}}
-    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), BD_DISABLE_METRICS="1",
-               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    subprocess.run(["git", "init", str(directory)], env=env, check=True, capture_output=True)
-    subprocess.run([bd, "init", "--prefix", "prjtest", "--skip-agents", "--skip-hooks"], cwd=directory,
-                   env=env, check=True, capture_output=True)
-    created = subprocess.run([bd, "create", "ONLY THIS TASK", "--json"], cwd=directory, env=env,
-                             check=True, capture_output=True, text=True)
-    assert json.loads(created.stdout)["id"].startswith("prjtest-")
-    before = state(directory)
-
-    answer = map_api._read_tracker(directory, list(map_api.BD_LIST_ARGS))
-
-    assert answer["success"] is True, answer
-    assert [item["title"] for item in answer["data"]] == ["ONLY THIS TASK"]
-    assert state(directory) == before, "the map changed the project it read"
-    # The read used to put Dolt's own config here, through HOME=<project>.
-    assert not (directory / ".dolt").exists()
-
-
-def test_no_bd_and_no_docker_says_the_runtime_is_missing(space, monkeypatch):
-    root = project(space)
-    monkeypatch.setattr(map_api, "_bd_executable", lambda: None)
-    monkeypatch.setattr(map_api, "_docker_bd_available", lambda: False)
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("bd must not run when this server has no runtime for it")
-
-    monkeypatch.setattr(map_api.subprocess, "run", forbidden)
-    tasks = TestClient(make_app({"u1": space})).get(f"/api/projects/{root.id}/map").json()["tasks"]
-
-    assert tasks == map_api._no_tasks(map_api.ReasonCode.BD_UNAVAILABLE)
-    assert "runtime" in tasks["reason"]
-
-
-def test_a_tracker_too_large_to_copy_is_not_read(space, monkeypatch):
-    root = project(space)
-    directory = space.layout.project_spaces / root.id
-    monkeypatch.setattr(map_api, "MAX_TRACKER_COPY_BYTES", 0)
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("bd must not run on a tracker the map refuses to copy")
-
-    monkeypatch.setattr(map_api.subprocess, "run", forbidden)
-    answer = map_api._read_tracker(directory, list(map_api.BD_LIST_ARGS))
-
-    assert answer["code"] is map_api.ReasonCode.TRACKER_TOO_LARGE
+    assert any("refused" in line and "no command given" in line for line in logged)
 
 
 def test_a_tracker_that_does_not_answer_in_time(monkeypatch, client, space):
     root = project(space)
 
-    async def slow(directory, args):
+    async def slow(args, cwd=None):
         await asyncio.sleep(5)
         return {"success": True, "data": []}
 
-    monkeypatch.setattr(map_api, "_bd_in", slow)
-    monkeypatch.setattr(map_api, "BD_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(map_api, "run_tracker", slow)
+    monkeypatch.setattr(map_api, "TRACKER_TIMEOUT_SECONDS", 0.01)
 
     tasks = client.get(f"/api/projects/{root.id}/map").json()["tasks"]
 
@@ -1446,7 +1112,7 @@ def test_map_names_unknown_or_untrusted_commit_without_leaking_it(space):
     assert "private" not in json.dumps(body)
 
 
-def test_each_unavailable_section_carries_the_code_of_its_sentence(tmp_path, bd):
+def test_each_unavailable_section_carries_the_code_of_its_sentence(tmp_path, tracker):
     """A client branches on ``reason_code``; the sentence is only for a person."""
     space = FakeSpace(tmp_path / "u1", project_spaces=False)
     root = space.project_store.create("No space")
@@ -1462,7 +1128,7 @@ def test_each_unavailable_section_carries_the_code_of_its_sentence(tmp_path, bd)
     assert body["chats"]["reason_code"] is None
 
 
-def test_chats_that_cannot_be_listed_name_their_code(tmp_path, bd):
+def test_chats_that_cannot_be_listed_name_their_code(tmp_path, tracker):
     space = FakeSpace(tmp_path / "u1")
     space.context_manager = None
     root = project(space)
@@ -1478,7 +1144,7 @@ def test_chats_that_cannot_be_listed_name_their_code(tmp_path, bd):
     assert "processes" not in chats
 
 
-def test_files_that_are_not_a_folder_name_their_code(tmp_path, bd):
+def test_files_that_are_not_a_folder_name_their_code(tmp_path, tracker):
     space = FakeSpace(tmp_path / "u1")
     root = space.project_store.create("Not a folder")
     space.layout.project_spaces.mkdir(parents=True, exist_ok=True)
@@ -1494,44 +1160,26 @@ def test_files_that_are_not_a_folder_name_their_code(tmp_path, bd):
 # -- end to end: the server's own app, a real tracker ----------------------------
 
 
-def _bd_env(tmp_path: Path) -> dict:
-    """A bd environment of its own: no inherited tracker selector or user config."""
-    home = tmp_path / "bd-home"
-    home.mkdir(exist_ok=True)
-    env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG", "SYSTEMROOT", "WINDIR"}}
-    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), BD_DISABLE_METRICS="1",
-               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    return env
-
-
-def _bd_run(directory: Path, env: dict, *args: str, timeout: int = 60) -> str:
-    """One successful bd command in *directory*: its stdout."""
-    executable = map_api._bd_executable()
-    assert executable is not None
-    result = subprocess.run([executable, *args], cwd=directory, env=env, check=False,
-                            capture_output=True, text=True, timeout=timeout)
-    assert result.returncode == 0, result.stderr
-    return result.stdout
-
-
-def _real_tracker(directory: Path, project_id: str, env: dict, tasks: list[str]) -> list[dict]:
-    """A real local tracker with *tasks*, the second depending on the first."""
-    directory.mkdir(parents=True, exist_ok=True)
-    # A git boundary of its own: bd must not adopt an ancestor's tracker.
-    subprocess.run(["git", "init", str(directory)], env=env, check=True, capture_output=True)
-    _bd_run(directory, env, "init", "--prefix", project_id, "--skip-agents", "--skip-hooks")
+def _real_tracker(directory: Path, project_id: str, tasks: list[str]) -> list[dict]:
+    """A real tracker of *directory* with *tasks*, the second depending on the first."""
+    make_tracker(directory, project_id)
     created = []
     for title in tasks:
-        created.append(json.loads(_bd_run(directory, env, "create", title, "--json")))
+        answer = asyncio.run(
+            beads_tools.run_tracker(["create", title, "--json"], cwd=str(directory))
+        )
+        assert answer["success"], answer
+        created.append(answer["data"])
     if len(created) > 1:
-        _bd_run(directory, env, "dep", "add", created[1]["id"], created[0]["id"])
+        answer = asyncio.run(beads_tools.run_tracker(
+            ["dep", "add", created[1]["id"], created[0]["id"]], cwd=str(directory)
+        ))
+        assert answer["success"], answer
     return created
 
 
 def test_the_map_reads_a_real_tracker_through_the_servers_own_app(tmp_path):
-    """bd init, two tasks and a dependency, read by the app the server builds."""
-    if map_api._bd_executable() is None:
-        pytest.skip("bd is not installed on this host: the end-to-end map test needs the real bd")
+    """A tracker, two tasks and a dependency, read by the app the server builds."""
     from tests.test_web_ui_routes import _DummySpace, _server
 
     root = tmp_path / "server"
@@ -1545,11 +1193,10 @@ def test_the_map_reads_a_real_tracker_through_the_servers_own_app(tmp_path):
     space.context_manager = lambda: FakeManager([view("chat-e2e", record.id, title="Map chat")])
     space.awaiting_approval = lambda: {}
 
-    env = _bd_env(tmp_path)
     directory = root / "spaces" / record.id
-    created = _real_tracker(directory, record.id, env, ["First task", "Second task"])
+    created = _real_tracker(directory, record.id, ["First task", "Second task"])
     (directory / "notes.md").write_text("a file of the project", encoding="utf-8")
-    before = state(directory)
+    before = set(state(directory))
 
     response = TestClient(_server(space).app).get(f"/api/projects/{record.id}/map")
 
@@ -1558,84 +1205,16 @@ def test_the_map_reads_a_real_tracker_through_the_servers_own_app(tmp_path):
     tasks = body["tasks"]
     assert tasks["available"] is True, tasks
     assert tasks["reason"] is None and tasks["reason_code"] is None
-    # The map's own rule: oldest first, ties by id. bd keeps created_at to the
-    # second, so two tasks made in one second are ordered by their (random) ids.
     assert sorted(item["id"] for item in tasks["items"]) == sorted(task["id"] for task in created)
+    # The map's own rule: oldest first, ties by id.
     order = [(item["created_at"] or "", item["id"]) for item in tasks["items"]]
     assert order == sorted(order), "the map must keep tasks oldest first, ties by id"
     dependent = next(item for item in tasks["items"] if item["id"] == created[1]["id"])
     assert dependent["depends_on"] == [created[0]["id"]]
     assert [item["name"] for item in body["files"]["items"]] == ["notes.md"]
     assert [item["chat_id"] for item in body["chats"]["items"]] == ["chat-e2e"]
-    # The read went through a temporary copy: the project is as it was.
-    assert state(directory) == before, "the map changed the project it read"
-    assert not (directory / ".dolt").exists()
-
-
-def test_without_a_host_bd_the_map_takes_the_isolation_image_path(space, monkeypatch):
-    """No bd on PATH and docker mocked: the fallback runs, with the project read-only."""
-    root = project(space)
-    monkeypatch.setattr(map_api, "_bd_executable", lambda: None)
-    monkeypatch.setattr(map_api, "_docker_bd_available", lambda: True)
-    monkeypatch.setattr(map_api, "_get_isolation_image", lambda context=None: "grid-agent:test")
-    answer = [issue(f"{root.id}-1", status="open")]
-    seen = {}
-
-    def run(command, **kwargs):
-        seen["command"] = list(command)
-        return SimpleNamespace(returncode=0, stdout=json.dumps(answer), stderr="")
-
-    monkeypatch.setattr(map_api.subprocess, "run", run)
-    body = TestClient(make_app({"u1": space})).get(f"/api/projects/{root.id}/map").json()
-
-    assert body["tasks"]["available"] is True, body["tasks"]
-    assert body["tasks"]["reason_code"] is None
-    assert [item["id"] for item in body["tasks"]["items"]] == [f"{root.id}-1"]
-    assert seen["command"][:3] == ["docker", "run", "--rm"]
-    # The project is not mounted at all: the copy arrives on stdin.
-    assert "-v" not in seen["command"]
-    assert str(space.layout.project_spaces / root.id) not in " ".join(seen["command"])
-
-
-# -- the diagnostic command ------------------------------------------------------
-
-
-def test_map_check_reads_a_copy_and_leaves_it_alone(tmp_path, capsys):
-    """The operator's command: the server's path, a report, and no write."""
-    from web_chat import map_check
-
-    if map_api._bd_executable() is None:
-        pytest.skip("bd is not installed on this host: map_check needs the real bd")
-    directory = tmp_path / "copy" / "prjmapcheck"
-    _real_tracker(directory, "prjmapcheck", _bd_env(tmp_path), ["Only task", "Second task"])
-    before = state(directory)
-
-    code = map_check.main([str(directory), "--json"])
-
-    assert code == 0
-    report = json.loads(capsys.readouterr().out)
-    assert report["runner"]["kind"] == "host"
-    assert report["runner"]["executable"] == map_api._bd_executable()
-    assert report["reason_code"] is None
-    assert report["tasks"] == 2
-    assert report["project_tree"]["changed"] is False
-    assert state(directory) == before
-
-
-def test_map_check_fails_loudly_when_there_is_no_tracker(tmp_path, capsys):
-    from web_chat import map_check
-
-    directory = tmp_path / "prjempty"
-    directory.mkdir()
-    (directory / "notes.md").write_text("kept", encoding="utf-8")
-
-    code = map_check.main([str(directory)])
-
-    assert code == 1
-    out = capsys.readouterr().out
-    assert "reason_code:  no_tracker" in out
-    assert "project_tree: unchanged" in out
-    assert (directory / "notes.md").read_text(encoding="utf-8") == "kept"
+    # Reading the tracker added nothing to the project.
+    assert set(state(directory)) == before, "the map added something to the project it read"
 
 
 # -- a chat's lazy detail --------------------------------------------------------
@@ -1703,7 +1282,7 @@ def detail(client, project_id, chat_id="chat-1", **kwargs):
     return client.get(f"/api/projects/{project_id}/map/chats/{chat_id}", **kwargs)
 
 
-def test_the_chat_detail_is_the_safe_hierarchy_of_one_chat(client, space, bd):
+def test_the_chat_detail_is_the_safe_hierarchy_of_one_chat(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id, title="First chat")]
     trace = [
@@ -1753,7 +1332,7 @@ def test_the_chat_detail_is_the_safe_hierarchy_of_one_chat(client, space, bd):
     assert body["operations"]["truncated"] is False
 
 
-def test_the_detail_never_carries_a_payload_or_raw_metadata(client, space, bd):
+def test_the_detail_never_carries_a_payload_or_raw_metadata(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     trace = [
@@ -1782,7 +1361,7 @@ def test_the_detail_never_carries_a_payload_or_raw_metadata(client, space, bd):
     assert "prompt" not in response.text and "token" not in response.text
 
 
-def test_a_legacy_message_owns_its_own_operations(client, space, bd):
+def test_a_legacy_message_owns_its_own_operations(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [
@@ -1801,7 +1380,7 @@ def test_a_legacy_message_owns_its_own_operations(client, space, bd):
     assert body["operations"]["items"][0]["execution_id"] == "message:m-old"
 
 
-def test_a_message_without_a_stored_id_gets_a_stable_position(client, space, bd):
+def test_a_message_without_a_stored_id_gets_a_stable_position(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [stored("system", "the rules", timestamp="")]
@@ -1813,7 +1392,7 @@ def test_a_message_without_a_stored_id_gets_a_stable_position(client, space, bd)
     assert body["messages"]["items"][0]["kind"] is None
 
 
-def test_the_detail_bounds_each_section_and_says_so(client, space, bd):
+def test_the_detail_bounds_each_section_and_says_so(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [
@@ -1844,7 +1423,7 @@ def test_the_detail_bounds_each_section_and_says_so(client, space, bd):
     assert {op["execution_id"] for op in body["operations"]["items"]} <= shown_runs
 
 
-def test_unknown_roles_kinds_and_parents_degrade(client, space, bd):
+def test_unknown_roles_kinds_and_parents_degrade(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     trace = [
@@ -1876,7 +1455,7 @@ def test_unknown_roles_kinds_and_parents_degrade(client, space, bd):
     assert ops["s-self"]["parent_id"] is None
 
 
-def test_an_agent_step_nests_its_children_only_when_it_is_shown(client, space, bd):
+def test_an_agent_step_nests_its_children_only_when_it_is_shown(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     trace = [
@@ -1899,7 +1478,7 @@ def test_an_agent_step_nests_its_children_only_when_it_is_shown(client, space, b
     assert ops["s-child"]["parent_id"] == "s-agent"
 
 
-def test_the_detail_answers_404_for_a_foreign_or_unknown_chat(client, space, bd):
+def test_the_detail_answers_404_for_a_foreign_or_unknown_chat(client, space, tracker):
     root = project(space)
     space._views = [
         view("chat-own", root.id),
@@ -1913,7 +1492,7 @@ def test_the_detail_answers_404_for_a_foreign_or_unknown_chat(client, space, bd)
         assert response.json() == {"detail": "Chat not found"}
 
 
-def test_another_users_chat_is_not_found(tmp_path, bd, space):
+def test_another_users_chat_is_not_found(tmp_path, tracker, space):
     theirs = FakeSpace(tmp_path / "u2")
     their_project = project(theirs, "Theirs")
     theirs._views = [view("chat-theirs", their_project.id)]
@@ -1938,7 +1517,7 @@ def test_the_detail_requires_an_identified_user(client, space):
     assert response.status_code == 401
 
 
-def test_the_detail_revalidates_with_its_etag(client, space, bd):
+def test_the_detail_revalidates_with_its_etag(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [stored("user", "hello", message_id="m-u")]
@@ -1950,7 +1529,7 @@ def test_the_detail_revalidates_with_its_etag(client, space, bd):
     assert again.status_code == 304
 
 
-def test_the_lightweight_map_is_unchanged_by_the_detail(client, space, bd):
+def test_the_lightweight_map_is_unchanged_by_the_detail(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [stored("assistant", "answer", message_id="m-a", turn_id="t-1",

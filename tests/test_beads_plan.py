@@ -56,7 +56,7 @@ def context_in(directory):
 async def run_plan(monkeypatch, tmp_path, tasks, replies, request_id=None):
     """Run the tool in *tmp_path* with bd answering *replies* in order."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".beads").mkdir(exist_ok=True)
+    _native(tmp_path)
     calls = []
 
     def bd(args, **kwargs):
@@ -65,7 +65,7 @@ async def run_plan(monkeypatch, tmp_path, tasks, replies, request_id=None):
             calls.append(json.loads((tmp_path / args[2]).read_text(encoding="utf-8")))
         return replies.pop(0)
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     raw = json.dumps({"tasks": tasks})
     if request_id is not None:
         raw = json.dumps({"tasks": tasks, "request_id": request_id})
@@ -208,8 +208,8 @@ def markers(graph, ids):
 async def plan_with(monkeypatch, tmp_path, tasks, bd, request_id=None):
     tmp_path_of[0] = tmp_path
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".beads").mkdir(exist_ok=True)
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    _native(tmp_path)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     raw = json.dumps({"tasks": tasks, **({"request_id": request_id} if request_id else {})})
     return json.loads(await beads_tools.beads_plan.on_invoke_tool(context_in(tmp_path), raw))
 
@@ -270,7 +270,7 @@ async def test_the_same_request_is_answered_from_the_journal_without_a_second_wr
 async def test_a_crash_between_the_write_and_the_journal_is_adopted(monkeypatch, tmp_path):
     tmp_path_of[0] = tmp_path
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".beads").mkdir()
+    _native(tmp_path)
     # The crashed call: its "started" record is on disk, nothing concluded it.
     # Its fingerprint is the one the tool itself derives from this very plan
     # (the same request id with a different payload is a conflict, not a repeat).
@@ -296,7 +296,7 @@ async def test_a_crash_between_the_write_and_the_journal_is_adopted(monkeypatch,
             return ok([{"id": "p-1"}])
         raise AssertionError(f"nothing may be created again: {args}")
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = json.loads(await beads_tools.beads_plan.on_invoke_tool(
         context_in(tmp_path), json.dumps({"tasks": TWO, "request_id": "req-crash"})
     ))
@@ -384,8 +384,8 @@ async def test_a_repeat_does_not_adopt_a_plan_with_other_content(monkeypatch, tm
         raise AssertionError(f"nothing may be created again: {args}")
 
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".beads").mkdir(exist_ok=True)
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    _native(tmp_path)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = json.loads(await beads_tools.beads_plan.on_invoke_tool(
         context_in(tmp_path), json.dumps({"tasks": TWO, "request_id": "req-other"})
     ))
@@ -394,38 +394,35 @@ async def test_a_repeat_does_not_adopt_a_plan_with_other_content(monkeypatch, tm
     assert result["duplicate"] is True
 
 
-async def test_a_redirect_plan_input_lives_in_the_actual_tracker(monkeypatch, tmp_path):
-    shared = tmp_path / "shared"
-    alias = tmp_path / "alias"
-    (shared / ".beads").mkdir(parents=True)
-    (shared / ".beads" / "metadata.json").write_text(
-        json.dumps({"backend": "dolt", "database": "beads.db"}), encoding="utf-8")
-    (alias / ".beads").mkdir(parents=True)
-    (alias / ".beads" / "redirect").write_text("../shared/.beads\n", encoding="utf-8")
-    monkeypatch.chdir(alias)
+async def test_a_plan_input_lives_beside_the_project_tracker(monkeypatch, tmp_path):
+    _native(tmp_path)
+    monkeypatch.chdir(tmp_path)
     calls = []
 
-    def bd(args, **kwargs):
+    def run(args, **kwargs):
         from pathlib import Path
+
         calls.append((args, kwargs))
-        assert kwargs["cwd"] == str(shared)
+        assert kwargs["cwd"] == str(tmp_path)
         if args[:2] == ["create", "--graph"]:
+            # The graph the tracker reads is a real file for as long as it runs.
             assert (Path(kwargs["cwd"]) / args[2]).is_file()
             return ok({"ids": {"a": "p-1"}})
         return ok([{"id": "p-1"}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", run)
     result = json.loads(await beads_tools.beads_plan.on_invoke_tool(
-        context_in(alias), json.dumps({"tasks": [
-            {"key": "a", "title": "A", "description": "do a"}], "request_id": "redirect-plan"})))
+        context_in(tmp_path), json.dumps({"tasks": [
+            {"key": "a", "title": "A", "description": "do a"}], "request_id": "plan-input"})))
     assert result["committed"] is True
-    assert not list((shared / ".beads").glob("plan-*.json"))
+    # The input is kept beside the tracker while it is needed and removed after.
+    assert not list((tmp_path / ".grid" / "tracker").glob("plan-*.json"))
     assert calls
 
 
 async def test_a_plan_input_write_refusal_is_typed_before_bd_runs(monkeypatch, tmp_path):
     from pathlib import Path
-    (tmp_path / ".beads").mkdir()
+    _native(tmp_path)
     monkeypatch.chdir(tmp_path)
     original = Path.write_text
 
@@ -438,9 +435,16 @@ async def test_a_plan_input_write_refusal_is_typed_before_bd_runs(monkeypatch, t
         pytest.fail("bd must not run without a graph input")
 
     monkeypatch.setattr(Path, "write_text", write_text)
-    monkeypatch.setattr(beads_tools, "_run_bd_command", no_bd)
+    monkeypatch.setattr(beads_tools, "_run_command", no_bd)
     result = json.loads(await beads_tools.beads_plan.on_invoke_tool(
         context_in(tmp_path), json.dumps({"tasks": [
             {"key": "a", "title": "A", "description": "do a"}]})))
     assert result["isError"] is True and result["committed"] is False
     assert result["code"] == "tracker_plan_input"
+
+
+def _native(directory):
+    """A tracker of the project's own: what every tool now expects to find."""
+    from core.tracker import store
+
+    store.open_for(directory).close()

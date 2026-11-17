@@ -500,7 +500,7 @@ def test_a_projects_tasks_are_in_its_own_tracker_and_found_by_their_ids(user_spa
     assert tasks_api._tracker(space, task_id=f"{project.id}-x7q") == space.tracker_dir(project.id)
     assert tasks_api._tracker(space, task_id="workspace-abc") == space.workspace_path
     assert space.project_trackers() == {}
-    (root / "projects" / project.id / ".beads").mkdir()
+    _native(root / "projects" / project.id)
     assert space.project_trackers() == {project.id: (root / "projects" / project.id).resolve()}
 
 
@@ -511,15 +511,31 @@ def test_the_task_list_gathers_every_tracker_and_writes_go_to_the_tasks_own(user
     space, root = user_space
     project = space.project_store.create("Atlas")
     project_dir = space.tracker_dir(project.id)
-    (project_dir / ".beads").mkdir()
+    _native(project_dir)
     calls = []
 
-    async def bd(args, cwd=None):
+    closed = set()
+
+    def run(args, cwd=None, **kwargs):
+        """One command's answer: the same tracker the page would reach."""
         calls.append((args[0], cwd))
         owner = f"{project.id}-a1" if cwd == str(project_dir) else "workspace-b2"
-        return {"success": True, "data": [{"id": owner, "title": "t", "status": "open"}]}
+        if args[0] == "close":
+            closed.add(args[1])
+            return {"success": True, "data": {"id": args[1], "status": "closed"}}
+        if args[0] == "create":
+            return {"success": True, "data": {"id": f"{owner}-new", "title": "t"}}
+        status = "closed" if owner in closed else "open"
+        return {"success": True, "data": [{"id": owner, "title": "t", "status": status}]}
 
-    tasks_api._bd_problem, tasks_api.run_bd = (lambda: None), bd
+    async def run_async(args, cwd=None, **kwargs):
+        return run(args, cwd, **kwargs)
+
+    from tools import beads_tools
+
+    tasks_api._tracker_problem = lambda: None
+    tasks_api.run_tracker = run_async
+    beads_tools._run_command = run
 
     async def current():
         return space
@@ -537,7 +553,18 @@ def test_the_task_list_gathers_every_tracker_and_writes_go_to_the_tasks_own(user
     assert client.post(f"/api/tasks/{project.id}-a1/close", json={"reason": "done"}).status_code == 200
     assert client.post("/api/tasks", json={"title": "new", "project_id": project.id}).status_code == 201
     assert client.post("/api/tasks", json={"title": "mine"}).status_code == 201
-    assert [cwd for _, cwd in calls] == [str(project_dir), str(project_dir), str(space.workspace_path)]
+    # Every write reached the tracker of the task it was about; the first task
+    # in the user's own tracker started it there, and no write went elsewhere.
+    writes = [(cmd, cwd) for cmd, cwd in calls if cmd in ("init", "close", "create")]
+    assert writes == [
+        ("close", str(project_dir)),
+        ("create", str(project_dir)),
+        ("init", str(space.workspace_path)),
+        ("create", str(space.workspace_path)),
+    ]
+    # A write's read-back answered from the tracker it wrote to.
+    shown = [cwd for cmd, cwd in calls if cmd == "show"]
+    assert shown and set(shown) <= {str(project_dir), str(space.workspace_path)}
     refused = client.post(f"/api/tasks/{project.id}-a1/deps", json={"action": "add", "parent_id": "workspace-b2"})
     assert refused.status_code == 400
 
@@ -675,3 +702,10 @@ async def test_old_empty_chats_go_and_everything_else_stays(user_space):
     assert sorted(await space.prune_empty_chats()) == sorted([abandoned, made_by_server])
     remaining = {view["id"] for view in manager.conversation_views()}
     assert remaining == {written, with_files, fresh, busy}
+
+
+def _native(directory):
+    """A tracker of the project's own: what every tool now expects to find."""
+    from core.tracker import store
+
+    store.open_for(directory).close()

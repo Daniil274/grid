@@ -194,19 +194,18 @@ def _fingerprint(kind: str, detail: Any) -> str:
 # -- where the journal lives --------------------------------------------------
 
 def _identity(directory: "str | Path") -> "Any":
-    """The gateway's physical identity of the tracker *directory* names.
+    """The built-in tracker's identity of the tracker *directory* names.
 
-    The gateway is the authority on which ``.beads`` bd would open; it is
-    imported lazily because this module is also used where no bd is installed.
-    There is no ``realpath`` fallback: a caller that cannot be identified is a
-    refusal to write, because a journal named from a guess could sit beside a
-    different tracker than the one bd opens.
+    The store is the authority on which project the path belongs to; there is
+    no fallback guess: a caller that cannot be identified is a refusal to
+    write, because a journal named from a guess could sit beside a different
+    tracker than the one the command opens.
     """
     raw = os.fspath(directory)
     try:
-        from core import tracker_gateway
+        from core.tracker import store
 
-        return tracker_gateway.storage_identity(raw)
+        return store.identity(raw)
     except Exception as exc:  # noqa: BLE001 - any identity failure is a refusal
         raise OperationError(
             f"The tracker directory {raw!r} could not be identified ({exc}); "
@@ -218,11 +217,11 @@ def _identity(directory: "str | Path") -> "Any":
 def _project_directory(directory: "str | Path") -> Path:
     """The physical workspace root every spelling of one tracker shares.
 
-    ``identity.beads.parent`` - not ``identity.directory``: a caller in a
-    subdirectory, or in a directory whose ``.beads`` is a redirect or a
-    symlink, names the same tracker bd opens and must share its journal.
+    ``identity.directory`` - the workspace root the path resolves to, not the
+    directory the caller happened to type: a caller in a subdirectory names the
+    same tracker and must share its journal.
     """
-    return Path(_identity(directory).beads.parent)
+    return Path(_identity(directory).directory)
 
 
 def journal_dir(directory: "str | Path") -> Path:

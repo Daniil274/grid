@@ -31,5 +31,6 @@ def test_the_round_trip_shows_the_state_machine_working(capsys):
 
 
 def test_the_check_names_every_program_it_hides():
-    # A short list would make the check pass without proving anything.
-    assert {"bd", "docker", "codegraph", "git"} <= set(EXTERNAL)
+    # A short list would make the check pass without proving anything: these
+    # are the programs a device may well not have.
+    assert {"docker", "node", "git"} <= set(EXTERNAL)

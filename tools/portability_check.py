@@ -1,14 +1,14 @@
 """Does GRID work on a machine where nothing was installed?
 
-The claim behind the native executors is not "the tests pass" but "the tracker
-runs with no bd, no Docker, no Node and no Git on PATH". This script checks
+The claim behind the built-in executors is not "the tests pass" but "the
+tracker runs on a machine where nothing was installed". This script checks
 exactly that, by taking those programs away from its own process and then using
 the built-in tracker end to end:
 
 * the external programs are not reachable;
 * ``core.tracker`` builds a project, creates issues, closes one, reads them back;
-* the tool-facing seam (``tools.beads_tools``) answers through the native
-  executor with ``GRID_TRACKER_BACKEND=native``, not through a subprocess.
+* the tool-facing seam (``tools.beads_tools``) answers in process, not through
+  a subprocess.
 
 Run it in CI on every operating system: ``python tools/portability_check.py``.
 Exit code 0 means the built-in path needs nothing from the host.
@@ -25,8 +25,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-#: Programs a bare machine does not have, and the native path must not need.
-EXTERNAL = ("bd", "dolt", "codegraph", "docker", "node", "git", "ffmpeg")
+#: Programs a bare machine does not have, and the tracker must not need.
+EXTERNAL = ("docker", "node", "git", "ffmpeg")
 
 
 def _strip_path(directory: Path) -> dict:
@@ -35,8 +35,6 @@ def _strip_path(directory: Path) -> dict:
     empty.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["PATH"] = str(empty)
-    env["GRID_TRACKER_BACKEND"] = "native"
-    env["BEADS_DISABLE_DOCKER_FALLBACK"] = "1"
     return env
 
 
@@ -111,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # Every step below runs with the stripped environment: a subprocess that
         # needed a program would fail here, not in a user's hands.
-        previous = {key: os.environ.get(key) for key in ("PATH", "GRID_TRACKER_BACKEND", "BEADS_DISABLE_DOCKER_FALLBACK")}
+        previous = {key: os.environ.get(key) for key in ("PATH",)}
         os.environ.update(env)
         try:
             project = root / "project"

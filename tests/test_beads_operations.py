@@ -30,7 +30,7 @@ def timed_out():
 
 async def invoke(tool, monkeypatch, directory, arguments):
     monkeypatch.chdir(directory)
-    (directory / ".beads").mkdir(exist_ok=True)
+    _native(directory)
     return await tool.on_invoke_tool(context_in(directory), json.dumps(arguments))
 
 
@@ -43,7 +43,7 @@ async def test_the_same_create_request_makes_one_bead(monkeypatch, tmp_path):
         calls.append(args)
         return ok({"id": "p-1", "title": "Fix", "status": "open"})
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     first = json.loads(await invoke(beads_tools.beads_create, monkeypatch, tmp_path, {"title": "Fix", "request_id": "c-1"}))
     second = json.loads(await invoke(beads_tools.beads_create, monkeypatch, tmp_path, {"title": "Fix", "request_id": "c-1"}))
 
@@ -66,7 +66,7 @@ async def test_a_lost_create_answer_is_reconciled_by_its_marker(monkeypatch, tmp
         return ok([{"id": "p-7", "title": "Fix", "description": "", "priority": 1,
                     "issue_type": "task", "external_ref": reference[0]}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = json.loads(await invoke(beads_tools.beads_create, monkeypatch, tmp_path, {"title": "Fix"}))
 
     assert result["id"] == "p-7" and result["committed"] is True and result["reconciled"] is True
@@ -78,7 +78,7 @@ async def test_a_lost_create_answer_with_no_marker_is_unknown(monkeypatch, tmp_p
             return timed_out()
         return ok([])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = await invoke(beads_tools.beads_create, monkeypatch, tmp_path, {"title": "Fix"})
 
     failure = json.loads(result)
@@ -95,7 +95,7 @@ async def test_a_refusal_before_anything_ran_is_definite(monkeypatch, tmp_path):
         return {"success": False, "output": "", "error": "The tracker is busy.", "data": None,
                 "exit_code": -1, "failed_before_run": True, "code": "tracker_busy"}
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = await invoke(beads_tools.beads_create, monkeypatch, tmp_path, {"title": "Fix"})
 
     failure = json.loads(result)
@@ -115,7 +115,7 @@ async def test_a_lost_close_is_confirmed_by_reading_the_task_back(monkeypatch, t
             return timed_out()
         return ok([{"id": "p-1", "status": "closed", "close_reason": written[0]}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = await invoke(beads_tools.beads_close, monkeypatch, tmp_path, {"bead_id": "p-1", "reason": "done"})
 
     answer = json.loads(result)
@@ -129,7 +129,7 @@ async def test_a_lost_close_the_tracker_does_not_show_is_unknown(monkeypatch, tm
             return timed_out()
         return ok([{"id": "p-1", "status": "open"}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = await invoke(beads_tools.beads_close, monkeypatch, tmp_path, {"bead_id": "p-1", "reason": "done"})
 
     failure = json.loads(result)
@@ -143,7 +143,7 @@ async def test_the_same_close_request_answers_once(monkeypatch, tmp_path):
         calls.append(args)
         return ok({"id": "p-1", "status": "closed"})
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     arguments = {"bead_id": "p-1", "reason": "done", "request_id": "close-1"}
     await invoke(beads_tools.beads_close, monkeypatch, tmp_path, arguments)
     await invoke(beads_tools.beads_close, monkeypatch, tmp_path, arguments)
@@ -156,12 +156,16 @@ async def test_the_same_close_request_answers_once(monkeypatch, tmp_path):
 def test_an_explicit_path_may_not_switch_the_bound_tracker(monkeypatch, tmp_path):
     import utils.path_utils
 
+    from core.tracker import commands as tracker_commands
+
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     shared = tmp_path / "shared"
-    (shared / ".beads").mkdir(parents=True)
+    shared.mkdir()
+    tracker_commands.execute(["init", "--prefix", "shared"], directory=shared)
     other = workspace / "other"
-    (other / ".beads").mkdir(parents=True)
+    other.mkdir()
+    tracker_commands.execute(["init", "--prefix", "other"], directory=other)
     factory = SimpleNamespace(
         container_id=None,
         tracker_directory=str(shared),
@@ -198,7 +202,7 @@ async def test_a_request_id_reused_for_a_different_create_is_a_typed_conflict(mo
     def bd(args, **kwargs):
         return ok({"id": "p-1", "title": "Fix", "status": "open"})
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     await invoke(beads_tools.beads_create, monkeypatch, tmp_path, {"title": "Fix", "request_id": "same"})
     result = await invoke(beads_tools.beads_create, monkeypatch, tmp_path, {"title": "Something else", "request_id": "same"})
 
@@ -221,7 +225,7 @@ async def test_a_repeat_after_an_unknown_is_reconciled_not_repeated(monkeypatch,
                                                "priority": 1, "issue_type": "task",
                                                "external_ref": created[0]}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     arguments = {"title": "Fix", "request_id": "unknown-1"}
     first = json.loads(await invoke(beads_tools.beads_create, monkeypatch, tmp_path, arguments))
     assert first["isError"] is True and first["committed"] is None
@@ -241,7 +245,7 @@ async def test_an_update_is_not_proven_by_a_state_that_already_matched(monkeypat
         # no marker of this operation.
         return ok([{"id": "p-1", "status": "in_progress", "assignee": "grid:me"}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = await invoke(
         beads_tools.beads_update, monkeypatch, tmp_path, {"bead_id": "p-1", "status": "in_progress"}
     )
@@ -261,7 +265,7 @@ async def test_an_update_is_proven_by_the_marker_it_wrote(monkeypatch, tmp_path)
         return ok([{"id": "p-1", "status": "in_progress", "assignee": "grid:me",
                     "metadata": {"grid_op": operation_id}}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = await invoke(
         beads_tools.beads_update, monkeypatch, tmp_path, {"bead_id": "p-1", "status": "in_progress"}
     )
@@ -276,7 +280,7 @@ async def test_a_closed_task_without_this_operations_reason_is_unknown(monkeypat
             return timed_out()
         return ok([{"id": "p-1", "status": "closed", "close_reason": "closed by someone else"}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = await invoke(beads_tools.beads_close, monkeypatch, tmp_path, {"bead_id": "p-1", "reason": "done"})
 
     failure = json.loads(result)
@@ -295,7 +299,7 @@ def actor_context(user, run_id=None):
 
 async def invoke_as(tool, monkeypatch, directory, arguments, context):
     monkeypatch.chdir(directory)
-    (directory / ".beads").mkdir(exist_ok=True)
+    _native(directory)
     return await tool.on_invoke_tool(context, json.dumps(arguments))
 
 
@@ -306,7 +310,7 @@ async def test_two_users_naming_one_request_do_not_replay_each_other(monkeypatch
         calls.append(args)
         return ok({"id": f"p-{len(calls)}", "title": "Fix", "priority": 1, "issue_type": "task"})
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     arguments = {"title": "Fix", "request_id": "retry-1"}
     alice = json.loads(await invoke_as(beads_tools.beads_create, monkeypatch, tmp_path, arguments,
                                        actor_context("alice")))
@@ -331,7 +335,7 @@ async def test_a_marked_task_with_a_different_payload_is_not_a_commit(monkeypatc
         return ok([{"id": "p-1", "title": "Somebody else's task", "description": "",
                     "priority": 1, "issue_type": "task", "external_ref": reference[0]}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = json.loads(await invoke(beads_tools.beads_create, monkeypatch, tmp_path, {"title": "Fix"}))
 
     assert result["isError"] is True and result["committed"] is None
@@ -352,7 +356,7 @@ async def test_a_close_with_our_marker_but_other_words_is_not_a_commit(monkeypat
         stamp = written[0][written[0].index("[grid-op:"):]
         return ok([{"id": "p-1", "status": "closed", "close_reason": f"closed by hand {stamp}"}])
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = await invoke(beads_tools.beads_close, monkeypatch, tmp_path, {"bead_id": "p-1", "reason": "done"})
 
     failure = json.loads(result)
@@ -369,7 +373,7 @@ async def test_a_repeat_of_a_claim_does_not_hand_ownership_to_another_run(monkey
         calls.append(args)
         return ok({"id": "p-1", "status": "in_progress", "assignee": "grid:alice"})
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     arguments = {"bead_id": "p-1", "claim": True, "request_id": "claim-1"}
     first = json.loads(await invoke_as(beads_tools.beads_update, monkeypatch, tmp_path, arguments,
                                        actor_context("alice", "run-a")))
@@ -389,30 +393,23 @@ async def test_a_repeat_of_a_claim_does_not_hand_ownership_to_another_run(monkey
 
 # -- against a real tracker ---------------------------------------------------
 
-def _require_bd():
-    if shutil.which("bd") is None:
-        pytest.skip("bd is not installed")
-
-
 async def _real_tracker(monkeypatch, tmp_path):
-    """A genuine bd tracker in *tmp_path*, driven through the real gateway."""
+    """A genuine tracker in *tmp_path*, driven through the real tools."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".beads").mkdir(exist_ok=True)
     answer = await beads_tools.beads_init.on_invoke_tool(context_in(tmp_path), json.dumps({"directory": "."}))
     assert "❌" not in answer, answer
 
 
 async def test_a_real_tracker_proves_a_lost_create_by_its_marked_task(monkeypatch, tmp_path):
-    _require_bd()
     await _real_tracker(monkeypatch, tmp_path)
-    real = beads_tools._run_bd_command
+    real = beads_tools._run_command
 
     def bd(args, **kwargs):
         result = real(args, **kwargs)
         # The write reaches the tracker; its answer is lost on the way back.
         return timed_out() if args[0] == "create" else result
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     result = json.loads(await beads_tools.beads_create.on_invoke_tool(
         context_in(tmp_path), json.dumps({"title": "Real task", "request_id": "real-1"})
     ))
@@ -425,15 +422,14 @@ async def test_a_real_tracker_proves_a_lost_create_by_its_marked_task(monkeypatc
 
 
 async def test_a_real_tracker_plan_is_reconciled_by_verifying_its_graph(monkeypatch, tmp_path):
-    _require_bd()
     await _real_tracker(monkeypatch, tmp_path)
-    real = beads_tools._run_bd_command
+    real = beads_tools._run_command
 
     def bd(args, **kwargs):
         result = real(args, **kwargs)
         return timed_out() if args[:2] == ["create", "--graph"] else result
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     tasks = [
         {"key": "a", "title": "A", "description": "do a"},
         {"key": "b", "title": "B", "description": "do b", "depends_on": ["a"]},
@@ -457,9 +453,8 @@ async def test_a_real_tracker_plan_is_reconciled_by_verifying_its_graph(monkeypa
 
 
 async def test_a_real_marker_with_other_content_is_not_a_commit(monkeypatch, tmp_path):
-    _require_bd()
     await _real_tracker(monkeypatch, tmp_path)
-    real = beads_tools._run_bd_command
+    real = beads_tools._run_command
 
     # A write under this operation's name that is not this request's task.
     started = tracker_operations.begin(
@@ -474,7 +469,7 @@ async def test_a_real_marker_with_other_content_is_not_a_commit(monkeypatch, tmp
     )
     assert made["success"]
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", real)
+    monkeypatch.setattr(beads_tools, "_run_command", real)
     result = json.loads(await beads_tools.beads_create.on_invoke_tool(
         context_in(tmp_path), json.dumps({"title": "Right", "request_id": "clash"})
     ))
@@ -497,9 +492,9 @@ async def test_the_service_coroutines_are_the_tools_own_implementation(monkeypat
             return ok([{"id": "p-1"}, {"id": "p-2"}])
         return ok({"id": "p-1", "title": "Fix", "priority": 1, "issue_type": "task"})
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".beads").mkdir()
+    _native(tmp_path)
 
     receipt = await tracker_service.create_bead(
         context=context_in(tmp_path), title="Fix", request_id="svc-1"
@@ -524,3 +519,10 @@ async def test_the_service_coroutines_are_the_tools_own_implementation(monkeypat
     assert planned.committed is True and planned.payload["ids"] == {"a": "p-1", "b": "p-2"}
     # The tool wrapper and the service are one implementation, not two.
     assert not hasattr(tracker_service, "on_invoke_tool")
+
+
+def _native(directory):
+    """A tracker of the project's own: what every tool now expects to find."""
+    from core.tracker import store
+
+    store.open_for(directory).close()

@@ -12,7 +12,7 @@ from tools import beads_tools
 async def invoke(monkeypatch, tmp_path, tool, **arguments):
     """Run *tool* in *tmp_path*; the bd argument lists it asked for."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".beads").mkdir(exist_ok=True)
+    _native(tmp_path)
     calls = []
 
     def bd(args, **kwargs):
@@ -21,7 +21,7 @@ async def invoke(monkeypatch, tmp_path, tool, **arguments):
         data = {"id": "p-9", "title": ""} if args[:1] == ["create"] else {}
         return {"success": True, "output": "{}", "error": "", "data": data, "exit_code": 0}
 
-    monkeypatch.setattr(beads_tools, "_run_bd_command", bd)
+    monkeypatch.setattr(beads_tools, "_run_command", bd)
     context = ToolContext(
         context=SimpleNamespace(factory=None, container_id=None),
         tool_name=tool.name, tool_call_id="c1", tool_arguments="{}",
@@ -81,3 +81,10 @@ async def test_reads_and_writes_ask_bd_for_the_task_itself(monkeypatch, tmp_path
 async def test_an_id_that_would_read_as_a_flag_never_reaches_bd(monkeypatch, tmp_path, tool, arguments):
     result, calls = await invoke(monkeypatch, tmp_path, tool, **arguments)
     assert calls == [] and "not a bead id" in result
+
+
+def _native(directory):
+    """A tracker of the project's own: what every tool now expects to find."""
+    from core.tracker import store
+
+    store.open_for(directory).close()

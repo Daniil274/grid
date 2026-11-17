@@ -396,7 +396,7 @@ tools:
     description: "Builds the CodeGraph index of the workspace, or updates it. Idempotent."
   codegraph:
     type: "mcp"
-    server_command: ["codegraph", "serve", "--mcp"]
+    server_command: ["python", "-m", "core.codeindex.mcp", "--path", "."]
     description: "Локальный семантический граф кода: поиск символов, контекст, callers/callees, impact analysis."
     prompt_addition: |
       CodeGraph доступен, если в проекте есть `.codegraph/`.

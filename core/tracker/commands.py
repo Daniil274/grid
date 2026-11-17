@@ -194,7 +194,10 @@ def _show(directory: Path, positional: List[str], flags: Dict[str, Any],
         return Result(False, error=str(exc), exit_code=1)
     finally:
         tracker.disconnect()
-    return _emit(flags, issue, json.dumps(issue, ensure_ascii=False, indent=1))
+    # One task, in a one-element list: every caller of `show --json` reads the
+    # answer as a list of tasks, and an answer that is sometimes an object and
+    # sometimes a list is the kind of difference that hides for months.
+    return _emit(flags, [issue], json.dumps(issue, ensure_ascii=False, indent=1))
 
 
 def _create(directory: Path, positional: List[str], flags: Dict[str, Any],
@@ -217,9 +220,12 @@ def _create(directory: Path, positional: List[str], flags: Dict[str, Any],
             except ValueError as exc:
                 return Result(False, error=str(exc), exit_code=1)
             return _emit(flags, planned, json.dumps(planned, ensure_ascii=False))
-        if not positional:
-            raise CommandError("create needs a title after '--'")
-        title = positional[-1]
+        title = _flag(flags, "title")
+        if not title and positional:
+            # bd's spelling: the title is the last argument after `--`.
+            title = positional[-1]
+        if not title or not str(title).strip():
+            raise CommandError("create needs a title: a last argument after '--', or --title")
         deps = [dep for dep in (_flag(flags, "deps") or "").split(",") if dep.strip()]
         try:
             issue = tracker.create(

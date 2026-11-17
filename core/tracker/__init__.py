@@ -1,9 +1,10 @@
 """GRID's own task tracker: tasks, edges and history in one SQLite file.
 
-The tools above (:mod:`tools.beads_tools`) speak to bd's command surface; this
-package answers that surface natively (:mod:`core.tracker.commands`), so a
-project no longer needs a bd binary, an embedded Dolt and a lock gate to keep
-its tasks. bd stays as an explicit backend and as the importer of old trackers.
+The tools above (:mod:`tools.beads_tools`) speak one stable command language;
+this package answers it in process (:mod:`core.tracker.commands`), so a
+project's plan needs no program, no daemon, no container and no particular
+operating system. :mod:`core.tracker.export` imports an old tracker's export
+once, keeping identifiers and timestamps.
 """
 
 from . import commands, export, selection, store

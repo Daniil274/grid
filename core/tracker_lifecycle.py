@@ -269,11 +269,11 @@ def _project_directory(directory: str) -> str:
 
 
 def _tracker_key(directory: str) -> str:
-    """The physical tracker this workspace owns, by the gateway's identity."""
+    """The tracker this workspace owns, by the store's own identity."""
     try:
-        from core import tracker_gateway
+        from core.tracker import store
 
-        return tracker_gateway.storage_identity(directory).key
+        return store.identity(directory).key
     except LifecycleError:
         raise
     except Exception as exc:  # noqa: BLE001 - an identity failure is a refusal

@@ -28,8 +28,7 @@ class Backend:
     probe: Optional[Callable[[], Optional[str]]] = None
     call: Any = None
     #: Lower is tried first overall: it overrides the kind order. Use it when a
-    #: tool's external executor is measurably better than the built-in one -
-    #: codegraph's real parsers beat a scanner, so codegraph goes first there.
+    #: tool's platform executor is measurably better than the portable one.
     tier: int = 0
     #: Higher is tried first inside one kind; use it for an exact-but-slow backend.
     cost: int = 50
