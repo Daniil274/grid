@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -67,6 +67,140 @@ class ToolIssue:
             "hint": self.hint,
             "text": self.text(),
         }
+
+
+@dataclass(frozen=True)
+class BackendChoice:
+    """Which executor carries out a tool here, and why the others do not.
+
+    A tool is a contract; the executor behind it is a choice this machine makes
+    (``core.tool_backends``). The health report lists both, so a person can see
+    that a tool runs on bd rather than on the built-in tracker before a call
+    surprises them - and what turning the better one on would take.
+    """
+
+    tool: str
+    chosen: Optional[str]
+    kind: Optional[str]
+    available: tuple[str, ...] = ()
+    order: tuple[str, ...] = ()
+    reasons: Dict[str, str] = field(default_factory=dict)
+    note: str = ""
+
+    @property
+    def native(self) -> bool:
+        """Whether the executor runs in this process: nothing to install."""
+        return self.kind == "native"
+
+    def text(self) -> str:
+        if self.chosen is None:
+            why = "; ".join(f"{name}: {reason}" for name, reason in self.reasons.items())
+            return f"no executor works here ({why})" if why else "no executor works here"
+        line = f"{self.chosen} ({self.kind})"
+        if self.note:
+            line += f", {self.note}"
+        others = [f"{name}: {reason}" for name, reason in self.reasons.items()]
+        if others:
+            line += f" · not here: {'; '.join(others)}"
+        return line
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "tool": self.tool,
+            "chosen": self.chosen,
+            "kind": self.kind,
+            "native": self.native,
+            "available": list(self.available),
+            "order": list(self.order),
+            "reasons": dict(self.reasons),
+            "note": self.note,
+            "text": self.text(),
+        }
+
+
+def backend_choices(tools: Iterable[str]) -> List[BackendChoice]:
+    """The executor chain of every named tool that declares more than one.
+
+    A tool with a single executor is left out: there is no choice to show. The
+    chain is resolved, not merely registered, so what is reported is what a call
+    would actually do. Nothing here reaches the network or runs a program.
+    """
+    from core.tool_backends import backends as chain_of, resolve
+
+    choices: List[BackendChoice] = []
+    seen: set[str] = set()
+    for name in tools:
+        if name in seen:
+            continue
+        seen.add(name)
+        chain = chain_of(name)
+        if len(chain) < 2:
+            continue
+        resolution = resolve(name)
+        notes = {backend.name: backend.note for backend in chain}
+        choices.append(
+            BackendChoice(
+                tool=name,
+                chosen=resolution.chosen.name if resolution.chosen else None,
+                kind=resolution.chosen.kind if resolution.chosen else None,
+                available=resolution.available,
+                order=resolution.order,
+                reasons=dict(resolution.reasons),
+                note=notes.get(resolution.chosen.name, "") if resolution.chosen else "",
+            )
+        )
+    return choices
+
+
+def backend_report(config: Config, agent_key: Optional[str] = None) -> List[BackendChoice]:
+    """Executor chains of one agent's tools, or of everyone's.
+
+    Registering a chain happens when the tool module is imported, so the module
+    holding the tools is loaded first - that is the same import the run needs.
+    """
+    import tools.function_tools  # noqa: F401 - registering tool modules registers their chains
+
+    grid = config.config
+    keys = [agent_key] if agent_key is not None else list(grid.agents)
+    names: List[str] = []
+    for key in keys:
+        agent = grid.agents.get(key)
+        for name in (getattr(agent, "tools", None) or ()):
+            names.append(name)
+    return backend_choices(names)
+
+
+def summarize_backends(choices: Iterable[BackendChoice]) -> List[str]:
+    """One line per distinct chain: the tools that share it are listed together.
+
+    Built like :func:`summarize`, so a system with ten tracker tools reads as
+    one line rather than ten identical ones.
+    """
+    groups: Dict[tuple, List[str]] = {}
+    order: List[tuple] = []
+    for choice in choices:
+        key = (choice.chosen, choice.kind, choice.note, tuple(sorted(choice.reasons.items())))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(choice.tool)
+    lines: List[str] = []
+    for key in order:
+        tools = groups[key]
+        subject = f"tool '{tools[0]}'" if len(tools) == 1 else f"tools {', '.join(tools)}"
+        chosen, kind, note, reasons = key
+        if chosen is None:
+            why = "; ".join(f"{name}: {reason}" for name, reason in reasons)
+            lines.append(f"{subject}: no executor works here" + (f" ({why})" if why else ""))
+            continue
+        line = f"{subject}: {chosen} ({kind})"
+        if note:
+            line += f", {note}"
+        others = [f"{name}: {reason}" for name, reason in reasons]
+        if others:
+            line += f" · not here: {'; '.join(others)}"
+        lines.append(line)
+    return lines
 
 
 def diagnose(

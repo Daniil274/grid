@@ -27,6 +27,10 @@ class Backend:
     kind: str = "native"
     probe: Optional[Callable[[], Optional[str]]] = None
     call: Any = None
+    #: Lower is tried first overall: it overrides the kind order. Use it when a
+    #: tool's external executor is measurably better than the built-in one -
+    #: codegraph's real parsers beat a scanner, so codegraph goes first there.
+    tier: int = 0
     #: Higher is tried first inside one kind; use it for an exact-but-slow backend.
     cost: int = 50
     #: ``sys.platform`` prefixes this backend works on; empty means anywhere.
@@ -52,8 +56,8 @@ class Backend:
             return f"availability check failed: {exc}"
 
     @property
-    def order(self) -> Tuple[int, int]:
-        return (KINDS.index(self.kind), self.cost)
+    def order(self) -> Tuple[int, int, int]:
+        return (self.tier, KINDS.index(self.kind), self.cost)
 
 
 @dataclass(frozen=True)

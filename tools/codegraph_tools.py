@@ -10,6 +10,7 @@ after it started.
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -20,10 +21,13 @@ from typing import Any, List, Optional
 
 from agents import RunContextWrapper, function_tool
 
+from core.tool_backends import Backend, register as _register_backend, resolve as _resolve_backend
 from utils import tool_effects as _effects
 from utils.path_utils import container_path, resolve_agent_path_from_ctx, sanitize_text_for_agent_from_ctx
 from utils.tool_isolation import CONTAINER as _CONTAINER
 from utils.tool_requirements import Requires
+
+logger = logging.getLogger(__name__)
 
 #: A first index of a large repository takes minutes; a sync takes seconds.
 CODEGRAPH_TIMEOUT_SECONDS = 600
@@ -122,6 +126,11 @@ async def init_codegraph(context: RunContextWrapper, directory: str = ".") -> st
         project = Path(resolve_agent_path_from_ctx(directory or ".", context))
     except ValueError as exc:
         return f"❌ Error: {exc}"
+    # The built-in index answers where codegraph is not installed - a user's own
+    # machine, a phone, a bare CI runner. Same tool, same questions, no download.
+    resolution = _resolve_backend("init_codegraph")
+    if resolution.chosen is not None and resolution.chosen.kind == "native":
+        return await _build_builtin_index(project, context)
     startup = bool(getattr(context, "operator_configured", False))
     budget = CODEGRAPH_STARTUP_TIMEOUT_SECONDS if startup else CODEGRAPH_TIMEOUT_SECONDS
     deadline = time.monotonic() + budget
@@ -170,6 +179,49 @@ async def init_codegraph(context: RunContextWrapper, directory: str = ".") -> st
     return sanitize_text_for_agent_from_ctx(_report(_index_counts(status), project, output), context)
 
 
+async def _build_builtin_index(project: Path, context: Any) -> str:
+    """The index GRID builds itself: Python parsed exactly, other languages scanned."""
+
+    def build():
+        from core.codeindex import build as build_index
+        from core.codeindex import query, store
+
+        report = build_index(project)
+        with store.open_for(project) as connection:
+            return report, query.status(connection)
+
+    try:
+        report, status = await asyncio.to_thread(build)
+    except Exception as exc:  # the tool answers, it does not raise
+        logger.warning("The built-in code index failed for %s", project, exc_info=True)
+        return f"❌ Local code indexing is not available: {exc}"
+
+    languages = ", ".join(f"{name} {count}" for name, count in status["languages"].items())
+    where = sanitize_text_for_agent_from_ctx(str(project), context)
+    text = (
+        f"✅ Local code index of {where} is ready: {status['files']} files "
+        f"({status['exact_files']} parsed, {status['approximate_files']} scanned), "
+        f"{status['symbols']} symbols, {status['edges']} edges in {report.seconds:.2f}s.\n"
+        f"Languages: {languages or 'none'}.\n"
+        "Symbols, callers, callees and impact are answered by the `codeindex` MCP server "
+        "(python -m core.codeindex.mcp). Python is parsed exactly; other languages are "
+        "read by a scanner, so their answers are marked approximate."
+    )
+    if report.errors:
+        shown = "; ".join(report.errors[:5])
+        text += f"\nUnreadable: {len(report.errors)} file(s): {shown}"
+    return sanitize_text_for_agent_from_ctx(text, context)
+
+
+def _codeindex_problem() -> Optional[str]:
+    """Why the built-in index cannot run here - it needs nothing but Python."""
+    try:
+        import core.codeindex  # noqa: F401
+    except Exception as exc:  # a broken install is a reason, not a crash
+        return f"the built-in index is unavailable: {exc}"
+    return None
+
+
 def _index_counts(status: Optional[subprocess.CompletedProcess]) -> Optional[dict]:
     """Files, nodes and edges of the index from `codegraph status --json`; None when unreadable."""
     if status is None or status.returncode != 0:
@@ -209,12 +261,27 @@ def _codegraph_problem() -> Optional[str]:
     return "codegraph is not on PATH, and docker for a run's container is missing"
 
 
+#: The executors of the index: codegraph where it is installed (it has real
+#: parsers for many languages), the built-in index everywhere else. Registered
+#: so the health report can say which one this machine will use.
+_TOOL_BACKENDS = (
+    Backend(tool="init_codegraph", name="codegraph", kind="external", tier=-1, cost=40,
+            probe=_codegraph_problem, note="needs the codegraph binary, or Docker"),
+    Backend(tool="init_codegraph", name="codeindex", kind="native", cost=80,
+            probe=_codeindex_problem,
+            note="built by GRID itself: Python parsed exactly, other languages scanned"),
+)
+_register_backend(*_TOOL_BACKENDS)
+
 TOOL_REQUIREMENTS = {
     "init_codegraph": Requires(
-        check=_codegraph_problem,
-        hint="npm i -g @colbymchenry/codegraph (it is in the grid-agent image)",
+        backends=_TOOL_BACKENDS,
+        hint="Nothing to install: the built-in index is part of GRID "
+             "(npm i -g @colbymchenry/codegraph adds multi-language parsing)",
     ),
 }
+#: Which executor this tool falls back through - read by the health report.
+TOOL_BACKENDS = {"init_codegraph": _TOOL_BACKENDS}
 
 CODEGRAPH_TOOLS = {
     "init_codegraph": init_codegraph,

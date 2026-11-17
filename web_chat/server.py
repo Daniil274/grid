@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import os
 import logging
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
@@ -251,6 +252,7 @@ class WebChatServer:
         activity: Optional[Any] = None,
         submissions_dir: Optional[Path] = None,
         restart_path: Optional[Path] = None,
+        shares_dir: Optional[Path] = None,
         restart_callback: Optional[Callable[[], None]] = None,
         usage: Optional[Any] = None,
         vault: Optional[Any] = None,
@@ -336,6 +338,12 @@ class WebChatServer:
         self.restart = ServerRestart(
             spaces, restart_path, restart_callback, other_work=other_work, may_resume=may_resume,
         )
+        # Published chats: a snapshot per link, outside every space. Without a
+        # directory the routes say sharing is off rather than publishing nowhere.
+        from web_chat.shares import ShareStore
+
+        self.shares = ShareStore(shares_dir) if shares_dir is not None else None
+
         from web_chat.system_activity import SystemActivity
         from web_chat.system_hub import SubmissionStore, SystemHub
 
@@ -413,6 +421,11 @@ class WebChatServer:
         # The visual GRID: one project as a map - its place, tasks, chats and results.
         # The commit it shows is the one this process read at startup, not a new read.
         register_map_routes(api, self.current_space, build=lambda: self.build_info)
+        from web_chat.export_api import register_export_routes, register_public_share_routes
+
+        # A chat as a file, and a chat as a link anyone may read.
+        register_export_routes(api, self.current_user, self.current_space, self.shares)
+        register_public_share_routes(self.app, self.shares)
         from web_chat.system_hub import register_system_routes
 
         register_system_routes(api, self.systems, self.current_user, self.current_space, admins_only(self.current_user))
@@ -444,10 +457,18 @@ class WebChatServer:
                 spaces,
                 auth.accounts.user if auth is not None else (lambda user_id: None),
             )
-        from core.devices.hub import hub as device_hub
+        from core.devices import nodeupdate
+        from core.devices.hub import hub as device_hub, offer_updates
         from core.devices.machines import MachinePool, set_pool
         from core.devices.pairing import PairingStore
         from web_chat.devices_api import register_device_routes
+
+        # A device that connects with an older node than this server serves is
+        # told to update itself right then. GRID_SERVER names the address the
+        # nodes reached us on; without it the offer is not built, and a device
+        # keeps working with the build it has.
+        offer_updates(lambda hello: nodeupdate.update_message(
+            hello, server=os.environ.get("GRID_SERVER", "")))
 
         # Devices agents use: browser machines on the server, users' own PCs and phones.
         self.machines = MachinePool(device_hub(), limit=browser_machines) if browser_machines > 0 else None
@@ -1057,7 +1078,9 @@ class WebChatServer:
             return JSONResponse({"id": context_id, "title": title})
 
         @api.delete("/api/chat/conversations/{context_id}")
-        async def delete_conversation(context_id: str, space: UserSpace = Depends(current_space)) -> JSONResponse:
+        async def delete_conversation(
+            context_id: str, user: User = Depends(current_user), space: UserSpace = Depends(current_space)
+        ) -> JSONResponse:
             manager = space.context_manager()
             family = manager.family(context_id)
             if any(space.turns.is_busy(member) for member in family):
@@ -1072,6 +1095,10 @@ class WebChatServer:
             release = getattr(space, "release_chats", None)
             if release is not None:
                 await release(deleted, spaces)
+            # A deleted chat's public copy goes with it: the link must not
+            # outlive the conversation its owner deleted.
+            if self.shares is not None:
+                self.shares.remove_contexts(user.id, deleted)
             return JSONResponse({"id": context_id, "deleted": True, "contexts": deleted})
 
         @api.post("/api/chat/conversations/{context_id}/branches")

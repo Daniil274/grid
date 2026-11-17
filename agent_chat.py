@@ -39,7 +39,7 @@ from core.config import Config
 from core.agent_factory import AgentFactory
 from core.run_stream import ConsoleStreamObserver
 from core.routing import AutoRouter
-from core.tool_check import ToolIssue, agent_issues, diagnose, summarize
+from core.tool_check import ToolIssue, agent_issues, backend_report, diagnose, summarize
 try:
     # Optional: only available when Docker SDK is installed and Docker is running
     from core.managers.container_manager import ContainerManager
@@ -228,6 +228,23 @@ def print_tool_issues(chat_ui: CliChatRenderer, title: str, issues: List[ToolIss
     )
     for line in lines:
         chat_ui.print_status(f"  - {line}", style="yellow")
+
+
+def print_backends(chat_ui: CliChatRenderer, choices: List[Any]) -> None:
+    """Say which executor each multi-executor tool will actually use here.
+
+    Not a problem report: a tool running on bd rather than on the built-in
+    tracker works, and the person still deserves to know which one it is before
+    a call costs something they did not expect.
+    """
+    from core.tool_check import summarize_backends
+
+    lines = summarize_backends(choices)
+    if not lines:
+        return
+    chat_ui.print_status("Tool executors:", style="dim")
+    for line in lines:
+        chat_ui.print_status(f"  - {line}", style="dim")
 
 
 async def main():
@@ -435,6 +452,11 @@ async def main():
             print_tool_issues(chat_ui, f"System '{config.config_path.parent.name}'", issues)
             if not issues:
                 chat_ui.print_status("System checked: all tools available", style="green")
+        # Which executor each tool will use here: a choice, not a problem.
+        try:
+            print_backends(chat_ui, backend_report(config, None if auto_router else agent_key))
+        except Exception as exc:  # the report must never cost the run
+            logging.getLogger(__name__).debug("Backend report failed: %s", exc)
         warned_routes: set = set()
 
         if auto_router is None and not args.agent:

@@ -26,6 +26,19 @@ cd "$(dirname "$0")"
 output="${GRID_NODE_BIN_DIR:-../dist/grid-node}"
 mkdir -p "$output"
 
+# The version this build calls itself. The server reads it, compares it with a
+# node's hello and offers the update itself (core/devices/nodeupdate.py), so a
+# device that connects is brought up to date without anyone reinstalling it.
+# Bump `const Version` in internal/node/node.go whenever the node's behaviour
+# changes: that string is how a stale device is recognised.
+version="$(sed -n 's/.*const Version = "\([^"]*\)".*/\1/p' internal/node/node.go | head -1)"
+if [ -n "$version" ]; then
+  printf '%s\n' "$version" > "$output/VERSION"
+else
+  echo "grid-node: cannot read the version from internal/node/node.go" >&2
+  exit 1
+fi
+
 targets="${*:-linux-amd64 linux-arm64 android-arm64 windows-amd64}"
 
 # android_toolchain prints the clang that builds for Android arm64.

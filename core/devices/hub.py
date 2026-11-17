@@ -216,6 +216,9 @@ class DeviceHub:
                     self._devices[device_id] = device
                     self._notify(user_id)
                     logger.info("Device %s (%s, %s) of %s connected", device_id, device.kind, device.name, user_id)
+                    # A device that is behind updates itself now, not when someone
+                    # remembers to reinstall it.
+                    await _offer_update(tunnel, hello, device_id)
                     if self._viewers.get(device_id):
                         await tunnel.send(VIEW, {"type": "watch", "on": True})
                     try:
@@ -385,6 +388,39 @@ class DeviceHub:
         if not device.person:
             raise DeviceError("Take control of the device first.")
         await device.tunnel.send(VIEW, {**event, "type": "input"})
+
+
+#: Where a device's update offer comes from: set by whoever knows the server's
+#: own address (``web_chat``). It turns a hello into a ctl message, or None.
+_update_source: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None
+
+
+def offer_updates(source: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]]) -> None:
+    """Set how devices are told to update themselves; None turns the offer off."""
+    global _update_source
+    _update_source = source
+
+
+async def _offer_update(tunnel: Tunnel, hello: Dict[str, Any], device_id: str) -> None:
+    """Tell a device whose build is behind to replace itself.
+
+    Never fatal: an offer that cannot be built (no binary, no version file, no
+    URL) is simply not sent, and a send that fails leaves the connection alone.
+    """
+    if _update_source is None:
+        return
+    try:
+        message = _update_source(hello)
+    except Exception:  # an offer must never cost a connection
+        logger.debug("Could not build an update offer for %s", device_id, exc_info=True)
+        return
+    if not message:
+        return
+    try:
+        await tunnel.send(CTL, message)
+        logger.info("Offered device %s an update to %s", device_id, message.get("url"))
+    except Exception:
+        logger.debug("Could not offer an update to %s", device_id, exc_info=True)
 
 
 _hub: Optional[DeviceHub] = None

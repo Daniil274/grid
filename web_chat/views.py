@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 
 from core.compact import COMPACTED_TYPE
 from core.interruption import CONTINUATION_TYPE, interruption_of
-from core.tool_check import summarize
+from core.tool_check import backend_report, summarize
 from schemas.schemas import ImageContent
 from web_chat.systems import SystemRegistry
 from web_chat.errors import error_text
@@ -186,6 +186,21 @@ def issue_payload(compute: Callable[[], Any]) -> dict[str, Any]:
     return {"items": [issue.to_dict() for issue in issues], "summary": summarize(issues)}
 
 
+def backend_payload(compute: Callable[[], Any]) -> list[dict[str, Any]]:
+    """Which executor carries out each multi-executor tool here, and why not the better one.
+
+    Not a problem list: a tool on a fallback executor still works. It is what
+    turns an implicit choice into a visible one - a person can see that their
+    tracker runs on bd, not on the built-in one, before a call shows them.
+    A report that itself breaks is reported as empty, never fatal.
+    """
+    try:
+        return [choice.to_dict() for choice in compute()]
+    except Exception as exc:
+        logger.warning("Backend report failed: %s", exc)
+        return []
+
+
 def agent_options(
     registry: SystemRegistry, system_key: Optional[str] = None, personal: frozenset[str] = frozenset()
 ) -> list[dict[str, Any]]:
@@ -232,9 +247,11 @@ def system_options(
             issues = issue_payload(
                 lambda key=system.key: [issue for issue in registry.issues(key) if issue.agent is None]
             )
+            backends = backend_payload(lambda key=system.key: backend_report(registry.config(key)))
         except Exception as exc:  # a broken system stays visible and labelled
             logger.warning("System '%s' could not be loaded: %s", system.key, exc)
             agents, default_agent, error, issues = [], None, error_text(exc), {"items": [], "summary": []}
+            backends = []
         options.append(
             {
                 "key": system.key,
@@ -247,6 +264,8 @@ def system_options(
                 "agents": agents,
                 "error": error,
                 "issues": issues,
+                # Which executor each tool will use here; empty when nothing to choose.
+                "backends": backends,
             }
         )
     return options
