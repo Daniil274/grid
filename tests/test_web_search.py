@@ -26,8 +26,12 @@ def searxng(monkeypatch):
         requests.append(params)
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
+    # These tests are about the SearXNG executor: it is pinned, so the search
+    # never falls through to the built-in one and the answers stay the fixture's.
+    monkeypatch.setenv(web_tools.SEARCH_BACKEND_ENV, "searxng")
     monkeypatch.setattr(web_tools, "_query_searxng", fake_query)
     monkeypatch.setattr(web_tools, "SEARCH_RETRY_DELAY", 0)
+    monkeypatch.setattr(web_tools, "_searxng_down_until", 0.0)
     web_tools._search_cache.clear()
     yield SimpleNamespace(answers=answers, requests=requests)
     web_tools._search_cache.clear()
@@ -216,3 +220,88 @@ def test_at_most_the_configured_number_of_searches_run_at_once(monkeypatch):
     web_tools._search_cache.clear()
 
     assert peak == 2
+
+
+# ---------------------------------------------------------------------------
+# The chain: SearXNG when it answers, the built-in search otherwise
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_built_in_search_answers_when_searxng_is_down(monkeypatch, searxng):
+    """A machine without SearXNG searches anyway - the reason is not a refusal."""
+    async def down(base_url, params):
+        raise web_tools._SearchUnavailable("SearXNG at http://localhost:8080 is unreachable: refused")
+
+    monkeypatch.setattr(web_tools, "_query_searxng", down)
+    monkeypatch.delenv(web_tools.SEARCH_BACKEND_ENV)
+    monkeypatch.setattr(web_tools, "_searxng_worth_asking", lambda: "")
+    sent = {}
+
+    def native(params):
+        sent.update(params)
+        return {"results": [result("https://example.org/native", engines=("bing",))], "unresponsive_engines": []}
+
+    monkeypatch.setattr(web_tools, "_search_native", native)
+
+    out = await search(query="mafia rules", category="it", language="ru")
+
+    assert "https://example.org/native" in out
+    assert "Search unavailable" not in out
+    # The parameters reach the built-in search in SearXNG's spelling.
+    assert sent["categories"] == "it,general" and sent["language"] == "ru"
+
+
+@pytest.mark.asyncio
+async def test_searxng_is_asked_first_when_it_answers(monkeypatch, searxng):
+    monkeypatch.delenv(web_tools.SEARCH_BACKEND_ENV)
+    monkeypatch.setattr(web_tools, "_searxng_worth_asking", lambda: "")
+    monkeypatch.setattr(web_tools, "_search_native", lambda params: pytest.fail("the built-in search was asked"))
+    searxng.answers.append({"results": [result("https://example.org/a")], "unresponsive_engines": []})
+
+    assert "https://example.org/a" in await search(query="x")
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_native_search_never_asks_searxng(monkeypatch, searxng):
+    async def fail(base_url, params):
+        pytest.fail("SearXNG was asked while the built-in search was pinned")
+
+    monkeypatch.setenv(web_tools.SEARCH_BACKEND_ENV, "native")
+    monkeypatch.setattr(web_tools, "_query_searxng", fail)
+    monkeypatch.setattr(web_tools, "_search_native",
+                        lambda params: {"results": [result("https://example.org/b")], "unresponsive_engines": []})
+
+    assert "https://example.org/b" in await search(query="x")
+
+
+@pytest.mark.asyncio
+async def test_no_executor_answering_names_every_reason(monkeypatch, searxng):
+    async def down(base_url, params):
+        raise web_tools._SearchUnavailable("SearXNG is unreachable")
+
+    def broken(params):
+        raise RuntimeError("no engines")
+
+    monkeypatch.setenv(web_tools.SEARCH_BACKEND_ENV, "auto")
+    monkeypatch.setattr(web_tools, "_query_searxng", down)
+    monkeypatch.setattr(web_tools, "_searxng_worth_asking", lambda: "")
+    monkeypatch.setattr(web_tools, "_search_native", broken)
+
+    out = await search(query="x")
+
+    assert out.startswith("❌ Search unavailable:")
+    assert "SearXNG is unreachable" in out and "built-in search failed: no engines" in out
+
+
+@pytest.mark.asyncio
+async def test_searxng_is_not_asked_when_it_is_not_configured(monkeypatch, searxng):
+    """Without SEARXNG_URL there is nothing to ask: no request is spent on it."""
+    monkeypatch.delenv("SEARXNG_URL", raising=False)
+    monkeypatch.delenv(web_tools.SEARCH_BACKEND_ENV, raising=False)
+    monkeypatch.setattr(web_tools, "_searxng_down_until", 0.0)
+    monkeypatch.setattr(web_tools, "_search_native",
+                        lambda params: {"results": [result("https://example.org/c")], "unresponsive_engines": []})
+
+    assert "https://example.org/c" in await search(query="x")
+    assert searxng.requests == []
+    assert "SEARXNG_URL is not set" in web_tools._searxng_worth_asking()

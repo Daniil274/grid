@@ -186,7 +186,7 @@ docker compose --profile evolution rm -sf workshop
 docker volume rm grid_workshop-data
 ```
 
-(`docker compose down -v` не используйте: он удалит и тома SearXNG и Valkey.)
+(`docker compose down -v` не используйте: он удалит и том `workshop-data`.)
 
 ## 8. Работа
 

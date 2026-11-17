@@ -27,12 +27,10 @@ Tools live in `tools/`, skills the agents load in `skills/`.
 ## Requirements
 
 - `rg` (ripgrep) on `PATH` for `grep_tool`.
-- SearXNG for `web_search`: `docker compose -f searxng/docker-compose.yml up -d`
-  from the repository root, or point `SEARXNG_URL` at a running instance
-  (default `http://localhost:8080`).
-- `codegraph` on `PATH` for the CodeGraph MCP server; it indexes the agent's
-  working directory (`.codegraph/`).
-- `bd` on `PATH` for the beads tools.
+- Nothing for `web_search`: the engines are asked from this process. A SearXNG
+  of your own is an accelerator: point `SEARXNG_URL` at it and it is asked first.
+- Nothing for the CodeGraph MCP server or the beads tools: the code index and
+  the tracker are built into GRID (`core.codeindex`, `core.tracker`).
 
 A server with accounts runs `bash_tool`, `codegraph` and beads in each user's
 container, so the host needs only Docker and the sandbox image

@@ -7,11 +7,6 @@ services:
     env_file:
       - path: .env
         required: false
-    environment:
-      SEARXNG_URL: http://searxng:8080
-    depends_on:
-      searxng:
-        condition: service_healthy
     # This host only: --unsafe-single-user is the explicit one-user mode with no
     # sign-in, and its agents run commands. Reach it through an SSH tunnel. A
     # site for several users runs --accounts behind HTTPS, not this service
@@ -67,34 +62,5 @@ services:
         --config /workspace/grid/examples/system-admin/config.yaml
         --path /workspace/grid --host 0.0.0.0 --port 8000
 
-  searxng:
-    image: docker.io/searxng/searxng:latest
-    restart: unless-stopped
-    environment:
-      SEARXNG_BASE_URL: http://searxng:8080/
-    # For a Grid server running on this host (SEARXNG_URL=http://localhost:8080);
-    # published on 127.0.0.1 only, like the chat.
-    ports:
-      - "127.0.0.1:8080:8080"
-    volumes:
-      - ./searxng/core-config:/etc/searxng:ro
-      - searxng-data:/var/cache/searxng
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 12
-    depends_on:
-      - valkey
-
-  valkey:
-    image: docker.io/valkey/valkey:9-alpine
-    restart: unless-stopped
-    command: ["valkey-server", "--save", "30", "1", "--loglevel", "warning"]
-    volumes:
-      - valkey-data:/data
-
 volumes:
-  searxng-data:
-  valkey-data:
   workshop-data:

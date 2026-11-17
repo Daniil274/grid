@@ -2,35 +2,37 @@
 Web Tools — loading web pages and searching the internet.
 
 web_fetch  — loads a page and converts it to markdown
-web_search — web search through several engines via SearXNG (SEARXNG_URL, default http://localhost:8080)
+web_search — web search through several engines, asked from this process
+
+Neither needs a program installed. web_fetch reads a page with the standard
+library and, when the extraction packages are missing, converts the HTML
+itself. web_search asks the engines directly (core.websearch); SearXNG, when
+the operator runs one, is used first because it merges more engines.
 """
 
 import asyncio
+import html as _html_module
+import http.client
 import io
 import ipaddress
 import os
 import re
+import socket
+import ssl
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from agents import function_tool
+from core.tool_backends import Backend, register as _register_backend
 from utils.tool_requirements import Requires
 
-TOOL_REQUIREMENTS = {
-    "web_fetch": Requires(modules=("aiohttp", "trafilatura"), hint="pip install aiohttp trafilatura"),
-    "web_search": Requires(
-        modules=("aiohttp",),
-        service=("SEARXNG_URL", "http://localhost:8080"),
-        hint="Start SearXNG (docker compose up -d searxng) or point SEARXNG_URL at a running instance",
-    ),
-}
 
 
 # Optional dependencies
@@ -211,7 +213,7 @@ async def _read_capped(response) -> bytes:
 async def _fetch_url(url: str, timeout: int) -> tuple:
     """Returns (status_code, text, error_message); only public addresses are reached."""
     if not HAS_AIOHTTP:
-        return 0, "", "aiohttp is not installed. Install: pip install aiohttp"
+        return await asyncio.to_thread(_fetch_url_stdlib, url, timeout)
 
     connector = aiohttp.TCPConnector(resolver=PublicResolver())
     async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=timeout)) as session:
@@ -234,6 +236,101 @@ async def _fetch_url(url: str, timeout: int) -> tuple:
         return 0, "", f"More than {MAX_REDIRECTS} redirects"
 
 
+def _public_addresses(host: str, port: int) -> list:
+    """The addresses *host* resolves to, refused unless every one is public.
+
+    A name is checked against every address it resolves to, not just the first:
+    a name that resolves to a public and an internal address is refused whole.
+    """
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise OSError(f"{host} does not resolve: {exc.strerror or exc}") from exc
+    addresses = []
+    for family, _, _, _, sockaddr in infos:
+        try:
+            addr = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            continue
+        if not _is_public(addr):
+            raise _InternalAddress(f"Access to '{host}' ({addr}) is blocked")
+        addresses.append((family, sockaddr))
+    if not addresses:
+        raise OSError(f"{host} does not resolve to an address")
+    return addresses
+
+
+def _connect(url: str, timeout: int):
+    """An HTTP(S) connection whose socket goes to a checked address.
+
+    The address is pinned: it is the one that was checked, so a name that
+    changes its answer between the check and the connection cannot reach an
+    internal address. TLS still verifies the certificate against the name.
+    """
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    secure = parsed.scheme.lower() == "https"
+    port = parsed.port or (443 if secure else 80)
+    addresses = _public_addresses(host, port)
+
+    last: Optional[BaseException] = None
+    for family, sockaddr in addresses:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sockaddr)
+        except OSError as exc:
+            sock.close()
+            last = exc
+            continue
+        if secure:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
+        connection.sock = sock
+        return connection
+    raise OSError(str(last) if last else f"{host} refused the connection")
+
+
+def _fetch_url_stdlib(url: str, timeout: int) -> tuple:
+    """The same as _fetch_url, with the standard library alone.
+
+    This is what runs where aiohttp is not installed: one request at a time,
+    each hop of a redirect checked, the body read up to MAX_DOWNLOAD_BYTES.
+    """
+    for _ in range(MAX_REDIRECTS + 1):
+        parsed = urlparse(url)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        connection = _connect(url, timeout)
+        try:
+            connection.request("GET", path, headers={
+                "Host": parsed.netloc,
+                "User-Agent": "Mozilla/5.0 (compatible; GRID web_fetch)",
+                "Accept": "text/html,application/xhtml+xml,application/pdf,application/json;q=0.9,*/*;q=0.8",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            })
+            response = connection.getresponse()
+            if response.status in (301, 302, 303, 307, 308) and response.getheader("Location"):
+                url = urljoin(url, response.getheader("Location"))
+                blocked = _validate_url(url)
+                if blocked:
+                    return 0, "", f"Redirect refused: {blocked.lstrip('❌ ')}"
+                continue
+            if response.status != 200:
+                return response.status, "", ""
+            body = response.read(MAX_DOWNLOAD_BYTES + 1)
+            if len(body) > MAX_DOWNLOAD_BYTES:
+                return 0, "", f"The document is larger than {MAX_DOWNLOAD_BYTES // 1_000_000} MB"
+            content_type = response.getheader("Content-Type", "")
+            text, error = _to_text(content_type, response.headers.get_content_charset(), body)
+            return (0 if error else 200), text, error
+        finally:
+            connection.close()
+    return 0, "", f"More than {MAX_REDIRECTS} redirects"
+
+
 def _to_text(content_type: str, charset: Optional[str], body: bytes) -> tuple:
     """(text, error) of a response body by its type: HTML as markdown, a PDF
     as the text of its pages, other text, JSON and XML as they are."""
@@ -245,12 +342,17 @@ def _to_text(content_type: str, charset: Optional[str], body: bytes) -> tuple:
     text = body.decode(charset or "utf-8", errors="replace")
     if "html" not in ct:
         return text, ""
-    if not HAS_TRAFILATURA:
-        return "", "trafilatura is not installed. Install: pip install trafilatura"
-    extracted = trafilatura.extract(text, output_format="markdown", include_links=True)
-    if extracted is None:
+    if HAS_TRAFILATURA:
+        extracted = trafilatura.extract(text, output_format="markdown", include_links=True)
+        if extracted:
+            return extracted, ""
+    # Without the extraction package the page is still readable: the article
+    # part of the HTML is taken apart here, with BeautifulSoup when it is
+    # installed and by dropping tags when it is not.
+    content = _html_to_markdown(text).strip()
+    if not content:
         return "", "Failed to extract content (page might be empty or built by JavaScript)."
-    return extracted, ""
+    return content, ""
 
 
 def _pdf_text(body: bytes) -> tuple:
@@ -306,8 +408,7 @@ def _truncate(content: str, max_len: int = MAX_CONTENT_LENGTH) -> str:
 
 def _html_to_markdown(html: str) -> str:
     if not HAS_BS4:
-        import re
-        return re.sub(r"<[^>]+>", "", html)
+        return _html_to_text(html)
 
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup.find_all(["script", "style", "nav", "footer", "header", "aside"]):
@@ -324,6 +425,27 @@ def _html_to_markdown(html: str) -> str:
 
     lines = [line.strip() for line in target.get_text(separator="\n").split("\n") if line.strip()]
     return "\n\n".join(lines)
+
+
+_DROP_BLOCK = re.compile(r"<(script|style|head|nav|footer|header|aside|noscript)\b.*?</\1\s*>", re.S | re.I)
+_BLOCK_END = re.compile(r"</(?:p|div|li|tr|h[1-6]|section|article|blockquote|pre|table|br)\s*>|<br\s*/?>", re.I)
+
+
+def _html_to_text(html: str) -> str:
+    """A page as text with the standard library alone.
+
+    What is not content - styles, scripts, the head, navigation, the footer -
+    is dropped before the tags are, so a page's CSS and JavaScript never reach
+    the agent as if they were paragraphs.
+    """
+    text = _DROP_BLOCK.sub(" ", html)
+    text = _BLOCK_END.sub("\n", text)
+    text = _TAG.sub("", text)
+    text = _html_module.unescape(text)
+    lines = [line.strip() for line in text.split("\n")]
+    lines = [_SPACE.sub(" ", line) for line in lines]
+    paragraphs = [line for line in lines if line]
+    return "\n\n".join(paragraphs)
 
 
 # ---------------------------------------------------------------------------
@@ -430,6 +552,103 @@ _LANGUAGE = re.compile(r"^(auto|all|[a-z]{2}(-[A-Z]{2})?)$")
 
 class _SearchUnavailable(Exception):
     """SearXNG itself did not answer: not running, an HTTP error, a timeout."""
+
+
+#: Where a search is carried out, in order. ``auto`` asks the operator's
+#: SearXNG when it answers - it merges more engines than this module does - and
+#: the built-in search otherwise. ``GRID_SEARCH_BACKEND=searxng`` or
+#: ``=native`` pins one, which is what a test and a strict operator want.
+SEARCH_BACKEND_ENV = "GRID_SEARCH_BACKEND"
+SEARCH_BACKENDS = ("searxng", "native")
+#: How long a SearXNG that did not answer is left alone, so a burst of searches
+#: does not spend a failed request each.
+SEARXNG_DOWN_SECONDS = 60.0
+SEARXNG_DEFAULT_URL = "http://localhost:8080"
+
+_searxng_down_until = 0.0
+
+
+def _search_backends() -> tuple:
+    """The search executors to try, in order."""
+    choice = (os.environ.get(SEARCH_BACKEND_ENV) or "auto").strip().lower()
+    if choice in SEARCH_BACKENDS:
+        return (choice,)
+    return SEARCH_BACKENDS
+
+
+def _searxng_url() -> str:
+    return os.environ.get("SEARXNG_URL") or SEARXNG_DEFAULT_URL
+
+
+def _searxng_worth_asking() -> str:
+    """Empty when a search should be tried against SearXNG, else why not.
+
+    Offline and cheap by the same contract as a backend probe: what is decided
+    here is whether the operator pointed at a SearXNG, not whether it answers.
+    A configured one that does not answer is found out by asking it once, and
+    then left alone for SEARXNG_DOWN_SECONDS.
+    """
+    global _searxng_down_until
+    if time.monotonic() < _searxng_down_until:
+        return "it did not answer recently"
+    if not os.environ.get("SEARXNG_URL"):
+        return f"SEARXNG_URL is not set (it would be asked at {SEARXNG_DEFAULT_URL})"
+    return ""
+
+
+def _search_native(params: dict) -> dict:
+    """The built-in search, answering in the shape SearXNG returns."""
+    from core import websearch
+
+    key = ("native",) + tuple(sorted(params.items()))
+    now = time.monotonic()
+    with _search_cache_lock:
+        cached = _search_cache.get(key)
+        if cached and now - cached[0] < SEARCH_CACHE_TTL:
+            _search_cache.move_to_end(key)
+            return cached[1]
+
+    data = websearch.search(
+        params["q"],
+        category=(params.get("categories") or "general").split(",")[0],
+        time_range=params.get("time_range", ""),
+        language=params.get("language", "auto"),
+        max_results=MAX_PER_DOMAIN * 8,
+    )
+    with _search_cache_lock:
+        _search_cache[key] = (time.monotonic(), data)
+        _search_cache.move_to_end(key)
+        while len(_search_cache) > SEARCH_CACHE_SIZE:
+            _search_cache.popitem(last=False)
+    return data
+
+
+def _search_any(params: dict) -> dict:
+    """One step of a search, carried out by the first executor that answers."""
+    global _searxng_down_until
+    chain = _search_backends()
+    # A pinned executor is tried whatever a probe says: the operator asked for
+    # it. Only the automatic chain skips a SearXNG that is not there.
+    automatic = len(chain) > 1
+    problems = []
+    for name in chain:
+        if name == "searxng":
+            why_not = _searxng_worth_asking() if automatic else ""
+            if why_not:
+                problems.append(f"SearXNG: {why_not}")
+                continue
+            try:
+                return _search(_searxng_url(), params)
+            except _SearchUnavailable as exc:
+                if automatic:
+                    _searxng_down_until = time.monotonic() + SEARXNG_DOWN_SECONDS
+                problems.append(str(exc))
+                continue
+        try:
+            return _search_native(params)
+        except Exception as exc:  # a broken built-in search is a reason, not a crash
+            problems.append(f"the built-in search failed: {exc}")
+    raise _SearchUnavailable("; ".join(problems) or "no search executor answered")
 
 
 def _clean(text, limit: int) -> str:
@@ -640,9 +859,6 @@ def web_search(
     Returns:
         Results with title, URL, date and snippet, or why the search failed
     """
-    if not HAS_AIOHTTP:
-        return "❌ aiohttp is not installed. Install: pip install aiohttp"
-
     notes = []
     query = _clean(query, 10_000)
     if not query:
@@ -669,11 +885,10 @@ def web_search(
     if time_range:
         params["time_range"] = time_range
 
-    searxng_url = os.environ.get("SEARXNG_URL", "http://localhost:8080")
     data: dict = {}
     try:
         for step, given_up in _widenings(params):
-            found = _search(searxng_url, step)
+            found = _search_any(step)
             if _has_content(found):
                 data = found
                 if given_up:
@@ -690,6 +905,63 @@ def web_search(
         return f"❌ Search error: {exc}"
     return _format_results(query, data, max_results, notes)
 
+
+
+# ---------------------------------------------------------------------------
+# Executors
+# ---------------------------------------------------------------------------
+#
+# Neither tool needs a program: web_fetch reads with the standard library and
+# web_search asks the engines itself. A SearXNG the operator runs is asked
+# first because it merges more engines, and is an accelerator rather than a
+# requirement - its absence is not the tool being unavailable.
+
+def _fetch_problem() -> Optional[str]:
+    """web_fetch needs the standard library and nothing else."""
+    return None
+
+
+def _native_search_problem() -> Optional[str]:
+    try:
+        import core.websearch  # noqa: F401
+    except Exception as exc:  # a broken install is a reason, not a crash
+        return f"the built-in search is unavailable: {exc}"
+    return None
+
+
+def _searxng_problem() -> Optional[str]:
+    """A SearXNG is an accelerator the operator points at; without the address
+    there is none to try, and the built-in search answers."""
+    if not os.environ.get("SEARXNG_URL"):
+        return "SEARXNG_URL is not set"
+    return None
+
+
+_FETCH_BACKENDS = (
+    Backend(tool="web_fetch", name="stdlib", kind="native", probe=_fetch_problem,
+            note="reads with the standard library; extraction packages only improve the text"),
+)
+
+_SEARCH_BACKENDS = (
+    Backend(tool="web_search", name="searxng", kind="external", tier=-1, cost=40,
+            probe=_searxng_problem,
+            note="a SearXNG the operator runs: merges more engines than the built-in search"),
+    Backend(tool="web_search", name="native", kind="native", probe=_native_search_problem,
+            note="asks DuckDuckGo, Bing, Wikipedia, StackExchange and arXiv from this process"),
+)
+
+_register_backend(*_FETCH_BACKENDS)
+_register_backend(*_SEARCH_BACKENDS)
+
+TOOL_REQUIREMENTS = {
+    "web_fetch": Requires(backends=_FETCH_BACKENDS,
+                          hint="Nothing to install: web_fetch reads with the standard library"),
+    "web_search": Requires(backends=_SEARCH_BACKENDS,
+                           hint="Nothing to install: the built-in search is part of GRID"),
+}
+
+#: Which executor each tool runs on - read by the health report.
+TOOL_BACKENDS = {"web_fetch": _FETCH_BACKENDS, "web_search": _SEARCH_BACKENDS}
 
 # Where these tools act (utils.tool_isolation): the public internet only (PublicResolver) and the operator's search service
 from utils.tool_isolation import WORKSPACE as _WORKSPACE  # noqa: E402

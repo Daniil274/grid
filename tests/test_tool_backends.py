@@ -127,13 +127,18 @@ def test_a_platform_restricted_backend_is_unavailable_elsewhere():
         assert "Windows" in reason
 
 
-def test_the_tracker_tools_declare_both_backends():
+def test_the_tracker_tools_declare_only_the_built_in_executor():
+    """One executor, not two: there is no second one to disagree with the first."""
     from tools import beads_tools
 
-    chains = beads_tools.TOOL_REQUIREMENTS["beads_create"].backends
-    names = [backend.name for backend in chains]
-    assert names == ["sqlite", "bd"]
+    chain = beads_tools.TOOL_REQUIREMENTS["beads_create"].backends
+    assert [backend.name for backend in chain] == ["sqlite"]
+    assert [backend.kind for backend in chain] == ["native"]
+    assert "Nothing to install" in beads_tools.TOOL_REQUIREMENTS["beads_create"].hint
+
     # The registry is cleared by the fixture above; a module registers once, at import.
-    for chain in beads_tools.TOOL_BACKENDS.values():
-        register(*chain)
-    assert tool_backends.resolve("beads_create").chosen.name == "sqlite"
+    for declared in beads_tools.TOOL_BACKENDS.values():
+        register(*declared)
+    resolution = tool_backends.resolve("beads_create")
+    assert resolution.chosen.name == "sqlite"
+    assert resolution.order == ("sqlite",)
