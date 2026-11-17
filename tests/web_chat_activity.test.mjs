@@ -165,6 +165,37 @@ test("each live message closes its execution panel and the next step opens anoth
   assert.equal(second.find("reasoning__toggle").getAttribute("aria-expanded"), "false");
 });
 
+test("a sub-agent's work after a message is drawn after it, not in the block before", () => {
+  const view = createActivityView();
+  view.start();
+  view.upsert(step("a1", { kind: "agent", title: "coder", status: "running" }));
+  view.upsert(step("c1", { title: "Read app.py", parent_id: "a1" }));
+  view.upsert(step("m1", { kind: "message", body: "The sub-agent is reading the code." }));
+
+  // The sub-agent keeps working after the main agent has spoken. Its new steps
+  // belong after that message: appending them to the closed block above it
+  // showed work that had not happened yet before the message announcing it.
+  view.upsert(step("c2", { title: "Grep symbols", parent_id: "a1", status: "running" }));
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const [first, second] = view.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(first), ["coder", "Read app.py"]);
+  assert.deepEqual(stepTitles(second), ["Grep symbols"]);
+
+  // The same trace reloaded lays the stream out exactly the same way.
+  const stored = createActivityView();
+  stored.hydrate([
+    step("a1", { kind: "agent", title: "coder", at_ms: 0, status: "running" }),
+    step("c1", { title: "Read app.py", parent_id: "a1", at_ms: 10 }),
+    step("m1", { kind: "message", body: "The sub-agent is reading the code.", at_ms: 20 }),
+    step("c2", { title: "Grep symbols", parent_id: "a1", at_ms: 30, status: "running" }),
+  ]);
+  assert.deepEqual(timelineKinds(stored), ["execution", "message", "execution"]);
+  const storedExecutions = stored.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(storedExecutions[0]), ["coder", "Read app.py"]);
+  assert.deepEqual(stepTitles(storedExecutions[1]), ["Grep symbols"]);
+});
+
 test("a message before a call survives the answer, final output and reconnect", () => {
   const first = event("e1", { step_id: "s2", author: "coder", content: "Let me check the diff." });
   const status = event("e2", { kind: "status", step_id: "s3", content: "Read app.py" });

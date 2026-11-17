@@ -323,12 +323,17 @@ export function createActivityView({ mode = "segmented" } = {}) {
       const event = eventFromStep(step);
       return event ? addMessage(event, { atKnown: !synthetic }) : false;
     }
-    // A late frame belongs to its original segment; a new child belongs with
-    // its parent even if the public conversation has since moved on.
+    // A late frame belongs to its original segment, so a step already drawn is
+    // patched where it is. A child that was not drawn yet belongs with its
+    // parent only while that block is still open: once a message closed the
+    // segment, drawing the child there put work that had not happened yet above
+    // the message announcing it. It opens the segment after the message instead.
     const isPlan = step.kind === "plan";
+    const parentEntry = step.parent_id ? stepPanels.get(step.parent_id) : null;
+    const openParent = parentEntry && parentEntry === currentExecution ? parentEntry : null;
     const entry = stepPanels.get(id)
       ?? (isPlan ? planExecution : null)
-      ?? stepPanels.get(step.parent_id)
+      ?? openParent
       ?? ensureExecution(0, turnElapsed());
     if (isPlan) planExecution = entry;
     entry.steps.set(id, step);
