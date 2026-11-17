@@ -110,12 +110,19 @@ def test_coordinator_can_continue_when_kimi_and_openrouter_are_exhausted():
 
 
 def test_builder_reserve_crosses_providers():
+    """The builder keeps a way out when its own provider is exhausted.
+
+    The chain moved from [glm-latest, ...] to a ChatGPT primary in cff53c8,
+    when every system started sharing one catalog; the promise this test
+    guards is the cross-provider reserve, not the model names of the day.
+    """
     config = _config("examples/system-builder/config.yaml")
     keys, providers = _chain(config, "builder")
 
-    assert keys[0] == "glm-latest", "the primary model stays as it was"
-    assert providers[0] == "opencode"
-    assert "kimi-code" in providers, "the last resort crosses the OpenCode provider"
+    assert providers[0] == "chatgpt", f"the primary is ChatGPT: {keys}"
+    assert any(provider != "chatgpt" for provider in providers[1:]), (
+        f"an exhausted ChatGPT account must not end the builder's run: {keys}"
+    )
 
 
 def test_artex_chains_start_on_opencode_and_keep_a_cross_provider_reserve():

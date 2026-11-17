@@ -266,7 +266,10 @@ def test_the_notice_is_sent_before_the_turn_starts():
 
     from web_chat.session import ChatSession
 
-    source = inspect.getsource(ChatSession._start)
-    assert source.index("_check_revision") < source.index("space.admit_turn()")
-    assert source.index("space.admit_turn()") < source.index("revision_notice_event(notice)")
-    assert source.index("revision_notice_event(notice)") < source.index("AgentTurn(")
+    start = inspect.getsource(ChatSession._start)
+    preamble = inspect.getsource(ChatSession._run_turn_preamble)
+    assert preamble.index("_check_revision") < preamble.index("space.admit_turn(")
+    assert preamble.index("space.admit_turn(") < preamble.index("revision_notice_event(notice)")
+    # The preamble is awaited before the turn is let through its gate, and the
+    # turn itself is built before that call: the notice cannot come later.
+    assert start.index("AgentTurn(") < start.index("await self._run_turn_preamble(")

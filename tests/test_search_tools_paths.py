@@ -204,5 +204,7 @@ def test_the_tools_hold_no_mount_prefix_of_their_own():
 
     from tools import beads_tools
 
-    assert beads_tools.CONTAINER_WORKDIR == CONTAINER_WORKDIR
+    # The tracker answers in this process: it has no container to map into,
+    # so it must not keep a mount prefix of its own either.
+    assert not hasattr(beads_tools, "CONTAINER_WORKDIR")
     assert not hasattr(beads_tools, "_CONTAINER_ROOT")

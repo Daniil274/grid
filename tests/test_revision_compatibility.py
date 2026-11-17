@@ -810,7 +810,7 @@ def _web_space(manager, config):
         registry_of=lambda context_id: registry,
         resolve_turn=resolve_turn,
         warm_agent=warm_agent,
-        admit_turn=lambda: calls.__setitem__("quota", calls["quota"] + 1),
+        admit_turn=lambda turn=None: calls.__setitem__("quota", calls["quota"] + 1),
         update_conversation_metadata=lambda *a, **kw: calls.__setitem__("metadata", calls["metadata"] + 1),
         workspace_label_of=lambda context_id: ".",
         user_id="test",
@@ -888,15 +888,22 @@ async def test_the_web_gate_sends_a_notice_and_still_refuses_incompatibility(tmp
     assert calls == {"quota": 0, "warm": 0, "metadata": 0, "resolve": 0}
 
 
-def test_the_web_gate_precedes_quota_and_the_turn_in_the_source():
-    """C2: ordering is structural, so a later edit cannot quietly move it."""
+def test_the_web_gate_precedes_quota_and_the_turn_run_in_the_source():
+    """C2: ordering is structural, so a later edit cannot quietly move it.
+
+    The turn is built and claimed in _start before anything is checked, so
+    that a GET from another tab sees it; the order that matters for a
+    refusal is held by the preamble: the revision gate, then admission, and
+    only then the turn's own work.
+    """
     import inspect
 
     from web_chat.session import AgentTurn, ChatSession
 
-    source = inspect.getsource(ChatSession._start)
-    assert source.index("_check_revision") < source.index("space.admit_turn()")
-    assert source.index("_check_revision") < source.index("AgentTurn(")
+    start = inspect.getsource(ChatSession._start)
+    preamble = inspect.getsource(ChatSession._run_turn_preamble)
+    assert start.index("AgentTurn(") < start.index("await self._run_turn_preamble(")
+    assert preamble.index("_check_revision") < preamble.index("space.admit_turn(")
     produce = inspect.getsource(AgentTurn._produce)
     assert produce.index("revisions.compatible") < produce.index("warm_agent(")
 

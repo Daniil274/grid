@@ -70,7 +70,11 @@ def fetch(url, timeout=10):
     return web_tools._fetch_url_stdlib(url, timeout)
 
 
-def test_a_page_is_read_with_the_standard_library(server):
+def test_a_page_is_read_with_the_standard_library(server, monkeypatch):
+    # The claim is about the standard-library path, so the extraction packages
+    # are pinned off: installed ones would answer instead and prove nothing.
+    for name in ("HAS_TRAFILATURA", "HAS_BS4", "HAS_MARKDOWNIFY"):
+        monkeypatch.setattr(web_tools, name, False)
     status, text, error = fetch(server + "/page")
 
     assert (status, error) == (200, "")
@@ -126,7 +130,8 @@ def test_a_name_that_does_not_resolve_says_so():
 
 
 def test_a_page_without_the_extraction_packages_is_still_readable(monkeypatch):
-    monkeypatch.setattr(web_tools, "HAS_TRAFILATURA", False)
+    for name in ("HAS_TRAFILATURA", "HAS_BS4", "HAS_MARKDOWNIFY"):
+        monkeypatch.setattr(web_tools, name, False)
 
     text, error = web_tools._to_text(
         "text/html", "utf-8",

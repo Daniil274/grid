@@ -486,7 +486,7 @@ async def test_web_stop_then_continue_over_the_real_factory(factory):
         agent_issues=lambda system, agent: [],
     )
     space = SimpleNamespace(
-        context_manager=lambda: manager, workspace_path=".", workspace_label=".", user_id="test", factory=factory, admit_turn=lambda: None,
+        context_manager=lambda: manager, workspace_path=".", workspace_label=".", user_id="test", factory=factory, admit_turn=lambda turn=None: None,
         workspace_label_of=lambda context_id: ".", registry_of=lambda context_id: registry,
         warm_agent=AsyncMock(), resolve_turn=resolve_turn,
         update_conversation_metadata=lambda ctx, **updates: manager.update_context_metadata(
