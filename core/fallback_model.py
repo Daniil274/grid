@@ -233,6 +233,18 @@ class AllModelsFailedError(RuntimeError):
         self.cause = cause
 
 
+@dataclass(frozen=True)
+class ModelFailure:
+    """A candidate that was tried and died before the live stream committed.
+
+    The reason is the provider's own words, capped, so a step shows what the
+    request actually met: a status, a gateway id, a refusal.
+    """
+
+    key: str
+    reason: str
+
+
 class ModelSelection:
     """A transient, shared record of the candidate a live stream runs on.
 
@@ -250,10 +262,11 @@ class ModelSelection:
     the consumer reads.
     """
 
-    __slots__ = ("_key",)
+    __slots__ = ("_key", "_failures")
 
     def __init__(self) -> None:
         self._key: Optional[str] = None
+        self._failures: list[ModelFailure] = []
 
     @property
     def key(self) -> Optional[str]:
@@ -263,6 +276,16 @@ class ModelSelection:
     def selected(self, key: str) -> None:
         """Record that *key* now produces the live stream."""
         self._key = key
+
+    def failed(self, key: str, reason: str) -> None:
+        """Record that *key* was tried and died with *reason*."""
+        self._failures.append(ModelFailure(key=key, reason=str(reason)[:500]))
+
+    def take_failures(self) -> list[ModelFailure]:
+        """The failures not yet shown, cleared as they are handed over."""
+        not_shown = self._failures
+        self._failures = []
+        return not_shown
 
 
 #: The selection of the turn in progress; a consumer binds one per turn.
@@ -297,6 +320,16 @@ def selected_model_key() -> Optional[str]:
     return selection.key if selection is not None else None
 
 
+def take_selected_model_failures() -> list[ModelFailure]:
+    """The failed attempts of the bound turn, cleared as they are read.
+
+    A stream observer calls this when the answering model commits: everything
+    a step needs to say why the models before it did not answer.
+    """
+    selection = _SELECTION.get()
+    return selection.take_failures() if selection is not None else []
+
+
 def _report_model_key(key: str) -> None:
     """Record *key* for the bound selection, creating an implicit one if none.
 
@@ -308,6 +341,15 @@ def _report_model_key(key: str) -> None:
         selection = ModelSelection()
         _SELECTION.set(selection)
     selection.selected(key)
+
+
+def _report_model_failure(key: str, reason: str) -> None:
+    """Record *key*'s death for the bound selection, as ``_report_model_key``."""
+    selection = _SELECTION.get()
+    if selection is None:
+        selection = ModelSelection()
+        _SELECTION.set(selection)
+    selection.failed(key, reason)
 
 
 @dataclass(frozen=True)
@@ -467,6 +509,7 @@ class FallbackModel(Model):
                 exc = credential_error_in(exc) or exc
                 errors.append(f"{candidate.key}: {type(exc).__name__}: {exc}")
                 originals.append(exc)
+                _report_model_failure(candidate.key, f"{type(exc).__name__}: {exc}")
                 logger.warning(
                     "Model '%s' failed%s: %s",
                     candidate.key,
@@ -511,6 +554,7 @@ class FallbackModel(Model):
                     raise
                 errors.append(f"{candidate.key}: {failure}")
                 originals.append(failure)
+                _report_model_failure(candidate.key, str(failure))
                 logger.warning(
                     "Model '%s' reported %s%s",
                     candidate.key,
@@ -528,6 +572,7 @@ class FallbackModel(Model):
                 exc = credential_error_in(exc) or exc
                 errors.append(f"{candidate.key}: {type(exc).__name__}: {exc}")
                 originals.append(exc)
+                _report_model_failure(candidate.key, f"{type(exc).__name__}: {exc}")
                 logger.warning(
                     "Model '%s' stream failed%s: %s",
                     candidate.key,

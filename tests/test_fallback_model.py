@@ -695,3 +695,59 @@ async def test_concurrent_turns_keep_their_own_selection():
     assert await asyncio.gather(turn("alpha"), turn("beta")) == ["alpha", "beta"]
     # A concurrent turn's binding never leaks into this context.
     assert selected_model_key() is None
+
+
+@pytest.mark.asyncio
+async def test_failed_attempts_are_kept_for_the_turn_report():
+    from openai import BadRequestError
+
+    primary = FakeModel(response_error=_status_error(
+        BadRequestError, 400, message="Error code: 400 - upstream refused"
+    ))
+    backup = FakeModel(response="ok")
+    model = FallbackModel([
+        _candidate("primary", primary),
+        _candidate("backup", backup),
+    ])
+    selection = ModelSelection()
+
+    with model_selection(selection):
+        assert await model.get_response(None, "input", SimpleNamespace(key="outer")) == "ok"
+
+    failures = selection.take_failures()
+    assert [failure.key for failure in failures] == ["primary"]
+    assert "400" in failures[0].reason and "upstream refused" in failures[0].reason
+    assert selection.take_failures() == []
+
+
+@pytest.mark.asyncio
+async def test_stream_failures_reach_the_turn_report_too():
+    primary = FakeModel(
+        events=[SimpleNamespace(type="response.created")],
+        stream_error=RuntimeError("connection reset by peer"),
+    )
+    backup = FakeModel(events=["done"])
+    model = FallbackModel([
+        _candidate("primary", primary),
+        _candidate("backup", backup),
+    ])
+    selection = ModelSelection()
+
+    with model_selection(selection):
+        events = [event async for event in model.stream_response(
+            system_instructions=None,
+            input="input",
+            model_settings=SimpleNamespace(key="outer"),
+            tools=[],
+            output_schema=None,
+            handoffs=[],
+            tracing=None,
+            previous_response_id=None,
+            conversation_id=None,
+            prompt=None,
+        )]
+
+    assert events == ["done"]
+    failures = selection.take_failures()
+    assert [failure.key for failure in failures] == ["primary"]
+    assert "connection reset by peer" in failures[0].reason

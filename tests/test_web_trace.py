@@ -879,3 +879,47 @@ def test_a_final_snapshot_never_turns_a_failed_step_into_a_success():
     stored = recorder.snapshot(final=True)[0]
     assert stored["status"] == StepStatus.ERROR.value
     assert stored["duration_ms"] == 1000
+
+
+def test_failed_models_before_the_answer_become_a_step():
+    from core.fallback_model import ModelSelection, model_selection
+
+    harness = Harness()
+    selection = ModelSelection()
+    selection.failed(
+        "gpt-6.2-sol", "APIStatusError: Error code: 400 - model not on this route"
+    )
+    selection.selected("glm-5.3")
+
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", "Answering."))
+
+    failed = [
+        step for step in harness.steps() if "failed before this answer" in step["title"]
+    ]
+    assert len(failed) == 1
+    assert failed[0]["kind"] == StepKind.ERROR.value
+    assert failed[0]["subtitle"] == "gpt-6.2-sol"
+    assert "Error code: 400" in failed[0]["body"]
+
+    # The step is noted once per switch, not again for every streamed event.
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", " more"))
+    assert len(
+        [step for step in harness.steps() if "failed before this answer" in step["title"]]
+    ) == 1
+
+
+def test_a_turn_without_failed_models_shows_no_step():
+    from core.fallback_model import ModelSelection, model_selection
+
+    harness = Harness()
+    selection = ModelSelection()
+    selection.selected("glm-5.3")
+
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", "Answering."))
+
+    assert not [
+        step for step in harness.steps() if "failed" in step["title"]
+    ]

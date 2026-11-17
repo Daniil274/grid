@@ -1288,13 +1288,27 @@ class WebStreamObserver:
         from agents import RawResponsesStreamEvent, RunItemStreamEvent
 
         try:
-            from core.fallback_model import selected_model_key
+            from core.fallback_model import selected_model_key, take_selected_model_failures
 
             model_key = selected_model_key()
             if model_key and model_key != self._model_key:
-                self._model_key = model_key
+                previous, self._model_key = self._model_key, model_key
+                failures = take_selected_model_failures()
+                if failures:
+                    self._recorder.note(
+                        StepKind.ERROR,
+                        f"{len(failures)} model{'s' if len(failures) != 1 else ''} failed before this answer",
+                        parent_id=self._parent_id,
+                        subtitle=", ".join(failure.key for failure in failures),
+                        body="\n".join(
+                            f"- {failure.key}: {failure.reason}" for failure in failures
+                        ),
+                        tone="warn",
+                    )
                 if self._emit_event is not None:
-                    self._emit_event({"type": "model", "key": model_key})
+                    # ``from`` is the model the turn started on, or the one that
+                    # failed this request: the page shows a switch, not a label.
+                    self._emit_event({"type": "model", "key": model_key, "from": previous})
             if isinstance(event, RawResponsesStreamEvent):
                 return self._on_raw_event(event, agent_key)
             if isinstance(event, RunItemStreamEvent):
