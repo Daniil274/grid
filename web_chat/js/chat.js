@@ -1425,6 +1425,7 @@ export class ChatController {
       // The turn ended early and was recorded; Continue resumes it.
       .on("interrupted", live(({ content, interruption }) => {
         turn.spoken = false;
+        turn.interrupted = true;
         message.setInterrupted(interruption, { summary: content, resumable: interruption.resumable });
       }))
       // The conversation was pinned to another Grid version, system
@@ -1454,6 +1455,8 @@ export class ChatController {
         // The turn is over. Only this frame says so: a socket that goes quiet
         // leaves the turn as the server still has it, to be attached again.
         turn.done = true;
+        // A turn the user stopped themselves has no answer to announce.
+        turn.stopped = Boolean(stopped);
         // The size of the context the turn ended with, beside its actions.
         message.setContextTokens(contextTokens ?? null);
         if (detached) {
@@ -1508,7 +1511,16 @@ export class ChatController {
     }
     turn.onSettled?.();
     // The user's own counts may have moved; the page refreshes its badge.
-    document.dispatchEvent(new CustomEvent("grid:turn-settled"));
+    // `answer` is true only for a turn that ended with something to read: a
+    // failed, stopped or interrupted one says its own thing on screen
+    // (ui/alerts.js announces the answers).
+    document.dispatchEvent(new CustomEvent("grid:turn-settled", {
+      detail: {
+        contextId: turn.contextId,
+        answer: Boolean(turn.done) && !turn.failed && !turn.stopped && !turn.interrupted,
+        text: turn.message.text ?? "",
+      },
+    }));
     // The newest answer now offers "Continue in new chat"; earlier ones do not.
     this._transcript.refreshContinueInNewChat?.();
     this._syncResumable();

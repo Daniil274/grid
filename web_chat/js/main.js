@@ -26,7 +26,7 @@ import { createComposer } from "./ui/composer.js";
 import { createPolicySwitch } from "./ui/policy-switch.js";
 import { createQueueTray } from "./ui/queue.js";
 import { createConversationList } from "./ui/sidebar.js";
-import { createApprovalAlerts } from "./ui/approval-alerts.js";
+import { createAlerts } from "./ui/alerts.js";
 import { createRailShell, revealRail } from "./ui/rail.js";
 import { createProjectContext, setActiveProject, storedProject, trackActiveProject } from "./ui/projects.js";
 import { SpeechPlayer, synthesizeSentence } from "./ui/speech.js";
@@ -449,11 +449,12 @@ async function boot() {
 
   // Agents keep working in chats that are not on screen; poll while any is
   // running so their spinners stop when they finish - and so a call that waits
-  // for the user's approval anywhere is announced (approval-alerts.js).
+  // for the user's approval, or an answer that arrived by itself, is announced
+  // in the page and by the browser (ui/alerts.js).
   setInterval(() => {
     if (store.get().conversations.some((conversation) => conversation.active)) void refreshConversations();
   }, 4000);
-  createApprovalAlerts({
+  createAlerts({
     store,
     onOpen: async (contextId) => {
       closeRail();

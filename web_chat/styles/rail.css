@@ -622,7 +622,7 @@
   to { transform: rotate(360deg); }
 }
 
-/* An agent here waits for the user's Allow/Decline (approval-alerts.js). */
+/* An agent here waits for the user's Allow/Decline (ui/alerts.js). */
 .chatRow__ask {
   flex-shrink: 0;
   width: 9px;

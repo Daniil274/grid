@@ -1633,7 +1633,7 @@ class UserSpace:
 
         Only calls that wait (a turn is running and holds them) and that the user
         may answer from the chat (``approvals: user``): what the rail marks and
-        the browser notifies about (web_chat/js/ui/approval-alerts.js).
+        the browser notifies about (web_chat/js/ui/alerts.js).
         """
         found: Dict[str, list[dict[str, Any]]] = {}
         for _, factory in self._built_factories():
