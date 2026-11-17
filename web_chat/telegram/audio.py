@@ -18,6 +18,13 @@ FFMPEG = "ffmpeg"
 WAV_RATE = 16000
 #: A voice note Telegram plays inline.
 OGG_BITRATE = "48k"
+#: Said when a recording needs converting and there is nothing to convert it with.
+#: It names the missing program, because that is the only thing the user can act on.
+NEEDS_FFMPEG = (
+    "Voice notes arrive as Ogg and are converted to WAV for recognition. "
+    "ffmpeg is not installed on this server, so voice notes cannot be read: "
+    "install ffmpeg, or send the message as text."
+)
 
 
 class AudioUnavailable(RuntimeError):
@@ -31,6 +38,19 @@ def ffmpeg_path() -> str | None:
 def available() -> bool:
     """Whether voice notes can be converted on this machine."""
     return ffmpeg_path() is not None
+
+
+def refusal(mime_type: str) -> str | None:
+    """Why a recording of this type cannot be read here, or None when it can.
+
+    A WAV recording is already what speech recognition takes, so it needs
+    nothing installed. Anything else goes through ``ffmpeg``, and a deployment
+    without it should say so before spending a turn on a recording that cannot
+    be converted - not fail inside the turn with a sentence the user cannot use.
+    """
+    if mime_type == "audio/wav" or available():
+        return None
+    return NEEDS_FFMPEG
 
 
 def _run(args: list[str], data: bytes, timeout: float = 60.0) -> bytes:

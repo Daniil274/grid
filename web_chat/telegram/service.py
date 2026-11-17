@@ -396,6 +396,13 @@ class TelegramChannel:
         except ValueError as exc:
             await self._say(chat_id, thread_id, error_text(exc))
             return
+        # Told before the turn, not inside it: a recording that cannot be
+        # converted fails with the name of the missing program, and spending a
+        # turn to say that would only add a second failure to the first.
+        advice = audio.refusal(attachment.mime_type)
+        if advice is not None:
+            await self._say(chat_id, thread_id, advice)
+            return
         await self._turn(user_id, chat_id, thread_id, caption, audio=attachment)
 
     # -- buttons -------------------------------------------------------------

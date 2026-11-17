@@ -1,4 +1,5 @@
-"""Voice notes: Ogg/Opus through ffmpeg, and a clear skip when ffmpeg is absent."""
+"""Voice notes: the channel hands over the recording, ffmpeg reads it, and a
+deployment without ffmpeg says so instead of failing inside a turn."""
 
 import io
 import struct
@@ -11,6 +12,7 @@ from web_chat.telegram.config import Settings
 from web_chat.telegram.runner import TurnOutcome
 from web_chat.telegram.service import TelegramChannel
 from web_chat.telegram.store import TelegramStore
+from web_chat.audio_ingress import transcribe_audio
 
 NOW = 1_000_000.0
 
@@ -113,7 +115,22 @@ async def test_without_ffmpeg_a_voice_note_is_refused_with_advice(tmp_path, monk
     assert voice.transcribed == []
 
 
+async def test_a_recording_is_refused_only_when_nothing_can_read_it(monkeypatch):
+    """WAV is what recognition takes; only another container needs ffmpeg."""
+    monkeypatch.setattr(audio, "ffmpeg_path", lambda: None)
+    assert audio.refusal("audio/wav") is None
+    assert "ffmpeg" in audio.refusal("audio/ogg")
+
+    monkeypatch.setattr(audio, "ffmpeg_path", lambda: "/usr/bin/ffmpeg")
+    assert audio.refusal("audio/ogg") is None
+
+
 async def test_a_voice_note_is_converted_to_wav_before_recognition(tmp_path, monkeypatch):
+    """The channel passes the recording on as it arrived; recognition reads WAV.
+
+    Conversion belongs to the step that needs words, not to the channel: a
+    runtime that accepts audio itself never converts anything.
+    """
     service_voice = Voice()
     converted = []
 
@@ -128,18 +145,28 @@ async def test_a_voice_note_is_converted_to_wav_before_recognition(tmp_path, mon
     class Runner:
         def __init__(self):
             self.messages = []
+            self.audio = []
 
-        async def run(self, user_id, context_id, message, on_watch=None):
+        async def run(self, user_id, context_id, message, *, audio=None, on_watch=None):
             self.messages.append(message)
+            self.audio.append(audio)
             return TurnOutcome("answered", answer="done")
 
     runner = Runner()
     service = make_channel(tmp_path, bot, service_voice, runner=runner)
     await service.dispatch(voice_update())
+
+    # The channel hands over the bytes it downloaded, raw and unconverted.
+    assert len(runner.audio) == 1
+    assert runner.audio[0].data == b"OggS-fake"
+    assert runner.audio[0].mime_type == "audio/ogg"
+    assert runner.messages == [""]
+    assert bot.sent[-1]["text"] == "done"
+
+    # Recognition is where Ogg becomes WAV, and the speech service sees WAV.
+    assert await transcribe_audio(runner.audio[0], service_voice) == "hello from a voice note"
     assert converted == [b"OggS-fake"]
     assert service_voice.transcribed and service_voice.transcribed[0].startswith(b"RIFF")
-    assert runner.messages == ["hello from a voice note"]
-    assert bot.sent[-1]["text"] == "done"
 
 
 async def test_a_voice_reply_falls_back_to_text_without_ffmpeg(tmp_path, monkeypatch):

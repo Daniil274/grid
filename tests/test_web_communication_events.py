@@ -332,7 +332,7 @@ def space_for(run):
         workspace_path=".",
         workspace_label=".",
         user_id="test",
-        admit_turn=lambda: None,
+        admit_turn=lambda turn=None: None,
         workspace_label_of=lambda context_id: ".",
         registry_of=lambda context_id: registry,
         factory=factory,

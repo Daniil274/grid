@@ -504,7 +504,7 @@ def test_a_projects_tasks_are_in_its_own_tracker_and_found_by_their_ids(user_spa
     assert space.project_trackers() == {project.id: (root / "projects" / project.id).resolve()}
 
 
-def test_the_task_list_gathers_every_tracker_and_writes_go_to_the_tasks_own(user_space):
+def test_the_task_list_gathers_every_tracker_and_writes_go_to_the_tasks_own(user_space, monkeypatch):
     from web_chat import tasks_api
     from web_chat.tasks_api import register_task_routes
 
@@ -533,9 +533,11 @@ def test_the_task_list_gathers_every_tracker_and_writes_go_to_the_tasks_own(user
 
     from tools import beads_tools
 
-    tasks_api._tracker_problem = lambda: None
-    tasks_api.run_tracker = run_async
-    beads_tools._run_command = run
+    # Patched, not assigned: a bare assignment outlives the test and every later
+    # caller of the real tracker - the map's included - gets this test's answers.
+    monkeypatch.setattr(tasks_api, "_tracker_problem", lambda: None)
+    monkeypatch.setattr(tasks_api, "run_tracker", run_async)
+    monkeypatch.setattr(beads_tools, "_run_command", run)
 
     async def current():
         return space

@@ -63,6 +63,9 @@ class TurnRunner:
         """Start the turn in *context_id* and wait for its end."""
         from web_chat.session import ChatSession
 
+        # Kept for the whole turn: a turn that fails says why in an error event,
+        # and that sentence is the only thing the user can act on.
+        socket = HeadlessSocket()
         async with self._spaces.use(user_id) as space:
             self._prepare(space, context_id)
             if on_context is not None:
@@ -72,7 +75,6 @@ class TurnRunner:
                 if space.turns.is_claimed(context_id):
                     return TurnOutcome("busy", reason="The conversation already has an active turn.",
                                        context_id=context_id)
-                socket = HeadlessSocket()
                 session = ChatSession(space, socket, context_id)
                 if not await session._start(message, self._system, self._agent, audio=audio):
                     return TurnOutcome("refused", reason=socket.refusal() or "The turn did not start.",
@@ -103,10 +105,13 @@ class TurnRunner:
                 await job
             outcome = getattr(turn, "outcome", None) or ("interrupted" if stop_reason else "error")
             answer = last_answer(space, context_id) if outcome == "answered" else ""
+            # A stopped turn has its own reason; a failed one has the sentence
+            # the failure wrote. Neither is answered by "no answer".
+            failure = socket.refusal() if outcome == "error" and not stop_reason else ""
             return TurnOutcome(
                 "timeout" if stop_reason and outcome != "answered" else outcome,
                 answer=answer,
-                reason=stop_reason or "",
+                reason=stop_reason or failure,
                 tokens=sum(getattr(turn, "tokens", (0, 0))),
                 context_id=context_id,
             )

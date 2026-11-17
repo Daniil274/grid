@@ -54,6 +54,30 @@ def test_the_workbench_lays_out_the_evidence_to_read(tmp_path):
     assert not list((bench.root / "source").rglob("*.wav")) and not list((bench.root / "source").rglob("__pycache__"))
 
 
+def test_one_unreadable_file_does_not_cost_the_review_its_source(tmp_path, monkeypatch):
+    """A file the server cannot open is left out and counted, never fatal."""
+    import os
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root reads a mode-000 file, so nothing is unreadable here")
+    from web_chat.review import workbench as module
+
+    repo = tmp_path / "repo"
+    (repo / "core").mkdir(parents=True)
+    (repo / "core" / "kept.py").write_text("x = 1\n", encoding="utf-8")
+    closed = repo / "core" / "closed.yaml"
+    closed.write_text("secret: 1\n", encoding="utf-8")
+    closed.chmod(0o000)
+    monkeypatch.setattr(module, "PROJECT_ROOT", repo)
+
+    target = tmp_path / "out" / "source"
+    note = module._write_source(target, None)
+
+    assert (target / "core" / "kept.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert not (target / "core" / "closed.yaml").exists()
+    assert "1 file(s) could not be read" in note
+
+
 def test_the_source_is_the_answers_commit_when_the_checkout_has_it(tmp_path):
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     if not head:

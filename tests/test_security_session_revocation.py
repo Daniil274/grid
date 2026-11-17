@@ -55,7 +55,9 @@ class SpySpace(FakeSpace):
         self.filters.append((context_id, name))
         return True
 
-    def admit_turn(self):
+    def admit_turn(self, turn=None):
+        # The session hands the turn itself to the gate: a limit counts the
+        # turn it admits, not a nameless one.
         self.admissions += 1
         return "refused-in-probe"
 

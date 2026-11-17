@@ -211,8 +211,12 @@ def _write_source(target: Path, commit: str | None) -> str:
     if commit and _archive(commit, target):
         note = f"commit {commit}, as the answer ran (local changes of that checkout not included)"
     else:
-        _copy_running_code(target)
+        unreadable = _copy_running_code(target)
         note = "the code this server runs now (the commit of the answer is not available here); it may differ"
+        if unreadable:
+            # Said out loud, not hidden: the review reads the source it was given,
+            # and this is the one fact about it that a copy cannot show.
+            note += f". {unreadable} file(s) could not be read and are not here"
     (target / "SOURCE.md").write_text(f"# Source\n\n{note}\n", encoding="utf-8")
     return note
 
@@ -231,13 +235,29 @@ def _archive(commit: str, target: Path) -> bool:
     return True
 
 
-def _copy_running_code(target: Path) -> None:
+def _copy_running_code(target: Path) -> int:
+    """Copy the code the server runs now; return how many files could not be read.
+
+    One unreadable file - a config written by another user, a mode the server
+    cannot open - must not cost the review its whole source: what can be read is
+    copied and the rest is counted, so :func:`_write_source` can say so.
+    """
+    unreadable = 0
     for part in SOURCE_PARTS:
         source = PROJECT_ROOT / part
         if source.is_dir():
-            shutil.copytree(source, target / part, ignore=_ignored, dirs_exist_ok=True)
+            try:
+                shutil.copytree(source, target / part, ignore=_ignored, dirs_exist_ok=True)
+            except shutil.Error as exc:
+                # copytree copies every entry it can and reports the failures here.
+                failed = exc.args[0] if exc.args and isinstance(exc.args[0], list) else [exc]
+                unreadable += len(failed)
         elif source.is_file():
-            shutil.copy2(source, target / part)
+            try:
+                shutil.copy2(source, target / part)
+            except OSError:
+                unreadable += 1
+    return unreadable
 
 
 def _ignored(directory: str, names: Iterable[str]) -> set[str]:

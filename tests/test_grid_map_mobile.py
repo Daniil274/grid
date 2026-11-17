@@ -34,6 +34,30 @@ playwright = pytest.importorskip('playwright.sync_api')
 WEB = Path(__file__).resolve().parents[1] / 'web_chat'
 
 
+def _browser_problem() -> str:
+    """Why Chromium cannot open a page here, or '' when it can.
+
+    The package and the browser binary are two separate installs, and a
+    container may also lack the system libraries the binary links against.
+    None of that says anything about the page: the tests are skipped, with the
+    reason Playwright gave, instead of failing on a machine that cannot look.
+    """
+    try:
+        with playwright.sync_playwright() as driver:
+            browser = driver.chromium.launch(args=['--enable-unsafe-swiftshader'])
+            browser.close()
+        return ''
+    except Exception as error:  # noqa: BLE001 - any failure is "no browser"
+        line = str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__
+        return line.removeprefix('BrowserType.launch: ')
+
+
+_BROWSER_PROBLEM = _browser_problem()
+pytestmark = pytest.mark.skipif(
+    bool(_BROWSER_PROBLEM), reason=f'no usable Chromium here: {_BROWSER_PROBLEM}'
+)
+
+
 def base_map(failed=False):
     """GET /api/projects/prj-mobile/map: a summary, and not one message."""
     tasks = {'available': True, 'items': [
