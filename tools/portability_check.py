@@ -25,6 +25,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+#: Run as a file (``python tools/portability_check.py``, as CI does) the script's
+#: own directory is what sits on ``sys.path``, not the project's: the checks
+#: import ``core`` and ``tools`` and would fail for a reason that is not the
+#: machine. The project root goes first so both spellings check the same thing.
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 #: Programs a bare machine does not have, and the tracker must not need.
 EXTERNAL = ("docker", "node", "git", "ffmpeg")
 
