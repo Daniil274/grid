@@ -188,7 +188,9 @@ def test_technical_unavailability_is_a_fallback_reason():
 
     assert can_fallback(APIStatusError("x", response=response(429), body=None)) is True
     assert can_fallback(APIStatusError("x", response=response(503), body=None)) is True
-    assert can_fallback(APIStatusError("x", response=response(400), body=None)) is False
+    # A provider's 400 is its verdict on the request as sent to it: the next
+    # model of the chain may take the same request without change.
+    assert can_fallback(APIStatusError("x", response=response(400), body=None)) is True
     assert can_fallback(asyncio.TimeoutError()) is True
     assert can_fallback(httpx.ConnectError("connection error")) is True
     assert can_fallback(APIConnectionError(request=None)) is True
@@ -398,6 +400,46 @@ def test_a_typed_route_status_does_not_excuse_a_policy_refusal():
 
     assert can_fallback(_status_error(PermissionDeniedError, 403, body=blocked)) is False
     assert can_fallback(_status_error(BadRequestError, 400, body=refused)) is False
+
+
+def test_a_providers_invalid_request_is_a_fallback_reason():
+    """A 400 that only says the request is invalid is that upstream's verdict on
+    it - an image it does not take, a parameter it refuses - and the same request
+    may be ordinary fare for the next model of the chain."""
+    from openai import BadRequestError
+
+    from core.fallback_model import can_fallback
+
+    body = {"error": {
+        "param": None,
+        "type": "invalid_request_error",
+        "message": (
+            "Upstream request failed: [invalid_request] the request is invalid "
+            "(request_id: gw-bc52fba25aee-88f8)"
+        ),
+    }}
+    assert can_fallback(_status_error(BadRequestError, 400, body=body)) is True
+    assert can_fallback(_status_error(BadRequestError, 400)) is True
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_request_moves_the_turn_to_the_next_model():
+    """The 400 that ended the turns of a chat with an image attached must not
+    end the turn: the array's next model answers the same request."""
+    from openai import BadRequestError
+
+    body = {"error": {
+        "type": "invalid_request_error",
+        "message": "Upstream request failed: [invalid_request] the request is invalid",
+    }}
+    backup = FakeModel(response="reserve answered")
+    model = FallbackModel([
+        _candidate("first", FakeModel(response_error=_status_error(BadRequestError, 400, body=body))),
+        _candidate("second", backup),
+    ])
+
+    assert await model.get_response(None, "input", SimpleNamespace(key="outer")) == "reserve answered"
+    assert [settings.key for settings in backup.response_settings] == ["second"]
 
 
 @pytest.mark.asyncio

@@ -100,11 +100,15 @@ def failed_note(modality: str, model: str, able: Sequence[str]) -> str:
 #: A status a backend reports in words rather than in a typed error.
 _STATUS_IN_TEXT = re.compile(r"\b(?:408|409|425|429|5\d\d)\b")
 
-#: A typed status that says this route cannot serve the request now: the key or
-#: the account behind this model is refused (401-403), the model it names is not
-#: there (404), or the backend is out of reach or out of quota (408-5xx). Another
-#: model of another provider may still answer, so the chain moves on.
-_ROUTE_STATUSES = frozenset({401, 402, 403, 404, 408, 409, 425, 429, 500, 502, 503, 504})
+#: A typed status that says this route cannot serve the request as sent: the
+#: provider itself calls the request invalid (400 - an image it does not take, a
+#: parameter it refuses, a context it cannot hold), the key or the account
+#: behind this model is refused (401-403), the model it names is not there
+#: (404), or the backend is out of reach or out of quota (408-5xx). A request
+#: one upstream rejects is often ordinary fare for the next model of another
+#: provider, so the chain moves on. A policy or content refusal never moves,
+#: and it is read before any status is.
+_ROUTE_STATUSES = frozenset({400, 401, 402, 403, 404, 408, 409, 425, 429, 500, 502, 503, 504})
 
 #: A provider's own words for a refusal of the request itself, on any transport.
 #: These stay terminal: a denied request must not be replayed on another model.
@@ -142,13 +146,15 @@ def _provider_words(exc: BaseException) -> str:
 
 
 def can_fallback(exc: BaseException) -> bool:
-    """Only technical unavailability, never a policy refusal or a bad request.
+    """Only technical unavailability, never a policy refusal.
 
     CLI backends report quota errors as text; API backends have typed errors.
-    A typed 401/402/403/404 is the route's refusal, not the request's: the key,
-    the account or the model is what cannot serve it, so the next model is
-    tried. A policy or content refusal is terminal whatever carried it.
-    Unknown failures fail closed rather than moving a denied request elsewhere.
+    A typed 400/401/402/403/404 is the route's verdict, not the request's: the
+    key, the account or the model is what cannot serve it, and a 400 adds that
+    this one provider will not take the request as sent - which the next model
+    of the chain may serve unchanged. A policy or content refusal is terminal
+    whatever carried it, and it is read before any status. Unknown failures
+    fail closed rather than moving a denied request elsewhere.
     """
     text = _provider_words(exc) if isinstance(exc, APIStatusError) else str(exc).lower()
     if any(marker in text for marker in _POLICY_MARKERS):
