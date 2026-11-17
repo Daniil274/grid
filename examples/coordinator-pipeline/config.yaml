@@ -399,10 +399,10 @@ tools:
     server_command: ["python", "-m", "core.codeindex.mcp", "--path", "."]
     description: "Локальный семантический граф кода: поиск символов, контекст, callers/callees, impact analysis."
     prompt_addition: |
-      CodeGraph доступен, если в проекте есть `.codegraph/`.
+      CodeGraph работает в процессе, ставить ничего не нужно; индекс лежит в `.grid/codeindex.db` проекта.
+      Python читается точно, остальные языки — сканером, и такой ответ помечен `approximate: true`.
       Для разведки по коду предпочитай `codegraph_search` / `codegraph_context` вместо массового grep/glob.
       Перед рефакторингом — `codegraph_impact` или `codegraph_callers`.
-      Требует CLI `codegraph` в PATH (`npm i -g @colbymchenry/codegraph`).
 
   # ── Agent tools (subagents) ─────────────────────────────────────
   call_coordinator:

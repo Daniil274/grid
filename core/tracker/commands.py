@@ -120,6 +120,27 @@ def _emit(flags: Dict[str, Any], payload: Any, text: str) -> Result:
     return Result(True, output=text)
 
 
+#: Commands that ask a question and must never start a tracker by being asked.
+READ_COMMANDS = frozenset({"ready", "list", "show", "search"})
+
+
+def _not_started(command: str, positional: List[str], flags: Dict[str, Any],
+                 directory: Path) -> Result:
+    """A question about a project that has no tracker yet: empty, and no file made.
+
+    Reading must not create the database. A tracker made by a question would be
+    one nobody asked for, and it would make the directory look like a tracker of
+    its own to the next write - which is how a read turns into a scope refusal
+    about a database that was never there.
+    """
+    if command == "show":
+        wanted = positional[0] if positional else ""
+        return Result(False, error=(
+            f"no tracker in {directory} yet; run init to start one"
+            + (f" ({wanted!r} cannot be shown without it)" if wanted else "")), exit_code=1)
+    return _emit(flags, [], "No tracker here yet; run init to start one.")
+
+
 def execute(argv: Sequence[str], directory: str | Path, *,
             actor: Optional[str] = None) -> Result:
     """Run one tracker command against *directory*'s native tracker."""
@@ -127,7 +148,10 @@ def execute(argv: Sequence[str], directory: str | Path, *,
     handler = _HANDLERS.get(command)
     if handler is None:
         raise CommandError(f"the native tracker does not implement 'bd {command}'")
-    return handler(Path(directory), positional, flags, actor or os.environ.get("BEADS_ACTOR") or "unknown")
+    directory = Path(directory)
+    if command in READ_COMMANDS and not store.is_native(directory):
+        return _not_started(command, positional, flags, directory)
+    return handler(directory, positional, flags, actor or os.environ.get("BEADS_ACTOR") or "unknown")
 
 
 # ── commands ───────────────────────────────────────────────────────────────

@@ -268,3 +268,26 @@ def test_two_processes_write_one_tracker_without_a_gate(project):
     tracker = native(project)
     assert len(list(tracker.issue_ids())) == 20
     tracker.disconnect()
+
+
+def test_a_question_does_not_start_a_tracker(tmp_path):
+    """Reading answers without a tracker and leaves no file behind.
+
+    A database created by a question is a tracker nobody asked for, and the
+    next write then refuses the directory for being "a tracker of its own" -
+    a scope error about a file that did not exist until someone asked.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+
+    assert json.loads(commands.execute(["list", "--json"], project).output) == []
+    assert json.loads(commands.execute(["ready", "--json"], project).output) == []
+    shown = commands.execute(["show", "proj-1"], project)
+    assert shown.success is False and "no tracker" in shown.error
+
+    assert not store.is_native(project)
+    assert not (project / ".grid").exists()
+
+    commands.execute(["init", "--prefix", "proj"], project)
+    assert store.is_native(project)
+    assert json.loads(commands.execute(["list", "--json"], project).output) == []

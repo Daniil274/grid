@@ -370,12 +370,14 @@ tools:
 
   codegraph:
     type: "mcp"
-    server_command: ["codegraph", "serve", "--mcp", "--path"]
+    server_command: ["python", "-m", "core.codeindex.mcp", "--path", "."]
     add_working_directory: true
     description: "CodeGraph — локальный семантический граф кода (search, context, callers, callees, impact)."
     prompt_addition: |
       CodeGraph индексирует **текущую рабочую директорию агента** (не родительский репозиторий).
-      Требует `codegraph` в PATH. Готовность индекса сообщает результат `init_codegraph` (число файлов и узлов); при 0 файлов индекс пуст и отвечать ему нечем.
+      Работает в процессе, ставить ничего не нужно; индекс лежит в `.grid/codeindex.db` проекта.
+      Python читается точно, остальные языки — сканером, и такой ответ помечен `approximate: true`.
+      Готовность индекса сообщает результат `init_codegraph` (число файлов и узлов); при 0 файлов индекс пуст и отвечать ему нечем.
       MCP-инструменты: `codegraph_search`, `codegraph_context`, `codegraph_callers`, `codegraph_callees`,
       `codegraph_impact`, `codegraph_node`, `codegraph_files`, `codegraph_status`.
       Следуй skill `codegraph`: лёгкие lookup-вызовы — в основной сессии; широкое исследование — через subagent `Agent`.
@@ -412,8 +414,7 @@ agents:
     # what keeps the engineer working when both paid routes are out of quota:
     # three providers, so no single one ends the run.
     model:
-      - gpt-6.1-sol
-      - kimi-k3.1-pro
+      - glm-latest
       - deepseek-flash-latest
     timeout: 0
     max_turns: 0
