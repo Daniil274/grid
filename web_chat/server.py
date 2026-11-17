@@ -86,6 +86,11 @@ GRID_HTML = ROOT / "grid.html"
 FILES_HTML = ROOT / "files.html"
 DEVICES_HTML = ROOT / "devices.html"
 LAZY_HTML = ROOT / "lazy.html"
+#: The client files that make a phone capable of system notifications: the
+#: worker that shows them, and what makes the page installable (an iPhone
+#: notifies only for Grid added to the Home Screen).
+SW_JS = ROOT / "sw.js"
+MANIFEST = ROOT / "manifest.webmanifest"
 
 #: How often idle and stale spaces are looked for and retired.
 SWEEP_INTERVAL_SECONDS = 60.0
@@ -723,6 +728,14 @@ class WebChatServer:
                 return HTMLResponse(f"<h1>web_chat/{path.name} not found</h1>", status_code=503)
             return HTMLResponse(path.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
 
+        def client_file(path: Path, media_type: str) -> Response:
+            """One of the client's own files, as it is on disk, never cached."""
+            if not path.exists():
+                return Response(status_code=404)
+            return Response(
+                path.read_text(encoding="utf-8"), media_type=media_type, headers={"Cache-Control": "no-store"},
+            )
+
         @app.get("/", response_class=HTMLResponse)
         async def index(request: Request) -> Any:
             if auth is not None and auth.user_of(request) is None:
@@ -776,6 +789,21 @@ class WebChatServer:
             if auth is not None and auth.user_of(request) is None:
                 return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
             return page(GRID_HTML)
+
+        @app.get("/sw.js")
+        async def service_worker() -> Response:
+            """The worker a phone shows notifications through (web_chat/sw.js).
+
+            Served from the root, so its scope is the whole app, and never
+            cached: a worker of the previous deploy must not outlive it. It
+            carries no data, so it answers without an account.
+            """
+            return client_file(SW_JS, "text/javascript")
+
+        @app.get("/manifest.webmanifest")
+        async def manifest() -> Response:
+            """What makes Grid installable; an iPhone needs it to notify at all."""
+            return client_file(MANIFEST, "application/manifest+json")
 
         if self.reviews is not None:
 

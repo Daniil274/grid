@@ -454,16 +454,20 @@ async function boot() {
   setInterval(() => {
     if (store.get().conversations.some((conversation) => conversation.active)) void refreshConversations();
   }, 4000);
-  createAlerts({
-    store,
-    onOpen: async (contextId) => {
-      closeRail();
-      try {
-        await chat.openConversation(contextId);
-      } catch (error) {
-        toast(`Could not load chat: ${error.message}`, { tone: "error" });
-      }
-    },
+  /** Show a chat a click elsewhere asked for: a toast's button, a notification. */
+  const openChat = async (contextId) => {
+    closeRail();
+    try {
+      await chat.openConversation(contextId);
+    } catch (error) {
+      toast(`Could not load chat: ${error.message}`, { tone: "error" });
+    }
+  };
+  createAlerts({ store, onOpen: openChat });
+  // A notification clicked while another page of Grid was already open asks
+  // this one to show its chat instead of opening a second window (web_chat/sw.js).
+  navigator.serviceWorker?.addEventListener("message", (event) => {
+    if (event.data?.type === "grid:open-chat" && event.data.contextId) void openChat(event.data.contextId);
   });
 
   createRoutePicker({

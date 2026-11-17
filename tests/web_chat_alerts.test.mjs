@@ -1,15 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createStore } from "../web_chat/js/lib/store.js";
-import { answerPreview, createAlerts } from "../web_chat/js/ui/alerts.js";
+import { answerPreview, createAlerts, notificationProblem } from "../web_chat/js/ui/alerts.js";
 
-test("an answer's preview is one short line", () => {
-  assert.equal(answerPreview("Done.\n\n  Three   files moved.  "), "Done. Three files moved.");
-  assert.equal(answerPreview("", 10), "");
-  assert.equal(answerPreview("x".repeat(200), 10), "xxxxxxxxx…");
-});
-
-function setup({ permission = "default", contextId = "chat-a", visible = true, focused = true, clock = { at: 0 } } = {}) {
+function setup({ permission = "default", contextId = "chat-a", visible = true, focused = true, clock = { at: 0 }, Notifier: Supplied, worker = null } = {}) {
   const store = createStore({ contextId, conversations: [] });
   const listeners = new Map();
   const doc = {
@@ -49,7 +43,8 @@ function setup({ permission = "default", contextId = "chat-a", visible = true, f
   const opened = [];
   let focusedWindow = 0;
   const stop = createAlerts({
-    store, doc, Notifier, say,
+    store, doc, Notifier: Supplied ?? Notifier, say,
+    worker: Promise.resolve(worker),
     onOpen: (id) => opened.push(id),
     focusWindow: () => focusedWindow++,
     now: () => clock.at,
@@ -70,6 +65,13 @@ function setup({ permission = "default", contextId = "chat-a", visible = true, f
 
 const chat = (id, awaiting = [], extra = {}) => ({ id, title: `Chat ${id}`, active: true, awaiting_approval: awaiting, ...extra });
 const request = (approval_id, tool = "bash_tool") => ({ approval_id, tool, created_at: 1 });
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("an answer's preview is one short line", () => {
+  assert.equal(answerPreview("Done.\n\n  Three   files moved.  "), "Done. Three files moved.");
+  assert.equal(answerPreview("", 10), "");
+  assert.equal(answerPreview("x".repeat(200), 10), "xxxxxxxxx…");
+});
 
 test("a request in another chat is announced once, offers to open it and to notify", () => {
   const { store, doc, toasts, opened, Notifier } = setup();
@@ -136,6 +138,7 @@ test("a browser without notifications still gets the toast", () => {
     store,
     doc: { title: "Grid Chat", visibilityState: "hidden" },
     Notifier: undefined,
+    worker: Promise.resolve(null),
     say: (message, options) => { toasts.push(options.actions.map((a) => a.label)); return () => {}; },
     onOpen: () => {},
   });
@@ -151,7 +154,7 @@ test("the answer of the chat on screen is not announced", () => {
 });
 
 test("an answer while the user is away is a system notification, marked in the title", () => {
-  const { dispatch, doc, notices, toasts, opened, focusedWindow } = setup({
+  const { dispatch, doc, notices, toasts, opened, focusedWindow, look } = setup({
     permission: "granted", visible: false, focused: false,
   });
   dispatch("grid:turn-settled", { detail: { contextId: "chat-a", answer: true, text: "All three files moved.  Anything else?" } });
@@ -167,7 +170,11 @@ test("an answer while the user is away is a system notification, marked in the t
   notice.onclick();
   assert.equal(focusedWindow(), 1);
   assert.deepEqual(opened, ["chat-a"]);
+
+  // Coming back to the page takes the mark and the notification away.
+  look({ visible: true });
   assert.equal(doc.title, "Grid Chat");
+  assert.equal(notice.closed, true);
 });
 
 test("a failed, stopped or interrupted turn is not an answer", () => {
@@ -208,7 +215,7 @@ test("a chat that finishes while the page is away notifies through the browser",
 });
 
 test("an answer of another chat offers to turn system notifications on, once", () => {
-  const { store, dispatch, toasts, Notifier } = setup({ permission: "default" });
+  const { store, dispatch, toasts, Notifier } = setup();
   store.set({ conversations: [chat("chat-a"), chat("chat-b", [], { routed_agent: "Coder" })] });
   dispatch("grid:turn-settled", { detail: { contextId: "chat-b", answer: true, text: "Built it." } });
   assert.deepEqual(toasts[0].options.actions.map((action) => action.label), ["Open chat", "Notify me"]);
@@ -218,4 +225,76 @@ test("an answer of another chat offers to turn system notifications on, once", (
   store.set({ conversations: [chat("chat-a"), chat("chat-c", [], { routed_agent: "Coder" })] });
   dispatch("grid:turn-settled", { detail: { contextId: "chat-c", answer: true, text: "And it runs." } });
   assert.deepEqual(toasts[1].options.actions.map((action) => action.label), ["Open chat"]);
+});
+
+test("a phone without a constructor shows the notification through the service worker", async () => {
+  const shown = [];
+  const registration = {
+    showNotification: async (title, options) => { shown.push({ title, options }); },
+    getNotifications: async ({ tag }) => shown.filter((item) => item.options.tag === tag).map((item) => ({
+      close: () => { item.closed = true; },
+    })),
+  };
+  class PhoneNotifier {
+    static permission = "granted";
+    constructor() { throw new TypeError("Illegal constructor"); }
+  }
+  const { dispatch, doc, notices, look } = setup({
+    visible: false, focused: false, Notifier: PhoneNotifier, worker: registration,
+  });
+
+  dispatch("grid:turn-settled", { detail: { contextId: "chat-a", answer: true, text: "Built it." } });
+  await settle();
+
+  assert.equal(notices.length, 0);
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].title, "The agent has answered");
+  assert.equal(shown[0].options.data.contextId, "chat-a");
+  assert.equal(doc.title, "● New answer · Grid Chat");
+
+  // Coming back closes what the worker shows, by tag.
+  look({ visible: true });
+  await settle();
+  assert.equal(shown[0].closed, true);
+});
+
+test("a moment missed while away asks for notifications on the next look", () => {
+  const { store, toasts, look, Notifier } = setup({ visible: false, focused: false });
+  store.set({ conversations: [chat("chat-a")] });
+  store.set({ conversations: [chat("chat-a", [], { active: false })] });
+  assert.equal(toasts.length, 0);
+
+  look({ visible: true });
+  assert.equal(toasts.length, 1);
+  assert.deepEqual(toasts[0].options.actions.map((action) => action.label), ["Notify me"]);
+  assert.equal(toasts[0].options.timeout, 0);
+  toasts[0].options.actions[0].run();
+  assert.equal(Notifier.requested, 1);
+});
+
+test("a browser that blocks notifications says why, once", () => {
+  const { store, toasts, look } = setup({ permission: "denied", visible: false, focused: false });
+  store.set({ conversations: [chat("chat-a")] });
+  store.set({ conversations: [chat("chat-a", [], { active: false })] });
+  assert.equal(toasts.length, 0);
+
+  look({ visible: true });
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0].message, /blocks notifications/);
+
+  // Said once: the next look is not another lecture.
+  look({ visible: false });
+  look({ visible: true });
+  assert.equal(toasts.length, 1);
+});
+
+test("the reason a phone cannot notify is named", () => {
+  assert.match(notificationProblem({ Notifier: undefined, secure: false }), /secure address/);
+  assert.match(
+    notificationProblem({ Notifier: undefined, secure: true, agent: "Mozilla/5.0 (iPhone) Safari" }),
+    /Home Screen/,
+  );
+  assert.match(notificationProblem({ Notifier: undefined, secure: true, agent: "Android" }), /no system notifications/);
+  assert.match(notificationProblem({ Notifier: { permission: "denied" }, secure: true }), /blocks notifications/);
+  assert.equal(notificationProblem({ Notifier: { permission: "granted" }, secure: true }), null);
 });

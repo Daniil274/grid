@@ -20,12 +20,20 @@
  *   answer on screen needs no announcement - and offers "Open chat".
  * - by the browser: a system notification when the page is not what the user
  *   is looking at (the tab is hidden or unfocused) or the request/answer is in
- *   another chat. A browser grants this only on a click, so the first toast
- *   that has nowhere better to ask carries "Notify me".
+ *   another chat.
  * - the tab title carries what is waiting: the approvals still to answer and,
  *   while the page is away, a mark for the answers that arrived. It clears
  *   when the user looks at the page.
  * An answered or expired request takes its toast and notification away.
+ *
+ * A phone is the reason this is not just `new Notification`. Chrome on Android
+ * has the constructor and refuses to build anything with it ("Illegal
+ * constructor"), and an iPhone shows web notifications only for Grid added to
+ * the Home Screen - both go through a service worker (`web_chat/sw.js`) that
+ * this module registers and shows the notification through. A browser grants
+ * notifications only on a click, so the first toast with somewhere to ask
+ * carries "Notify me"; a moment missed while the page was away (where a phone
+ * cannot ask) leaves the question for the next time the page is looked at.
  */
 
 import { toast as showToast } from "./toast.js";
@@ -44,6 +52,40 @@ export function answerPreview(text, limit = 160) {
 }
 
 /**
+ * Why this browser or this address cannot show a system notification, or null
+ * when it can. The honest reason goes to the user: silence is what made a
+ * phone look broken.
+ */
+export function notificationProblem({ Notifier = globalThis.Notification, secure = globalThis.isSecureContext, agent = globalThis.navigator?.userAgent ?? "" } = {}) {
+  if (secure === false) {
+    return "System notifications need a secure address: over http:// a phone blocks them, and only the tab can notify.";
+  }
+  if (!Notifier) {
+    return /iPad|iPhone|iPod/.test(agent)
+      ? "An iPhone shows web notifications only for Grid added to the Home Screen (Share → Add to Home Screen)."
+      : "This browser has no system notifications; the tab can still notify.";
+  }
+  if (Notifier.permission === "denied") {
+    return "This browser blocks notifications for Grid; allow them in the site settings, then reload the page.";
+  }
+  return null;
+}
+
+/** The service worker that a phone shows notifications through. */
+function openWorker() {
+  const container = globalThis.navigator?.serviceWorker;
+  if (!container?.register) return Promise.resolve(null);
+  return container.register("/sw.js", { scope: "/" }).catch(() => null);
+}
+
+/** Take every shown notification with this tag away. */
+function closeTag(registration, tag) {
+  registration?.getNotifications?.({ tag })
+    .then((shown) => shown.forEach((notice) => notice.close?.()))
+    .catch(() => {});
+}
+
+/**
  * @param {{
  *   store: {get: () => any, watch: (keys: string[], listener: (state: any) => void) => () => void},
  *   onOpen: (contextId: string) => void,
@@ -52,6 +94,7 @@ export function answerPreview(text, limit = 160) {
  *   say?: typeof showToast,
  *   focusWindow?: () => void,
  *   now?: () => number,
+ *   worker?: Promise<ServiceWorkerRegistration | null>,
  * }} options
  * @returns {() => void} stop
  */
@@ -63,6 +106,7 @@ export function createAlerts({
   say = showToast,
   focusWindow = () => globalThis.focus?.(),
   now = Date.now,
+  worker = openWorker(),
 }) {
   const baseTitle = doc.title;
   /** approval_id -> what to take away once it is answered */
@@ -72,8 +116,12 @@ export function createAlerts({
   /** chat -> when its answer was last announced, so a poll does not repeat it */
   const announced = new Map();
   let offered = false;
+  /** an offer the page was too far away to make; asked on the next look */
+  let pendingOffer = false;
+  let explained = false;
 
   const looking = () => doc.visibilityState !== "hidden" && (doc.hasFocus?.() ?? true);
+  const granted = () => Notifier?.permission === "granted";
 
   const renderTitle = () => {
     const marks = [];
@@ -86,27 +134,68 @@ export function createAlerts({
   const withOffer = (actions) => {
     if (Notifier?.permission !== "default" || offered) return actions;
     offered = true;
-    actions.push({ label: "Notify me", run: () => void Notifier.requestPermission?.() });
+    actions.push({ label: "Notify me", run: () => void ask() });
     return actions;
+  };
+
+  const explain = () => {
+    if (explained) return;
+    explained = true;
+    const problem = notificationProblem({ Notifier });
+    if (problem) say(problem, { tone: "error", timeout: 14000 });
+  };
+
+  const ask = async () => {
+    try {
+      if (await Notifier.requestPermission?.() === "granted") return;
+    } catch {
+      // A browser that refuses to even ask (a plain http:// address) falls
+      // through to the reason below.
+    }
+    explain();
+  };
+
+  /** Nothing could be shown: ask on the next look, or say why it cannot work. */
+  const missedNotification = () => {
+    if (granted()) explain();
+    else pendingOffer = true;
   };
 
   /**
    * A system notification, or null where the browser says no: notifications
-   * off, or a browser that only notifies from a service worker.
+   * off, or a browser that refuses both a constructor and a service worker.
+   * @returns {(() => void) | null} take it away
    */
-  const notifySystem = (title, { body, tag, onClick }) => {
-    if (Notifier?.permission !== "granted") return null;
-    try {
-      const notice = new Notifier(title, { body, tag, requireInteraction: true });
-      notice.onclick = () => {
-        focusWindow();
-        onClick();
-        notice.close();
-      };
-      return notice;
-    } catch {
-      return null;
+  const notifySystem = (title, { body, tag, contextId }) => {
+    const open = () => {
+      focusWindow();
+      onOpen(contextId);
+    };
+    // 1. The page's own constructor, where the browser has one that works
+    //    (desktop Chrome, Firefox, Safari on macOS).
+    if (granted()) {
+      try {
+        const notice = new Notifier(title, { body, tag, requireInteraction: true });
+        notice.onclick = () => {
+          open();
+          notice.close();
+        };
+        return () => notice.close?.();
+      } catch {
+        // Chrome on Android: the constructor exists and builds nothing.
+      }
     }
+    // 2. The service worker, which is the only way a phone shows one.
+    if (!granted()) return null;
+    let dismissed = false;
+    void worker.then((registration) => {
+      if (dismissed || !registration?.showNotification) return;
+      registration.showNotification(title, { body, tag, data: { contextId, type: "grid:chat" } }).catch(() => {});
+    });
+    return () => {
+      dismissed = true;
+      void worker.then((registration) => closeTag(registration, tag));
+    };
   };
 
   // -- a call that waits for the user's Allow/Decline ------------------------
@@ -133,21 +222,25 @@ export function createAlerts({
         : `“${request.title}” waits for your approval: ${request.tool}`,
       { tone: "attention", timeout: 0, actions },
     );
-    const notice = here && looking()
+    const takeAway = here && looking()
       ? null
       : notifySystem("An agent waits for your approval", {
         body: `${request.title}: ${request.tool}`,
         tag: `approval-${request.approval_id}`,
-        onClick: () => onOpen(request.chat),
+        contextId: request.chat,
       });
+    if (!takeAway && !looking()) missedNotification();
     pending.set(request.approval_id, () => {
       dismiss?.();
-      notice?.close?.();
+      takeAway?.();
     });
     renderTitle();
   };
 
   // -- a turn that ended with an answer --------------------------------------
+
+  /** chat -> take its notification away when the user comes back to the page */
+  const answersShown = new Map();
 
   /**
    * @param {{chatId: string, title?: string, agent?: string, text?: string}} answer
@@ -172,15 +265,15 @@ export function createAlerts({
 
     unread.add(chatId);
     renderTitle();
-    notifySystem(here ? "The agent has answered" : "An answer is ready", {
+    const takeAway = notifySystem(here ? "The agent has answered" : "An answer is ready", {
       body: line ? `${name}: ${line}` : `${who} finished; open the chat to read it.`,
       tag: `answer-${chatId}`,
-      onClick: () => {
-        unread.delete(chatId);
-        renderTitle();
-        onOpen(chatId);
-      },
+      contextId: chatId,
     });
+    if (!takeAway) missedNotification();
+    // The mark is read when the page is looked at again; the notification is
+    // taken away with it.
+    if (takeAway) answersShown.set(chatId, takeAway);
   };
 
   /** The turn this page streamed just settled (chat.js). */
@@ -235,9 +328,27 @@ export function createAlerts({
   // -- looking at the page takes the unread marks away -----------------------
 
   const sawPage = () => {
-    if (!looking() || !unread.size) return;
-    unread.clear();
-    renderTitle();
+    if (!looking()) return;
+    if (unread.size) {
+      unread.clear();
+      for (const takeAway of answersShown.values()) takeAway();
+      answersShown.clear();
+      renderTitle();
+    }
+    if (!pendingOffer) return;
+    pendingOffer = false;
+    // A phone cannot ask while the page is away: the question waits here.
+    if (Notifier?.permission === "default") {
+      if (offered) return; // the offer was already made on a toast
+      offered = true;
+      say("Get a notification when an agent finishes or waits for your approval.", {
+        tone: "info",
+        timeout: 0,
+        actions: [{ label: "Notify me", run: () => void ask() }],
+      });
+      return;
+    }
+    explain();
   };
 
   const stopWatchingPage = [
@@ -255,7 +366,9 @@ export function createAlerts({
     doc.removeEventListener?.("grid:turn-settled", onSettled);
     for (const stopListening of stopWatchingPage) stopListening();
     for (const takeAway of pending.values()) takeAway();
+    for (const takeAway of answersShown.values()) takeAway();
     pending.clear();
+    answersShown.clear();
     unread.clear();
     announced.clear();
     doc.title = baseTitle;
