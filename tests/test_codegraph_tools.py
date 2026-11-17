@@ -1,11 +1,36 @@
-"""init_codegraph builds or updates the workspace's CodeGraph index where the run's commands run."""
+"""init_codegraph builds the workspace's code index in this process.
+
+There is no external program behind the tool: the answers come from
+``core.codeindex``, which GRID builds itself. The tests therefore need a
+temporary directory and nothing else - no binary, no monkeypatched child
+process, no container.
+"""
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from core import codeindex
+from core.codeindex import query, store
 from tools import codegraph_tools
+
+PYTHON = '''\
+def open_store(path):
+    return Store(path)
+
+
+class Store:
+    def close(self):
+        return None
+'''
+
+JAVASCRIPT = '''\
+export function start(config) {
+  return load(config);
+}
+'''
 
 
 class _Config:
@@ -25,155 +50,118 @@ def _context(working_directory: Path, container_id=None):
     )
 
 
-def _invoke(context) -> str:
-    return asyncio.run(codegraph_tools.init_codegraph.on_invoke_tool(context, "{}"))
+def _invoke(context, directory: str = ".") -> str:
+    payload = json.dumps({"directory": directory})
+    return asyncio.run(codegraph_tools.init_codegraph.on_invoke_tool(context, payload))
 
 
-def _status(files=3, nodes=10, edges=20) -> str:
-    return json.dumps({"fileCount": files, "nodeCount": nodes, "edgeCount": edges})
+def test_the_index_is_built_and_the_answer_says_what_it_holds(tmp_path):
+    (tmp_path / "app.py").write_text(PYTHON)
+    (tmp_path / "app.js").write_text(JAVASCRIPT)
+
+    result = _invoke(_context(tmp_path))
+
+    assert result.startswith("✅") and "Local code index" in result and "is ready" in result
+    assert "2 files (1 parsed, 1 scanned)" in result
+    assert "python 1" in result and "javascript 1" in result
+    assert "approximate" in result
+    assert (tmp_path / ".grid" / "codeindex.db").is_file()
 
 
-def _fake_run(monkeypatch, returncode=0, stdout="", status=None):
-    """Fake `codegraph`: *stdout* for init/sync, *status* (JSON text) for `status --json`."""
-    calls = []
+def test_an_existing_index_is_brought_up_to_date(tmp_path):
+    (tmp_path / "app.py").write_text(PYTHON)
+    _invoke(_context(tmp_path))
+    (tmp_path / "added.py").write_text("def added():\n    return 1\n")
 
-    def run(cmd, **kwargs):
-        calls.append((cmd, kwargs))
-        if "status" in cmd:
-            return SimpleNamespace(returncode=0, stdout=status if status is not None else _status(), stderr="")
-        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+    result = _invoke(_context(tmp_path))
 
-    monkeypatch.setattr(codegraph_tools.subprocess, "run", run)
-    return calls
+    assert "2 files (2 parsed, 0 scanned)" in result
+    with store.open_for(tmp_path) as connection:
+        assert query.search(connection, "added", limit=1)
 
 
-def test_a_project_without_an_index_is_initialised_and_one_with_it_synced(tmp_path):
-    assert codegraph_tools._command(tmp_path)[:2] == ["codegraph", "init"]
-    (tmp_path / ".codegraph").mkdir()
-    assert codegraph_tools._command(tmp_path)[:2] == ["codegraph", "sync"]
+def test_an_explicit_directory_is_used(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text(PYTHON)
+
+    result = _invoke(_context(tmp_path), directory="pkg")
+
+    assert result.startswith("✅") and "1 files (1 parsed, 0 scanned)" in result
+    assert (tmp_path / "pkg" / ".grid" / "codeindex.db").is_file()
 
 
-def test_in_a_container_it_runs_there_in_the_workspace_and_is_ended_there(tmp_path, monkeypatch):
-    calls = _fake_run(monkeypatch, stdout="◆  Indexed 3 files\n")
-
-    result = _invoke(_context(tmp_path, container_id="c0ffee"))
-
-    (cmd, kwargs), status_call = calls
-    assert "status" in status_call[0] and "--json" in status_call[0]
-    assert cmd[:4] == ["docker", "exec", "-w", "/workspace"]
-    assert "CODEGRAPH_TELEMETRY=0" in cmd
-    timeout_command = cmd[cmd.index("c0ffee") + 1:]
-    assert timeout_command[:3] == ["timeout", "-k", "5"]
-    assert 0 < float(timeout_command[3]) <= codegraph_tools.CODEGRAPH_TIMEOUT_SECONDS
-    assert kwargs["stdin"] is codegraph_tools.subprocess.DEVNULL
-    assert result.startswith("✅") and "3 files, 10 nodes, 20 edges" in result and "Indexed 3 files" in result
-
-
-def test_a_failure_says_codegraph_is_not_available(tmp_path, monkeypatch):
-    _fake_run(monkeypatch, returncode=1, stdout="error: something")
-
-    assert _invoke(_context(tmp_path)).startswith("❌ CodeGraph is not available (exit 1)")
-
-
-def test_a_timeout_in_the_container_is_named_as_such(tmp_path, monkeypatch):
-    _fake_run(monkeypatch, returncode=124)
-
-    assert "did not finish within" in _invoke(_context(tmp_path, container_id="c0ffee"))
-
-
-def test_console_output_is_plain_text():
-    output = (
-        "\x1b[2m|\x1b[0m\n"
-        "\x1b[K\x1b[2m|\x1b[0m  \x1b[32m*\x1b[0m Scanning files - 1 found\n"
-        "\x1b[K\x1b[2m|\x1b[0m  . Parsing code  #########################  100%\n"
-        "│\n◆  Indexed 1 files\n"
-    )
-
-    assert codegraph_tools._summary(output) == "Scanning files - 1 found\nIndexed 1 files"
-
-
-def test_an_index_of_no_files_is_not_reported_as_ready(tmp_path, monkeypatch):
-    _fake_run(monkeypatch, stdout="No files found to index", status=_status(0, 0, 0))
-
+def test_an_empty_directory_is_not_reported_as_ready(tmp_path):
     result = _invoke(_context(tmp_path))
 
     assert not result.startswith("✅") and "ready" not in result
     assert "is empty: 0 files indexed" in result and "grep_tool" in result
 
 
-def test_an_index_that_cannot_be_read_back_is_not_reported_as_ready(tmp_path, monkeypatch):
-    _fake_run(monkeypatch, status="not json")
+def test_a_scan_only_project_carries_the_approximate_mark(tmp_path):
+    (tmp_path / "app.js").write_text(JAVASCRIPT)
 
     result = _invoke(_context(tmp_path))
 
-    assert not result.startswith("✅") and "unknown whether" in result
+    assert "(0 parsed, 1 scanned)" in result
+    with store.open_for(tmp_path) as connection:
+        found = query.search(connection, "start", limit=5)
+    # The honest degraded behaviour: a scanner result says so, it never passes
+    # for a parsed one.
+    assert found and all(item.get("approximate") for item in found)
 
 
-def test_a_locked_index_is_retried_until_the_other_codegraph_lets_go(tmp_path, monkeypatch):
-    results = [
-        SimpleNamespace(returncode=1, stdout="", stderr="Failed to sync: database is locked"),
-        SimpleNamespace(returncode=0, stdout="Indexed 3 files", stderr=""),
-    ]
-
-    def run(cmd, **kwargs):
-        if "status" in cmd:
-            return SimpleNamespace(returncode=0, stdout=_status(), stderr="")
-        return results.pop(0)
-
-    async def no_sleep(_seconds):
-        return None
-
-    monkeypatch.setattr(codegraph_tools.subprocess, "run", run)
-    monkeypatch.setattr(codegraph_tools.asyncio, "sleep", no_sleep)
+def test_a_broken_file_is_named_and_the_rest_is_indexed(tmp_path):
+    (tmp_path / "bad.py").write_text("def broken(:\n")
+    (tmp_path / "good.py").write_text("def fine():\n    return 1\n")
 
     result = _invoke(_context(tmp_path))
 
-    assert result.startswith("\u2705") and not results
+    assert result.startswith("✅")
+    assert "Unreadable: 1 file(s)" in result and "bad.py" in result
 
 
-def test_operator_startup_has_a_short_budget_inside_the_container(tmp_path, monkeypatch):
-    calls = _fake_run(monkeypatch, returncode=124)
-    context = _context(tmp_path, container_id="c0ffee")
+def test_a_failing_index_is_answered_not_raised(tmp_path, monkeypatch):
+    def broken(_project):
+        raise RuntimeError("the disk is on fire")
+
+    monkeypatch.setattr(codeindex, "build", broken)
+
+    result = _invoke(_context(tmp_path))
+
+    assert result.startswith("❌ Local code indexing is not available")
+    assert "the disk is on fire" in result
+
+
+def test_a_directory_above_the_workspace_is_refused(tmp_path):
+    result = _invoke(_context(tmp_path), directory="../../etc")
+
+    assert result.startswith("❌ Error") and "escapes" in result
+
+
+def test_operator_startup_has_a_short_budget(tmp_path, monkeypatch):
+    def slow(_project):
+        time.sleep(0.6)
+        raise AssertionError("the budget should have ended the wait first")
+
+    monkeypatch.setattr(codeindex, "build", slow)
+    monkeypatch.setattr(codegraph_tools, "CODEGRAPH_STARTUP_TIMEOUT_SECONDS", 0.05)
+    context = _context(tmp_path)
     context.operator_configured = True
 
     result = _invoke(context)
 
-    cmd, kwargs = calls[0]
-    container_timeout = float(cmd[cmd.index("timeout") + 3])
-    assert 0 < container_timeout <= codegraph_tools.CODEGRAPH_STARTUP_TIMEOUT_SECONDS
-    assert kwargs["timeout"] <= codegraph_tools.CODEGRAPH_STARTUP_TIMEOUT_SECONDS + 10
-    assert "grep_tool" in result and "explicitly" in result
-    assert len(calls) == 1  # No status call after a timed-out sync.
+    assert "did not finish within" in result and "explicitly" in result
+    assert "grep_tool" in result
 
 
-def test_sync_lock_retries_and_status_share_one_startup_budget(tmp_path, monkeypatch):
-    clock = [0.0]
-    calls = []
-
-    def run(cmd, **kwargs):
-        calls.append((cmd, kwargs))
-        clock[0] += codegraph_tools.CODEGRAPH_STARTUP_TIMEOUT_SECONDS
-        return SimpleNamespace(returncode=1, stdout="database is locked", stderr="")
-
-    async def no_sleep(_seconds):
-        pass
-
-    monkeypatch.setattr(codegraph_tools.subprocess, "run", run)
-    monkeypatch.setattr(codegraph_tools.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(codegraph_tools.asyncio, "sleep", no_sleep)
-    context = _context(tmp_path, container_id="c0ffee")
-    context.operator_configured = True
-
-    result = _invoke(context)
-
-    assert "did not finish within" in result
-    assert len(calls) == 1
+def test_the_public_tool_name_and_schema_are_unchanged():
+    # Agents' prompts and skills call the tool by this name with this argument.
+    assert codegraph_tools.init_codegraph.name == "init_codegraph"
+    assert set(codegraph_tools.init_codegraph.params_json_schema["properties"]) == {"directory"}
+    assert set(codegraph_tools.CODEGRAPH_TOOLS) == {"init_codegraph"}
 
 
-def test_out_of_memory_has_an_actionable_fallback_without_a_gc_dump(tmp_path, monkeypatch):
-    _fake_run(monkeypatch, returncode=1, stdout="GC DUMP\nFATAL ERROR: JavaScript heap out of memory")
-
-    result = _invoke(_context(tmp_path))
-
-    assert "codegraph.json" in result and "grep_tool" in result
-    assert "GC DUMP" not in result
+def test_nothing_in_the_module_can_spawn_a_program():
+    # The external executor is gone for good: no child process, no PATH probe.
+    for name in ("subprocess", "shutil", "os"):
+        assert not hasattr(codegraph_tools, name), name
