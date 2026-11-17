@@ -7,7 +7,7 @@ import { createStore } from "../web_chat/js/lib/store.js";
 import { SpeechPlayer, takeSentences } from "../web_chat/js/ui/speech.js";
 import { humanizePath, speakableText } from "../web_chat/js/lib/speakable.js";
 import { createScrollFollower } from "../web_chat/js/ui/transcript.js";
-import { fitWithin, rejectReason, MAX_IMAGES } from "../web_chat/js/lib/images.js";
+import { fitWithin, rejectReason, sniffImageType, MAX_IMAGES } from "../web_chat/js/lib/images.js";
 
 test("live trace follows growth until the reader scrolls away", () => {
   let top = 0;
@@ -359,6 +359,26 @@ test("only supported image files within the size limit are attached", () => {
   assert.match(rejectReason({ name: "a.svg", type: "image/svg+xml", size: 1000 }), /not a PNG/);
   assert.match(rejectReason({ name: "big.jpg", type: "image/jpeg", size: 20 * 1024 * 1024 }), /15 MB/);
   assert.equal(MAX_IMAGES, 8);
+});
+
+test("image type is sniffed from the file's first bytes, not its label", async () => {
+  const file = (bytes, name, type) => new File([Uint8Array.from(bytes)], name, { type });
+
+  const jpeg = file([0xff, 0xd8, 0xff, 0xe0], "shot.jpg", "");
+  assert.equal(await sniffImageType(jpeg), "image/jpeg");
+  assert.equal(rejectReason(jpeg, await sniffImageType(jpeg)), null); // an empty label no longer rejects a real image
+
+  const png = file([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], "a.png", "text/plain");
+  assert.equal(await sniffImageType(png), "image/png");
+  assert.match(rejectReason({ name: "shot.jpg", type: "", size: 1000 }, null), /not a PNG/); // label still trusted when bytes are unreadable
+
+  const webp = file([...Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "latin1")], "b.webp", "");
+  assert.equal(await sniffImageType(webp), "image/webp");
+  const gif = file([...Buffer.from("GIF89a", "latin1")], "c.gif", "");
+  assert.equal(await sniffImageType(gif), "image/gif");
+
+  const unknown = file(new Array(16).fill(0x20), "x.txt", "");
+  assert.equal(await sniffImageType(unknown), null);
 });
 
 import { SchemaKit, child, humanize, rootSlot } from "../web_chat/js/settings/schema-form.js";

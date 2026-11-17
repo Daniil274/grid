@@ -18,7 +18,7 @@
  */
 
 import { h, icon } from "../lib/dom.js";
-import { ACCEPTED_TYPES, MAX_IMAGES, imageToDataUrl, rejectReason } from "../lib/images.js";
+import { ACCEPTED_TYPES, MAX_IMAGES, imageToDataUrl, rejectReason, sniffImageType } from "../lib/images.js";
 import { fileSize, withFiles } from "../lib/files.js";
 import { api } from "../net/api.js";
 import { ICONS } from "./icons.js";
@@ -125,10 +125,13 @@ export function createComposer({
   /** Preview supported images; upload other files and keep the server's actual path. */
   const attach = async (files) => {
     for (const file of files) {
-      const kind = ACCEPTED_TYPES.includes(file.type) ? "image" : "file";
+      // Judge pictures by their bytes, not their label: Android pickers hand
+      // over real images with an empty or wrong file.type.
+      const sniffed = await sniffImageType(file);
+      const kind = (sniffed || ACCEPTED_TYPES.includes(file.type)) ? "image" : "file";
       const limits = uploads();
       const maximum = kind === "image" ? MAX_IMAGES : limits.max_files;
-      const reason = kind === "image" ? rejectReason(file)
+      const reason = kind === "image" ? rejectReason(file, sniffed)
         : !limits.enabled ? "File uploads are off on this server."
         : file.size > limits.max_file_mb * 1024 * 1024 ? `${file.name} is larger than ${limits.max_file_mb} MB.` : null;
       if (reason) {
@@ -151,7 +154,9 @@ export function createComposer({
         item.pending = false;
       } catch (error) {
         attachments = attachments.filter(({ id }) => id !== item.id);
-        toast(kind === "image" ? `${file.name || "The image"} could not be read.` : error.message, { tone: "error" });
+        toast(kind === "image"
+          ? `${file.name || "The image"} could not be read: ${error.message}`
+          : error.message, { tone: "error" });
       } finally {
         renderTray();
       }
@@ -214,6 +219,7 @@ export function createComposer({
   fileInput.addEventListener("change", () => {
     const files = [...fileInput.files];
     fileInput.value = ""; // the same file can be picked again
+    if (tools) tools.open = false; // the menu stays up while picking, closes on the choice
     void attach(files);
   });
 
@@ -232,7 +238,11 @@ export function createComposer({
     };
     tools.addEventListener("toggle", () => toggle.setAttribute("aria-expanded", String(tools.open)));
     tools.addEventListener("click", (event) => {
-      if (event.target.closest("button")) close();
+      const button = event.target.closest("button");
+      // Attach opens the system picker: keep the menu (and the hidden input
+      // inside it) alive until the choice comes back. Closing on the same
+      // tap hid the input on Android and swallowed the change event.
+      if (button && button !== attachButton) close();
     });
     document.addEventListener("pointerdown", (event) => {
       if (tools.open && !tools.contains(event.target)) close();
