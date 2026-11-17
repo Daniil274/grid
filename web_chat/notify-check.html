@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Notifications check · Grid</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/static/favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#041020">
+  <link rel="stylesheet" href="/static/styles/tokens.css">
+  <link rel="stylesheet" href="/static/styles/base.css">
+  <link rel="stylesheet" href="/static/styles/notify-check.css">
+</head>
+<body class="checkPage">
+  <main class="checkShell">
+    <header class="checkHeader">
+      <a href="/" class="checkBrand">GRID / NOTIFICATIONS</a>
+      <h1>What this browser can do</h1>
+      <p>A system notification on a phone comes from an installed web app and its service worker, and only over a
+        secure address. This page asks the browser itself and prints what it answers &mdash; open it on the device
+        you want to be notified on.</p>
+    </header>
+
+    <p id="verdict" class="checkVerdict" role="status" aria-live="polite">Checking&hellip;</p>
+
+    <ul id="checks" class="checkList"></ul>
+
+    <div class="checkActions">
+      <button id="ask" class="btn btn--primary" type="button">Ask for permission</button>
+      <button id="show" class="btn btn--ghost" type="button">Send a test notification</button>
+      <button id="copy" class="btn btn--ghost" type="button">Copy the report</button>
+    </div>
+
+    <p id="result" class="checkResult" role="status" aria-live="polite"></p>
+
+    <details class="checkNotes">
+      <summary>What each answer means</summary>
+      <dl>
+        <dt>A secure address</dt>
+        <dd>Notifications and service workers exist only over <code>https://</code> or on <code>localhost</code>. On a
+          plain <code>http://192.168&hellip;</code> address no browser will show one.</dd>
+        <dt>Permission</dt>
+        <dd>&ldquo;default&rdquo; means Grid has not asked yet, and only a tap can ask &mdash; the button above does.
+          &ldquo;denied&rdquo; means this site is blocked in the browser&rsquo;s settings.</dd>
+        <dt>Service worker</dt>
+        <dd>The part that shows a notification on a phone: Chrome on Android refuses the page&rsquo;s own
+          <code>new Notification</code>, and an iPhone notifies only for Grid added to the Home Screen.</dd>
+        <dt>Installed app</dt>
+        <dd>On an iPhone: Share &rarr; Add to Home Screen, then open Grid from that icon. On Android install from the
+          browser menu; without it notifications can still come, through the worker.</dd>
+      </dl>
+    </details>
+
+    <pre id="report" class="checkReport" aria-label="Report to copy"></pre>
+  </main>
+
+  <script type="module" src="/static/js/notify/check.js"></script>
+</body>
+</html>

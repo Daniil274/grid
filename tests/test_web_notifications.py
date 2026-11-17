@@ -49,3 +49,13 @@ def test_the_chat_page_links_the_manifest(server):
     page = TestClient(server.app).get("/").text
     assert '<link rel="manifest" href="/manifest.webmanifest">' in page
     assert '<meta name="theme-color"' in page
+
+
+def test_the_check_page_asks_the_browser_itself(server):
+    client = TestClient(server.app)
+    page = client.get("/notify-check").text
+    assert "Send a test notification" in page
+    assert '<script type="module" src="/static/js/notify/check.js">' in page
+    # The page reaches the browser through the same two files the chat uses.
+    assert client.get("/static/js/notify/check.js").status_code == 200
+    assert client.get("/static/styles/notify-check.css").status_code == 200

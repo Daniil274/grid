@@ -86,6 +86,7 @@ GRID_HTML = ROOT / "grid.html"
 FILES_HTML = ROOT / "files.html"
 DEVICES_HTML = ROOT / "devices.html"
 LAZY_HTML = ROOT / "lazy.html"
+NOTIFY_CHECK_HTML = ROOT / "notify-check.html"
 #: The client files that make a phone capable of system notifications: the
 #: worker that shows them, and what makes the page installable (an iPhone
 #: notifies only for Grid added to the Home Screen).
@@ -804,6 +805,17 @@ class WebChatServer:
         async def manifest() -> Response:
             """What makes Grid installable; an iPhone needs it to notify at all."""
             return client_file(MANIFEST, "application/manifest+json")
+
+        @app.get("/notify-check", response_class=HTMLResponse)
+        async def notify_check(request: Request) -> Any:
+            """What this browser can do about notifications, asked of the browser.
+
+            A page of its own: the chat can say why it stayed quiet only in
+            passing, and a phone is where the question is really asked.
+            """
+            if auth is not None and auth.user_of(request) is None:
+                return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+            return page(NOTIFY_CHECK_HTML)
 
         if self.reviews is not None:
 

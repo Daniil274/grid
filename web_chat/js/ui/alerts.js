@@ -72,7 +72,7 @@ export function notificationProblem({ Notifier = globalThis.Notification, secure
 }
 
 /** The service worker that a phone shows notifications through. */
-function openWorker() {
+export function registerWorker() {
   const container = globalThis.navigator?.serviceWorker;
   if (!container?.register) return Promise.resolve(null);
   return container.register("/sw.js", { scope: "/" }).catch(() => null);
@@ -106,7 +106,7 @@ export function createAlerts({
   say = showToast,
   focusWindow = () => globalThis.focus?.(),
   now = Date.now,
-  worker = openWorker(),
+  worker = registerWorker(),
 }) {
   const baseTitle = doc.title;
   /** approval_id -> what to take away once it is answered */
@@ -164,9 +164,26 @@ export function createAlerts({
   /**
    * A system notification, or null where the browser says no: notifications
    * off, or a browser that refuses both a constructor and a service worker.
+   *
+   * The tag must differ for every notification that has news in it. A browser
+   * that already shows a tag replaces that notification - without a banner or
+   * a sound unless `renotify` asks for them - so one tag per chat turned every
+   * answer after the first into a silent update nobody ever saw arrive.
    * @returns {(() => void) | null} take it away
    */
   const notifySystem = (title, { body, tag, contextId }) => {
+    const options = {
+      body,
+      tag,
+      renotify: true,
+      requireInteraction: true,
+      icon: "/static/apple-touch-icon.png",
+      badge: "/static/apple-touch-icon.png",
+      silent: false,
+      timestamp: now(),
+      vibrate: [120, 60, 120],
+      data: { contextId, type: "grid:chat" },
+    };
     const open = () => {
       focusWindow();
       onOpen(contextId);
@@ -175,7 +192,7 @@ export function createAlerts({
     //    (desktop Chrome, Firefox, Safari on macOS).
     if (granted()) {
       try {
-        const notice = new Notifier(title, { body, tag, requireInteraction: true });
+        const notice = new Notifier(title, options);
         notice.onclick = () => {
           open();
           notice.close();
@@ -190,7 +207,7 @@ export function createAlerts({
     let dismissed = false;
     void worker.then((registration) => {
       if (dismissed || !registration?.showNotification) return;
-      registration.showNotification(title, { body, tag, data: { contextId, type: "grid:chat" } }).catch(() => {});
+      registration.showNotification(title, options).catch(() => {});
     });
     return () => {
       dismissed = true;
@@ -239,7 +256,7 @@ export function createAlerts({
 
   // -- a turn that ended with an answer --------------------------------------
 
-  /** chat -> take its notification away when the user comes back to the page */
+  /** chat -> the notification it is showing, and how to take it away */
   const answersShown = new Map();
 
   /**
@@ -265,15 +282,20 @@ export function createAlerts({
 
     unread.add(chatId);
     renderTitle();
+    // The previous notification of this chat goes first: it is not news any
+    // more, and a fresh tag is what makes the new one alert at all.
+    answersShown.get(chatId)?.takeAway();
+    answersShown.delete(chatId);
+    const tag = `answer-${chatId}-${stamp}`;
     const takeAway = notifySystem(here ? "The agent has answered" : "An answer is ready", {
       body: line ? `${name}: ${line}` : `${who} finished; open the chat to read it.`,
-      tag: `answer-${chatId}`,
+      tag,
       contextId: chatId,
     });
     if (!takeAway) missedNotification();
     // The mark is read when the page is looked at again; the notification is
     // taken away with it.
-    if (takeAway) answersShown.set(chatId, takeAway);
+    if (takeAway) answersShown.set(chatId, { tag, takeAway });
   };
 
   /** The turn this page streamed just settled (chat.js). */
@@ -331,7 +353,7 @@ export function createAlerts({
     if (!looking()) return;
     if (unread.size) {
       unread.clear();
-      for (const takeAway of answersShown.values()) takeAway();
+      for (const { takeAway } of answersShown.values()) takeAway();
       answersShown.clear();
       renderTitle();
     }
@@ -361,12 +383,25 @@ export function createAlerts({
   doc.addEventListener?.("grid:turn-settled", onSettled);
 
   const stop = store.watch(["conversations"], update);
+  // A phone grants notifications only on a tap, and the tap certain to come is
+  // Send: the answer to that turn is exactly what the user wants to be told
+  // about, so the question is asked there - once, never again.
+  const stopFirstTurn = store.watch(["streaming"], ({ streaming }) => {
+    if (!streaming || Notifier?.permission !== "default" || offered) return;
+    offered = true;
+    say("Get a notification when this answer is ready?", {
+      tone: "info",
+      timeout: 0,
+      actions: [{ label: "Notify me", run: () => void ask() }],
+    });
+  });
   return () => {
     stop();
+    stopFirstTurn();
     doc.removeEventListener?.("grid:turn-settled", onSettled);
     for (const stopListening of stopWatchingPage) stopListening();
     for (const takeAway of pending.values()) takeAway();
-    for (const takeAway of answersShown.values()) takeAway();
+    for (const { takeAway } of answersShown.values()) takeAway();
     pending.clear();
     answersShown.clear();
     unread.clear();

@@ -164,7 +164,10 @@ test("an answer while the user is away is a system notification, marked in the t
   const [notice] = notices;
   assert.equal(notice.title, "The agent has answered");
   assert.equal(notice.options.body, "New chat: All three files moved. Anything else?");
-  assert.equal(notice.options.tag, "answer-chat-a");
+  // A tag of its own: a browser that already shows a tag replaces that
+  // notification silently, so a fixed tag would alert only the first time.
+  assert.match(notice.options.tag, /^answer-chat-a-\d+$/);
+  assert.equal(notice.options.renotify, true);
   assert.equal(doc.title, "● New answer · Grid Chat");
 
   notice.onclick();
@@ -297,4 +300,40 @@ test("the reason a phone cannot notify is named", () => {
   assert.match(notificationProblem({ Notifier: undefined, secure: true, agent: "Android" }), /no system notifications/);
   assert.match(notificationProblem({ Notifier: { permission: "denied" }, secure: true }), /blocks notifications/);
   assert.equal(notificationProblem({ Notifier: { permission: "granted" }, secure: true }), null);
+});
+
+test("every answer alerts: a new tag, and the previous one taken away", () => {
+  const { dispatch, notices, tick } = setup({ permission: "granted", visible: false, focused: false });
+
+  dispatch("grid:turn-settled", { detail: { contextId: "chat-a", answer: true, text: "First." } });
+  tick(6000);
+  dispatch("grid:turn-settled", { detail: { contextId: "chat-a", answer: true, text: "Second." } });
+
+  assert.equal(notices.length, 2);
+  assert.notEqual(notices[0].options.tag, notices[1].options.tag);
+  assert.equal(notices[0].closed, true); // replaced by the news, not left behind
+  assert.equal(notices[1].closed, false);
+  assert.match(notices[1].options.body, /Second\./);
+});
+
+test("the first turn asks to be allowed to notify", () => {
+  const { store, toasts, Notifier } = setup();
+  store.set({ streaming: true });
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0].message, /notification when this answer is ready/);
+  assert.deepEqual(toasts[0].options.actions.map((action) => action.label), ["Notify me"]);
+
+  // Asked once per session, not on every message.
+  store.set({ streaming: false });
+  store.set({ streaming: true });
+  assert.equal(toasts.length, 1);
+
+  toasts[0].options.actions[0].run();
+  assert.equal(Notifier.requested, 1);
+});
+
+test("a browser that already granted is not asked again", () => {
+  const { store, toasts } = setup({ permission: "granted" });
+  store.set({ streaming: true });
+  assert.equal(toasts.length, 0);
 });
