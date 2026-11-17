@@ -42,9 +42,12 @@ class Harness:
     def __init__(self) -> None:
         self.events: list[dict] = []
         self.tokens: list[str] = []
+        #: Frames the observer sends beside the trace: a model switch, a ui card.
+        self.frames: list[dict] = []
         self.recorder = TraceRecorder(self.events.append)
         self.observer = WebStreamObserver(
-            self.recorder, emit_token=self.tokens.append, agent_label="Agent"
+            self.recorder, emit_token=self.tokens.append, agent_label="Agent",
+            emit_event=self.frames.append,
         )
 
     def feed(self, *events) -> None:
@@ -923,3 +926,42 @@ def test_a_turn_without_failed_models_shows_no_step():
     assert not [
         step for step in harness.steps() if "failed" in step["title"]
     ]
+
+
+def test_the_model_that_answered_is_announced_and_a_switch_names_the_one_it_left():
+    """The page's chip reads this frame: a label, and a switch marked as one.
+
+    A request the first model cannot take (a picture it does not see, a route
+    that fails) is served by the next one, so the reader must see which model
+    actually read the picture, not guess it from the answer.
+    """
+    from core.fallback_model import ModelSelection, model_selection
+
+    harness = Harness()
+    selection = ModelSelection()
+    selection.selected("glm-5.3")
+
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", "A green square."))
+
+    models = [frame for frame in harness.frames if frame["type"] == "model"]
+    # The turn's first model is named once, with nothing before it.
+    assert models == [{"type": "model", "key": "glm-5.3", "from": None}]
+
+    # The same model keeps answering: no second frame, so the page's chip
+    # does not blink on every streamed event.
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", " Still."))
+    assert len([frame for frame in harness.frames if frame["type"] == "model"]) == 1
+
+    # The chain moves on: the frame says which model it left, so the chip can
+    # mark the answer as a switch rather than a plain label.
+    selection.failed("glm-5.3", "APIStatusError: Error code: 400 - no image support")
+    selection.selected("gpt-6.2-sol")
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", "It is a green square."))
+
+    models = [frame for frame in harness.frames if frame["type"] == "model"]
+    assert models[-1] == {"type": "model", "key": "gpt-6.2-sol", "from": "glm-5.3"}
+    failed = [step for step in harness.steps() if "failed before this answer" in step["title"]]
+    assert [step["subtitle"] for step in failed] == ["glm-5.3"]

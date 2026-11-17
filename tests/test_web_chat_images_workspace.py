@@ -1,10 +1,13 @@
-"""Images of a chat message: kept in the chat's space, linked, seen only by a seeing model.
+"""Images of a chat message: kept in the chat's space, linked, carried with the first request.
 
 A message's images used to exist only inside the model request and the stored
 data URLs. They are now also files of the chat's workspace - the user's own
 bytes, named in the message's ``Attached files:`` block by their download URL
-(scoped to the chat) and their workspace path - and the picture itself goes to
-the model only when a model of the turn's runtime may read it.
+(scoped to the chat) and their workspace path - and the picture itself travels
+with the very first request. The chain (core.fallback_model) gives such a
+request to a model that sees first and tells a model that cannot that the
+picture is there but unreadable; the turn states the blind case in its trace,
+so a picture is never quietly dropped.
 """
 
 import asyncio
@@ -74,6 +77,31 @@ async def turn(space, context_id="ctx", payload=None):
     return socket
 
 
+async def until(socket, kind):
+    """Every frame the turn sent, up to and including *kind*."""
+    frames = []
+    async with asyncio.timeout(5):
+        while True:
+            frame = await socket.outgoing.get()
+            frames.append(frame)
+            if frame["type"] == kind:
+                return frames
+
+
+def blind_warnings(frames):
+    """The steps where the turn says no model of its agent reads pictures.
+
+    A step is published when it opens and when it closes; it is one step, so
+    the frames are folded by id.
+    """
+    steps = {}
+    for frame in frames:
+        step = frame.get("step") if frame["type"] == "step" else None
+        if step and "reads images" in step.get("title", ""):
+            steps[step["id"]] = step
+    return list(steps.values())
+
+
 def stored_images(directory):
     uploads = directory / "uploads"
     return sorted(uploads.iterdir()) if uploads.is_dir() else []
@@ -120,41 +148,77 @@ async def test_a_seeing_model_gets_the_file_link_and_the_image(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_model_that_cannot_see_gets_the_file_and_its_link_only(tmp_path):
+async def test_a_blind_model_still_gets_the_image_with_the_first_request(tmp_path):
+    """The turn no longer decides to drop what the chain may still place.
+
+    Choosing here meant the very first request lost the picture before
+    core.fallback_model could pick a model that sees it. The image now travels,
+    and a model known to refuse it is given a note in its place instead. What
+    the reader gets is the fact, in the trace, never silence.
+    """
     run = AsyncMock(return_value="I cannot see images.")
     space = space_in(tmp_path)
     space.factory.create_agent = AsyncMock(return_value=runtime(sees=False))
     space.factory.run_agent = run
 
-    await turn(space, payload={"message": "what is this?", "images": [png_data_url()]})
+    socket = Socket()
+    task = asyncio.create_task(chat_session(space, socket, "ctx"))
+    await socket.incoming.put(json.dumps({"message": "what is this?", "images": [png_data_url()]}))
+    frames = await until(socket, "done")
+    await socket.incoming.put(None)
+    await task
 
-    message = run.await_args.kwargs["message"]
-    assert isinstance(message, str)  # no SDK JSON: no image part at all
-    assert "input_image" not in message
+    sent = json.loads(run.await_args.kwargs["message"])
+    assert [part["type"] for part in sent["content"]] == ["input_text", "input_image"]
+    assert sent["content"][1]["image_url"].startswith("data:image/jpeg;base64,")
     files = stored_images(tmp_path / "ctx")
     assert len(files) == 1
     assert files[0].read_bytes() == png_bytes()
-    assert f"(/api/workspace/files/uploads/{files[0].name}?context=ctx)" in message
-    assert "what is this?" in message
+    assert f"(/api/workspace/files/uploads/{files[0].name}?context=ctx)" in sent["content"][0]["text"]
+    assert "what is this?" in sent["content"][0]["text"]
+
+    warned = blind_warnings(frames)
+    assert len(warned) == 1, frames
+    assert warned[0]["tone"] == "warn"
+    assert warned[0]["subtitle"] == "a"  # the agent whose models none see
 
 
 @pytest.mark.asyncio
-async def test_an_image_without_words_becomes_its_link(tmp_path):
+async def test_a_seeing_model_is_not_warned_about(tmp_path):
+    run = AsyncMock(return_value="A green square.")
+    space = space_in(tmp_path)
+    space.factory.create_agent = AsyncMock(return_value=runtime(sees=True))
+    space.factory.run_agent = run
+
+    socket = Socket()
+    task = asyncio.create_task(chat_session(space, socket, "ctx"))
+    await socket.incoming.put(json.dumps({"message": "what is this?", "images": [png_data_url()]}))
+    frames = await until(socket, "done")
+    await socket.incoming.put(None)
+    await task
+
+    assert blind_warnings(frames) == []
+    assert "input_image" in run.await_args.kwargs["message"]
+
+
+@pytest.mark.asyncio
+async def test_an_image_without_words_keeps_its_link_and_travels(tmp_path):
     run = AsyncMock(return_value="ok")
     space = space_in(tmp_path)
-    space.factory.create_agent = AsyncMock(return_value=runtime(sees=False))
+    space.factory.create_agent = AsyncMock(return_value=runtime(sees=True))
     space.factory.run_agent = run
 
     await turn(space, payload={"images": [png_data_url()]})
 
-    message = run.await_args.kwargs["message"]
+    sent = json.loads(run.await_args.kwargs["message"])
     files = stored_images(tmp_path / "ctx")
     assert len(files) == 1
-    assert message == (
+    assert sent["content"][0]["text"] == (
         "Attached files:\n"
         f'- [{files[0].name}](/api/workspace/files/uploads/{files[0].name}?context=ctx)'
         f' — workspace path: "uploads/{files[0].name}"'
     )
+    assert [part["type"] for part in sent["content"]] == ["input_text", "input_image"]
 
 
 @pytest.mark.asyncio
@@ -364,7 +428,7 @@ async def test_a_message_steered_into_a_running_turn_keeps_its_image(tmp_path, s
     await socket.incoming.put(json.dumps({"message": "refactor"}))
     await asyncio.wait_for(started.wait(), 2)
     await socket.incoming.put(json.dumps({"message": "look at this", "images": [png_data_url()], "delivery": "next_step"}))
-    await socket.event("steered")
+    frames = await until(socket, "steered")
 
     files = stored_images(tmp_path / "ctx")
     assert len(files) == 1
@@ -372,10 +436,13 @@ async def test_a_message_steered_into_a_running_turn_keeps_its_image(tmp_path, s
     steered = given[-1]
     assert "look at this" in steered.text
     assert f"(/api/workspace/files/uploads/{files[0].name}?context=ctx)" in steered.text
-    # Only a seeing model is handed the picture; the file and its link are kept either way.
-    assert bool(steered.images) is sees
-    if sees:
-        assert steered.images[0].startswith("data:image/jpeg;base64,")
+    # A steer never drops a picture: it goes with the message and the chain
+    # places it, for a model that sees or with a note for one that cannot.
+    assert bool(steered.images) is True
+    assert steered.images[0].startswith("data:image/jpeg;base64,")
+    # A turn whose models are all blind says so, once, and the saying is the
+    # only difference: the reader is never led to think the picture was read.
+    assert bool(blind_warnings(frames)) is not sees
 
     release.set()
     await socket.event("done")

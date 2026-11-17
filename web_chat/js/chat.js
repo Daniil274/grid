@@ -1316,6 +1316,11 @@ export class ChatController {
         this._transcript.follow();
       }))
       .on("routed", live(({ agent_name: agentName }) => message.setAuthor(agentName)))
+      // The model that actually answers this turn. A request the first model
+      // cannot take (a picture it does not see, a route that fails) is served by
+      // the next one: the switch is shown instead of leaving the answer's model
+      // a guess.
+      .on("model", live(({ key, from }) => message.setModel(key, from ?? null)))
       // The server's own count of the running turn: a page that attaches
       // starts its clocks from this frame, not from the history it read first.
       .on("attached", live(({ elapsed_ms: elapsedMs }) => message.reasoning.setElapsed(elapsedMs)))

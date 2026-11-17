@@ -22,9 +22,12 @@ workspace path an agent's file tools take:
 So the picture outlives a model that cannot see it, and its URL opens the file
 of this chat's own space. The agent receives the message the way the factory
 takes images: a JSON SDK user message with an ``input_text`` part and one
-``input_image`` part per image - but only when a model it may run on reads
-images (see :func:`runtime_accepts_images`); otherwise the text alone carries
-the links.
+``input_image`` part per image, on the very first request. Whether the model
+that answers that request sees the picture is decided per model by the chain
+(core.fallback_model), which gives a request with media to a model that
+accepts them first and hands a model that cannot see it a note in their place.
+When nothing in the chain reads images the turn says so in its trace
+(see :func:`runtime_accepts_images` for the fact it states).
 """
 
 from __future__ import annotations

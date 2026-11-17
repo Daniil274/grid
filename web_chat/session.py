@@ -568,6 +568,9 @@ class AgentTurn:
         self._requested = (system_key, agent_key)
         self._factory: Any = None  # set once the turn knows where it runs
         self._resolution: Optional[Resolution] = None
+        #: Whether the turn already told the reader that no model of its agent
+        #: reads pictures (the images go out with the request either way).
+        self._blind_warned = False
         self._stop_requested = False
         self.restart_paused = False
         self.user_stopped = False
@@ -673,9 +676,11 @@ class AgentTurn:
         """Hand a queued message to the running agent for its next step.
 
         The message's files were kept and named in its text when it arrived
-        (:meth:`ChatSession._keep_images`); the pictures themselves go to the
-        agent only when the model this turn runs on may read them - as they do
-        for a message that starts a turn.
+        (:meth:`ChatSession._keep_images`); the pictures themselves go with the
+        message, as they do for a message that starts a turn: the turn's model
+        chain gives them to the model that may see them and tells a model that
+        cannot (core.fallback_model). A picture is never dropped here; when no
+        model of the turn reads images, the turn says so in its trace.
 
         Delivered, it leaves the queue and shows in the chat; if the turn ends
         first it waits in the queue for the next turn. False when the agent
@@ -685,7 +690,7 @@ class AgentTurn:
             return False
         images = list(item.get("images") or [])
         if images and self._resolution is not None and not await self._images_reach_model(self._resolution):
-            images = []
+            self._warn_blind_model(self._resolution)
 
         def delivered(message: SteerMessage) -> None:
             queue.remove(message.message_id)
@@ -1011,28 +1016,63 @@ class AgentTurn:
 
     async def _message_for_agent(self, resolution: Resolution) -> tuple[str, list[str]]:
         """What the agent reads: the text with a link to every image, and the
-        images themselves only when a model of this runtime may see them.
+        images themselves with the first request.
 
         The files are stored either way, so a chat keeps the picture as a file
         of its own space whatever the model can read - the message then names
         it in the chat's ``Attached files:`` block, with its download URL and
         its workspace path. A file that could not be stored is an error of the
         turn, never a picture quietly dropped.
+
+        The picture travels with the message even when no model of this agent
+        is known to read one: the chain (core.fallback_model) gives a request
+        with media to the models that accept it first, and hands a model that
+        cannot see it a note where the image sits. Deciding it here instead
+        dropped the image from the very first request, before the chain could
+        pick a model that sees. When nothing in the chain reads pictures the
+        turn says so (:meth:`_warn_blind_model`), so the reader is never left
+        believing the model looked at the image.
         """
         text, _images = await self._session._keep_images(
             self._message or "", () if self._images_saved else self._images
         )
-        if not self._images or not await self._images_reach_model(resolution):
+        if not self._images:
             return text, []
+        if not await self._images_reach_model(resolution):
+            self._warn_blind_model(resolution)
         return text, jpeg_urls(self._images)
 
+    def _warn_blind_model(self, resolution: Resolution) -> None:
+        """Say, once per turn, that no model of this agent reads pictures.
+
+        The images still go with the request: a model known to refuse them is
+        spared them by core.fallback_model, which puts a note in their place -
+        that note tells the agent, and this step tells the reader. A picture no
+        model can see is named, never silently dropped.
+        """
+        if self._blind_warned:
+            return
+        self._blind_warned = True
+        self._recorder.note(
+            StepKind.ERROR,
+            "No model of this agent reads images",
+            subtitle=resolution.agent,
+            body=(
+                "The image is kept as a file of this chat and named in the message. "
+                "The model is told it cannot see the picture instead of being sent one "
+                "it refuses; pick an agent whose model takes images to have it read."
+            ),
+            tone="warn",
+        )
+
     async def _images_reach_model(self, resolution: Resolution) -> bool:
-        """Whether the runtime that is about to run may read a picture.
+        """Whether any model of the runtime that is about to run may read a picture.
 
         Asking builds the agent - which the turn does right after anyway, and
         the factory caches it. A factory that cannot be asked, or a runtime
-        that fails to build here, keeps the images: only a model known to
-        refuse them is spared them.
+        that fails to build here, counts as able. False is a fact for the
+        trace, never a reason to leave the pictures out of the request: the
+        chain decides per model which of them sees the image.
         """
         create = getattr(resolution.factory, "create_agent", None)
         if not callable(create):

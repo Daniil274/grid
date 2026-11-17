@@ -124,9 +124,21 @@ class FakeElement extends FakeNode {
     this.style = {};
     this.attributes = {};
     this.listeners = {};
-    this.hidden = false;
     this.title = "";
     this.html = null;
+  }
+
+  /**
+   * As in a browser, the attribute and the property are one thing: `h()` sets
+   * the attribute, a view sets the property, and both read back the same.
+   */
+  get hidden() {
+    return "hidden" in this.attributes;
+  }
+
+  set hidden(value) {
+    if (value) this.attributes.hidden = "";
+    else delete this.attributes.hidden;
   }
 
   setAttribute(name, value) {

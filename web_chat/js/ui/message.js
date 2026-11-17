@@ -7,7 +7,7 @@
  */
 
 import { $$, h, icon, onFrame } from "../lib/dom.js";
-import { splitFiles, withFiles } from "../lib/files.js";
+import { splitFiles, withFiles, withoutPreviews } from "../lib/files.js";
 import { clock } from "../lib/format.js";
 import { decorateDiagrams } from "../lib/diagrams.js";
 import { renderMarkdown, renderMarkdownBlocks } from "../lib/markdown.js";
@@ -351,6 +351,22 @@ export function createMessage({
     : null;
 
   const authorNode = h("span.msg__author", { text: author || ROLE_LABEL[role] || role });
+  // The model that answered this turn, once the server names one - including
+  // one the chain fell back to (core.fallback_model). A switch is shown, not
+  // hidden: the reader sees which model actually read their picture.
+  const modelNode = h("span.msg__model", { hidden: true });
+  const setModel = (key, from = null) => {
+    const name = typeof key === "string" ? key.trim() : "";
+    const switched = Boolean(name && from && from !== name);
+    modelNode.hidden = !name;
+    modelNode.textContent = name;
+    modelNode.classList.toggle("is-switched", switched);
+    modelNode.title = !name
+      ? ""
+      : switched
+        ? `Answered by ${name} after ${from} could not take this request`
+        : `The model that answered this turn: ${name}`;
+  };
   // "‹ 2/3 ›": the versions of an edited message, each in its own branch.
   const switcher = h("span.msg__versions");
   let currentVersions = null;
@@ -399,7 +415,7 @@ export function createMessage({
   const root = h(
     "article.msg",
     { id, dataset: { role } },
-    h("div.msg__meta", {}, authorNode, timestamp ? h("span.msg__time", { text: clock(timestamp) }) : null, switcher),
+    h("div.msg__meta", {}, authorNode, modelNode, timestamp ? h("span.msg__time", { text: clock(timestamp) }) : null, switcher),
     revisionLines,
     originLine,
     activity?.el,
@@ -419,8 +435,12 @@ export function createMessage({
   const paint = () => {
     const { text: words, files } = ownWords();
     if (!isAssistant) {
-      fileList.replaceChildren(...files.map(renderFile));
-      fileList.hidden = !files.length;
+      // A picture the message shows above is already on screen: its line in
+      // the closing block is the same file a second time (lib/files.js). Only
+      // the files without a preview keep a row.
+      const listed = withoutPreviews(files, gallery.querySelectorAll("img").length);
+      fileList.replaceChildren(...listed.map(renderFile));
+      fileList.hidden = !listed.length;
     }
     view.paint(words);
     // Workspace-file links the agent emits (/api/workspace/files/<path>)
@@ -572,6 +592,9 @@ export function createMessage({
       authorNode.textContent = name;
       activity?.setAuthor(name);
     },
+
+    /** Name the model that answered the turn; *from* is set when it switched. */
+    setModel,
 
     /** Show this turn as one timeline or split it at public messages. */
     setExecutionMode(mode) {

@@ -210,6 +210,24 @@
   font-weight: 600;
 }
 
+/* The model that answered: quiet, beside the author, until it is the point. */
+.msg__model {
+  max-width: 16em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+}
+
+/* A model reached after another one could not take the request. */
+.msg__model.is-switched {
+  color: var(--accent, var(--text-2));
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+
 .msg__body {
   color: var(--text);
   overflow-wrap: anywhere;
