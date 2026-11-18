@@ -54,6 +54,7 @@ from core.interruption import (
     Interruption,
     RunControl,
     StopReason,
+    cancel_detail,
     cancel_reason,
     completed_names,
 )
@@ -1770,7 +1771,7 @@ class TurnRunner:
                     agent_key=agent_key,
                     task=task,
                     reason=cancel_reason(cancelled),
-                    detail="",
+                    detail=cancel_detail(cancelled),
                     progress=progress,
                     turn_id=turn_id,
                     images=generated.images,

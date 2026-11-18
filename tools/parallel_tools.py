@@ -135,6 +135,12 @@ async def run_parallel(
         answers = await asyncio.gather(
             *(one(index, call, lane) for index, (call, lane) in enumerate(zip(calls, lanes)))
         )
+    except asyncio.CancelledError:
+        # The turn was stopped where it was, so the batch was too. That is not
+        # a failure of the batch, and the turn records the stop itself: a card
+        # reading "CancelledError:" with no message would tell the reader
+        # nothing and look like a crash.
+        raise
     except BaseException as exc:
         error = f"{type(exc).__name__}: {exc}"
         raise

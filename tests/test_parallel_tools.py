@@ -313,3 +313,55 @@ async def test_calls_inside_a_serialized_step_join_it_instead_of_queueing():
         5,
     )
     assert result == [0, 1]
+
+
+async def test_a_cancelled_batch_is_a_stop_not_an_error_of_the_batch(tmp_path):
+    """The turn's Stop cancels the batch where it is; that is not a failure of
+    the batch. The card must not read "CancelledError:" with no message - the
+    turn records the stop itself, and a red error here would look like a crash.
+    """
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def body(ctx, args):
+        started.set()
+        await release.wait()
+        return "late"
+
+    class View:
+        def __init__(self):
+            self.errors = []
+            self.events = []
+
+        def handle_event(self, event):
+            self.events.append(event)
+
+        def finish(self, *, error=None):
+            self.errors.append(error)
+
+    class Observer:
+        def __init__(self):
+            self.view = View()
+
+        def nested(self, name, call_id=None):
+            return self.view
+
+    observer = Observer()
+    factory = SimpleNamespace(
+        config=SimpleNamespace(get_working_directory=lambda: str(tmp_path)), container_id=None
+    )
+    context = ToolContext(
+        context=SimpleNamespace(factory=factory, stream_observer=observer),
+        usage=Usage(),
+        tool_name="parallel",
+        tool_call_id="call-1",
+        tool_arguments="",
+    )
+    tool = parallel_tool([_tool("slow", read(), body)])
+    payload = json.dumps({"calls": [{"tool": "slow", "arguments": "{}", "write_paths": []}]})
+    call = asyncio.ensure_future(tool.on_invoke_tool(context, payload))
+    await asyncio.wait_for(started.wait(), 5)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+    assert observer.view.errors == [None]

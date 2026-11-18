@@ -43,7 +43,7 @@ from typing import Any, Awaitable, Callable, List, Optional, Sequence
 from fastapi import WebSocket, WebSocketDisconnect
 
 from core import revisions
-from core.interruption import INTERRUPTED_TYPE, is_resumable
+from core.interruption import INTERRUPTED_TYPE, StopCause, is_resumable
 from core.pricing import format_usd
 from core.steering import SteerMessage
 from core.tool_check import summarize
@@ -1853,9 +1853,9 @@ class ChatSession:
                 # message stays first in line to start at once (see
                 # _run_turn_preamble and _advance_queue).
                 active[0].user_stopped = True
-                await self._cancel(active[1])
+                await self._cancel(active[1], StopCause("message sent now"))
                 return
-            await self._cancel(active[1])
+            await self._cancel(active[1], StopCause("message sent now"))
 
     async def _advance_queue(self, finished: AgentTurn) -> None:
         """After a turn, send the next waiting message - unless the user should decide.
@@ -2033,12 +2033,15 @@ class ChatSession:
             # preamble sees the stop, sends its refusal to its own socket and
             # lets the claim go (see _run_turn_preamble); this page is told here.
             await self.send({"type": "done", "stopped": True})
-            await self._cancel(task)
+            await self._cancel(task, StopCause("Stop"))
             return
         if not now and turn.request_stop():
             await turn.announce({"type": "stopping"})
             return
-        await self._cancel(task)
+        # A Stop that cannot be graceful - a second press, a "stop now", or an
+        # agent that has not started - cancels the turn where it is. The marker
+        # goes into the record, so the stop explains itself later.
+        await self._cancel(task, StopCause("Stop at once" if now else "Stop"))
 
     async def _start(
         self,
@@ -2243,7 +2246,7 @@ class ChatSession:
         return [decision["notice"]] if decision.get("notice") else []
 
     @staticmethod
-    async def _cancel(task: asyncio.Task) -> None:
+    async def _cancel(task: asyncio.Task, cause: Any = None) -> None:
         if task.done():
             return
         # A message and a Stop can arrive in one burst: the turn's task exists
@@ -2253,7 +2256,7 @@ class ChatSession:
         await asyncio.sleep(0)
         if task.done():
             return
-        task.cancel()
+        task.cancel(cause) if cause is not None else task.cancel()
         with suppress(asyncio.CancelledError):
             await task
 

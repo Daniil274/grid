@@ -229,6 +229,34 @@ async def test_a_turn_cancelled_by_shutdown_is_not_blamed_on_the_user(factory):
     assert last_record(factory, context_id).reason is StopReason.CRASH
 
 
+async def test_a_cancelled_turn_says_which_chat_action_stopped_it(factory):
+    """The chat knows which press ended the turn; the record says it, so a
+    stop found later explains itself without the server's log."""
+    from core.interruption import StopCause
+
+    context_id = factory.context_manager.start_new_context()
+    at_tool = asyncio.Event()
+
+    async def tool_hangs():
+        at_tool.set()
+        await hang()
+
+    stream = FakeStream([called("c1"), tool_hangs])
+    with patch("agents.Runner", StreamingRunner(stream)):
+        turn = asyncio.create_task(
+            factory.run_agent("worker", "Click", context_id=context_id, stream=True, stream_observer=OBSERVER)
+        )
+        await at_tool.wait()
+        turn.cancel(StopCause("Stop at once"))
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+
+    record = last_record(factory, context_id)
+    assert record.reason is StopReason.USER_STOP
+    assert record.detail == "the chat's Stop at once"
+    assert "it was stopped by the user: the chat's Stop at once" in record.summary()
+
+
 async def test_tool_calls_lost_in_the_stream_are_reported_and_not_resent(factory):
     from core.factory.turns import LOST_TOOL_CALLS
 

@@ -69,9 +69,30 @@ class StopReason(str, Enum):
 SHUTDOWN = "grid:shutdown"
 
 
+@dataclass(frozen=True)
+class StopCause:
+    """The chat action that cancelled a turn: a typed marker in ``task.cancel``.
+
+    The web layer knows which press or message ended a turn; the factory only
+    sees a cancelled task. The marker carries the action across, so the stored
+    record says what happened instead of a bare "stopped by the user" - the
+    server's log, which a later run may not have, is not needed to read it.
+    """
+
+    action: str
+
+    def __str__(self) -> str:
+        return f"the chat's {self.action}"
+
+
 def cancel_reason(cancelled: BaseException) -> StopReason:
     """Why a turn's task was cancelled: :data:`SHUTDOWN` or the user's Stop."""
     return StopReason.CRASH if SHUTDOWN in cancelled.args else StopReason.USER_STOP
+
+
+def cancel_detail(cancelled: BaseException) -> str:
+    """What the cancellation's marker says the chat did; "" when it says nothing."""
+    return next((str(arg) for arg in cancelled.args if isinstance(arg, StopCause)), "")
 
 
 _REASON_TEXT = {
