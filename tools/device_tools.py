@@ -109,6 +109,9 @@ async def _call(context: RunContextWrapper, kind: str, device: str, tool: str, a
     except ValueError as exc:
         return f"❌ arguments must be a JSON object of the tool's parameters: {exc}"
     parsed.pop("confirmed", None)  # a person confirms a step, never an agent
+    # External filesystem access is reserved for trusted backend routing.
+    if "allow_external" in parsed:
+        return "❌ External filesystem permission cannot be supplied by a device tool call."
     try:
         result = await hub().call(user, device, tool, parsed, holder=holder, allowed=kind)
         detail = _needs_confirmation(result)

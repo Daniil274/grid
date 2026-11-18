@@ -14,6 +14,8 @@ export const ICONS = {
   compact: "M4 3v4h16V3M4 21v-4h16v4M8 10l4 3 4-3M8 14l4-3 4 3",
   attach: "M20 11.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8",
   copy: "M9 9h10v11H9zM5 15V4h10",
+  download: "M12 4v11M7 10l5 5 5-5M5 20h14",
+  share: "M12 4v10M8 8l4-4 4 4M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5",
   check: "M5 13l4 4L19 7",
   edit: "M4 20h4L20 8l-4-4L4 16z",
   folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",

@@ -166,7 +166,18 @@ def is_readonly(command: str, commands: Iterable[Any]) -> bool:
     Conservative: a substitution, a redirection that writes, an option the
     list excludes or a command that cannot be split makes it not read-only.
     """
-    if not command.strip() or any(marker in command for marker in _SUBSTITUTIONS):
+    if not command.strip() or any(marker in command for marker in (*_SUBSTITUTIONS, "$", "%", "!", "\n", "\r")):
+        return False
+    quote = None
+    for char in command:
+        if char == quote:
+            quote = None
+        elif quote is None:
+            if char in "*?[~":
+                return False
+            if char in "\"'":
+                quote = char
+    if quote is not None:
         return False
     tokens = _tokens(command)
     segments = _segments(tokens) if tokens is not None else None
@@ -187,7 +198,18 @@ def is_readonly(command: str, commands: Iterable[Any]) -> bool:
 def command_paths(command: str) -> list[str]:
     """The words of *command* that may name files: everything but operators and options."""
     tokens = _tokens(command) or command.split()
-    return [token for token in tokens if token not in _SEPARATORS | _REDIRECTS and not token.startswith("-")]
+    paths = []
+    for token in tokens:
+        if token in _SEPARATORS | _REDIRECTS:
+            continue
+        if token.startswith("-"):
+            if "=" in token:
+                paths.append(token.split("=", 1)[1])
+            elif "/" in token or "\\" in token:
+                paths.append(token)
+            continue
+        paths.append(token)
+    return paths
 
 
 def _normalized(raw: str) -> str:

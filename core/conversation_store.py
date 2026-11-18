@@ -27,6 +27,8 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict, deque
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple
 
@@ -139,8 +141,10 @@ class ConversationStore:
     def __init__(self, directory: Path, codec: Optional[ConversationCodec] = None) -> None:
         self.directory = Path(directory)
         self.codec = codec
-        self._pending: Dict[str, Optional[str]] = {}  # id -> JSON to write, None to delete
+        self._pending: OrderedDict[str, Optional[str]] = OrderedDict()
+        self._checkpoints: deque[tuple[str, str, dict, Future[None]]] = deque()
         self._manifest: Optional[dict] = None
+        self._unsynced_parents: tuple[Path, ...] = ()
         self._busy = False
         self._failed = False
         self._condition = threading.Condition()
@@ -198,33 +202,48 @@ class ConversationStore:
     def remove(self, context_id: str) -> None:
         self._queue(context_id, None)
 
+    def checkpoint(self, context_id: str, text: str, manifest: dict) -> Future[None]:
+        """Queue an exact, durable snapshot ahead of the ordinary backlog.
+
+        The caller serializes checkpoints and ordinary submissions for this id.
+        This snapshot supersedes older pending writes to the same file; if it
+        fails the caller must submit the authoritative state again. A write
+        already in progress finishes first. No unrelated queued write is needed
+        for this future, except creation of the store's initial manifest.
+        """
+        done: Future[None] = Future()
+        with self._condition:
+            self._pending.pop(context_id, None)
+            self._checkpoints.append((context_id, text, dict(manifest), done))
+            self._start()
+            self._condition.notify_all()
+        return done
+
     def set_manifest(self, manifest: dict) -> None:
         with self._condition:
             self._manifest = dict(manifest)
             self._start()
-            self._condition.notify()
+            self._condition.notify_all()
 
     def flush(self, *, durable: bool = False, timeout: float = 60.0) -> bool:
         """Wait until everything handed over is on disk; ``durable`` syncs the
-        directory too. False when the writer failed or did not finish in time."""
+        directory too. False when an ordinary write failed or the writer did
+        not finish in time. Checkpoint errors go to their own futures."""
         with self._condition:
             done = self._condition.wait_for(
-                lambda: not self._pending and self._manifest is None and not self._busy, timeout=timeout
+                lambda: not self._pending and not self._checkpoints and self._manifest is None and not self._busy,
+                timeout=timeout,
             )
             failed, self._failed = self._failed, False
-        if done and durable and os.name == "posix":
-            descriptor = os.open(self.directory, os.O_RDONLY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+        if done and durable:
+            self._sync_directory()
         return done and not failed
 
     def close(self) -> None:
         self.flush()
         with self._condition:
             self._closed = True
-            self._condition.notify()
+            self._condition.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=5)
 
@@ -232,7 +251,7 @@ class ConversationStore:
         with self._condition:
             self._pending[context_id] = text
             self._start()
-            self._condition.notify()
+            self._condition.notify_all()
 
     def _start(self) -> None:
         if self._thread is None:
@@ -244,38 +263,89 @@ class ConversationStore:
             self._thread.start()
 
     def _run(self) -> None:
+        retry_at = 0.0
         while True:
             with self._condition:
-                self._condition.wait_for(lambda: self._pending or self._manifest is not None or self._closed)
-                if self._closed and not self._pending and self._manifest is None:
+                self._condition.wait_for(
+                    lambda: self._pending or self._checkpoints or self._manifest is not None or self._closed
+                )
+                checkpoint = self._checkpoints.popleft() if self._checkpoints else None
+                context_id = text = manifest = None
+                if checkpoint is not None:
+                    context_id, text, manifest, done = checkpoint
+                    if not done.set_running_or_notify_cancel():
+                        self._condition.notify_all()
+                        continue
+                elif not self._pending and self._manifest is None:
                     return
-                batch, self._pending = self._pending, {}
-                manifest, self._manifest = self._manifest, None
+                elif (pause := retry_at - time.monotonic()) > 0:
+                    self._condition.wait(timeout=pause)
+                    continue
+                elif self._pending:
+                    context_id, text = self._pending.popitem(last=False)
+                else:
+                    manifest, self._manifest = self._manifest, None
                 self._busy = True
             try:
-                self.directory.mkdir(parents=True, exist_ok=True)
-                for context_id, text in batch.items():
+                if not self.directory.is_dir():
+                    # Sync the parent entries for any directories we create,
+                    # even if the first write is ordinary or mkdir partly fails.
+                    parents = []
+                    path = self.directory
+                    while not path.exists() and path != path.parent:
+                        path = path.parent
+                        parents.append(path)
+                    with self._condition:
+                        self._unsynced_parents = tuple(dict.fromkeys(parents + list(self._unsynced_parents)))
+                    self.directory.mkdir(parents=True, exist_ok=True)
+                if context_id is not None:
                     if text is None:
                         self.path_of(context_id).unlink(missing_ok=True)
                     else:
                         self._write(self.path_of(context_id), pack(text, context_id, self.codec))
-                if manifest is not None:
+                if manifest is not None and (checkpoint is None or not self.exists):
                     self._write(self.directory / MANIFEST, json.dumps(manifest).encode("utf-8"))
-            except Exception:
+                if checkpoint is not None:
+                    self._sync_directory()
+            except Exception as exc:
                 logger.exception("Writing conversations to %s failed", self.directory)
-                with self._condition:
-                    self._failed = True
-                    # Not lost: what failed is written again with the next change.
-                    for context_id, text in batch.items():
-                        self._pending.setdefault(context_id, text)
-                    if manifest is not None and self._manifest is None:
-                        self._manifest = manifest
+                if checkpoint is not None:
+                    done.set_exception(exc)
+                else:
+                    retry_at = time.monotonic() + RETRY_PAUSE
+                    with self._condition:
+                        self._failed = True
+                        if context_id is not None:
+                            # A checkpoint already queued supersedes this write.
+                            if not any(job[0] == context_id for job in self._checkpoints):
+                                self._pending.setdefault(context_id, text)
+                        elif self._manifest is None:
+                            self._manifest = manifest
+            else:
+                if checkpoint is not None:
+                    done.set_result(None)
             finally:
                 with self._condition:
                     self._busy = False
                     self._condition.notify_all()
-            if self._failed:
-                time.sleep(RETRY_PAUSE)
+
+    def _sync_directory(self) -> None:
+        if os.name == "posix":
+            with self._condition:
+                parents = self._unsynced_parents
+            for path in (self.directory, *parents):
+                self._fsync_directory(path)
+            with self._condition:
+                if self._unsynced_parents is parents:
+                    self._unsynced_parents = ()
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
     @staticmethod
     def _write(path: Path, data: bytes) -> None:

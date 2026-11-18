@@ -165,7 +165,7 @@ class ContextManager:
         Initialize context manager.
         
         Args:
-            max_history: Maximum number of messages to keep in memory
+            max_history: Default model-facing history window, not a storage limit
             persist_path: Optional path for persistence (JSON file)
             read_only: When True, never write persistence and do not create a fresh
                 empty session context after loading (inspector mode)
@@ -196,6 +196,7 @@ class ContextManager:
         # too, so neither a tool call nor a message waits for the JSON of a big
         # conversation (see _request_save).
         self._save_gate = Lock()
+        self._revision_writes: Dict[str, threading.Event] = {}
         self._save_cond = threading.Condition()
         self._save_requested = False
         # How many saves were asked for, and how many of them are on disk: a
@@ -468,9 +469,8 @@ class ContextManager:
             raise ContextError("A revision manifest must match its own digest")
         if manifest.get("context_id") != context_id:
             raise ContextError("A revision manifest must belong to the conversation it pins")
-        with safe_lock(self._lock, timeout=5.0):
-            bucket = self._contexts.get(context_id)
-            if bucket is None or bucket.get("revision") is not None:
+        def propose(bucket):
+            if bucket.get("revision") is not None:
                 return False
             # Only a conversation demonstrably created here may be pinned. A
             # conversation read from persistence - empty or not - is legacy:
@@ -479,18 +479,9 @@ class ContextManager:
             if context_id not in self._new_contexts:
                 return False
             bucket["revision"] = copy.deepcopy(manifest)
-            # Pinned once: from now on it is stored state, checked every turn.
-            self._new_contexts.discard(context_id)
-            self._mark_changed(context_id)
-            try:
-                self._save_to_file(strict=True)
-            except Exception:
-                # Never leave a pin in memory that a restart would not find.
-                bucket.pop("revision", None)
-                self._new_contexts.add(context_id)
-                self._mark_changed(context_id)
-                raise
             return True
+
+        return self._write_revision(context_id, propose)
 
     def repin_revision(
         self,
@@ -519,10 +510,7 @@ class ContextManager:
             raise ContextError("A revision manifest must match its own digest")
         if manifest.get("context_id") != context_id:
             raise ContextError("A revision manifest must belong to the conversation it pins")
-        with safe_lock(self._lock, timeout=5.0):
-            bucket = self._contexts.get(context_id)
-            if bucket is None:
-                return False
+        def propose(bucket):
             previous = bucket.get("revision")
             if isinstance(previous, dict):
                 if expected_digest is not None and previous.get("digest") != expected_digest:
@@ -543,25 +531,70 @@ class ContextManager:
                 "grid_version": previous.get("grid_version") if isinstance(previous, dict) else None,
             }
             history = bucket.get("revision_history")
-            if not isinstance(history, list):
-                history = bucket["revision_history"] = []
-            history.append(entry)
+            bucket["revision_history"] = [*(history if isinstance(history, list) else []), entry]
             bucket["revision"] = copy.deepcopy(manifest)
-            self._new_contexts.discard(context_id)
-            self._mark_changed(context_id)
-            try:
-                self._save_to_file(strict=True)
-            except Exception:
-                # Never leave in memory a pin or a history entry a restart
-                # would not find.
-                history.pop()
-                if isinstance(previous, dict):
-                    bucket["revision"] = previous
-                else:
-                    bucket.pop("revision", None)
-                self._mark_changed(context_id)
-                raise
             return True
+
+        return self._write_revision(context_id, propose)
+
+    def _write_revision(self, context_id: str, propose: Callable[[dict], bool]) -> bool:
+        """Publish a revision only after its conversation has been checkpointed."""
+        if self.store is None or self.read_only:
+            with safe_lock(self._lock):
+                bucket = self._contexts.get(context_id)
+                if bucket is None or not propose(proposed := dict(bucket)):
+                    return False
+                self._contexts[context_id] = proposed
+                self._mark_changed(context_id)
+                try:
+                    self._save_to_file(strict=True)
+                except Exception:
+                    self._contexts[context_id] = bucket
+                    self._mark_changed(context_id)
+                    raise
+                self._new_contexts.discard(context_id)
+                return True
+
+        while True:
+            with safe_lock(self._lock):
+                pending = self._revision_writes.get(context_id)
+                if pending is None:
+                    bucket = self._contexts.get(context_id)
+                    if bucket is None or not propose(proposed := dict(bucket)):
+                        return False
+                    with self._save_gate:
+                        checkpoint = self.store.checkpoint(
+                            context_id, self._encoded_context(context_id, proposed), self._store_manifest()
+                        )
+                    self._revision_writes[context_id] = completed = threading.Event()
+                    break
+            pending.wait()
+
+        # Normal saves skip this id until the checkpoint completes. Edits to
+        # the bucket remain possible and are persisted afterwards. Other ids
+        # are not reserved, and neither shared lock is held while waiting.
+        success = committed = False
+        try:
+            checkpoint.result(timeout=60)
+            success = True
+        except TimeoutError:
+            checkpoint.cancel()  # A running write is followed by the repair below.
+            raise
+        finally:
+            with self._lock:
+                if success and self._contexts.get(context_id) is bucket:
+                    bucket["revision"] = proposed["revision"]
+                    if "revision_history" in proposed:
+                        bucket["revision_history"] = proposed["revision_history"]
+                    self._new_contexts.discard(context_id)
+                    committed = True
+                del self._revision_writes[context_id]
+                completed.set()
+                # On failure, restore queued state too: a failed directory
+                # sync may already have replaced the file.
+                self._mark_metadata_changed(context_id)
+                self._request_save()
+        return committed
 
     def revision_history(self, context_id: str) -> List[Dict[str, Any]]:
         """The append-only history of a conversation's previous pins, oldest first."""
@@ -758,10 +791,6 @@ class ContextManager:
                     conversation = self._target_bucket(context_id)["conversation"]
                     conversation.append(message)
 
-                    # Trim history if needed
-                    if len(conversation) > self.max_history:
-                        conversation.pop(0)
-
                     self._touch(context_id)
 
                     # Persist if configured (in the background for a store)
@@ -783,8 +812,7 @@ class ContextManager:
         try:
             with safe_lock(self._lock, timeout=5.0):
                 conversation = self._conversation_history
-                conversation.clear()
-                conversation.extend(messages[-self.max_history:])
+                conversation[:] = messages
                 self._touch()
                 self._request_save()
         except ContextError as exc:
@@ -793,31 +821,17 @@ class ContextManager:
 
     def add_execution(self, execution: AgentExecution, *, context_id: Optional[str] = None) -> None:
         """Add agent execution to the history of *context_id*, by default this task's."""
-        try:
-            with safe_lock(self._lock, timeout=5.0):  # 5 sec timeout
-                executions = self._target_bucket(context_id)["executions"]
-                executions.append(execution)
-
-                # Keep execution history reasonable
-                if len(executions) > self.max_history * 2:
-                    executions.pop(0)
-
-                self._touch(context_id)
-
-                # Persist if configured (in the background for a store)
-                self._request_save()
-        except ContextError:
-            logger.warning(
-                "Execution history record dropped due to lock timeout",
-                extra={"agent_execution": getattr(execution, "agent_name", None)},
-            )
+        with self._lock:
+            self._target_bucket(context_id)["executions"].append(execution)
+            self._touch(context_id)
+            self._request_save()
     
     def get_conversation_context(self, last_n: Optional[int] = None) -> str:
         """
         Get formatted conversation context.
         
         Args:
-            last_n: Number of last messages to include (default: all)
+            last_n: Number of last messages to include (default: max_history)
             
         Returns:
             Formatted context string
@@ -827,9 +841,8 @@ class ContextManager:
                 if not self._conversation_history:
                     return ""
                 
-                messages = self._conversation_history
-                if last_n:
-                    messages = messages[-last_n:]
+                limit = self.max_history if last_n is None else last_n
+                messages = self._conversation_history[-limit:] if limit > 0 else []
                 
                 # Natural, concise dialogue transcript without emojis
                 lines = ["Previous dialogue (compressed):"]
@@ -950,13 +963,12 @@ class ContextManager:
         the summary that marker holds, then the conversation's dialogue - what
         the compaction kept beside its summary and what was said since - never
         the tool calls and results the summary replaced. A conversation without
-        a marker, or a legacy marker that holds no summary, keeps the full
-        dialogue: there is nothing better to seed from, and the turn's own
-        compaction handles a seed past the threshold.
+        a marker, or a legacy marker that holds no summary, seeds from the
+        recent dialogue window without modifying the stored conversation.
         
         Args:
-            last_n: Number of last messages to include (default: all)
-            from_last_compacted: Seed from the last compaction marker onwards
+            last_n: Number of last dialogue messages (default: max_history)
+            from_last_compacted: Include the last compaction summary if present
             
         Returns:
             List of messages in SDK format: [{"role": "user", "content": ...}, ...]
@@ -993,8 +1005,8 @@ class ContextManager:
                 ]
                 if not messages and not seed_summary:
                     return []
-                if last_n:
-                    messages = messages[-last_n:]
+                limit = self.max_history if last_n is None else last_n
+                messages = messages[-limit:] if limit > 0 else []
                 
                 # Convert ContextMessage to SDK format
                 from utils.multimodal_converter import MultimodalConverter
@@ -1325,8 +1337,6 @@ class ContextManager:
                     metadata=with_message_id(metadata),
                 )
             )
-            if len(conversation) > self.max_history:
-                del conversation[: len(conversation) - self.max_history]
             bucket["updated_at"] = datetime.now().isoformat()
             self._mark_changed(context_id)
             self._request_save()
@@ -2327,7 +2337,8 @@ class ContextManager:
         if self._current_context_id is not None:
             self._dirty.add(self._current_context_id)
         jobs: List[Tuple[str, Optional[Dict[str, Any]], Dict[str, str], int]] = []
-        for context_id in list(self._dirty):
+        ready = self._dirty.difference(self._revision_writes)
+        for context_id in ready:
             bucket = self._contexts.get(context_id)
             if bucket is None:
                 jobs.append((context_id, None, {}, 0))
@@ -2346,7 +2357,7 @@ class ContextManager:
                 "revision_history": list(bucket.get("revision_history") or []),
             }
             jobs.append((context_id, snapshot, parts, version))
-        self._dirty.clear()
+        self._dirty.difference_update(ready)
         return jobs
 
     def _save_async(self, seq: int) -> None:
@@ -2425,14 +2436,16 @@ class ContextManager:
                 if self._versions.get(context_id, 0) == version:
                     self._parts.setdefault(context_id, {}).update(parts)
             self.store.put(context_id, self._compose(parts, snapshot))
-        self.store.set_manifest({"version": 1, "active_context_id": self._current_context_id})
+        self.store.set_manifest(self._store_manifest())
 
-    def _save_to_store(self, *, strict: bool) -> None:
-        """Write the changed conversations to the store; it puts them on disk in a thread.
+    def _store_manifest(self) -> dict:
+        return {"version": 1, "active_context_id": self._current_context_id}
 
-        With ``strict`` the call is a barrier: it waits for a background save
-        that started earlier (see _save_async) and marks every request made so
-        far as carried, so nothing that was pending can be written behind it.
+    def _save_to_store(self) -> None:
+        """Queue the changed conversations; the caller holds the manager lock.
+
+        Wait for an older background snapshot before submitting, then mark
+        earlier requests as carried. Durable waits belong outside these locks.
         """
         with self._save_gate:
             with self._save_cond:
@@ -2442,23 +2455,22 @@ class ContextManager:
                 # Its updated_at may have moved without anything else changing.
                 self._dirty.add(self._current_context_id)
             written = []
-            for context_id in list(self._dirty):
+            ready = self._dirty.difference(self._revision_writes)
+            for context_id in ready:
                 bucket = self._contexts.get(context_id)
                 if bucket is None:
                     self.store.remove(context_id)
                     continue
                 self.store.put(context_id, self._encoded_context(context_id, bucket))
                 written.append(context_id)
-            self._dirty.clear()
+            self._dirty.difference_update(ready)
             if written:
                 with self._parts_lock:
                     for context_id in written:
                         # A snapshot taken before this save is stale now; the
                         # background writer checks the version right before put.
                         self._versions[context_id] = self._versions.get(context_id, 0) + 1
-            self.store.set_manifest({"version": 1, "active_context_id": self._current_context_id})
-            if strict and not self.store.flush(durable=True):
-                raise RuntimeError(f"Conversations could not be written to {self.store.directory}")
+            self.store.set_manifest(self._store_manifest())
             with self._save_cond:
                 self._save_written_seq = max(self._save_written_seq, carried)
                 self._save_cond.notify_all()
@@ -2479,7 +2491,7 @@ class ContextManager:
         """Write the conversations read from *persist_path* into the store, then
         keep that file aside: from now on the store is the record."""
         self._dirty = set(self._contexts)
-        self._save_to_store(strict=True)
+        self.save(strict=True)
         kept = self.persist_path.with_name(f"{self.persist_path.name}.migrated-{datetime.now():%Y%m%d-%H%M%S}")
         os.replace(self.persist_path, kept)
         logger.info(
@@ -2536,7 +2548,7 @@ class ContextManager:
         file is replaced in one step: a crash leaves the previous version.
         """
         if self.store is not None and not self.read_only:
-            self._save_to_store(strict=strict)
+            self._save_to_store()
             return
         if self.read_only or not self.persist_path:
             if strict:
@@ -2585,10 +2597,22 @@ class ContextManager:
         ``strict`` is a barrier, not only a durable write: it waits for a
         background save that started earlier, and once it has returned no
         snapshot taken before it can still be written (see _save_async and
-        _save_to_store). What a restart reads is the state at this call.
+        _save_to_store). A restart reads at least the state submitted by this
+        call; concurrent updates may have advanced it further.
         """
-        with safe_lock(self._lock, timeout=5.0):
-            self._save_to_file(strict=strict)
+        if strict and self.store is not None and not self.read_only:
+            while True:
+                with safe_lock(self._lock):
+                    pending = next(iter(self._revision_writes.values()), None)
+                    if pending is None:
+                        self._save_to_store()
+                        break
+                pending.wait()
+            if not self.store.flush(durable=True):
+                raise RuntimeError(f"Conversations could not be written to {self.store.directory}")
+        else:
+            with safe_lock(self._lock):
+                self._save_to_file(strict=strict)
 
     def _load_from_file(self, auto_activate: bool = True, normalize_and_save: bool = True) -> None:
         """

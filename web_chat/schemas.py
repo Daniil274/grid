@@ -102,6 +102,18 @@ class ContinueRequest(BaseModel):
     strategy: Literal["plan", "tail"] = "plan"
 
 
+class PushSubscribeRequest(BaseModel):
+    """One browser's push subscription, as ``PushSubscription.toJSON()`` gives it."""
+
+    subscription: Dict[str, Any]
+
+
+class PushUnsubscribeRequest(BaseModel):
+    """Which browser to forget: its push endpoint is its identity."""
+
+    endpoint: str = Field(min_length=1, max_length=2048)
+
+
 class WorkspaceRequest(BaseModel):
     """The directory a chat works in, as a full path on the server."""
 

@@ -50,6 +50,8 @@ from web_chat.schemas import (
     WorkspaceRequest,
     ConversationRenameRequest,
     PrepareAgentRequest,
+    PushSubscribeRequest,
+    PushUnsubscribeRequest,
     SettingsStructuredUpdateRequest,
     SettingsYamlUpdateRequest,
     UiStateRequest,
@@ -349,6 +351,15 @@ class WebChatServer:
         from web_chat.shares import ShareStore
 
         self.shares = ShareStore(shares_dir) if shares_dir is not None else None
+        from web_chat.export import missing_export_dependencies
+
+        missing_export = missing_export_dependencies()
+        if missing_export:
+            logger.warning(
+                "Chat export is missing dependencies: %s. Run `python -m pip install -e .` "
+                "in this server's environment and restart.",
+                ", ".join(missing_export),
+            )
 
         from web_chat.system_activity import SystemActivity
         from web_chat.system_hub import SubmissionStore, SystemHub
@@ -1020,6 +1031,37 @@ class WebChatServer:
                 )
             items.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
             return JSONResponse(items)
+
+        @api.get("/api/push/public-key")
+        async def push_public_key(space: UserSpace = Depends(current_space)) -> JSONResponse:
+            """The key this browser subscribes with (web_chat.push).
+
+            Per deployment, made on first ask and kept beside the config: a
+            device that subscribed before keeps a working subscription only
+            while the key stays the same.
+            """
+            try:
+                return JSONResponse({"public_key": space.push.public_key})
+            except OSError as exc:
+                raise HTTPException(status_code=503, detail=f"Push is not available here: {exc}") from exc
+
+        @api.post("/api/push/subscribe")
+        async def push_subscribe(
+            body: PushSubscribeRequest, space: UserSpace = Depends(current_space)
+        ) -> JSONResponse:
+            """Keep this browser's subscription: where a phone is told - even
+            with the page asleep, which is the whole point (web_chat.push)."""
+            if not space.push.store.add(body.subscription):
+                raise HTTPException(status_code=400, detail="A subscription needs an endpoint")
+            return JSONResponse({"ok": True, "subscriptions": len(space.push.store)})
+
+        @api.delete("/api/push/subscribe")
+        async def push_unsubscribe(
+            body: PushUnsubscribeRequest, space: UserSpace = Depends(current_space)
+        ) -> JSONResponse:
+            """Forget a browser that turned notifications off."""
+            removed = space.push.store.remove(body.endpoint)
+            return JSONResponse({"ok": True, "removed": removed})
 
         @api.post("/api/chat/conversations")
         async def create_conversation(

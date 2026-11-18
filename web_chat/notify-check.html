@@ -48,6 +48,10 @@
         <dt>Service worker</dt>
         <dd>The part that shows a notification on a phone: Chrome on Android refuses the page&rsquo;s own
           <code>new Notification</code>, and an iPhone notifies only for Grid added to the Home Screen.</dd>
+        <dt>While the browser is in the background</dt>
+        <dd>A phone freezes Grid's page as soon as you leave the browser, so nothing in it can notice that an agent
+          finished. Those notifications come from the server over Web Push &mdash; the tests below also show whether
+          this browser is signed up for them.</dd>
         <dt>Installed app</dt>
         <dd>On an iPhone: Share &rarr; Add to Home Screen, then open Grid from that icon. On Android install from the
           browser menu; without it notifications can still come, through the worker.</dd>

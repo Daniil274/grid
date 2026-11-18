@@ -20,6 +20,7 @@ from core.compact import COMPACTED_TYPE, compact_conversation
 from core.context_budget import (
     DIALOGUE_BUDGET_MIN,
     DIALOGUE_BUDGET_SHARE,
+    TOOL_TAIL_TOKENS,
     preserved_dialogue_items,
     recent_turn_tool_tail,
     request_tokens,
@@ -409,7 +410,8 @@ class SessionUpkeep:
         return {"tokens_before": tokens_before, "tokens_after": tokens_after}
 
     async def compact_session(
-        self, agent_key: str, context_id: str, *, force: bool = False, in_turn: bool = False
+        self, agent_key: str, context_id: str, *, force: bool = False, in_turn: bool = False,
+        overflow: bool = False,
     ) -> Optional[Dict[str, int]]:
         """Summarize *agent_key*'s session in a conversation, keeping the dialogue.
 
@@ -438,10 +440,12 @@ class SessionUpkeep:
         compact_cfg = self.compact_config
         if not compact_cfg.enabled or not (force or compact_cfg.auto.enabled):
             return None
-        if force:
+        failures = self.__dict__.setdefault("_compact_failures_by_session", {})
+        key = (context_id, agent_key)
+        if force and not overflow:
             # A manual compact is an explicit request: the lockout the auto
             # path earned by failing in a row does not apply to it.
-            self._compact_tracking.consecutive_failures = 0
+            failures.pop(key, None)
         session = self._get_agent_session(agent_key, context_id)
         items = await session.get_items()
         if not items:
@@ -451,19 +455,18 @@ class SessionUpkeep:
         if not force:
             if tokens_before <= self.models.compact_threshold(agent_key, compact_cfg):
                 return None
-            if self._compact_tracking.consecutive_failures >= compact_cfg.auto.max_consecutive_failures:
+            if failures.get(key, 0) >= compact_cfg.auto.max_consecutive_failures:
                 logger.warning(
                     "Auto-compact of %s skipped after %d failures in a row",
                     agent_key,
-                    self._compact_tracking.consecutive_failures,
+                    failures[key],
                 )
                 return None
         logger.info("Compacting the session of %s: ~%d/%d tokens", agent_key, tokens_before, window)
         summary = await self._summary_of(items, agent_key, auto=not force)
         if summary is None:
-            self._compact_tracking.consecutive_failures += 1
+            failures[key] = failures.get(key, 0) + 1
             return None
-        self._compact_tracking.consecutive_failures = 0
         threshold = self.models.compact_threshold(agent_key, compact_cfg)
         # The compacted session must stay under the threshold (or the next
         # request would compact it again, forever), and - unless the compact
@@ -471,13 +474,30 @@ class SessionUpkeep:
         # shrinking guarantee - smaller than what it was (or a mid-turn
         # compaction could loop), so the dialogue and the tool tail share what
         # is left of that ceiling once the summary is paid for.
+        strict = not force or overflow or in_turn
         if threshold > 0:
-            target_max = threshold if force else min(threshold, max(tokens_before - 1, 1))
+            target_max = min(threshold, tokens_before - 1) if strict else threshold
         else:
-            target_max = max(tokens_before, 1) if force else max(tokens_before - 1, 1)
+            target_max = tokens_before - int(strict)
         summary_tokens = request_tokens(summary)
+        # Keep the input the running SDK call is answering, including images,
+        # steering and setup outputs. Historical dialogue may be cleaned; this
+        # input may not. Reserve its budget before allocating the tool tail.
+        active_index = None
+        if in_turn:
+            active_index = next(
+                (i for i in range(len(items) - 1, -1, -1)
+                 if isinstance(items[i], dict) and items[i].get("role") == "user"),
+                None,
+            )
+        active = [items[active_index]] if active_index is not None else []
+        active_tokens = request_tokens(active)
+        remaining = target_max - summary_tokens - active_tokens
+        if strict and remaining < 0:
+            failures[key] = failures.get(key, 0) + 1
+            return None
         tail_items = (
-            recent_turn_tool_tail(items, max_tokens=max(0, target_max - summary_tokens))
+            recent_turn_tool_tail(items, max_tokens=min(TOOL_TAIL_TOKENS, max(0, remaining)))
             if in_turn
             else []
         )
@@ -487,27 +507,29 @@ class SessionUpkeep:
             if threshold > 0
             else DIALOGUE_BUDGET_MIN
         )
-        available = target_max - summary_tokens - tail_tokens
-        dialogue_items = (
-            preserved_dialogue_items(items, budget=min(dialogue_budget, available))
-            if available > 0
-            else []
-        )
-        compacted_items = list(summary) + dialogue_items + list(tail_items)
+        available = remaining - tail_tokens
+        budget = min(dialogue_budget, available)
+        active_dialogue = []
+        if active_index is not None and budget > 0:
+            active_dialogue = preserved_dialogue_items(items[active_index + 1:], budget=budget)
+            budget -= request_tokens(active_dialogue)
+        dialogue_items = preserved_dialogue_items(items[:active_index], budget=budget) if budget > 0 else []
+        compacted_items = list(summary) + dialogue_items + active + active_dialogue + list(tail_items)
         tokens_after = request_tokens(compacted_items)
-        if not force and tokens_after >= tokens_before:
-            # The budgets above should make this unreachable; if an estimate
-            # betrayed them anyway, the compaction must still shrink: the
-            # dialogue goes first, then the tail - the summary stays.
-            logger.warning(
-                "Compacted session of %s (~%d tokens) would not shrink; keeping the summary alone",
-                agent_key, tokens_after,
-            )
-            compacted_items = list(summary)
-            tokens_after = summary_tokens
+        if strict and tokens_after > target_max:
+            # Dialogue and tail helpers may keep one oversized item/pair.
+            compacted_items = list(summary) + active + list(tail_items)
+            tokens_after = request_tokens(compacted_items)
+            if tokens_after > target_max:
+                compacted_items = list(summary) + active
+                tokens_after = request_tokens(compacted_items)
+            if tokens_after > target_max:
+                failures[key] = failures.get(key, 0) + 1
+                return None
         await asyncio.to_thread(self.sync_memory_from_context, items)
         await session.clear_session()
         await session.add_items(compacted_items)
+        failures.pop(key, None)
         # Turn marks taken before this point no longer count items of this session.
         self._bump_session_epoch(context_id, agent_key)
         logger.info("Compacted the session of %s: ~%d -> ~%d tokens", agent_key, tokens_before, tokens_after)

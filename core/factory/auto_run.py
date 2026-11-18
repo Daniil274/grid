@@ -8,6 +8,7 @@ runs them, so a one-time setup step does not have to be offered to the model.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -208,6 +209,7 @@ class AutoRunTools:
         run_context: GridRunContext,
         every_run: bool = False,
         user_message: str = "",
+        settled_steps: Optional[Dict[int, Tuple[str, str]]] = None,
     ) -> Tuple[str, bool]:
         """Run auto_run_tools with given working_dir.
 
@@ -307,7 +309,23 @@ class AutoRunTools:
             return "", FAILED
 
         started = time.perf_counter()
-        outcomes = await run_steps(steps, run_one)
+        async def once(step: Step) -> Tuple[str, str]:
+            if settled_steps is None:
+                return await run_one(step)
+            index = step.index
+            if index in settled_steps:
+                return settled_steps[index]
+            # If execution is interrupted, its effects are unknown. Only a
+            # policy refusal is known not to have run and can be retried.
+            settled_steps[index] = ("", FAILED)
+            result = await run_one(step)
+            if result[1] == BLOCKED:
+                settled_steps.pop(index, None)
+            else:
+                settled_steps[index] = result
+            return result
+
+        outcomes = await run_steps(steps, once)
         self._log_preparation(
             f"auto_run_tools(every_run={every_run})", outcomes,
             time.perf_counter() - started, run_context,
@@ -546,10 +564,10 @@ class AutoRunTools:
         working_dir = CONTAINER_WORKDIR if self.container_id else self.config.get_working_directory()
         init_key = f"{agent_key}:{run_ctx.user_id or 'default'}"
         parts: List[str] = []
-        phases = [(False, init_key not in self._initialized_agents), (True, True)]
-        for every_run, due in phases:
-            if not due:
-                continue
+        locks = self.__dict__.setdefault("_one_time_setup_locks", {})
+        pending = self.__dict__.setdefault("_one_time_setup_steps", {})
+
+        async def phase(every_run: bool) -> None:
             try:
                 info, complete = await self._execute_auto_run_tools(
                     agent_key,
@@ -559,15 +577,24 @@ class AutoRunTools:
                     run_ctx,
                     every_run=every_run,
                     user_message=user_message,
+                    settled_steps=None if every_run else pending.setdefault(init_key, {}),
                 )
             except Exception:
                 logger.warning(
                     "auto_run_tools of %s failed (every_run=%s)", agent_key, every_run, exc_info=True
                 )
-                continue
+                return
             if info:
                 parts.append(info)
             if not every_run and complete:
                 self._initialized_agents.add(init_key)
+                pending.pop(init_key, None)
+
+        if init_key not in self._initialized_agents:
+            lock = locks.setdefault(init_key, asyncio.Lock())
+            async with lock:
+                if init_key not in self._initialized_agents:
+                    await phase(False)
+        await phase(True)
         # Per-message output first: it is the most recent state.
         return "\n\n".join(reversed(parts))

@@ -95,6 +95,7 @@ function closeTag(registration, tag) {
  *   focusWindow?: () => void,
  *   now?: () => number,
  *   worker?: Promise<ServiceWorkerRegistration | null>,
+ *   push?: typeof subscribeToPush,
  * }} options
  * @returns {() => void} stop
  */
@@ -107,6 +108,7 @@ export function createAlerts({
   focusWindow = () => globalThis.focus?.(),
   now = Date.now,
   worker = registerWorker(),
+  push = subscribeToPush,
 }) {
   const baseTitle = doc.title;
   /** approval_id -> what to take away once it is answered */
@@ -147,13 +149,32 @@ export function createAlerts({
 
   const ask = async () => {
     try {
-      if (await Notifier.requestPermission?.() === "granted") return;
+      if (await Notifier.requestPermission?.() === "granted") {
+        subscribe();
+        return;
+      }
     } catch {
       // A browser that refuses to even ask (a plain http:// address) falls
       // through to the reason below.
     }
     explain();
   };
+
+  /**
+   * The half a page cannot do itself: a phone that has the browser in the
+   * background runs nothing, so the server tells it over push (web_chat.push).
+   * Asked for whenever the permission is there, since a subscription is the
+   * device's, not the visit's.
+   */
+  const subscribe = () => {
+    void Promise.resolve()
+      .then(() => push({ worker }))
+      .catch(() => {});
+  };
+  if (granted()) subscribe();
+  globalThis.navigator?.serviceWorker?.addEventListener?.("message", (event) => {
+    if (event.data?.type === "grid:subscribe-push") subscribe();
+  });
 
   /** Nothing could be shown: ask on the next look, or say why it cannot work. */
   const missedNotification = () => {
@@ -408,4 +429,42 @@ export function createAlerts({
     announced.clear();
     doc.title = baseTitle;
   };
+}
+
+/**
+ * The key a browser subscribes with: base64url of the server's public point.
+ * `applicationServerKey` takes bytes, and refuses a padded string.
+ */
+export function applicationServerKey(text) {
+  const padded = String(text ?? "").replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(padded.padEnd(Math.ceil(padded.length / 4) * 4, "="));
+  return Uint8Array.from(raw, (character) => character.charCodeAt(0));
+}
+
+/**
+ * Sign this browser up for push, so the server can tell it what the page
+ * cannot while a phone holds it in the background (web_chat.push).
+ *
+ * Called when the permission is granted and on every visit after: the server
+ * keys a subscription by its endpoint, so asking again replaces, never doubles.
+ * @returns {Promise<PushSubscription | null>} null where this browser cannot
+ */
+export async function subscribeToPush({ worker = registerWorker(), request = globalThis.fetch } = {}) {
+  const registration = await worker;
+  if (!registration?.pushManager || typeof request !== "function") return null;
+  const answered = await request("/api/push/public-key", { cache: "no-store" });
+  if (!answered?.ok) return null;
+  const { public_key: key } = await answered.json();
+  if (!key) return null;
+  const subscription = (await registration.pushManager.getSubscription())
+    ?? (await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: applicationServerKey(key),
+    }));
+  await request("/api/push/subscribe", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ subscription: subscription.toJSON() }),
+  });
+  return subscription;
 }

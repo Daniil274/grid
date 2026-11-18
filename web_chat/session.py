@@ -595,6 +595,7 @@ class AgentTurn:
         self._pending: list[dict[str, Any]] = []
         self._pending_bytes = 0
         self._subscribers: set["ChatSession"] = {session}
+        self._writers: dict[ChatSession, tuple[asyncio.Queue, asyncio.Task]] = {}
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._recorder = TraceRecorder(self._queue.put_nowait, on_usage=self._check_token_budget)
         #: Whether the turn was already stopped for passing its token budget.
@@ -639,6 +640,11 @@ class AgentTurn:
     @property
     def answer_tail(self) -> str:
         return self._answer_tail
+
+    @property
+    def answer_text(self) -> str:
+        """The answer the turn streamed - what a notification previews."""
+        return self._answer or self._answer_tail
 
     def _token(self, text: str) -> None:
         self._answer_tail = (self._answer_tail + text)[-2000:]
@@ -744,6 +750,28 @@ class AgentTurn:
 
     def detach(self, session: "ChatSession") -> None:
         self._subscribers.discard(session)
+        writer = self._writers.pop(session, None)
+        if writer and writer[1] is not asyncio.current_task():
+            writer[1].cancel()
+
+    async def _close_slow(self, session: "ChatSession") -> None:
+        close = getattr(getattr(session, "_socket", None), "close", None)
+        if close is not None:
+            with suppress(WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(close(code=1013), timeout=1)
+
+    async def _write_frames(self, session: "ChatSession", queue: asyncio.Queue) -> None:
+        try:
+            while not queue.empty():
+                async with asyncio.timeout(2):
+                    await session.send(queue.get_nowait())
+        except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
+            self.detach(session)
+            await self._close_slow(session)
+        finally:
+            writer = self._writers.get(session)
+            if writer and writer[1] is asyncio.current_task():
+                self._writers.pop(session)
 
     def request_stop(self) -> bool:
         """The graceful Stop; True when the agent will stop after its step.
@@ -1268,12 +1296,17 @@ class AgentTurn:
             self._answer = str(frame.get("content") or "")
         elif frame["type"] not in _STATEFUL_TYPES and frame["type"] != "token":
             self._remember_replay(event)
-        for session in list(self._subscribers):
+        for session in tuple(self._subscribers):
+            writer = self._writers.get(session)
+            if writer is None:
+                queue = asyncio.Queue(maxsize=64)
+                writer = self._writers[session] = (queue, asyncio.create_task(self._write_frames(session, queue)))
             try:
-                await session.send(frame)
-            except (WebSocketDisconnect, RuntimeError, OSError):
-                # A closed tab must not stall the agent or the other viewers.
-                self._subscribers.discard(session)
+                writer[0].put_nowait(frame)
+            except asyncio.QueueFull:
+                self.detach(session)
+                asyncio.create_task(self._close_slow(session))
+        await asyncio.sleep(0)
 
     def _remember_replay(self, event: dict[str, Any]) -> None:
         """Keep a one-shot frame for a socket that attaches later.
@@ -2207,8 +2240,37 @@ class ChatSession:
         def ended(_task: asyncio.Task) -> None:
             self._turns.forget(self.context_id, turn)
             self._turns.release(self.context_id, turn)
+            self._announce_answer(turn)
 
         return ended
+
+    def _announce_answer(self, turn: "AgentTurn") -> None:
+        """A turn that ended with an answer is news for the user's phone.
+
+        The page tells whoever is looking at it (ui/alerts.js), and on a phone
+        in a pocket no page is running at all: the telling starts here, on the
+        server, over Web Push (web_chat.push, UserSpace.notify_answer). A
+        failed, stopped or interrupted turn stored no answer and says nothing.
+        """
+        if turn.outcome != "answered":
+            return
+        notify = getattr(getattr(self, "space", None), "notify_answer", None)
+        if notify is None:
+            return
+        try:
+            notify(self.context_id, turn.answer_text, self._routed_agent())
+        except Exception:  # a phone that cannot be told must not spoil the turn
+            logger.warning("Could not announce a finished answer", exc_info=True)
+
+    def _routed_agent(self) -> str:
+        """The key of the agent that answered, for the notification's line."""
+        resolution = getattr(self, "_resolution", None)
+        agent = getattr(resolution, "agent_key", None) if resolution is not None else None
+        if isinstance(agent, str):
+            return agent
+        manager = getattr(self, "manager", None)
+        metadata = manager.get_context_metadata(self.context_id) if manager is not None else {}
+        return str(metadata.get("routed_agent") or "")
 
     async def _check_revision(self, system_key: Any) -> list[dict[str, Any]]:
         """Judge a conversation that cannot run here, before any work.

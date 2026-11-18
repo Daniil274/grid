@@ -340,3 +340,56 @@ async def test_a_viewer_that_goes_away_gives_the_person_s_control_back():
     finally:
         await hub_end.close()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_an_agent_call_cannot_leave_the_devices_workspace():
+    """The workspace and external access of a device call are the backend's, not the model's.
+
+    An agent's tool names its class (``allowed``), and the folder it names is
+    ignored: the node's registered folder is used instead. Only the server's own
+    backend (``system_call``, ``allowed=ANY``) may ask for another folder.
+    """
+    hub = DeviceHub()
+    driver = FakeFiles()
+    tasks, hub_end = await connected(hub, driver, node_class=WorkdirNode)
+    try:
+        with pytest.raises(DeviceError, match="External filesystem access"):
+            await hub.call(
+                "alice", "dev-1", "fs_list_dirs", {"path": "/", "allow_external": True},
+                holder="chat-a", allowed=LOOK,
+            )
+        with pytest.raises(DeviceError, match="workspace overrides"):
+            await hub.call(
+                "alice", "dev-1", "fs_list_dirs", {"path": "/", "workdir": "/"},
+                holder="chat-a", allowed=LOOK,
+            )
+        assert driver.calls == []
+
+        # The folder the node registered in its hello is the one the call starts from.
+        await hub.call(
+            "alice", "dev-1", "fs_list_dirs", {"path": "/home/alice"},
+            holder="chat-a", allowed=LOOK,
+        )
+        assert driver.calls[-1]["workdir"] == "/home/alice/projects"
+        assert "allow_external" not in driver.calls[-1]
+    finally:
+        await hub_end.close()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_the_server_backend_may_name_its_workspace_and_external_paths():
+    """Trusted backend routing (``system_call``) keeps its folder and external flag."""
+    hub = DeviceHub()
+    driver = FakeFiles()
+    tasks, hub_end = await connected(hub, driver, node_class=WorkdirNode)
+    try:
+        await hub.system_call(
+            "alice", "dev-1", "fs_list_dirs",
+            {"path": "/", "workdir": "/", "allow_external": True}, holder="web/alice",
+        )
+        assert driver.calls[-1]["workdir"] == "/"
+        assert driver.calls[-1]["allow_external"] is True
+        hub.release("web/alice")
+    finally:
+        await hub_end.close()
+        await asyncio.gather(*tasks, return_exceptions=True)

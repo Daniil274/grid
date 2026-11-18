@@ -182,7 +182,7 @@ export function createMessage({
   role, content = "", author = "", timestamp, onEdit, onSpeak, onReport, onContinue, onSwitchVersion, onDelete, onFork,
   onRetry, onContinueInNewChat, onRestore, kind = null, compaction = null, context = null, images = [], messageId = null, versions = null,
   checkpoint = null, events = [], executionMode = "segmented", onExecutionModeToggle = null,
-  ui = [], origin = null, onUiSave = null, onUiSubmit = null, contextTokens = null,
+  ui = [], origin = null, onUiSave = null, onUiSubmit = null, contextTokens = null, readOnly = false,
 }) {
   if (kind === "continuation") return createContinuationMarker({ timestamp });
   if (kind === "compaction") return createCompactionMarker({ timestamp, compaction });
@@ -401,6 +401,7 @@ export function createMessage({
       getMessageId: () => storedId,
       onSave: onUiSave,
       onSubmit: onUiSubmit,
+      readOnly,
     });
     uiWidgets.set(block.id, widget);
     uiSlot.append(widget.el);

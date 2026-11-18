@@ -177,6 +177,10 @@ class ExecutionTracer(TracingExporter):
     def export(self, items: list[Trace | Span[Any]]) -> None:
         for item in items:
             try:
+                # The timeline database is the product's own reader (timeline/server.py
+                # shows span names and their inputs/outputs), so it keeps the full
+                # export. Content-free minimization belongs to exporters that leave
+                # the machine (core.tracing.config).
                 data = item.export()
                 if not data:
                     continue
@@ -186,7 +190,7 @@ class ExecutionTracer(TracingExporter):
                 elif obj_type == "trace.span":
                     self._handle_span(data)
             except Exception as e:
-                logger.debug(f"ExecutionTracer.export error: {e}")
+                logger.debug("Execution trace export failed")
 
     # ──────────────────────────────────────────────────────────────────────────
     # Internal: trace / span handling

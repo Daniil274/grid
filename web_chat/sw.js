@@ -15,6 +15,51 @@
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
+/* The notification the server sends (web_chat/push.py): a turn that ended with
+ * an answer, or a call waiting for the user's Allow/Decline. This is the only
+ * way to reach a phone whose browser is in the background - there the page is
+ * frozen and its timers, streams and events never run.
+ *
+ * A page that is on screen already announces these itself (ui/alerts.js), so
+ * one that is focused and visible means the notification is a duplicate and is
+ * left out: the user sees the toast, not the same news twice. */
+self.addEventListener("push", (event) => {
+  event.waitUntil(announce(event));
+});
+
+async function announce(event) {
+  let message = null;
+  try {
+    message = event.data ? event.data.json() : null;
+  } catch {
+    message = null;
+  }
+  if (!message) return;
+  const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const watched = windows.some((client) => client.focused && client.visibilityState === "visible");
+  if (watched) return;
+  return self.registration.showNotification(message.title || "Grid", {
+    body: message.body || "",
+    tag: message.tag,
+    renotify: true,
+    requireInteraction: Boolean(message.sticky),
+    icon: "/static/apple-touch-icon.png",
+    badge: "/static/apple-touch-icon.png",
+    timestamp: message.timestamp,
+    data: { contextId: message.contextId ?? null, type: message.type ?? null },
+  });
+}
+
+/* A phone that replaced its subscription (a reinstall, an expired endpoint)
+ * cannot sign up from a push event: the page asks again on its next visit. */
+self.addEventListener("pushsubscriptionchange", (event) => {
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
+      for (const client of windows) client.postMessage({ type: "grid:subscribe-push" });
+    }),
+  );
+});
+
 self.addEventListener("notificationclick", (event) => {
   const contextId = event.notification.data?.contextId ?? null;
   event.notification.close();

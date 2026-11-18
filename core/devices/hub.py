@@ -281,6 +281,13 @@ class DeviceHub:
         if spec is None:
             raise DeviceError(f"Device {device_id} has no tool {tool}; it has: {', '.join(sorted(device.tools))}.")
         if allowed is not None and allowed != ANY:
+            if "allow_external" in arguments:
+                raise DeviceError("External filesystem access requires trusted backend routing.")
+            if tool.startswith("fs_") or tool == "shell_exec":
+                if "workdir" in arguments:
+                    raise DeviceError("Device workspace overrides require trusted backend routing.")
+                if device.default_workdir:
+                    arguments = {**arguments, "workdir": device.default_workdir}
             kind = tool_class(spec)
             if kind != allowed:
                 raise DeviceError(f"{tool} is a {kind} tool: call it with device_{kind}, not device_{allowed}.")

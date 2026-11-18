@@ -31,6 +31,8 @@ def test_the_service_worker_is_served_from_the_root_and_never_cached(server):
     assert response.headers["cache-control"] == "no-store"
     assert "notificationclick" in response.text
     assert "grid:open-chat" in response.text
+    # A notification for the moments the page cannot see (web_chat.push).
+    assert "addEventListener(\"push\"" in response.text
 
 
 def test_the_manifest_makes_the_page_installable(server):
@@ -56,6 +58,7 @@ def test_the_check_page_asks_the_browser_itself(server):
     page = client.get("/notify-check").text
     assert "Send a test notification" in page
     assert '<script type="module" src="/static/js/notify/check.js">' in page
+    assert "Web Push" in page
     # The page reaches the browser through the same two files the chat uses.
     assert client.get("/static/js/notify/check.js").status_code == 200
     assert client.get("/static/styles/notify-check.css").status_code == 200

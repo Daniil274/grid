@@ -87,6 +87,16 @@ export const api = {
     return request(`/api/workspace/uploads${scope}`, { method: "POST", body });
   },
   listConversations: () => request("/api/chat/conversations", { cache: "no-store" }),
+  /** A chat as a file the browser downloads (web_chat/export_api.py). */
+  exportConversationUrl: (id, format) =>
+    `/api/chat/conversations/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`,
+  /** A read-only public copy: a snapshot, never the live conversation. */
+  conversationShare: (id) =>
+    request(`/api/chat/conversations/${encodeURIComponent(id)}/share`, { cache: "no-store" }),
+  shareConversation: (id, refresh = false) =>
+    request(`/api/chat/conversations/${encodeURIComponent(id)}/share`, json("POST", { refresh })),
+  stopSharingConversation: (id) =>
+    request(`/api/chat/conversations/${encodeURIComponent(id)}/share`, { method: "DELETE" }),
   // Revalidated every time: an unchanged chat answers 304 from its ETag.
   getConversation: (id, signal) =>
     request(`/api/chat/conversations/${encodeURIComponent(id)}`, { cache: "no-cache", signal }),

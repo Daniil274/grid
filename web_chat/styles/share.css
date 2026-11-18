@@ -1,0 +1,181 @@
+/* A published chat (web_chat/public_share.py, js/share.js) and the dialog that
+   publishes it (js/ui/share-dialog.js).
+
+   The page is the chat's own interface: it loads tokens.css, base.css,
+   layout.css, chat.css, reasoning.css and the rest of the chat's styles, and
+   only overrides the shell - no rail, no composer - and adds the few labels a
+   shared copy needs. Nothing here restyles messages, traces or tool cards:
+   those must look exactly as they do in the conversation. */
+
+/* -- the shell ------------------------------------------------------------- */
+
+.app.sharePage {
+  grid-template-columns: minmax(0, 1fr);
+  height: 100dvh;
+}
+
+.sharePage .main {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.sharePage .chatScroll {
+  grid-row: 2;
+  padding-bottom: 48px;
+}
+
+.shareTop {
+  gap: 14px;
+}
+
+.shareBrand {
+  flex: none;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 750;
+  letter-spacing: 0.16em;
+}
+
+.shareTop__title {
+  flex: 1;
+  min-width: 0;
+}
+
+.shareTop__name {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shareTop__meta {
+  margin: 1px 0 0;
+  color: var(--text-3);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shareTop__badge {
+  flex: none;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--bg-2);
+  color: var(--text-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.shareTop__theme {
+  flex: none;
+}
+
+.shareLoading {
+  margin: 18vh auto 0;
+  max-width: 46ch;
+  color: var(--text-3);
+  text-align: center;
+  font-size: 13px;
+}
+
+.shareError {
+  max-width: 46ch;
+  margin: 14vh auto 0;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg-2);
+  text-align: center;
+}
+
+.shareError h1 {
+  margin: 0 0 8px;
+  font-size: 19px;
+  color: var(--text);
+}
+
+.shareError p {
+  margin: 6px 0;
+  color: var(--text-2);
+  font-size: 13.5px;
+}
+
+.shareError a,
+.shareMissing a {
+  color: var(--accent);
+}
+
+.shareNoScript {
+  max-width: 46ch;
+  margin: 40px auto;
+  padding: 16px;
+  color: var(--text-2);
+  text-align: center;
+}
+
+/* `?` in an interface is a disabled control in a read-only copy: show that
+   the choice is part of the answer, not that the page is broken. */
+.uiBlock.is-readOnly .uiBlock__body {
+  opacity: 0.92;
+}
+
+.uiBlock.is-readOnly button,
+.uiBlock.is-readOnly select,
+.uiBlock.is-readOnly input,
+.uiBlock.is-readOnly textarea {
+  cursor: default;
+}
+
+.shareMissing {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: 24px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.shareMissing__sheet {
+  width: min(440px, 100%);
+  padding: 30px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg-2);
+  text-align: center;
+}
+
+.shareMissing__sheet h1 {
+  margin: 18px 0 8px;
+  font-size: 22px;
+}
+
+.shareMissing__sheet p {
+  margin: 6px 0;
+  color: var(--text-2);
+}
+
+/* -- the publish dialog in the chat (js/ui/share-dialog.js) ----------------- */
+
+.shareDialog { border: 0; border-radius: 16px; padding: 0; width: min(480px, calc(100vw - 32px)); }
+.shareDialog::backdrop { background: rgb(15 18 23 / 0.42); backdrop-filter: blur(2px); }
+.shareDialog__form { display: grid; gap: 14px; padding: 22px 24px 20px; }
+.shareDialog__heading { margin: 0; font-size: 18px; }
+.shareDialog__hint { margin: 0; color: var(--text-3); font-size: 13px; line-height: 1.5; }
+.shareDialog__linkRow { display: flex; gap: 8px; }
+.shareDialog__linkRow input {
+  flex: 1;
+  min-width: 0;
+  font: 12.5px/1.5 "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+}
+.shareDialog__actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.shareDialog__status { margin: 0; min-height: 18px; font-size: 13px; color: var(--text-2); }
+.shareDialog__status[data-tone="error"] { color: var(--danger); }
+
+@media (max-width: 640px) {
+  .shareTop__meta, .shareTop__badge { display: none; }
+}

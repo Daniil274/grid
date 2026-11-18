@@ -6,6 +6,7 @@ Replaces loggers with Agents SDK tracing without calling OpenAI.
 import os
 from typing import List, Any
 from agents.tracing import set_trace_processors
+from .minimize import minimize_export
 from agents.tracing.processor_interface import TracingExporter, TracingProcessor
 from agents.tracing.traces import Trace
 from agents.tracing.spans import Span
@@ -27,7 +28,7 @@ class ConsoleSpanExporter(TracingExporter):
         """Export trace to console with pretty formatting."""
         for item in items:
             try:
-                data = item.export()
+                data = minimize_export(item.export())
                 if not data:
                     continue
                 
@@ -40,7 +41,7 @@ class ConsoleSpanExporter(TracingExporter):
                     # Don't print raw objects to console
                     return
             except Exception as e:
-                print(f"❌ Trace export error: {e}")
+                print("Trace export error")
     
     def _print_trace(self, data: dict):
         """Pretty print a trace."""
@@ -268,12 +269,12 @@ class FileSpanExporter(TracingExporter):
                 os.makedirs(_dir, exist_ok=True)
             with open(self.path, "a", encoding="utf-8") as f:
                 for item in items:
-                    data = item.export()
+                    data = minimize_export(item.export())
                     if data:
                         f.write(json.dumps(data, ensure_ascii=False) + "\n")
             self.logger.debug(f"Exported {len(items)} traces to {self.path}")
         except Exception as e:
-            self.logger.error(f"Failed to export traces to {self.path}: {e}")
+            self.logger.error("File trace export failed")
 
 
 class HttpSpanExporter(TracingExporter):
@@ -299,7 +300,7 @@ class HttpSpanExporter(TracingExporter):
             return
             
         try:
-            data = [i.export() for i in items if i.export()]
+            data = [record for item in items if (record := minimize_export(item.export()))]
             if data:
                 response = self.client.post(
                     self.endpoint, 
@@ -307,9 +308,9 @@ class HttpSpanExporter(TracingExporter):
                     headers={"Content-Type": "application/json"}
                 )
                 response.raise_for_status()
-                self.logger.debug(f"Exported {len(data)} traces to {self.endpoint}")
+                self.logger.debug("Exported %d traces", len(data))
         except Exception as e:
-            self.logger.error(f"Failed to export traces to {self.endpoint}: {e}")
+            self.logger.error("HTTP trace export failed")
 
 
 class ImmediateTraceProcessor(TracingProcessor):
@@ -330,7 +331,7 @@ class ImmediateTraceProcessor(TracingProcessor):
             level = logging.DEBUG if self._export_failed else logging.WARNING
             self._export_failed = True
             logging.getLogger("grid.tracing").log(
-                level, "Trace export to %s failed", type(self._exporter).__name__, exc_info=True
+                level, "Trace export to %s failed", type(self._exporter).__name__
             )
 
     def on_trace_start(self, trace: Trace) -> None:

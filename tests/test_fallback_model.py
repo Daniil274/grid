@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -20,11 +21,14 @@ class FakeModel:
         self.stream_error = stream_error
         self.response_settings = []
         self.stream_settings = []
+        self.response_tools = []
+        self.stream_tools = []
         self.last_kwargs = {}
 
     async def get_response(self, *args, **kwargs):
         settings = args[2] if len(args) >= 3 else kwargs["model_settings"]
         self.response_settings.append(settings)
+        self.response_tools.append(args[3] if len(args) >= 4 else kwargs.get("tools"))
         self.last_kwargs = kwargs
         if self.response_error:
             raise self.response_error
@@ -33,6 +37,7 @@ class FakeModel:
     async def stream_response(self, *args, **kwargs):
         settings = args[2] if len(args) >= 3 else kwargs["model_settings"]
         self.stream_settings.append(settings)
+        self.stream_tools.append(args[3] if len(args) >= 4 else kwargs.get("tools"))
         for event in self.events:
             yield event
         if self.stream_error:
@@ -751,3 +756,170 @@ async def test_stream_failures_reach_the_turn_report_too():
     failures = selection.take_failures()
     assert [failure.key for failure in failures] == ["primary"]
     assert "connection reset by peer" in failures[0].reason
+
+
+# ── A strict tool schema is an optimization, not a reason to lose the model ──
+
+STRICT_REFUSAL = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "message": (
+            "tools[0].function.strict: google cannot guarantee OpenAI strict "
+            "function schema semantics"
+        ),
+    },
+}
+
+
+@dataclass(frozen=True)
+class StrictTool:
+    """The part of a FunctionTool the fallback reads: its name and its flag."""
+
+    name: str = "memory_recall"
+    strict_json_schema: bool = True
+
+
+def _strict_error():
+    from openai import BadRequestError
+
+    return _status_error(BadRequestError, 400, body=STRICT_REFUSAL)
+
+
+def test_a_providers_refusal_of_a_strict_schema_is_recognised_in_its_own_words():
+    from core.fallback_model import refuses_strict_tools
+
+    assert refuses_strict_tools(_strict_error()) is True
+    assert refuses_strict_tools(RuntimeError("connection reset by peer")) is False
+
+
+def test_plain_tools_drop_the_flag_and_keep_the_schema():
+    from core.fallback_model import without_strict_tools
+
+    strict = StrictTool()
+    plain, untouchable = without_strict_tools([strict, "free-form"])[:2]
+
+    assert strict.strict_json_schema is True  # the shared tool is not mutated
+    assert plain == StrictTool(strict_json_schema=False)
+    assert untouchable == "free-form"
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_refuses_a_strict_schema_answers_the_same_request_without_it(monkeypatch):
+    """The 400 that ends a turn on a Google route: the strict flag is what the
+    provider refuses, so the model is asked again without it - and answers."""
+    from core import fallback_model as module
+
+    monkeypatch.setattr(module, "_NO_STRICT_TOOLS", set())
+    replies = [_strict_error(), "answered"]
+
+    class Refusing(FakeModel):
+        async def get_response(self, *args, **kwargs):
+            reply = replies.pop(0)
+            self.response_tools.append(args[3] if len(args) >= 4 else kwargs.get("tools"))
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+
+    refusing = Refusing()
+    model = FallbackModel([_candidate("gemini-4-argon", refusing)])
+
+    assert await model.get_response(
+        None, "input", SimpleNamespace(key="outer"), tools=[StrictTool()]
+    ) == "answered"
+    assert refusing.response_tools == [
+        [StrictTool()],
+        [StrictTool(strict_json_schema=False)],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_strict_schema_refusal_retries_its_own_model_ahead_of_the_reserve(monkeypatch):
+    """The refused flag is not the model's failure: it is asked again first,
+    and only a model that refuses the plain request too joins the chain's
+    failures."""
+    from core import fallback_model as module
+
+    monkeypatch.setattr(module, "_NO_STRICT_TOOLS", set())
+    primary = FakeModel(response_error=_strict_error())
+    backup = FakeModel(response_error=RuntimeError("connection reset by peer"))
+    model = FallbackModel([
+        _candidate("first", primary),
+        _candidate("second", backup),
+    ])
+    selection = ModelSelection()
+
+    with model_selection(selection):
+        with pytest.raises(AllModelsFailedError):
+            await model.get_response(
+                None, "input", SimpleNamespace(key="outer"), tools=[StrictTool()]
+            )
+
+    assert [settings.key for settings in primary.response_settings] == ["first", "first"]
+    assert [settings.key for settings in backup.response_settings] == ["second"]
+    assert primary.response_tools[1] == [StrictTool(strict_json_schema=False)]
+    assert [failure.key for failure in selection.take_failures()] == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_turn_retries_the_same_model_without_the_strict_flag(monkeypatch):
+    from core import fallback_model as module
+
+    monkeypatch.setattr(module, "_NO_STRICT_TOOLS", set())
+    primary = FakeModel(
+        events=[SimpleNamespace(type="response.created")],
+        stream_error=_strict_error(),
+    )
+    model = FallbackModel([_candidate("gemini-4-argon", primary)])
+
+    with pytest.raises(Exception):
+        [event async for event in model.stream_response(
+            system_instructions=None,
+            input="input",
+            model_settings=SimpleNamespace(key="outer"),
+            tools=[StrictTool()],
+            output_schema=None,
+            handoffs=[],
+            tracing=None,
+            previous_response_id=None,
+            conversation_id=None,
+            prompt=None,
+        )]
+
+    assert primary.stream_tools == [
+        [StrictTool()],
+        [StrictTool(strict_json_schema=False)],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_plain_tool_schema_is_remembered_for_the_next_turn(monkeypatch):
+    from core import fallback_model as module
+
+    monkeypatch.setattr(module, "_NO_STRICT_TOOLS", set())
+    first = FakeModel(response_error=_strict_error())
+    model = FallbackModel([_candidate("gemini-4-argon", first)])
+    with pytest.raises(Exception):
+        await model.get_response(None, "input", SimpleNamespace(key="outer"), tools=[StrictTool()])
+    assert "gemini-4-argon" in module._NO_STRICT_TOOLS
+
+    second = FakeModel(response="answered")
+    later = FallbackModel([_candidate("gemini-4-argon", second)])
+    assert await later.get_response(
+        None, "input", SimpleNamespace(key="outer"), tools=[StrictTool()]
+    ) == "answered"
+    assert second.response_tools == [[StrictTool(strict_json_schema=False)]]
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_refuses_the_plain_schema_too_still_fails_the_chain(monkeypatch):
+    from core import fallback_model as module
+
+    monkeypatch.setattr(module, "_NO_STRICT_TOOLS", set())
+    primary = FakeModel(response_error=_strict_error())
+    model = FallbackModel([_candidate("gemini-4-argon", primary)])
+
+    with pytest.raises(Exception):
+        await model.get_response(None, "input", SimpleNamespace(key="outer"), tools=[StrictTool()])
+    # One plain retry, then the provider's own verdict - never a loop.
+    assert len(primary.response_settings) == 2

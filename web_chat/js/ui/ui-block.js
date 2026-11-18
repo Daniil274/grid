@@ -34,6 +34,7 @@ const TEXT = {
   failed: "Could not save — change something to retry",
   localOnly: "Saved with the answer; changes are kept once the turn is stored",
   offline: "Offline — this choice is not saved yet",
+  readOnly: "Read-only shared copy",
 };
 
 /** Format one cell for display; a missing cell is empty, never "undefined". */
@@ -47,11 +48,13 @@ const cellText = (value) => (value == null ? "" : String(value));
  *   getMessageId?: () => ?string,
  *   onSave?: (payload: object) => Promise<object>,
  *   onSubmit?: (payload: object) => Promise<boolean|undefined>,
+ *   readOnly?: boolean,
  * }} [options]
  * @returns {{el: HTMLElement, refresh: Function, getValues: Function}}
  */
 export function renderUiBlock(block, options = {}) {
   const document_ = block?.document;
+  const readOnly = Boolean(options.readOnly);
   const state = blockState(block);
   const container = h("section.uiBlock", {
     dataset: { uiId: String(block?.id ?? ""), revision: String(block?.revision ?? "") },
@@ -115,12 +118,25 @@ export function renderUiBlock(block, options = {}) {
     return typeof found === "string" && found ? found : null;
   };
 
+  /** A published copy shows the interface; it never saves or sends from it. */
+  const lockControls = () => {
+    if (!readOnly) return;
+    container.classList.add("is-readOnly");
+    for (const tag of ["button", "input", "select", "textarea", "option"]) {
+      for (const node of container.querySelectorAll?.(tag) ?? []) node.disabled = true;
+    }
+  };
+
   /** Reflect whether the block can talk to the server at all right now. */
   const refresh = () => {
     const ready = Boolean(messageId());
     for (const button of submitButtons) button.disabled = !ready || submitted;
     if (!ready) setStatus(TEXT.localOnly);
     else if (status.textContent === TEXT.localOnly) setStatus(null);
+    if (readOnly) {
+      setStatus(TEXT.readOnly);
+      lockControls();
+    }
   };
 
   /** One save of the values as they are now, adopting the server's answer. */
@@ -464,6 +480,7 @@ export function renderUiBlock(block, options = {}) {
     // A repaint builds fresh buttons: restore the gate they had before it.
     const ready = Boolean(messageId());
     for (const button of submitButtons) button.disabled = !ready || submitted;
+    lockControls();
     // ...and put the keyboard back where it was, so a select keeps focus.
     if (place) findPlace(place)?.focus?.();
   };

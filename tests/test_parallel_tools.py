@@ -365,3 +365,25 @@ async def test_a_cancelled_batch_is_a_stop_not_an_error_of_the_batch(tmp_path):
         await call
 
     assert observer.view.errors == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_inside_grid_does_not_end_the_turn(tmp_path):
+    """A call cancelled inside GRID is not the user's Stop (tools/parallel_tools.py).
+
+    An MCP server that loses its connect, a task of the batch that ends under
+    it: the cancellation arrives in the batch, and passed on it ended the whole
+    turn - whose record can only call that the user's Stop, which nobody
+    pressed. The model gets an error for the batch and goes on.
+    """
+
+    async def body(ctx, args):
+        raise asyncio.CancelledError()
+
+    tool = parallel_tool([_tool("vanishing", read(), body)])
+    payload = json.dumps({"calls": [{"tool": "vanishing", "arguments": "{}", "write_paths": []}]})
+    out = await tool.on_invoke_tool(_context(tmp_path), payload)
+    answer = json.loads(out)
+
+    assert "cancelled inside GRID" in answer["error"]
+    assert answer["cancelled"].startswith("CancelledError")

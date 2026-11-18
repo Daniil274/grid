@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Union
@@ -33,6 +34,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from core import parallel_lanes
 from core.action_policy import ActionGate
+from core.interruption import cancelled_from_outside
+
+logger = logging.getLogger("grid.tools.parallel")
 
 PARALLEL = "parallel"
 #: Calls one parallel call may hold; more is a plan to split into waves.
@@ -113,33 +117,82 @@ async def run_parallel(
     observer = getattr(raw_ctx, "stream_observer", None)
     view = observer.nested("Parallel calls", call_id=parent_id) if hasattr(observer, "nested") else observer
     gate = asyncio.Semaphore(max(1, max_parallel))
+    aborted = False
+    invoked: set[int] = set()
 
     async def one(
         index: int, call: ParallelCall, lane: parallel_lanes.Lane
     ) -> tuple[Dict[str, Any], List[MediaPart]]:
+        nonlocal aborted
         call_id = f"{parent_id}:{index}"
         async with gate:
+            if aborted:
+                return {"tool": call.tool, "seconds": 0, "status": "not_started"}, []
             _show(view, "tool_called", call_id, call.tool, call.arguments)
             began = time.monotonic()
-            with parallel_lanes.entering(lane):
-                output = await tools[call.tool].on_invoke_tool(
-                    _call_context(context, call_id, call.tool, call.arguments), call.arguments
-                )
+            try:
+                with parallel_lanes.entering(lane):
+                    invoked.add(index)
+                    output = await tools[call.tool].on_invoke_tool(
+                        _call_context(context, call_id, call.tool, call.arguments), call.arguments
+                    )
+            except BaseException:
+                # Do not let a queued invocation start as the failed lane releases its slot.
+                aborted = True
+                raise
             seconds = round(time.monotonic() - began, 1)
             _show(view, "tool_output", call_id, call.tool, output)
         data, media = _split_output(output, f"Call {index} ({call.tool})")
         return {"tool": call.tool, "seconds": seconds, "output": data}, media
 
     error: Optional[str] = None
+    tasks = [asyncio.create_task(one(i, call, lane)) for i, (call, lane) in enumerate(zip(calls, lanes))]
+
     try:
-        answers = await asyncio.gather(
-            *(one(index, call, lane) for index, (call, lane) in enumerate(zip(calls, lanes)))
-        )
-    except asyncio.CancelledError:
-        # The turn was stopped where it was, so the batch was too. That is not
-        # a failure of the batch, and the turn records the stop itself: a card
-        # reading "CancelledError:" with no message would tell the reader
-        # nothing and look like a crash.
+        # Shield the join: on parent cancellation we cancel each child once,
+        # then wait for its cleanup before finishing the view or returning.
+        join = asyncio.gather(*tasks)
+        try:
+            answers = await asyncio.shield(join)
+        except BaseException:
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            draining = asyncio.gather(*tasks, return_exceptions=True)
+            interrupted = None
+            while not draining.done():
+                try:
+                    await asyncio.shield(draining)
+                except asyncio.CancelledError as exc:
+                    interrupted = exc  # a second Stop must not interrupt cleanup
+            if join.done() and not join.cancelled():
+                join.exception()  # retrieve even if the parent was cancelled first
+            if interrupted is not None:
+                raise interrupted
+            raise
+    except asyncio.CancelledError as cancelled:
+        # A cancellation of the turn itself is the stop: the turn records it.
+        # A cancellation of one call under a batch that was never stopped is
+        # something else - an MCP server that lost its connect, a task of the
+        # batch that ended on its own - and passing it on would end the whole
+        # turn, whose record can only call that the user's Stop. The model gets
+        # the reason and goes on instead.
+        if not cancelled_from_outside() and not _turn_stopped(raw_ctx):
+            error = f"{type(cancelled).__name__}: {str(cancelled) or 'a call was cancelled inside GRID'}"
+            logger.warning("parallel: the batch was cancelled inside GRID, not by a stop: %s", error)
+            return _error(
+                "The batch stopped: one of its calls was cancelled inside GRID, not by the "
+                "user. Interrupted calls may already have changed state. Verify their effects "
+                "before deciding whether to run anything again.",
+                cancelled=error,
+                calls=[
+                    {"index": i, "tool": calls[i].tool, "status": (
+                        "not_started" if i not in invoked else
+                        "unknown" if task.cancelled() or task.exception() else "returned"
+                    )}
+                    for i, task in enumerate(tasks)
+                ],
+            )
         raise
     except BaseException as exc:
         error = f"{type(exc).__name__}: {exc}"
@@ -320,6 +373,12 @@ def _refusal(call: str, value: Any) -> str:
 
 def _error(message: str, **extra: Any) -> str:
     return json.dumps({"error": message, **extra}, ensure_ascii=False)
+
+
+def _turn_stopped(raw_ctx: Any) -> bool:
+    """Whether the turn this batch runs in was asked to stop (the user's Stop)."""
+    control = getattr(raw_ctx, "run_control", None)
+    return bool(getattr(control, "stop_requested", False))
 
 
 PARALLEL_TOOLS = {PARALLEL: parallel_tool(())}

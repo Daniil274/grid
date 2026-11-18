@@ -19,7 +19,7 @@ import re
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, AsyncIterator, Dict, FrozenSet, Iterator, Optional, Sequence
 
 from agents.models.interface import Model
@@ -52,6 +52,46 @@ _REFUSED_WORDS = {"vision": IMAGE, "file": PDF, "document": PDF}
 _BLIND: set[str] = set()
 #: Model keys whose provider refused each modality in this process.
 _REFUSED: Dict[str, set] = {IMAGE: _BLIND, **{m: set() for m in MEDIA if m != IMAGE}}
+
+#: Model keys whose provider refused the strict form of a tool schema: the
+#: request itself was valid, but the model cannot be held to OpenAI's strict
+#: function-schema guarantees (Google's, for one, answers 400). The tool schema
+#: is an optimization for the model that understands it, not a reason to lose
+#: the model: the same request goes out again without the flag.
+_NO_STRICT_TOOLS: set[str] = set()
+
+#: A provider saying the strict function schema is what it will not take. The
+#: words OpenAI-compatible backends use: ``tools[0].function.strict: google
+#: cannot guarantee OpenAI strict function schema semantics``.
+_STRICT_REFUSAL = re.compile(
+    r"strict[^.]{0,120}(?:function\s+schema|tool\s+schema|json\s+schema)"
+    r"|(?:function|tool)\s+schema[^.]{0,120}strict",
+    re.I,
+)
+
+
+def refuses_strict_tools(exc: BaseException) -> bool:
+    """Whether *exc* says the provider will not take a strict tool schema."""
+    text = _provider_words(exc) if isinstance(exc, APIStatusError) else str(exc).lower()
+    return _STRICT_REFUSAL.search(text) is not None
+
+
+def without_strict_tools(tools: Sequence[Any]) -> list[Any]:
+    """*tools* with the strict flag off, so no provider is asked to guarantee it.
+
+    The schema itself is left as it is: a provider that cannot guarantee the
+    strict semantics can still read the same JSON schema as plain data.
+    """
+    plain: list[Any] = []
+    for tool in tools:
+        if not getattr(tool, "strict_json_schema", False):
+            plain.append(tool)
+            continue
+        try:
+            plain.append(replace(tool, strict_json_schema=False))
+        except TypeError:  # a tool that cannot be copied keeps its own flags
+            plain.append(tool)
+    return plain
 
 
 def has_images(items: Any) -> bool:
@@ -426,6 +466,53 @@ class FallbackModel(Model):
     def _input_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         return args[1] if len(args) >= 2 else kwargs.get("input")
 
+    @staticmethod
+    def _with_tools(args: tuple[Any, ...], kwargs: dict[str, Any], tools: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """Replace the SDK's tools argument in either call style."""
+        call_args = list(args)
+        call_kwargs = dict(kwargs)
+        if len(call_args) >= 4:
+            call_args[3] = tools
+            call_kwargs.pop("tools", None)
+        else:
+            call_kwargs["tools"] = tools
+        return tuple(call_args), call_kwargs
+
+    @staticmethod
+    def _tools_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        return args[3] if len(args) >= 4 else kwargs.get("tools")
+
+    def _plain_tools(
+        self, candidate: ModelCandidate, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """The call with no strict tool schema, for a model that refused one."""
+        tools = self._tools_of(args, kwargs)
+        if candidate.key not in _NO_STRICT_TOOLS or not tools:
+            return args, kwargs
+        return self._with_tools(args, kwargs, without_strict_tools(tools))
+
+    def _strict_refused(
+        self,
+        candidate: ModelCandidate,
+        leave_out: FrozenSet[str],
+        exc: BaseException,
+        attempts: deque,
+    ) -> bool:
+        """A provider that will not take the strict tool schema: ask again, plain.
+
+        Only the request *shape* is what it refused, so the same model gets the
+        same request with the flag dropped, ahead of the rest of the chain, and
+        the model is remembered as plain for the rest of the process.
+        """
+        if candidate.key in _NO_STRICT_TOOLS or not refuses_strict_tools(exc):
+            return False
+        _NO_STRICT_TOOLS.add(candidate.key)
+        logger.warning(
+            "Model '%s' refused a strict tool schema; it gets the same request without the flag",
+            candidate.key,
+        )
+        attempts.appendleft((candidate, leave_out))
+        return True
     def _missing(self, candidate: ModelCandidate, needed: FrozenSet[str]) -> FrozenSet[str]:
         return frozenset(m for m in needed if candidate.accepts(m) is False)
 
@@ -452,6 +539,7 @@ class FallbackModel(Model):
 
     def _call(self, candidate: ModelCandidate, leave_out: FrozenSet[str], args: tuple, kwargs: dict) -> tuple[tuple, dict]:
         call_args, call_kwargs = self._with_settings(args, kwargs, candidate.settings)
+        call_args, call_kwargs = self._plain_tools(candidate, call_args, call_kwargs)
         if leave_out:
             items = self._input_of(call_args, call_kwargs)
             logger.info(
@@ -503,6 +591,8 @@ class FallbackModel(Model):
             except Exception as exc:
                 if not can_fallback(exc):
                     raise
+                if self._strict_refused(candidate, leave_out, exc, attempts):
+                    continue
                 if self._refused(candidate, leave_out, exc, attempts, items):
                     continue
                 # A credential refused while signing the request, not a network failure.
@@ -567,6 +657,8 @@ class FallbackModel(Model):
                     raise
                 if not can_fallback(exc):
                     raise
+                if self._strict_refused(candidate, leave_out, exc, attempts):
+                    continue
                 if self._refused(candidate, leave_out, exc, attempts, items):
                     continue
                 exc = credential_error_in(exc) or exc

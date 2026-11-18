@@ -18,7 +18,7 @@ import uuid
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from agents import Agent, RunConfig, RunItemStreamEvent, SQLiteSession
+from agents import Agent, RunConfig, RunHooks, RunItemStreamEvent, SQLiteSession
 from agents.exceptions import (
     MaxTurnsExceeded,
     ModelBehaviorError,
@@ -217,6 +217,39 @@ NO_REPORT = "Model returned no final written report"
 # answer budget thinking. The detail names the limit, so it starts like this.
 ANSWER_CUT_OFF = "the model spent its whole answer budget"
 
+
+class _AttemptTools(RunHooks):
+    """Track calls that could have effects even if the SDK never saved them."""
+
+    def __init__(self, previous: list) -> None:
+        self.previous = previous
+        self.started: set[Optional[str]] = set()
+
+    async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+        self.started.add(getattr(context, "tool_call_id", None))
+
+    def kwargs(self, run: Callable) -> dict:
+        # The SDK accepts hooks; lightweight runner adapters can expose only
+        # the original run arguments. Don't probe by re-running on TypeError.
+        try:
+            parameters = inspect.signature(run).parameters
+        except (TypeError, ValueError):
+            return {"hooks": self}
+        if "hooks" in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            return {"hooks": self}
+        return {}
+
+    def uncertain(self, items: list) -> bool:
+        def outputs(history: list) -> set:
+            return {item.get("call_id") for item in history if isinstance(item, dict)
+                    and item.get("type") == "function_call_output" and item.get("call_id")}
+
+        return not self.started <= (outputs(items) - outputs(self.previous))
+
+
+_UNSAVED_TOOLS = "Tool effects may already be in place, but their results were not saved; verify before retrying."
+
+
 class TurnRunner:
     """Runs the turns of the factory's conversations.
 
@@ -306,12 +339,14 @@ class TurnRunner:
             The SDK awaits an awaitable filter result; a caller that has one
             synchronously (tests) only ever sees the plain request, for no
             request of theirs passes the threshold."""
+            original = items
             items = limit_images(items, max_images)
             if clear_outputs is not None:
                 items = clear_outputs(items, instructions)
             if compact_in_turn and request_tokens(items, instructions) > threshold:
                 return self._compact_in_turn(
-                    agent_key, context_id, session, observer, items, instructions
+                    agent_key, context_id, session, observer, items, instructions,
+                    original=original, max_images=max_images,
                 )
             return ModelInputData(input=items, instructions=instructions)
 
@@ -323,7 +358,8 @@ class TurnRunner:
         else:
             async def apply(data: CallModelData) -> ModelInputData:
                 items = await steering.apply(data.model_data.input, session)
-                return budget(items, data.model_data.instructions)
+                result = budget(items, data.model_data.instructions)
+                return await result if inspect.isawaitable(result) else result
 
         return RunConfig(call_model_input_filter=self._guarded_filter(apply))
 
@@ -379,6 +415,9 @@ class TurnRunner:
         observer: Any,
         items: List[Any],
         instructions: Optional[str],
+        *,
+        original: Optional[List[Any]] = None,
+        max_images: Optional[int] = None,
     ) -> ModelInputData:
         """Compact the session mid-run; the request the current call then reads.
 
@@ -392,6 +431,13 @@ class TurnRunner:
         failed, the breaker is locked out) leaves the request as it was: a real
         overflow reaches the turn's own forced compaction and retry.
         """
+        if original is not None:
+            # The provider request can contain input that the SDK has not yet
+            # written. Don't replace such a request with a stale session.
+            saved = await session.get_items()
+            active = self._active_user_suffix(original)
+            if active and self._active_user_suffix(saved) != active:
+                return ModelInputData(input=items, instructions=instructions)
         compacted = await self.compact_session(agent_key, context_id, in_turn=True)
         if compacted:
             self._report_compaction(observer, compacted)
@@ -404,8 +450,20 @@ class TurnRunner:
                 )
                 fresh = []
             if fresh:
-                return ModelInputData(input=fresh, instructions=instructions)
+                return ModelInputData(
+                    input=limit_images(fresh, max_images) if max_images is not None else fresh,
+                    instructions=instructions,
+                )
         return ModelInputData(input=items, instructions=instructions)
+
+    @staticmethod
+    def _active_user_suffix(items: list) -> list:
+        normalized = [item.model_dump(exclude_unset=True) if hasattr(item, "model_dump") else item
+                      for item in items]
+        for i in range(len(normalized) - 1, -1, -1):
+            if isinstance(normalized[i], dict) and normalized[i].get("role") == "user":
+                return normalized[i:]
+        return []
 
     @staticmethod
     def _report_compaction(observer: Any, compacted: Optional[Dict[str, int]]) -> None:
@@ -561,13 +619,17 @@ class TurnRunner:
             async with deadline:
                 while True:
                     spent = used()
-                    result = get_runner().run_streamed(
+                    saved_before = await self._session_mark(session)
+                    tools = _AttemptTools(saved_before)
+                    run_streamed = get_runner().run_streamed
+                    result = run_streamed(
                         starting_agent=agent,
                         input=input_message,
                         context=run_ctx,
                         session=session,
                         max_turns=runner_max_turns(max_turns),
                         run_config=self._run_config(None),
+                        **tools.kwargs(run_streamed),
                     )
                     try:
                         fragments = await self._consume_stream(
@@ -587,6 +649,8 @@ class TurnRunner:
                             # An empty answer after tool calls, as in a top-level
                             # turn: the session keeps the tool results, so ask once
                             # for the report instead of losing the step.
+                            if tools.uncertain(await self._session_mark(session)):
+                                raise AgentError(_UNSAVED_TOOLS) from exc
                             recovered = True
                             logger.warning("Agent %s: recovering a missing final answer once", agent_label)
                             input_message = _MISSING_FINAL_ANSWER
@@ -622,6 +686,14 @@ class TurnRunner:
                     except Exception as exc:
                         if not is_retriable(exc):
                             raise
+                        saved = await self._session_mark(session)
+                        if tools.uncertain(saved):
+                            raise AgentError(_UNSAVED_TOOLS) from exc
+                        if saved != saved_before:
+                            input_message = Interruption(
+                                reason=StopReason.ERROR, task="", agent=agent_label,
+                                detail=f"{type(exc).__name__}: {safe_preview(str(exc), max_length=700)}",
+                            ).resume_input()
                         attempt += 1
                         delay = retry_backoff_seconds(attempt)
                         logger.warning(
@@ -631,7 +703,10 @@ class TurnRunner:
                             delay,
                             exc,
                         )
-                        await asyncio.sleep(delay)
+                        if run_control is None:
+                            await asyncio.sleep(delay)
+                        elif await run_control.wait(delay):
+                            raise asyncio.CancelledError
                         continue
                     ending = "completed"
                     return RunOutcome(self._final_text(result, fragments), None, *used())
@@ -895,6 +970,7 @@ class TurnRunner:
         observer: Any,
         progress: "RunProgress",
         streamed: Optional[List[str]] = None,
+        attempt_tools: _AttemptTools,
     ) -> Tuple[str, Any]:
         """Recover a missing model result once within the original deadline/session."""
         # ``streamed`` collects the answer fragments this attempt renders:
@@ -910,7 +986,7 @@ class TurnRunner:
                         return await self._run_attempt_once(
                             agent, agent_key, run_input, run_ctx, session,
                             stream=stream, observer=observer, progress=progress,
-                            streamed=streamed,
+                            streamed=streamed, attempt_tools=attempt_tools,
                         )
                     except TurnStopped as stop:
                         recoverable = stop.reason == StopReason.ERROR and (stop.detail.startswith(ANSWER_CUT_OFF) or stop.detail in {
@@ -921,6 +997,11 @@ class TurnRunner:
                             raise
                         if run_ctx.run_control is not None and run_ctx.run_control.stop_requested:
                             raise TurnStopped(StopReason.USER_STOP) from None
+                        saved = await self._session_mark(session)
+                        if attempt_tools.uncertain(saved):
+                            raise TurnStopped(StopReason.ERROR, _UNSAVED_TOOLS) from stop
+                        attempt_tools.previous = saved
+                        attempt_tools.started.clear()
                         logger.warning("Agent %s: recovering missing model result once (%s)", agent_key, stop.detail)
                         run_input = Interruption(
                             reason=StopReason.ERROR, task="", agent=agent_key,
@@ -946,6 +1027,7 @@ class TurnRunner:
         observer: Any,
         progress: "RunProgress",
         streamed: Optional[List[str]] = None,
+        attempt_tools: Optional[_AttemptTools] = None,
     ) -> Tuple[str, Any]:
         """One run of the agent. Returns its answer text and the SDK result.
 
@@ -965,6 +1047,9 @@ class TurnRunner:
         fragments: List[str] = []
         result: Any = None
         streamed_calls = 0
+        runner = get_runner()
+        run = runner.run_streamed if stream else runner.run
+        hook_kwargs = attempt_tools.kwargs(run) if attempt_tools is not None else {}
 
         def record_tool_event(event: Any) -> None:
             nonlocal streamed_calls
@@ -999,7 +1084,7 @@ class TurnRunner:
                     steering = control.steering if control is not None else None
                     if steering is not None:
                         steering.new_run()
-                    result = progress.result = get_runner().run_streamed(
+                    result = progress.result = run(
                         agent,
                         run_input,
                         context=run_ctx,
@@ -1012,6 +1097,7 @@ class TurnRunner:
                             observer=observer,
                             context_id=run_ctx.context_id,
                         ),
+                        **hook_kwargs,
                     )
                     if control is not None:
                         control.attach(result)
@@ -1028,7 +1114,7 @@ class TurnRunner:
                         if control is not None:
                             control.detach(result)
                 else:
-                    result = progress.result = await get_runner().run(
+                    result = progress.result = await run(
                         agent,
                         run_input,
                         context=run_ctx,
@@ -1040,6 +1126,7 @@ class TurnRunner:
                             observer=observer,
                             context_id=run_ctx.context_id,
                         ),
+                        **hook_kwargs,
                     )
         except TimeoutError:
             if timeout <= 0 or not deadline.expired():
@@ -1123,6 +1210,7 @@ class TurnRunner:
                     context_id=run_ctx.context_id,
                 )
                 session_mark = await self._session_mark(session)
+                attempt_tools = _AttemptTools(session_mark)
                 try:
                     return await self._run_attempt(
                         agent,
@@ -1134,16 +1222,23 @@ class TurnRunner:
                         observer=observer,
                         progress=progress,
                         streamed=streamed,
+                        attempt_tools=attempt_tools,
                     )
                 except TurnStopped:
                     raise
                 except Exception as exc:
+                    saved = await self._session_mark(session)
+                    if (is_prompt_too_long_error(exc) or is_retriable(exc)) and attempt_tools.uncertain(saved):
+                        raise TurnStopped(StopReason.ERROR, _UNSAVED_TOOLS) from exc
                     if not trimmed and is_prompt_too_long_error(exc) and session is not None:
                         trimmed = True
                         # Whether the failed attempt stored the request: then
                         # the summary holds it, else it is sent again.
-                        stored_request = await self._session_mark(session) != session_mark
-                        compacted = await self.compact_session(agent_key, run_ctx.context_id, force=True)
+                        stored_request = saved != session_mark
+                        compacted = await self.compact_session(
+                            agent_key, run_ctx.context_id, force=True, in_turn=stored_request,
+                            overflow=True,
+                        )
                         if compacted:
                             self._report_compaction(observer, compacted)
                             progress.ledger.forget_open()
@@ -1176,7 +1271,7 @@ class TurnRunner:
                     if not retriable:
                         progress.recorded_failure = True
                         raise AgentError(f"Agent execution failed: {exc}") from exc
-                    if await self._session_mark(session) != session_mark:
+                    if saved != session_mark:
                         run_input = Interruption(
                             reason=StopReason.ERROR,
                             task="",
@@ -1205,12 +1300,9 @@ class TurnRunner:
             reset_current_factory()
 
     @staticmethod
-    async def _session_mark(session: Optional[SQLiteSession]) -> Any:
-        """The newest item of *session*: it changes whenever the SDK stores one."""
-        if session is None:
-            return None
-        items = await session.get_items(limit=1)
-        return items[-1] if items else None
+    async def _session_mark(session: Optional[SQLiteSession]) -> list:
+        """Snapshot history; equal consecutive messages are different appends."""
+        return await session.get_items() if session is not None else []
 
     async def run_agent(
         self,
@@ -1541,7 +1633,7 @@ class TurnRunner:
             # before anything leaves this process (no model call, no tool, no
             # journal write). Every entry point shares this turn core: web chat,
             # lazy agents, the CLI, Continue and a retried attempt alike.
-            admit_turn(self.context_manager, active_context_id, self.config)
+            await asyncio.to_thread(admit_turn, self.context_manager, active_context_id, self.config)
             continuing = context_id is not None or use_active_context
             # Turns of a conversation start only here, one at a time, so a run
             # record that still says "running" was left by a process that ended.

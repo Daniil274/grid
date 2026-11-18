@@ -196,3 +196,8 @@ voice-*.log
 # that are not part of the repository.
 /.map-*
 /.map-discovery.py
+
+# A running server's own state: temporary checkouts and web-push subscriptions
+# it writes into the tree. Never part of the code.
+/.runtime-check.*/
+/examples/*/push/

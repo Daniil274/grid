@@ -516,3 +516,16 @@ test("a press acknowledgement does not undo a change made while it was in flight
   assert.equal(widget.el.querySelector(".uiSelect").value, "price:desc");
   assert.equal(widget.el.querySelector(".uiBlock__status").textContent, "Sent");
 });
+
+test("a read-only copy shows the interface with every control disabled", () => {
+  const widget = renderUiBlock(sampleBlock(), {
+    getMessageId: () => "msg-1",
+    readOnly: true,
+  });
+  const controls = ["button", "input", "select", "textarea"]
+    .flatMap((tag) => widget.el.querySelectorAll(tag));
+  assert.ok(controls.length > 0);
+  assert.equal(controls.every((node) => node.disabled), true);
+  assert.equal(widget.el.querySelector(".uiBlock__status").textContent, "Read-only shared copy");
+  assert.equal(widget.el.classList.contains("is-readOnly"), true);
+});

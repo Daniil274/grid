@@ -10,7 +10,8 @@
  *   the chat on screen opens by itself. A long project shows its latest chats
  *   and a "Show N more" line; archived projects wait folded at the end.
  * - A chat row is one line - title and age - with a "⋯" menu (rename, move to
- *   a project, its tasks, reference-only copy, delete); a double click renames it in place. Opening
+ *   a project, export, share, its tasks, reference-only copy, delete); a double
+ *   click renames it in place. Opening
  *   a chat makes its project the active one, so "New chat" continues there.
  * - A chat is dragged onto a project to move it there, or onto "Chats" to take
  *   it out of any project.
@@ -26,6 +27,7 @@ import { h, icon, replace } from "../lib/dom.js";
 import { dayBucket, plural, shortStamp } from "../lib/format.js";
 import { ICONS } from "./icons.js";
 import { openProjectDialog } from "./project-dialog.js";
+import { api } from "../net/api.js";
 
 const BUCKET_ORDER = ["Today", "Yesterday", "This week", "This month", "Earlier"];
 /** Chats a project shows before "Show N more". */
@@ -203,6 +205,7 @@ export function createConversationList({
   onDelete,
   onMoveToProject,
   onReferenceCopy,
+  onShare,
   onCreateProject,
   onCreateSubproject,
   onUpdateProject,
@@ -327,6 +330,21 @@ export function createConversationList({
     showMenu(anchor, [
       { label: "Rename", icon: ICONS.edit, hint: "double-click", run: () => startRename(conversation, title) },
       onMoveToProject && { label: "Move to project", icon: ICONS.folder, submenu: () => moveItems(conversation, tree) },
+      {
+        label: "Export",
+        icon: ICONS.download,
+        submenu: () => [
+          { label: "Markdown (.md)", icon: ICONS.file, href: api.exportConversationUrl(conversation.id, "md") },
+          { label: "Word (.docx)", icon: ICONS.file, href: api.exportConversationUrl(conversation.id, "docx") },
+          { label: "PDF (.pdf)", icon: ICONS.file, href: api.exportConversationUrl(conversation.id, "pdf") },
+        ],
+      },
+      onShare && (conversation.message_count ?? 0) > 0 && {
+        label: "Share…",
+        icon: ICONS.share,
+        title: "Publish a read-only copy at a private link",
+        run: () => onShare(conversation),
+      },
       { label: "Tasks of this chat", icon: ICONS.check, href: `/tasks?conversation=${encodeURIComponent(conversation.id)}` },
       { label: "Files of this chat", icon: ICONS.file, href: `/files?context=${encodeURIComponent(conversation.id)}` },
       onReferenceCopy && (conversation.message_count ?? 0) > 0 && {
@@ -353,7 +371,7 @@ export function createConversationList({
       plural(conversation.message_count || 0, "message"),
       conversation.workspace ? conversation.workspace : null,
     ].filter(Boolean).join(" · ");
-    // A call of its running turn waits for the user's Allow/Decline (approval-alerts.js).
+    // A call of its running turn waits for the user's Allow/Decline (ui/alerts.js).
     const awaiting = (conversation.awaiting_approval ?? []).length > 0;
     const select = () => {
       // Opening a chat of a project makes that project the one new chats start in.

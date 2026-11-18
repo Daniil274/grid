@@ -91,6 +91,8 @@ from web_chat.entitlements import Entitlement, OwnCredentials, UserCredentials
 from web_chat.limits import TurnCounter, TurnLimits
 from web_chat.personal_agents import PersonalAgentError, PersonalAgents, PersonalAgentStore
 from web_chat.projects import ProjectStore
+from web_chat import push
+from web_chat.push import PushSender
 from web_chat.spend import SpaceMeter
 from web_chat.system_activity import SystemActivity
 from web_chat.systems import ExtraSystem, Resolution, SystemRegistry
@@ -394,6 +396,8 @@ class UserSpace:
         self.layout = layout
         self.require_isolation = require_isolation
         self.turns = TurnBoard()
+        #: This user's browsers, told by Web Push when the page cannot (web_chat.push).
+        self._push_sender: Optional[PushSender] = None
         self.activity = activity
         self.usage = usage
         self.admin = admin
@@ -818,6 +822,9 @@ class UserSpace:
             logs_directory=str(self.layout.logs) if self.layout else None,
             confine_tools=self.require_isolation,
             model_access=self.model_access,
+            # A held call is a person waiting: this space tells that person's
+            # phone, because the page they are looking at may be asleep.
+            review_listener=self._review_hold,
         )
         factory.system_builder = self._builder_access()
         factory.project_store = self.project_store
@@ -1678,6 +1685,82 @@ class UserSpace:
             if gate.resolve_review(approval_id, approve=approve, remember=remember, context_id=context_id):
                 return True
         return False
+
+    # -- telling a phone whose page is asleep ---------------------------------
+    @property
+    def push(self) -> PushSender:
+        """This user's browsers, reached by Web Push (web_chat.push).
+
+        Built on first use: a server nobody has subscribed on writes no key and
+        opens no file.
+        """
+        if self._push_sender is None:
+            self._push_sender = push.sender_for(
+                self.deployment.config_path.parent, self.user_id, send=self._push_transport
+            )
+        return self._push_sender
+
+    #: How a notification reaches the push service; tests put a recorder here.
+    _push_transport: Optional[Callable[[dict[str, Any], str, Any], None]] = None
+
+    def _chat_title(self, context_id: str) -> str:
+        """What the user calls the chat a notification is about."""
+        from web_chat.views import conversation_title
+
+        for view in self.context_manager().conversation_views():
+            if view["id"] == context_id:
+                return conversation_title(view)
+        return "New chat"
+
+    def _tell(self, message: dict[str, Any]) -> None:
+        """Send one notification beside the turn, if anyone is subscribed."""
+        sender = self.push
+        if not len(sender.store):
+            return
+
+        async def deliver() -> None:
+            try:
+                await sender.anotify(message)
+            except Exception:  # a phone that cannot be told must not fail a turn
+                logger.warning("Push notification failed", exc_info=True)
+
+        try:
+            self.turns.spawn(deliver(), name="push-notification")
+        except RuntimeError:  # no loop (a test, a shutdown): nothing to tell
+            pass
+
+    def notify_answer(self, context_id: str, text: str = "", agent: str = "") -> None:
+        """A turn of this space ended with an answer: tell the user's phone.
+
+        This is the moment no page can see while a phone holds the browser in
+        the background - the reason the notification starts here (web_chat.push).
+        """
+        self._tell(
+            push.answer_message(
+                context_id=context_id, title=self._chat_title(context_id), text=text, agent=agent
+            )
+        )
+
+    def _review_hold(self, review: dict[str, Any]) -> None:
+        """The action policy's listener: a call waits for this user's answer."""
+        try:
+            self.notify_approval(review)
+        except Exception:  # telling a phone must never refuse an agent's call
+            logger.warning("Could not notify about a held call", exc_info=True)
+
+    def notify_approval(self, review: dict[str, Any]) -> None:
+        """A call of a running turn waits for the user's Allow/Decline."""
+        context_id = review.get("context_id")
+        if not context_id:
+            return
+        self._tell(
+            push.approval_message(
+                context_id=context_id,
+                title=self._chat_title(context_id),
+                tool=str(review.get("tool") or "a tool"),
+                approval_id=str(review.get("approval_id") or ""),
+            )
+        )
 
     def policy_filters(self) -> Optional[dict[str, Any]]:
         """The user's policy switch - every filter and the default - or None when

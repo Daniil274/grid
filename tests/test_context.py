@@ -59,19 +59,21 @@ class TestContextManager:
         assert {k: v for k, v in message.metadata.items() if k != "message_id"} == metadata
         assert message.metadata["message_id"]
     
-    def test_add_message_history_trimming(self):
-        """Test that message history is trimmed when exceeding max_history."""
+    def test_only_model_projections_trim_history(self):
         cm = ContextManager(max_history=3)
         
         # Add 5 messages (exceeds max_history of 3)
         for i in range(5):
             cm.add_message("user", f"Message {i}")
         
-        assert len(cm._conversation_history) == 3
-        # Should keep the last 3 messages
-        assert cm._conversation_history[0].content == "Message 2"
-        assert cm._conversation_history[1].content == "Message 3"
-        assert cm._conversation_history[2].content == "Message 4"
+        assert [m.content for m in cm.conversation_snapshot()] == [f"Message {i}" for i in range(5)]
+        assert [m["content"] for m in cm.get_conversation_history_as_sdk_messages()] == [
+            "Message 2", "Message 3", "Message 4"
+        ]
+        assert "Message 1" not in cm.get_conversation_context()
+        assert "Message 2" in cm.get_conversation_context()
+        cm.replace_conversation_history(cm.conversation_snapshot())
+        assert len(cm.conversation_snapshot()) == 5
     
     def test_add_message_with_persistence(self, temp_dir):
         """Test adding message with persistence enabled."""
@@ -123,9 +125,8 @@ class TestContextManager:
         assert len(cm._execution_history) == 1
         assert cm._execution_history[0] == execution
     
-    def test_add_execution_history_trimming(self):
-        """Test that execution history is trimmed when too long."""
-        cm = ContextManager(max_history=2)  # This means execution limit is 4
+    def test_add_execution_history_is_not_trimmed(self):
+        cm = ContextManager(max_history=2)
         
         # Add 6 executions (exceeds limit of 4)
         for i in range(6):
@@ -140,9 +141,8 @@ class TestContextManager:
             )
             cm.add_execution(execution)
         
-        assert len(cm._execution_history) == 4
-        # Should keep the last 4 executions
-        assert cm._execution_history[0].agent_name == "agent_2"
+        assert len(cm._execution_history) == 6
+        assert cm._execution_history[0].agent_name == "agent_0"
         assert cm._execution_history[-1].agent_name == "agent_5"
     
     def test_get_conversation_context_empty(self):

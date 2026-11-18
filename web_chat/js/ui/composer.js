@@ -127,7 +127,11 @@ export function createComposer({
     for (const file of files) {
       // Judge pictures by their bytes, not their label: Android pickers hand
       // over real images with an empty or wrong file.type.
+      const item = { id: (nextId += 1), kind: null, name: file.name || "Image", bytes: file.size, pending: true };
+      attachments.push(item);
+      renderTray();
       const sniffed = await sniffImageType(file);
+      if (!attachments.includes(item)) continue;
       const kind = (sniffed || ACCEPTED_TYPES.includes(file.type)) ? "image" : "file";
       const limits = uploads();
       const maximum = kind === "image" ? MAX_IMAGES : limits.max_files;
@@ -135,15 +139,16 @@ export function createComposer({
         : !limits.enabled ? "File uploads are off on this server."
         : file.size > limits.max_file_mb * 1024 * 1024 ? `${file.name} is larger than ${limits.max_file_mb} MB.` : null;
       if (reason) {
+        remove(item.id);
         toast(reason, { tone: "error" });
         continue;
       }
       if (count(kind) >= maximum) {
+        remove(item.id);
         toast(`A message can carry at most ${maximum} ${kind === "image" ? "images" : "files"}.`, { tone: "error" });
         continue;
       }
-      const item = { id: (nextId += 1), kind, name: file.name || "Image", bytes: file.size, pending: true };
-      attachments.push(item);
+      item.kind = kind;
       renderTray();
       try {
         if (kind === "image") item.url = await imageToDataUrl(file);

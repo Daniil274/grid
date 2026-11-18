@@ -112,7 +112,7 @@ const RESTORE_FRAMES = 8;
 export function createTranscript({
   container, emptyState, jumpButton, onEditMessage, onSpeakMessage, onReportMessage, onContinue, onSwitchVersion,
   onDeleteMessage, onForkMessage, onRetryMessage, onContinueInNewChat, onRestoreCheckpoint, executionMode = "segmented", onExecutionModeToggle = null,
-  onUiSave = null, onUiSubmit = null,
+  onUiSave = null, onUiSubmit = null, readOnly = false,
 }) {
   /** Live message handles by id - the speech player reports state by id. */
   const messages = new Map();
@@ -366,7 +366,7 @@ export function createTranscript({
      */
     add(options, { reveal = true } = {}) {
       setEmpty(false);
-      const message = createMessage({ ...options, executionMode: workMode, onExecutionModeToggle, onContinueInNewChat, onEdit: onEditMessage, onSpeak: onSpeakMessage, onReport: onReportMessage, onRetry: onRetryMessage, onContinue, onSwitchVersion, onDelete: onDeleteMessage, onFork: onForkMessage, onRestore: onRestoreCheckpoint, onUiSave, onUiSubmit });
+      const message = createMessage({ ...options, readOnly, executionMode: workMode, onExecutionModeToggle, onContinueInNewChat, onEdit: onEditMessage, onSpeak: onSpeakMessage, onReport: onReportMessage, onRetry: onRetryMessage, onContinue, onSwitchVersion, onDelete: onDeleteMessage, onFork: onForkMessage, onRestore: onRestoreCheckpoint, onUiSave, onUiSubmit });
       messages.set(message.id, message);
       container.append(message.el);
       if (options.role === "assistant" && !options.content) makeAnswerLive(message);

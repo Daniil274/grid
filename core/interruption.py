@@ -69,6 +69,20 @@ class StopReason(str, Enum):
 SHUTDOWN = "grid:shutdown"
 
 
+def cancelled_from_outside() -> bool:
+    """Whether the running task itself was cancelled, rather than a future under it.
+
+    ``asyncio.shield`` and a cancelled future raise ``CancelledError`` inside a
+    task that nobody cancelled: ``Task.cancelling()`` stays 0 there, and 1 or
+    more for a real ``task.cancel()``. That distinction matters because the two
+    are not the same thing to the turn: an inner failure - an MCP server that
+    lost its connect, a task of a batch that ended under it - is reported to the
+    agent, while a cancellation of the task is the Stop and ends the turn.
+    """
+    task = asyncio.current_task()
+    return task is None or task.cancelling() > 0
+
+
 @dataclass(frozen=True)
 class StopCause:
     """The chat action that cancelled a turn: a typed marker in ``task.cancel``.

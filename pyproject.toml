@@ -35,6 +35,7 @@ dependencies = [
     "mcp>=1.19,<2",
     "httpx>=0.25.0",
     "cryptography>=42",  # web_chat.vault seals users' keys; web_chat.chatgpt checks OpenAI's ID tokens
+    "pywebpush>=2.0",  # web_chat.push: the notification a phone gets while its page is asleep
     # openai 2.45 made InputTokensDetails.cache_write_tokens required, which
     # openai-agents 0.7 does not pass: agents.usage.Usage() fails.
     "openai>=2.16,<2.45",
@@ -56,6 +57,8 @@ dependencies = [
     "pypdf>=5",  # web_fetch reads PDF documents
     "nbformat>=5.10.0",
     "Pillow>=10.0.0",
+    "reportlab>=4.0,<6",  # web_chat.export: a chat as PDF
+    "python-docx>=1.1,<2",  # web_chat.export: a chat as Word
 ]
 
 [project.optional-dependencies]

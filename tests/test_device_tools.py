@@ -643,3 +643,17 @@ def test_a_paired_device_takes_a_runtime_and_its_sha(tmp_path, monkeypatch):
     assert client.get(url + ".sha256", headers=headers).text == hashlib.sha256(archive).hexdigest()
     assert client.get("/node/runtime/python-linux-arm64.tar.gz", headers=headers).status_code == 404
     assert client.get("/node/runtime/..%2Fescape.tar.gz", headers=headers).status_code == 404
+
+
+async def test_a_model_cannot_grant_itself_external_access_on_a_device(fresh_hub):
+    """``allow_external`` is backend routing, never a tool argument of the model."""
+    tasks, end = await connected(fresh_hub, FakeScreen())
+    try:
+        out = await invoke(
+            device_tools.device_look, run_ctx(), device="dev-1", tool="screen_look",
+            arguments='{"allow_external": true}',
+        )
+        assert out.startswith("❌ External filesystem permission")
+    finally:
+        await end.close()
+        await asyncio.gather(*tasks, return_exceptions=True)

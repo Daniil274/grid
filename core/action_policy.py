@@ -433,6 +433,11 @@ class ActionGate:
         # Held calls someone can answer live: the answer, and the run it grants to.
         self._waiters: dict[str, tuple[asyncio.Future, ActionRunState]] = {}
         self._review_lock = threading.Lock()
+        #: Called with the review's metadata when a call starts waiting for the
+        #: user - the moment a page may be asleep and a phone has to be told
+        #: (web_chat.push). Counts as a listener of a person's answer, so it must
+        #: not block: whoever sets it schedules the telling itself.
+        self.review_listener: Optional[Callable[[dict], None]] = None
 
     async def aclose(self):
         if self.validator is not None and hasattr(self.validator, "aclose"):
@@ -1018,6 +1023,22 @@ class ActionGate:
         future = asyncio.get_running_loop().create_future()
         with self._review_lock:
             self._waiters[approval_id] = (future, run)
+        # The call is held now, and the user may be looking at a phone rather
+        # than at the chat: tell whoever listens, before the wait begins.
+        listener = self.review_listener
+        if listener is not None:
+            try:
+                listener(
+                    {
+                        "approval_id": approval_id,
+                        "tool": tool_name,
+                        "kind": kind,
+                        "context_id": run.root.context_id,
+                        "run_id": run.run_id,
+                    }
+                )
+            except Exception:  # a listener that fails must not refuse the call
+                logger.warning("Action-policy review listener failed", exc_info=True)
         async with run.lock:
             self._record(
                 run, tool_name, kind, digest, "review", "policy_check",
@@ -1126,10 +1147,13 @@ class ActionGate:
                 }
                 projected_arguments = self._project(arguments, sensitive_fields)
                 filter_name, selected = self.config.filter(root.filter)
+                resolved_effect = effect_of(self.config, tool_name, kind, effect)
+                if kind == "mcp" and resolved_effect is None:
+                    raise PolicyDenied("mcp_effect_not_configured")
                 routing: Routing = route_call(
                     self.config,
                     selected,
-                    effect_of(self.config, tool_name, kind, effect),
+                    resolved_effect,
                     arguments,
                     run.flow_kinds,
                     self._locator(raw_ctx),

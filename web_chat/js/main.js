@@ -38,6 +38,7 @@ import "./ui/overlay.js";
 import { createTranscript } from "./ui/transcript.js";
 import { openReportDialog } from "./ui/report-dialog.js";
 import { openMigrationDialog, sourceConversationId } from "./ui/migration-dialog.js";
+import { openShareDialog } from "./ui/share-dialog.js";
 import { renderReferenceBanner } from "./ui/reference-banner.js";
 import { openWorkspaceDialog } from "./ui/workspace-dialog.js";
 import { setWorkspaceChat } from "./lib/workspace-links.js";
@@ -360,6 +361,9 @@ async function boot() {
       } catch (error) {
         toast(error.message, { tone: "error" });
       }
+    },
+    onShare: (conversation) => {
+      openShareDialog({ conversation });
     },
     onMoveToProject: async (contextId, projectId) => {
       try {

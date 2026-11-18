@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createStore } from "../web_chat/js/lib/store.js";
-import { answerPreview, createAlerts, notificationProblem } from "../web_chat/js/ui/alerts.js";
+import { answerPreview, applicationServerKey, createAlerts, notificationProblem, subscribeToPush } from "../web_chat/js/ui/alerts.js";
 
-function setup({ permission = "default", contextId = "chat-a", visible = true, focused = true, clock = { at: 0 }, Notifier: Supplied, worker = null } = {}) {
+function setup({ permission = "default", contextId = "chat-a", visible = true, focused = true, clock = { at: 0 }, Notifier: Supplied, worker = null, push = null } = {}) {
   const store = createStore({ contextId, conversations: [] });
   const listeners = new Map();
   const doc = {
@@ -45,6 +45,7 @@ function setup({ permission = "default", contextId = "chat-a", visible = true, f
   const stop = createAlerts({
     store, doc, Notifier: Supplied ?? Notifier, say,
     worker: Promise.resolve(worker),
+    push: push ?? (() => Promise.resolve(null)),
     onOpen: (id) => opened.push(id),
     focusWindow: () => focusedWindow++,
     now: () => clock.at,
@@ -336,4 +337,77 @@ test("a browser that already granted is not asked again", () => {
   const { store, toasts } = setup({ permission: "granted" });
   store.set({ streaming: true });
   assert.equal(toasts.length, 0);
+});
+
+// -- what a phone needs besides the page: push from the server -------------
+
+test("a browser that already granted is signed up for push at once", async () => {
+  const signed = [];
+  const worker = { pushManager: {} };
+  setup({ permission: "granted", worker, push: (options) => { signed.push(options); return Promise.resolve(null); } });
+  await settle();
+  // No tap is needed to repeat a subscription: it is the device's, not the visit's.
+  assert.equal(signed.length, 1);
+  // The page hands on the registration it already registered, not a promise anew.
+  assert.deepEqual(await signed[0].worker, worker);
+});
+
+test("a browser that granted on the toast is signed up for push then", async () => {
+  const signed = [];
+  const { store, toasts } = setup({ permission: "default", push: () => { signed.push(1); return Promise.resolve(null); } });
+  store.set({ streaming: true });
+  assert.equal(signed.length, 0); // nothing to subscribe before the permission
+  toasts[0].options.actions[0].run();
+  await settle();
+  assert.equal(signed.length, 1);
+});
+
+test("subscribing posts this browser's own subscription to the server", async () => {
+  const asked = [];
+  const subscription = { endpoint: "https://push.example/e1", toJSON: () => ({ endpoint: "https://push.example/e1", keys: { p256dh: "k", auth: "a" } }) };
+  const registration = {
+    pushManager: {
+      getSubscription: async () => null,
+      subscribe: async (options) => {
+        asked.push(options);
+        return subscription;
+      },
+    },
+  };
+  const calls = [];
+  const request = async (url, options = {}) => {
+    calls.push({ url, options });
+    if (url === "/api/push/public-key") return { ok: true, json: async () => ({ public_key: "BAAB" }) };
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  const made = await subscribeToPush({ worker: Promise.resolve(registration), request });
+
+  assert.equal(made, subscription);
+  assert.equal(asked[0].userVisibleOnly, true);
+  assert.deepEqual([...asked[0].applicationServerKey], [4, 0, 1]);
+  const posted = calls.find((call) => call.url === "/api/push/subscribe");
+  assert.equal(posted.options.method, "POST");
+  assert.deepEqual(JSON.parse(posted.options.body), { subscription: subscription.toJSON() });
+});
+
+test("an existing subscription is kept, not made again", async () => {
+  const existing = { endpoint: "https://push.example/e1", toJSON: () => ({ endpoint: "https://push.example/e1" }) };
+  let madeAgain = 0;
+  const registration = {
+    pushManager: { getSubscription: async () => existing, subscribe: async () => { madeAgain++; return null; } },
+  };
+  const request = async (url) =>
+    url === "/api/push/public-key" ? { ok: true, json: async () => ({ public_key: "BAAB" }) } : { ok: true, json: async () => ({}) };
+  assert.equal(await subscribeToPush({ worker: Promise.resolve(registration), request }), existing);
+  assert.equal(madeAgain, 0);
+});
+
+test("a browser without a push service signs up for nothing", async () => {
+  assert.equal(await subscribeToPush({ worker: Promise.resolve({}), request: async () => { throw new Error("asked"); } }), null);
+  assert.equal(await subscribeToPush({ worker: Promise.resolve(null), request: async () => { throw new Error("asked"); } }), null);
+});
+
+test("the subscription key is the server's public point, as bytes", () => {
+  assert.deepEqual([...applicationServerKey("BAAB")], [4, 0, 1]);
+  assert.deepEqual([...applicationServerKey("-_8")], [251, 255]);
 });

@@ -19,10 +19,20 @@ import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.interruption import cancelled_from_outside
 from core.managers.mcp_manager import ResilientMCPServerStdio
 from utils.path_utils import server_roots
 
 logger = logging.getLogger("grid.agent_factory")
+
+
+class MCPStartError(RuntimeError):
+    """An MCP server did not start.
+
+    The reason reaches the agent as an unavailable tool, never the caller's task
+    as a cancellation: a bare ``CancelledError`` there ends a whole turn, and
+    the turn's record can only call that the user's Stop.
+    """
 
 
 class McpServers:
@@ -40,6 +50,10 @@ class McpServers:
         self._servers: Dict[str, Any] = {}
         # The task that owns each server, and the event that tells it to close.
         self._owners: Dict[str, Tuple["asyncio.Task[None]", asyncio.Event]] = {}
+        # One start per server: the agents of one parallel batch ask for the same
+        # server at the same moment, and a second connect under the first one
+        # ends with a cancellation that belongs to neither of them.
+        self._locks: Dict[str, asyncio.Lock] = {}
 
     def __len__(self) -> int:
         return len(self._servers)
@@ -103,6 +117,15 @@ class McpServers:
         if self.container_id:
             cache_key += f"::{self.container_id}"
 
+        # One caller starts it; the others wait and take the same server.
+        lock = self._locks.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            return await self._started(cache_key, tool_name, tool_config, cwd)
+
+    async def _started(
+        self, cache_key: str, tool_name: str, tool_config: Any, cwd: str
+    ) -> Optional[Any]:
+        """The cached server of *cache_key*, or one started now (the caller holds its lock)."""
         owner = self._owners.get(cache_key)
         if owner is not None and owner[0].done():
             logger.warning("MCP server %s has stopped; starting it again", cache_key)
@@ -254,30 +277,56 @@ class McpServers:
 
         async def own() -> None:
             try:
-                await server.connect()
+                try:
+                    await server.connect()
+                    connected.set_result(None)
+                    await stop.wait()
+                finally:
+                    try:
+                        await server.cleanup()
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to clean up MCP server %s: %s", getattr(server, "name", "unknown"), exc, exc_info=exc
+                        )
             except asyncio.CancelledError:
-                connected.cancel()
+                if not connected.done():
+                    connected.cancel()
                 raise
             except Exception as exc:
-                connected.set_exception(exc)
-                return
-            connected.set_result(None)
-            try:
-                await stop.wait()
-            finally:
-                try:
-                    await server.cleanup()
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to clean up MCP server %s: %s", getattr(server, "name", "unknown"), exc, exc_info=exc
-                    )
+                if not connected.done():
+                    connected.set_exception(exc)
+                else:
+                    raise
 
         task = asyncio.create_task(own(), name=f"mcp-server:{getattr(server, 'name', 'unknown')}")
         try:
             await asyncio.shield(connected)
         except asyncio.CancelledError:
-            # The caller gave up: the server is never handed out, so close it.
             stop.set()
+            if not cancelled_from_outside():
+                # Nobody cancelled this caller: ``own()`` was cancelled while it
+                # connected (its own ``raise`` cancels ``connected``). Shielding
+                # the connection keeps the caller alive, but the cancellation
+                # still arrived here one line later - and passed on as it is, it
+                # ends the turn above and is recorded as the user's Stop, which
+                # the user never pressed. The caller gets the real reason and
+                # goes on without this server (see for_tools).
+                raise MCPStartError(
+                    f"MCP server '{getattr(server, 'name', 'unknown')}' was cancelled while starting"
+                ) from None
+            # The caller gave up: the server is never handed out, so close it.
+            # Don't release the per-server lock while this owner is still alive.
+            if not connected.done():
+                task.cancel()
+            cleanup = asyncio.gather(task, return_exceptions=True)
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    # Further cancellation must not cancel the owner's cleanup.
+                    continue
+            if connected.done() and not connected.cancelled():
+                connected.exception()
             raise
         return task, stop
 

@@ -112,12 +112,21 @@ async def test_allowed_call_executes_and_audits_without_arguments(caplog):
     ],
 )
 async def test_every_configured_kind_is_checked(tool, kind, args):
-    gate, validator, state, ctx = setup_gate()
-    await call(gate, ctx, tool=tool, kind=kind, args=args)
+    gate, validator, state, ctx = setup_gate(**({"tool_effects": {tool: "exec"}} if kind == "mcp" else {}))
+    result = await call(gate, ctx, tool=tool, kind=kind, args=args)
+    assert result.startswith("ran:")
     packet = validator.evaluate.call_args.args[0]
     assert packet["untrusted_action"]["tool"] == tool
     assert packet["untrusted_action"]["kind"] == kind
     assert packet["untrusted_action"]["arguments"] == args
+
+
+async def test_unconfigured_mcp_does_not_execute_or_reach_validator():
+    gate, validator, state, ctx = setup_gate()
+    invoke = AsyncMock()
+    await call(gate, ctx, tool="remote_search", kind="mcp", invoke=invoke)
+    invoke.assert_not_awaited()
+    validator.evaluate.assert_not_awaited()
 
 
 async def test_delegation_runs_and_its_agent_is_judged_call_by_call():
@@ -866,7 +875,10 @@ async def test_mcp_sdk_hook_routes_calls_through_the_context_gate():
 
     import core.agent_factory  # noqa: F401  installs the SDK patches
 
-    gate, _, _, ctx = setup_gate("deny")
+    # An MCP tool declares its effect in the configuration (utils.tool_effects);
+    # without one the gate refuses the call before any judgment. With one, the
+    # SDK hook reaches the gate and the validator, whose deny stands.
+    gate, _, _, ctx = setup_gate("deny", tool_effects={"remote_delete": "exec"})
     ctx.context.factory = SimpleNamespace(action_gate=gate)
     server = SimpleNamespace(name="server", call_tool=AsyncMock())
 

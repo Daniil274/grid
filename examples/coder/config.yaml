@@ -129,6 +129,8 @@ models:
     - deepseek-v4-pro
     - kimi-k3.1-pro
     - gemini-4-argon
+    - glm-opencode
+    - gpt-6-sol
 tools:
   bash_tool:
     type: "function"
@@ -413,9 +415,7 @@ agents:
     # ChatGPT plans, Kimi K3.1 Pro on Kimi Code carries the work, and OpenCode is
     # what keeps the engineer working when both paid routes are out of quota:
     # three providers, so no single one ends the run.
-    model:
-      - glm-latest
-      - deepseek-flash-latest
+    model: deepseek-flash-latest
     timeout: 0
     max_turns: 0
     mcp_enabled: true
