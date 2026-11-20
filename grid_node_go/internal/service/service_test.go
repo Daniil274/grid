@@ -1,6 +1,8 @@
 package service
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -67,6 +69,35 @@ func TestVbsQuoteDoublesInnerQuotes(t *testing.T) {
 func TestInstallNeedsAServer(t *testing.T) {
 	if _, err := Install(Options{Executable: "grid-node"}); err == nil {
 		t.Fatal("install without a server succeeded")
+	}
+}
+
+func TestInstallCreatesTheWorkingFolderTheUnitNames(t *testing.T) {
+	workdir := filepath.Join(t.TempDir(), "GridWorkspace")
+	options := Options{Workdir: workdir}
+	if err := prepareWorkdir(&options); err != nil {
+		t.Fatalf("prepareWorkdir: %v", err)
+	}
+	info, err := os.Stat(workdir)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("the working folder was not created: %v", err)
+	}
+	if !filepath.IsAbs(options.Workdir) {
+		t.Fatalf("the working folder stayed relative: %s", options.Workdir)
+	}
+	unit := RenderUnit(options)
+	if !strings.Contains(unit, "WorkingDirectory="+workdir) {
+		t.Fatalf("the unit does not name the created folder:\n%s", unit)
+	}
+}
+
+func TestPrepareWorkdirAcceptsAnEmptyFolder(t *testing.T) {
+	options := Options{}
+	if err := prepareWorkdir(&options); err != nil {
+		t.Fatalf("an empty working folder failed: %v", err)
+	}
+	if options.Workdir != "" {
+		t.Fatalf("an empty working folder became %q", options.Workdir)
 	}
 }
 

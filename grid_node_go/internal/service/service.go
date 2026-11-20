@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"gridnode/internal/android"
@@ -124,6 +125,9 @@ func homeDir() string {
 
 // Install registers the service and starts it.
 func Install(o Options) (string, error) {
+	if err := prepareWorkdir(&o); err != nil {
+		return "", err
+	}
 	if o.Executable == "" {
 		executable := android.Self()
 		if executable == "" {
@@ -145,6 +149,27 @@ func Install(o Options) (string, error) {
 	default:
 		return installSystemd(o)
 	}
+}
+
+// prepareWorkdir resolves the working folder to an absolute path and creates
+// it. systemd chdirs into WorkingDirectory before it starts the binary, so a
+// unit naming a folder that does not exist dies at once with status 200/CHDIR
+// and restarts forever; a relative path would resolve against the user
+// manager's own directory rather than the one the installer meant. An install
+// that pairs a fresh machine would otherwise leave a service that never runs.
+func prepareWorkdir(o *Options) error {
+	if o.Workdir == "" {
+		return nil
+	}
+	workdir, err := filepath.Abs(o.Workdir)
+	if err != nil {
+		return fmt.Errorf("cannot resolve the workspace %s: %w", o.Workdir, err)
+	}
+	if err := os.MkdirAll(workdir, 0o755); err != nil {
+		return fmt.Errorf("cannot create the workspace %s: %w", workdir, err)
+	}
+	o.Workdir = workdir
+	return nil
 }
 
 // startOnAndroid tells how to run the node where no service manager exists.
@@ -172,13 +197,45 @@ func installSystemd(o Options) (string, error) {
 		_ = run(systemctl, "--user", "daemon-reload")
 		if err := run(systemctl, "--user", "enable", "--now", "grid-node.service"); err != nil {
 			message += fmt.Sprintf("; enabling it failed (%v) - start it with: systemctl --user enable --now grid-node.service", err)
+		} else if err := runQuiet(systemctl, "--user", "is-active", "--quiet", "grid-node.service"); err != nil {
+			// enable --now reports success even when the unit dies right away,
+			// so a crashing service looked like a started one.
+			message += "; enabled, but the service is not running now - see:" +
+				" journalctl --user -u grid-node -n 50 --no-pager"
 		} else {
 			message += "; enabled and started with systemd --user"
 		}
+		message += enableLinger()
 	} else {
 		message += "; systemctl not found - start it with: systemctl --user enable --now grid-node.service"
 	}
 	return message, nil
+}
+
+// enableLinger makes a user service start at boot. Without lingering, a
+// systemd user manager runs only while that user has a session, so the unit is
+// "enabled" yet nothing starts until someone logs in - the usual surprise on a
+// server reached over SSH. Enabling it needs the rights to do so; when that
+// fails the message names the command instead of claiming success.
+func enableLinger() string {
+	loginctl, err := exec.LookPath("loginctl")
+	if err != nil {
+		return ""
+	}
+	// loginctl takes a user name or a numeric id; the id always exists, where
+	// USER may be unset in the environment an installer is started from.
+	account := strconv.Itoa(os.Getuid())
+	output, err := exec.Command(loginctl, "show-user", account, "-p", "Linger").Output()
+	if err != nil {
+		return ""
+	}
+	if strings.TrimSpace(string(output)) == "Linger=yes" {
+		return ""
+	}
+	if err := runQuiet(loginctl, "enable-linger", account); err != nil {
+		return "; without a login session it starts only at sign-in - run: loginctl enable-linger " + account
+	}
+	return "; enabled lingering, so it also starts at boot without a login"
 }
 
 func installLaunchd(o Options) (string, error) {
