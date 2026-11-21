@@ -66,7 +66,14 @@ class OverlayError(ValueError):
 
 
 def user_config_dir() -> Path:
-    """Where the operator's own configuration lives (``GRID_CONFIG_DIR`` wins)."""
+    """Where the operator's own configuration lives (``GRID_CONFIG_DIR`` wins).
+
+    The default is the machine's own home - ``~/.grid/config`` - because that is
+    the one place a checkout cannot touch and a container cannot take away with
+    it. It is the home of the *process that runs the server*, so a layer written
+    from somewhere else (another machine, another container's ``/home``) is not
+    the layer the server reads.
+    """
     override = os.environ.get(ENV_DIR, "").strip()
     if override:
         return Path(override).expanduser().resolve(strict=False)
@@ -280,6 +287,31 @@ def discover(root: Optional[Path] = None) -> List[Path]:
     return seen
 
 
+def ensure_layer() -> List[Path]:
+    """Take the live configuration over on the first start; the files it adopted.
+
+    A layer nobody ever filled does not protect anything: the server keeps
+    reading the checkout, and the next stash rewrites its models and providers -
+    the failure this module exists to prevent. So the server copies the shipped
+    documents in force into the layer once, at start. After that the layer is
+    the operator's, and git may rewrite the defaults freely.
+
+    It runs only while the layer holds no file at all, so a partly adopted layer
+    (an operator who took over routing.yaml alone) is never filled up behind
+    their back. Files that cannot be written are skipped: a read-only home must
+    not stop the server, it only leaves those files on the shipped default.
+    """
+    if adopted_files():
+        return []
+    written: List[Path] = []
+    for path in discover():
+        try:
+            written.append(adopt(path))
+        except OSError:
+            continue
+    return written
+
+
 def _relative(path: Path) -> str:
     try:
         return str(Path(path).resolve(strict=False).relative_to(PROJECT_ROOT))
@@ -306,6 +338,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         for target in targets:
             overlay = adopt(target)
             print(f"adopted  {_relative(target)}  ->  {overlay}")
+        return 0
+
+    if command in ("bootstrap", "ensure"):
+        written = ensure_layer()
+        if not written:
+            print(f"Nothing to take over: {user_config_dir()} already holds the configuration.")
+            return 0
+        for overlay in written:
+            print(f"adopted  {_relative(PROJECT_ROOT / overlay.relative_to(user_config_dir()))}")
+        print(f"into  {user_config_dir()}")
         return 0
 
     if command == "show":

@@ -201,3 +201,65 @@ def test_an_edit_of_the_user_layer_reaches_the_next_turn(project):
     user_config.write_text(base, text)
     assert config.maybe_reload() is True
     assert config.config.agents["main"].description == "edited"
+
+
+def test_the_first_start_takes_the_live_configuration_over(project):
+    """Without an adopted layer the server reads the checkout, and the next stash rewrites it."""
+    taken = user_config.ensure_layer()
+    assert taken
+    assert {path.relative_to(user_config.user_config_dir()).as_posix() for path in taken} == {
+        "catalog/models.yaml",
+        "catalog/providers.yaml",
+    }
+
+    # A checkout of an older commit drops the provider from the shipped catalog.
+    shipped = (project / "catalog" / "providers.yaml").read_text(encoding="utf-8")
+    (project / "catalog" / "providers.yaml").write_text("version: 1\nproviders: {}\n", encoding="utf-8")
+
+    config = Config(str(project / "config.yaml"))
+    assert "opencode" in config.config.providers
+    assert config.config.models["glm-flash"].provider == "opencode"
+    assert shipped  # the default is still the checkout's business
+
+
+def test_the_layer_is_taken_over_once(project):
+    """A partly adopted layer is the operator's choice, not something to fill up behind them."""
+    user_config.adopt(project / "catalog" / "models.yaml")
+    assert user_config.ensure_layer() == []
+    assert {path.as_posix() for path in user_config.adopted_files()} == {"catalog/models.yaml"}
+
+
+def test_the_page_revision_is_the_file_in_force(project):
+    """The page shows the layer, so its revision must be the layer's - not the checkout's.
+
+    Hashing the checkout made a correct edit fail as "changed since it was loaded"
+    for as long as the operator had a file of their own.
+    """
+    import hashlib
+
+    from web_chat.deployment import Deployment
+
+    deployment = Deployment(config_path=str(project / "config.yaml"), routing_path=None)
+    layer_text = user_config.current_text(project / "config.yaml")
+    assert deployment.config_revision() == hashlib.sha256(layer_text.encode("utf-8")).hexdigest()
+
+    user_config.adopt(project / "config.yaml")
+    (project / "config.yaml").write_text(
+        layer_text.replace("description: hello", "description: from the checkout"), encoding="utf-8"
+    )
+    assert deployment.config_revision() == hashlib.sha256(layer_text.encode("utf-8")).hexdigest()
+    assert deployment.config_yaml() == layer_text
+
+
+def test_a_save_after_adoption_is_not_refused_as_stale(project):
+    """A git operation under an adopted layer is not a concurrent edit by the user."""
+    from web_chat.deployment import Deployment
+
+    deployment = Deployment(config_path=str(project / "config.yaml"), routing_path=None)
+    user_config.adopt(project / "config.yaml")
+    (project / "config.yaml").write_text("providers: {}\n", encoding="utf-8")  # as a checkout would
+
+    text = deployment.config_yaml().replace("description: hello", "description: saved from the page")
+    deployment.save_yaml_config(text, None)
+    assert "description: saved from the page" in user_config.current_text(project / "config.yaml")
+    assert "providers: {}" in (project / "config.yaml").read_text(encoding="utf-8")

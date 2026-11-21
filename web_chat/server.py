@@ -703,7 +703,7 @@ class WebChatServer:
             "model_catalog": {**registry.models, **resolved.get("models", {})},
             "registry_models": registry.models,
             "provider_catalog": {**registry.providers, **resolved.get("providers", {})},
-            "revision": hashlib.sha256(file.path.read_bytes()).hexdigest(),
+            "revision": self.deployment.config_revision(file.key),
             "raw_yaml": self.deployment.config_yaml(file.key),
             # The forms are drawn from the schema, so every setting it knows is editable.
             "schema": config_schema(),
@@ -1565,9 +1565,8 @@ class WebChatServer:
             body: SettingsStructuredUpdateRequest, user: User = Depends(admin)
         ) -> JSONResponse:
             try:
-                current = self.deployment.config_file(body.target).path.read_bytes()
                 expected = getattr(body, "revision", None)
-                if expected and hashlib.sha256(current).hexdigest() != expected:
+                if expected and self.deployment.config_revision(body.target) != expected:
                     raise RuntimeError("Configuration changed since it was loaded; reload before saving.")
                 self.deployment.save_structured_config(body.config, body.target)
             except Exception as exc:
@@ -1579,8 +1578,7 @@ class WebChatServer:
             body: SettingsYamlUpdateRequest, user: User = Depends(admin)
         ) -> JSONResponse:
             try:
-                current = self.deployment.config_file(body.target).path.read_bytes()
-                if body.revision and hashlib.sha256(current).hexdigest() != body.revision:
+                if body.revision and self.deployment.config_revision(body.target) != body.revision:
                     raise RuntimeError("Configuration changed since it was loaded; reload before saving.")
                 self.deployment.save_yaml_config(body.yaml_content, body.target)
             except Exception as exc:

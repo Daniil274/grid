@@ -701,12 +701,17 @@ def test_the_shipped_catalog_hands_the_usage_page_its_systems_models():
     snapshot = UsageSnapshot(
         lambda: Plans(lambda: CONFIG), lambda: merged, vault=Vault(), clock=lambda: NOW,
         local_cli_login=lambda: True,
+        # The keys of the subscription are named in the file; their secrets come
+        # from here, so the test says which ones exist instead of borrowing a .env.
+        environ={"OPENCODE_API_KEY": "oc_sk_main", "OPENCODE_RESERVE_API_KEY": "oc_sk_reserve"},
     )
     # A subscription that reports its own windows is a card per key, so the
     # operator sees which subscription is spent (web_chat.opencode_quota).
     sources = by_id(snapshot.snapshot(admin()))
     assert "server:opencode:main" in sources
+    assert "server:opencode:reserve" in sources
     assert sources["server:opencode:main"]["kind"] == "server"
+    assert sources["server:opencode:reserve"]["kind"] == "server"
 
 
 @pytest.mark.asyncio

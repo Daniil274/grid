@@ -39,6 +39,20 @@ All notable changes to Grid are recorded here. The format follows
 - Per-key cards are decided by the provider's endpoint, not by a new
   `usage.mode` value, so a config written for an older server keeps working and
   a mode this server does not know cannot fail validation.
+- The configuration page draws a provider's `api_keys` as one fold per key
+  (add, remove, move up/down) instead of dropping the field, so every key of a
+  provider is visible and editable there.
+- A single `api_key` written beside `api_keys` is one more key, tried last,
+  rather than a validation error: a key pasted into the file to unblock a
+  server is used instead of stopping it.
+
+### Fixed
+
+- The configuration page's revision is the revision of the document *in force*.
+  It used to hash the checkout's file while showing the user layer's text, so
+  once the operator had a file of their own every save was refused as
+  "configuration changed since it was loaded" - the page showed one version and
+  the server compared another.
 
 
 ## [0.2.0] - 2026-10-23

@@ -14,6 +14,7 @@ can still route between its own agents.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 from pathlib import Path
@@ -419,6 +420,19 @@ class Deployment:
         from core import user_config
 
         return user_config.current_text(self.config_file(target).path)
+
+    def config_revision(self, target: Optional[str] = None) -> str:
+        """The revision of the document *in force*, which is the one the page shows.
+
+        Hashing the checkout's file instead used to make every save fail once the
+        operator had a file of their own: the page showed the user-layer text and
+        sent its hash, while the endpoint compared it with the repository's, so a
+        correct edit was refused as "changed since it was loaded" - forever.
+        """
+        from core import user_config
+
+        text = user_config.current_text(self.config_file(target).path)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def save_structured_config(self, payload: Dict[str, Any], target: Optional[str] = None) -> None:
         """Validate and write a config; the caller rebuilds the spaces.

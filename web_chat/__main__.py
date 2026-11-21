@@ -219,6 +219,21 @@ def main() -> None:
     except PermissionError as exc:
         logging.getLogger("grid.web_chat").warning(".env is not readable, skipped: %s", exc)
 
+    # The live configuration belongs to this machine, not to the checkout: on the
+    # first start the shipped catalogs, policies and system configs are copied
+    # into ~/.grid/config (core.user_config). From then on a stash, a checkout of
+    # an older commit or a revert rewrites only the defaults - never the models
+    # and providers the running server uses. A read-only home leaves the files on
+    # the shipped default instead of refusing to start.
+    try:
+        from core import user_config
+
+        taken = user_config.ensure_layer()
+        if taken:
+            print(f"Config layer: {user_config.user_config_dir()} ({len(taken)} file(s) taken over)")
+    except OSError as exc:
+        logging.getLogger("grid.web_chat").warning("Config layer is not writable: %s", exc)
+
     deployment = Deployment(
         config_path=args.config,
         routing_path=args.routing,

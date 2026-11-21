@@ -144,7 +144,7 @@ export class SchemaKit {
           return wrap(label, hint, textArea(slot, node, required, key === "description" ? 3 : 7), "wide");
         return wrap(label, hint, textInput(slot, node, required));
       case "array":
-        return this._arrayField(label, hint, node, slot);
+        return this._arrayField(label, hint, node, slot, path);
       case "object":
         return this._objectField(key, label, hint, node, slot, path);
       default:
@@ -152,11 +152,83 @@ export class SchemaKit {
     }
   }
 
-  _arrayField(label, hint, node, slot) {
+  _arrayField(label, hint, node, slot, path) {
     const items = this.resolve(node.items);
     if (items.enum) return wrap(label, hint, chips(slot, () => items.enum), "wide");
     if (items.type === "string") return wrap(label, hint, lineList(slot), "wide");
+    // A list of records is a list of entries tried in order - a provider's keys,
+    // each with its own name and variable. Every one gets a fold of its own, so
+    // the page shows *all* of them instead of the raw JSON of the field.
+    if (items.properties) return this.listForm(label, hint, items, slot, path);
     return wrap(label, hint, jsonArea(slot), "wide");
+  }
+
+  /** A repeatable fieldset: one fold per entry, with add, remove and ordering. */
+  listForm(label, hint, itemSchema, slot, path) {
+    const list = h("div.listForm");
+    const current = () => (Array.isArray(slot.get()) ? slot.get() : []);
+    const write = (next) => slot.set(next.length ? next : undefined);
+    const move = (from, to) => {
+      const copy = [...current()];
+      const [moved] = copy.splice(from, 1);
+      copy.splice(to, 0, moved);
+      write(copy);
+      render();
+    };
+    const render = () => {
+      const entries = current();
+      list.replaceChildren(
+        ...entries.map((value, index) => {
+          const entrySlot = {
+            get: () => current()[index],
+            set: (next) => {
+              const copy = [...current()];
+              if (next === undefined) copy.splice(index, 1);
+              else copy[index] = next;
+              write(copy);
+              render();
+            },
+          };
+          const title = value?.name || value?.api_key_env || `${humanize(label)} ${index + 1}`;
+          const button = (text, title2, disabled, onClick) =>
+            h("button.btn.btn--ghost.btn--small", { type: "button", title: title2, disabled, on: { click: onClick } }, text);
+          return h(
+            "div.mapEntry",
+            {},
+            h(
+              "div.mapEntry__head",
+              {},
+              h("strong", { text: title }),
+              button("Up", "Move earlier", index === 0, () => move(index, index - 1)),
+              button("Down", "Move later", index === entries.length - 1, () => move(index, index + 1)),
+              button("Remove", "Remove this entry", false, () => {
+                if (!window.confirm(`Remove "${title}"?`)) return;
+                const copy = [...current()];
+                copy.splice(index, 1);
+                write(copy);
+                render();
+              }),
+            ),
+            this.objectForm(itemSchema, entrySlot, [...path, String(index)]),
+          );
+        }),
+        h(
+          "button.btn.btn--ghost",
+          {
+            type: "button",
+            on: {
+              click: () => {
+                write([...current(), blankOf(itemSchema)]);
+                render();
+              },
+            },
+          },
+          `Add ${label.toLowerCase()}`,
+        ),
+      );
+    };
+    render();
+    return group(label, hint, list, slot);
   }
 
   _objectField(key, label, hint, node, slot, path) {

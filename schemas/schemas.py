@@ -162,20 +162,28 @@ class ProviderConfig(BaseModel):
         ]
 
     def keys(self) -> List["ProviderKeyConfig"]:
-        """Every declared key in order; a legacy single key reads as a list of one."""
-        if self.api_keys:
-            return list(self.api_keys)
-        if self.api_key_env or self.api_key:
-            return [ProviderKeyConfig(api_key_env=self.api_key_env, api_key=self.api_key)]
-        return []
+        """Every declared key in order.
 
-    @model_validator(mode="after")
-    def _one_form_of_key(self) -> "ProviderConfig":
-        if self.api_keys and (self.api_key_env or self.api_key):
-            raise ValueError(
-                "use either api_keys or api_key/api_key_env, not both: a list already names every key"
+        A top-level ``api_key``/``api_key_env`` beside ``api_keys`` is one more
+        key, tried last: an operator who pastes a key into the file to unblock
+        themselves gets it used instead of a server that refuses to start. It is
+        skipped only when the list already names that variable or that secret.
+        """
+        declared = list(self.api_keys)
+        if self.api_key_env or self.api_key:
+            legacy = ProviderKeyConfig(
+                name="config" if self.api_key and not self.api_key_env else "",
+                api_key_env=self.api_key_env,
+                api_key=self.api_key,
             )
-        return self
+            same = any(
+                (legacy.api_key_env and key.api_key_env == legacy.api_key_env)
+                or (legacy.api_key and key.api_key == legacy.api_key)
+                for key in declared
+            )
+            if not same:
+                declared.append(legacy)
+        return declared
 
 
 class ModelConfig(BaseModel):

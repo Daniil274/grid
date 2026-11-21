@@ -74,14 +74,30 @@ def test_a_plan_login_has_no_keys_at_all():
     assert provider_keys(provider, {"OPENAI_API_KEY": "sk-openai"}) == ()
 
 
-def test_a_key_list_and_a_single_key_cannot_both_be_declared():
-    with pytest.raises(ValueError):
-        ProviderConfig(
-            name="opencode",
-            base_url="https://opencode.ai/zen/go/v1",
-            api_key_env="OPENCODE_API_KEY",
-            api_keys=[{"api_key_env": "OPENCODE_RESERVE_API_KEY"}],
-        )
+def test_a_single_key_beside_a_list_is_one_more_key_tried_last():
+    """A key pasted into the file to unblock a server is used, not a refused config."""
+    provider = ProviderConfig(
+        name="opencode",
+        base_url="https://opencode.ai/zen/go/v1",
+        api_key_env="OPENCODE_API_KEY",
+        api_keys=[{"name": "reserve", "api_key_env": "OPENCODE_RESERVE_API_KEY"}],
+    )
+    assert [key.api_key_env for key in provider.keys()] == [
+        "OPENCODE_RESERVE_API_KEY",
+        "OPENCODE_API_KEY",
+    ]
+
+    # The same variable in both forms is one key, not two attempts with one secret.
+    same = ProviderConfig(
+        name="opencode",
+        base_url="https://opencode.ai/zen/go/v1",
+        api_key_env="OPENCODE_API_KEY",
+        api_keys=[{"name": "main", "api_key_env": "OPENCODE_API_KEY"}],
+    )
+    assert len(same.keys()) == 1
+
+
+def test_one_key_entry_names_exactly_one_source():
     with pytest.raises(ValueError):
         ProviderConfig(
             name="opencode",

@@ -75,7 +75,21 @@ class ProviderKey:
 
 
 def _declared_keys(provider: Any) -> list:
-    """The provider's key entries, as its schema holds them (a list, or a legacy single)."""
+    """The provider's key entries in the order they are tried.
+
+    The schema answers this itself when it can (``ProviderConfig.keys``), so a
+    top-level key written beside ``api_keys`` is one more key there as well: a
+    key pasted into the file to unblock a server is used, not refused.
+    """
+    if isinstance(provider, Mapping):
+        declared = list(provider.get("api_keys") or ())
+        env_var, secret = provider.get("api_key_env"), provider.get("api_key")
+        if env_var or secret:
+            declared.append({"api_key_env": env_var, "api_key": secret})
+        return declared
+    keys_of = getattr(provider, "keys", None)
+    if callable(keys_of):
+        return list(keys_of())
     declared = getattr(provider, "api_keys", None) or ()
     if declared:
         return list(declared)
