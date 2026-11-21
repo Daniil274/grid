@@ -129,7 +129,6 @@ models:
     - deepseek-v4-pro
     - kimi-k3.1-pro
     - gemini-4-argon
-    - glm-opencode
     - gpt-6-sol
 tools:
   bash_tool:

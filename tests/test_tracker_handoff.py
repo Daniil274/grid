@@ -88,7 +88,7 @@ def dynamic_factory(monkeypatch, init_result):
     factory.get_active_context_id = lambda: "ctx-conversation"
     factory.models = SimpleNamespace(
         is_allowed=lambda key: True,
-        sdk_model=lambda key: (object(), SimpleNamespace()),
+        sdk_models=lambda key: [(object(), SimpleNamespace(), "")],
         settings=lambda cfg: None,
         input_modalities=lambda key: ["text"],
     )

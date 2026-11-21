@@ -105,12 +105,15 @@ class Config:
 
     def _read_policy_document(self, reference: str) -> Dict[str, Any]:
         """A policy YAML referenced from this config, as a mapping."""
+        from core import user_config
+
         policy_path = Path(self._resolve_config_relative_path(reference) or "")
         if not policy_path.is_file():
             raise ConfigError(f"Action policy file {policy_path} not found")
         if policy_path.stat().st_size > 1024 * 1024:
             raise ConfigError(f"Action policy file {policy_path} exceeds 1 MiB")
-        document = yaml.safe_load(policy_path.read_text(encoding="utf-8")) or {}
+        # The operator's own policy outlives a checkout of another commit.
+        document = user_config.load_document(policy_path) or {}
         if not isinstance(document, dict):
             raise ConfigError("Action policy file must contain a YAML mapping")
         return document
@@ -151,8 +154,12 @@ class Config:
             if not self.config_path.exists():
                 raise ConfigError(f"Configuration file {self.config_path} not found")
 
-            with open(self.config_path, 'r', encoding='utf-8') as f:
-                raw_config = yaml.safe_load(f)
+            # The repository file is the shipped default; the operator's copy in
+            # ~/.grid/config shadows it, so a stash or a checkout cannot rewrite
+            # the live models, providers and agents (core.user_config).
+            from core import user_config
+
+            raw_config = user_config.load_document(self.config_path)
 
             if not isinstance(raw_config, dict):
                 raise ConfigError("Configuration root must be a YAML mapping")
@@ -363,15 +370,12 @@ class Config:
         from (``catalog/models.yaml`` and friends), so those are watched too:
         an edit of a model binding applies as soon as this runs again.
         """
+        from core import user_config
         from core.model_registry import loaded_registry_files
 
         self._source_stamps = {}
         for path in (self.config_path, *loaded_registry_files()):
-            try:
-                stat = Path(path).stat()
-            except OSError:
-                continue
-            self._source_stamps[Path(path)] = (stat.st_mtime_ns, stat.st_size)
+            self._source_stamps[Path(path)] = user_config.stamp(path)
 
     def _sources_changed(self) -> bool:
         """Whether a file this config was loaded from changed on disk.
@@ -380,14 +384,11 @@ class Config:
         registry cache names files other configs read as well, and a file this
         config never read cannot have fed it.
         """
+        from core import user_config
         from core.model_registry import loaded_registry_files
 
         for path in (self.config_path, *loaded_registry_files()):
-            try:
-                stat = Path(path).stat()
-            except OSError:
-                continue
-            stamp = (stat.st_mtime_ns, stat.st_size)
+            stamp = user_config.stamp(path)
             known = self._source_stamps.get(Path(path))
             if known == stamp:
                 continue
@@ -548,21 +549,24 @@ class Config:
         return self.config.providers[provider_key]
     
     def get_api_key(self, provider_key: str) -> Optional[str]:
-        """Get API key for provider from environment or config."""
+        """The first key of the provider: the one a request signs with by default."""
+        keys = self.get_api_keys(provider_key)
+        return keys[0].secret if keys else None
+
+    def get_api_keys(self, provider_key: str) -> List[Any]:
+        """Every key of *provider_key* in the order requests try them.
+
+        A provider lists its keys as an agent lists its models: the first one
+        that is not out of quota serves the request. A key whose variable is
+        unset is not in the list, so a second, unused key never breaks the first.
+        """
+        from core.credentials import EnvCredentials
+
         provider = self.get_provider(provider_key)
-        
-        # Direct API key in config (not recommended for production)
-        if provider.api_key:
-            return provider.api_key
-        
-        # Environment variable
-        if provider.api_key_env:
-            api_key = os.getenv(provider.api_key_env)
-            if api_key:
-                return api_key
-        
-        logger.warning(f"No API key found for provider '{provider_key}'")
-        return None
+        keys = EnvCredentials().keys(provider)
+        if not keys:
+            logger.warning(f"No API key found for provider '{provider_key}'")
+        return list(keys)
     
     # Model methods
     def get_model(self, model_key: str) -> ModelConfig:

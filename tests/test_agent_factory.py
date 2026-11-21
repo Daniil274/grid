@@ -458,17 +458,17 @@ class TestAgentFactory:
         factory = AgentFactory(config)
         primary, fallback = Mock(name="primary"), Mock(name="fallback")
 
-        def sdk_model(key):
+        def sdk_models(key):
             if key == "broken":
                 raise CredentialError("No credential for provider 'zai'")
-            return (primary if key == "gpt-4" else fallback), config.get_model("gpt-4")
+            return [(primary if key == "gpt-4" else fallback, config.get_model("gpt-4"), "")]
 
         with patch('core.agent_factory.Agent') as mock_agent_class, \
              patch.object(factory, '_resolve_tools_for_names', return_value=([], [], []), new_callable=AsyncMock), \
              patch.object(factory, '_build_dynamic_agent_instructions', return_value="instr"), \
              patch.object(factory, 'resolve_model_key', side_effect=lambda key: key), \
              patch.object(factory.models, 'is_allowed', return_value=True), \
-             patch.object(factory.models, 'sdk_model', side_effect=sdk_model):
+             patch.object(factory.models, 'sdk_models', side_effect=sdk_models):
             mock_agent_class.return_value = Mock()
 
             await factory.create_dynamic_agent(

@@ -26,6 +26,7 @@ from agents.models.interface import Model
 import httpx
 from openai import APIConnectionError, APIStatusError
 
+from core import key_health
 from core.credentials import CredentialError, credential_error_in
 from core.modalities import IMAGE, MEDIA, NAMES, PDF, replace_modalities, request_modalities
 
@@ -403,6 +404,11 @@ class ModelCandidate:
     vision: Optional[bool] = None
     #: What the model accepts as input (core.model_catalog); None is unknown.
     modalities: Optional[FrozenSet[str]] = None
+    #: The provider key this candidate signs with, when the provider lists several;
+    #: "" for a client that holds no key of its own (managed, a plan login).
+    label: str = ""
+    #: The provider's key in the config, for resting a key that ran out (core.key_health).
+    provider: str = ""
 
     def accepts(self, modality: str) -> Optional[bool]:
         """Whether the model takes *modality*: True, False, or None when unknown.
@@ -600,6 +606,7 @@ class FallbackModel(Model):
                 errors.append(f"{candidate.key}: {type(exc).__name__}: {exc}")
                 originals.append(exc)
                 _report_model_failure(candidate.key, f"{type(exc).__name__}: {exc}")
+                key_health.note_failure(candidate.provider, candidate.label, f"{type(exc).__name__}: {exc}")
                 logger.warning(
                     "Model '%s' failed%s: %s",
                     candidate.key,
@@ -645,6 +652,7 @@ class FallbackModel(Model):
                 errors.append(f"{candidate.key}: {failure}")
                 originals.append(failure)
                 _report_model_failure(candidate.key, str(failure))
+                key_health.note_failure(candidate.provider, candidate.label, str(failure))
                 logger.warning(
                     "Model '%s' reported %s%s",
                     candidate.key,
@@ -665,6 +673,7 @@ class FallbackModel(Model):
                 errors.append(f"{candidate.key}: {type(exc).__name__}: {exc}")
                 originals.append(exc)
                 _report_model_failure(candidate.key, f"{type(exc).__name__}: {exc}")
+                key_health.note_failure(candidate.provider, candidate.label, f"{type(exc).__name__}: {exc}")
                 logger.warning(
                     "Model '%s' stream failed%s: %s",
                     candidate.key,

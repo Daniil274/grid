@@ -18,20 +18,32 @@ providers:
       show_server_usage: true
       note: "Kimi Code (Kimi Plus membership). Usage is tracked from metered model responses."
 
+  # Two subscriptions, one provider: the keys are tried in this order, and a
+  # key that is out of quota hands the request to the next one. The Usage page
+  # reads each key's own windows (web_chat.opencode_quota) and shows one card
+  # per key, so a spent subscription is visible instead of hidden behind the
+  # provider's total. Keys live in .env, never in this file.
   opencode:
     name: opencode
     base_url: https://opencode.ai/zen/go/v1
-    api_key_env: OPENCODE_API_KEY
+    api_keys:
+      - name: main
+        api_key_env: OPENCODE_API_KEY
+      - name: reserve
+        api_key_env: OPENCODE_RESERVE_API_KEY
     default_headers:
       User-Agent: grid-agent-system/1.0
       x-opencode-session: grid-coder
     timeout: 300
     max_retries: 3
     usage:
+      # 'metered' on purpose: each key's windows are read from the endpoint
+      # itself (web_chat.opencode_quota), so the mode only says what the local
+      # spend table shows. A value every version understands means an edit to
+      # this file cannot fail validation on a server that predates a new mode.
       mode: metered
       show_server_usage: true
-      note: "OpenCode Go. Usage is tracked from metered model responses."
-
+      note: "OpenCode Go. Each key reports its own 5-hour, weekly and monthly windows."
   openrouter:
     name: openrouter
     base_url: https://openrouter.ai/api/v1

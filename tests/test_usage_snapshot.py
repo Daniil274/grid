@@ -702,7 +702,11 @@ def test_the_shipped_catalog_hands_the_usage_page_its_systems_models():
         lambda: Plans(lambda: CONFIG), lambda: merged, vault=Vault(), clock=lambda: NOW,
         local_cli_login=lambda: True,
     )
-    assert "server:opencode" in by_id(snapshot.snapshot(admin()))
+    # A subscription that reports its own windows is a card per key, so the
+    # operator sees which subscription is spent (web_chat.opencode_quota).
+    sources = by_id(snapshot.snapshot(admin()))
+    assert "server:opencode:main" in sources
+    assert sources["server:opencode:main"]["kind"] == "server"
 
 
 @pytest.mark.asyncio
@@ -752,7 +756,9 @@ async def test_configured_provider_usage_reports_metered_totals_windows_and_serv
             "opencode": {
                 "name": "OpenCode Go",
                 "base_url": "https://opencode.ai/zen/go/v1",
-                "api_key_env": "OPENCODE_API_KEY",
+                # A subscription reports quota per key: each key is its own card,
+                # whether the config calls its mode 'metered' or 'opencode_go'.
+                "api_keys": [{"name": "main", "api_key_env": "OPENCODE_API_KEY"}],
                 "usage": {"mode": "metered"},
             },
             "openrouter": {
@@ -795,10 +801,13 @@ async def test_configured_provider_usage_reports_metered_totals_windows_and_serv
     assert kimi_srv["metered"]["day"]["total_tokens"] == 50_000
     assert kimi_srv["metered"]["day"]["responses"] == 1
 
-    opencode_srv = sources["server:opencode"]
+    # One card per key of the subscription: the provider's endpoint reports its
+    # own windows, so the total is not shown as if both keys shared one allowance.
+    opencode_srv = sources["server:opencode:main"]
     assert opencode_srv["connected"] is True
-    assert opencode_srv["status"] == "live"
+    assert opencode_srv["status"] == "unknown"  # not read yet: a refresh asks the endpoint
     assert opencode_srv["metered"]["day"]["total_tokens"] == 200_000
+    assert "server:opencode" not in sources
 
     or_srv = sources["server:openrouter"]
     assert or_srv["connected"] is True

@@ -51,7 +51,7 @@ ROUTE_LOCKED_MODEL_FIELDS = frozenset({"name", "provider", "price"})
 MAX_REGISTRY_BYTES = 2 * 1024 * 1024
 
 #: Cache of parsed registry files: resolved path -> (mtime_ns, size, mapping).
-_FILE_CACHE: Dict[Path, Tuple[int, int, Dict[str, Dict[str, Any]]]] = {}
+_FILE_CACHE: Dict[Path, Tuple[Tuple[int, int, int, int], Dict[str, Dict[str, Any]]]] = {}
 
 
 def loaded_registry_files() -> List[Path]:
@@ -166,16 +166,21 @@ def _select_registry_files(
 def _read_registry_file(path: Path, kind: str) -> Dict[str, Dict[str, Any]]:
     if not path.is_file():
         raise ConfigError(f"{kind.capitalize()} registry file {path} not found")
-    stat = path.stat()
-    if stat.st_size > MAX_REGISTRY_BYTES:
+    if path.stat().st_size > MAX_REGISTRY_BYTES:
         raise ConfigError(f"{kind.capitalize()} registry file {path} exceeds {MAX_REGISTRY_BYTES} bytes")
+    # The operator's copy in ~/.grid/config shadows the shipped default, so a
+    # git operation on the checkout cannot remove a provider or a model under a
+    # running server (core.user_config).
+    from core import user_config
+
+    stamp = user_config.stamp(path)
     cached = _FILE_CACHE.get(path)
-    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-        return copy.deepcopy(cached[2])
+    if cached is not None and cached[0] == stamp:
+        return copy.deepcopy(cached[1])
 
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
+        loaded = user_config.load_document(path)
+    except (yaml.YAMLError, user_config.OverlayError) as exc:
         raise ConfigError(f"Invalid YAML in {kind} registry {path}: {exc}") from exc
 
     if loaded is None:
@@ -217,7 +222,7 @@ def _read_registry_file(path: Path, kind: str) -> Dict[str, Dict[str, Any]]:
             normalized.setdefault("name", key)
         entries[key] = normalized
 
-    _FILE_CACHE[path] = (stat.st_mtime_ns, stat.st_size, copy.deepcopy(entries))
+    _FILE_CACHE[path] = (stamp, copy.deepcopy(entries))
     return entries
 
 

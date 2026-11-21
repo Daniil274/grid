@@ -215,9 +215,11 @@ class Deployment:
         return self.config_path, self.config
 
     def voice_config_dict(self) -> Dict[str, Any]:
-        """The whole file of :meth:`voice_source`, read fresh."""
+        """The whole file of :meth:`voice_source`, read fresh, the user layer applied."""
         path, _ = self.voice_source()
-        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        from core import user_config
+
+        return user_config.current_document(path)
 
     def voice_enabled(self) -> bool:
         """Whether the chat offers voice at all: ``voice.enabled``, off by default.
@@ -286,16 +288,15 @@ class Deployment:
         return SimpleNamespace(models=models, providers=providers)
 
     def _models_and_providers(self, path: Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        try:
-            stamp = path.stat().st_mtime_ns
-        except OSError:
-            return {}, {}
+        from core import user_config
+
+        stamp = user_config.stamp(path)
         cached = self._usage_files.get(path)
         if cached is not None and cached[0] == stamp:
             return cached[1], cached[2]
         try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError):
+            raw = user_config.load_document(path)
+        except (OSError, yaml.YAMLError, user_config.OverlayError):
             return {}, {}
         if not isinstance(raw, dict):
             return {}, {}
@@ -330,6 +331,7 @@ class Deployment:
                 base_url=spec.get("base_url") or "",
                 api_key_env=spec.get("api_key_env"),
                 api_key=spec.get("api_key"),
+                api_keys=spec.get("api_keys") or (),
                 claude_binary=spec.get("claude_binary"),
                 usage=usage_cfg,
             )
@@ -385,8 +387,10 @@ class Deployment:
         """The deployment-owned registry, not a system's selected subset."""
         from core.model_registry import ModelRegistry, default_registry, load_registry_entries
 
+        from core import user_config
+
         anchor = self.routing_path if self.catalog is not None else self.config_path
-        raw = yaml.safe_load(anchor.read_text(encoding="utf-8")) or {}
+        raw = user_config.current_document(anchor)
         default = default_registry(anchor)
 
         def paths(kind):
@@ -406,10 +410,15 @@ class Deployment:
             registry = self.model_registry()
             field = "models" if target == MODELS_TARGET else "providers"
             return {field: getattr(registry, field)}
-        return yaml.safe_load(self.config_file(target).path.read_text(encoding="utf-8")) or {}
+        from core import user_config
+
+        return user_config.current_document(self.config_file(target).path)
 
     def config_yaml(self, target: Optional[str] = None) -> str:
-        return self.config_file(target).path.read_text(encoding="utf-8")
+        """The config as it is in force: the operator's file, else the shipped default."""
+        from core import user_config
+
+        return user_config.current_text(self.config_file(target).path)
 
     def save_structured_config(self, payload: Dict[str, Any], target: Optional[str] = None) -> None:
         """Validate and write a config; the caller rebuilds the spaces.
@@ -420,9 +429,11 @@ class Deployment:
         from core.model_registry import resolve_document
         from schemas import GridConfig
 
+        from core import user_config
+
         file = self.config_file(target)
         path = file.path
-        original = path.read_text(encoding="utf-8")
+        original = user_config.current_text(path)
         if file.kind in ("models", "providers"):
             from schemas.schemas import ModelConfig, ProviderConfig
             field = file.kind
@@ -445,7 +456,7 @@ class Deployment:
             for dependent in self.config_files():
                 if dependent.kind not in {"catalog", "system"}:
                     continue
-                document = yaml.safe_load(dependent.path.read_text(encoding="utf-8")) or {}
+                document = user_config.current_document(dependent.path)
                 GridConfig(**resolve_document(document, dependent.path, registry_overrides={path.resolve(): entries}))
             current = yaml.safe_load(original) or {}
             updated = {**current, field: entries} if field in current else entries
@@ -462,9 +473,11 @@ class Deployment:
         from core.model_registry import resolve_document
         from schemas import GridConfig
 
+        from core import user_config
+
         file = self.config_file(target)
         path = file.path
-        original = path.read_text(encoding="utf-8")
+        original = user_config.current_text(path)
         if file.kind in ("models", "providers"):
             try:
                 parsed = yaml.safe_load(yaml_content) or {}
@@ -498,26 +511,15 @@ class Deployment:
 
     @staticmethod
     def _atomic_config_write(path: Path, content: str, *, expected: str) -> None:
-        """Replace a config atomically, refusing to overwrite concurrent edits."""
-        import os
-        import tempfile
+        """Write a config the operator owns, never the checkout's default.
 
-        if path.read_text(encoding="utf-8") != expected:
-            raise RuntimeError("Configuration changed since it was loaded; reload before saving.")
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-                temporary = Path(stream.name)
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            # Recheck immediately before replace to avoid clobbering an editor's newer contents.
-            if path.read_text(encoding="utf-8") != expected:
-                raise RuntimeError("Configuration changed since it was loaded; reload before saving.")
-            os.replace(temporary, path)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        The repository file is a shipped default (core.user_config): an edit
+        through the web chat becomes the operator's own copy, so the next
+        ``git stash`` or ``git checkout`` cannot undo it.
+        """
+        from core import user_config
+
+        user_config.write_text(path, content, expected=expected)
 
 
 def _round_trip() -> Any:

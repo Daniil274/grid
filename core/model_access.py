@@ -198,6 +198,24 @@ class ModelAccess:
             )
         return MANAGED_KEY
 
+    def api_keys(self, config: Any, provider_key: str) -> list:
+        """``(label, key)`` of every key a request may sign with, in the order to try.
+
+        A provider lists its keys as an agent lists its models: the first key
+        that is not out of quota serves, and a key the provider refuses hands
+        the request to the next one (core.agent_factory turns this list into
+        the model chain). A managed client holds only the placeholder - its
+        credential is chosen per request by the source - so it has one entry.
+        """
+        provider = config.get_provider(provider_key)
+        if self.managed:
+            return [("", self.api_key(config, provider_key))]
+        keys = config.get_api_keys(provider_key)
+        if not keys:
+            # Let api_key() say why in its own words (a plan login, no key set).
+            return [("", self.api_key(config, provider_key))]
+        return [(key.label, key.secret) for key in keys]
+
     # -- clients ----------------------------------------------------------------
     def client(
         self,

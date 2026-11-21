@@ -4,6 +4,43 @@ All notable changes to Grid are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions use
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `core/user_config.py`: the operator's own configuration lives outside the
+  repository, in `~/.grid/config` (`GRID_CONFIG_DIR` moves it), mirroring the
+  checkout's relative paths. A file in that layer replaces its repository
+  counterpart for reading and is where every edit through the web chat is
+  written back; an absent file means "use the shipped default". A stash, a
+  checkout of an older commit or a revert can therefore no longer change the
+  live models, providers, agents and policies - and a bad line in a commit no
+  longer takes the site down on its next start. `python -m core.user_config
+  list|adopt|show|reset` shows and manages the layer.
+- Several keys per provider, shaped like several models per agent:
+  `ProviderConfig.api_keys` names each key (`name`, `api_key_env` or `api_key`),
+  requests try them in the configured order, and a key that is out of quota
+  hands the request to the next one (`core/credentials.py`,
+  `core/model_access.py`, `core/fallback_model.py`, `core/agent_factory.py`).
+  A key whose variable is unset is left out instead of breaking the provider.
+- `core/key_health.py`: a key the provider refused for quota moves to the end
+  of the order until it resets, and every key stays reachable.
+- Per-key OpenCode Go usage: `web_chat/opencode_quota.py` reads each key's own
+  5-hour, weekly and monthly windows from `GET <base_url>/usage` (a status call
+  that spends nothing), and the Usage page shows one card per key
+  (`web_chat/usage_snapshot.py`). The spent key names the window that refuses
+  and when it resets, and is rested until then.
+
+### Changed
+
+- `catalog/providers.yaml`: OpenCode carries `api_keys: main, reserve` and
+  draws both from the environment (`OPENCODE_API_KEY`,
+  `OPENCODE_RESERVE_API_KEY`); no key is written into a tracked file.
+- Per-key cards are decided by the provider's endpoint, not by a new
+  `usage.mode` value, so a config written for an older server keeps working and
+  a mode this server does not know cannot fail validation.
+
+
 ## [0.2.0] - 2026-10-23
 
 Revision safety foundation for stored conversations. **Prepared, not activated:**

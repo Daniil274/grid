@@ -14,6 +14,11 @@ This module is that one answer:
   page, the lazy page or planning a due ChatGPT step reads it again once its
   TTL has passed. Lazy agents plan on that reading instead of their own token
   estimate as soon as one is available.
+- **OpenCode Go.** A key of this subscription reports its own windows at
+  ``GET <base_url>/usage`` (``web_chat.opencode_quota``): a five-hour, a weekly
+  and a monthly one, each a percentage and a reset. Every key of a provider is
+  its own allowance, so each is a card of its own, and a spent key rests in the
+  order requests try keys in (``core.key_health``).
 - **Own API keys.** OpenRouter describes a key at ``GET /api/v1/key``; the
   other presets say nothing about a key's remaining quota, and that is stated
   as *unavailable* instead of invented. Every offered credential is listed,
@@ -47,6 +52,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
 
 import httpx
 
+from core import key_health
 from core.credentials import PROVIDER_PRESETS, EnvCredentials, preset_for
 from core.lazy.situation import FRESH
 from core.lazy.windows import WINDOWS
@@ -56,6 +62,13 @@ from web_chat.chatgpt_quota import QuotaUnavailable, fetch_usage as fetch_chatgp
 from web_chat.credentials_api import LABELS as KEY_LABELS
 from web_chat.lazy.accounts import CHATGPT, estimated_reading
 from web_chat.limits import utc_day_start, utc_month_start
+from web_chat.opencode_quota import (
+    WINDOW_ORDER as OPENCODE_WINDOW_ORDER,
+    QuotaUnavailable as OpenCodeUnavailable,
+    fetch_usage as fetch_opencode_usage,
+    refusing_until as opencode_refusing_until,
+    window_label as opencode_window_label,
+)
 
 logger = logging.getLogger("grid.usage_snapshot")
 
@@ -229,12 +242,13 @@ async def fetch_openrouter_key(
 
 
 def _window_view(reading: QuotaReading) -> List[dict]:
-    order = {name: index for index, name in enumerate(WINDOWS)}
+    # Shortest window first: Claude Code's own, then an OpenCode Go subscription's.
+    order = {name: index for index, name in enumerate([*WINDOWS, *OPENCODE_WINDOW_ORDER])}
     windows = sorted(reading.windows.values(), key=lambda window: (order.get(window.name, 99), window.name))
     return [
         {
             "name": window.name,
-            "label": WINDOWS[window.name].label if window.name in WINDOWS else window.name.replace("_", " ").title(),
+            "label": WINDOWS[window.name].label if window.name in WINDOWS else opencode_window_label(window.name),
             "used": round(window.used, 1),
             "remaining": round(max(0.0, 100.0 - window.used), 1),
             "resets_at": window.resets_at,
@@ -296,6 +310,8 @@ class UsageSnapshot:
         #: Active readings and key limits, newest per user and source.
         self._chatgpt: Dict[str, QuotaReading] = {}
         self._keys: Dict[tuple, Dict[str, Any]] = {}
+        #: The active quota windows per source (a subscription that reports them, not a key limit).
+        self._quotas: Dict[tuple, QuotaReading] = {}
         self._server_keys: Dict[str, Dict[str, Any]] = {}
         self._errors: Dict[tuple, str] = {}
         self._fetched: Dict[tuple, float] = {}
@@ -356,6 +372,19 @@ class UsageSnapshot:
             preset = preset_for(getattr(provider, "base_url", "") or "")
             if preset is not None and f"key:{preset}" in connected_keys:
                 continue  # the user's own key already pays for this provider
+            # A provider whose endpoint is OpenCode Go reports its own quota
+            # windows per key, whatever ``usage.mode`` says: the mode is a
+            # reporting preference, not the thing that makes the keys readable.
+            # Deciding by the base_url keeps an older config (mode: metered or
+            # auto) working, so a value this server does not know cannot break it.
+            reports_windows = usage_cfg.mode == "opencode_go" or preset == "opencode-go"
+            if reports_windows and self._env_credentials.keys(provider):
+                # A subscription reports its windows per key, and every key is its
+                # own allowance: one card each, so "which account is spent" is read
+                # at a glance. The server's plan belongs to the operator.
+                if user.is_admin:
+                    sources.extend(self._keyed_server_sources(name, provider, now))
+                    continue
             sources.append(self._server_source(user, name, config, now))
         return {"now": now, "plan": self._plan_view(user, entitlement, now), "sources": sources}
 
@@ -626,15 +655,34 @@ class UsageSnapshot:
         connected = stored is not None and stored.get("status") == "ok"
         provider_name, provider = self._provider_for_preset(config, kind)
         usage_cfg = _provider_usage_config(provider)
+        # Only OpenCode Go reports per-key quota windows; its endpoint says so,
+        # whatever ``usage.mode`` the config was written with.
+        reports_windows = kind == "opencode-go" and (
+            usage_cfg.mode == "opencode_go" or preset_for(getattr(provider, "base_url", "") or "") == kind
+        )
         metered_names = [name for name in {kind, provider_name} if name]
         metered = self._metered_summary(metered_names, user.id, now)
         # A key that is gone leaves no limits behind either.
         limits = self._keys.get((user.id, kind)) if connected else None
         windows: List[dict] = []
         action = None
+        observed_at: Optional[float] = None
         if not connected:
             status = "unavailable"
             note = "Not connected: add a key on the Plan page."
+        elif reports_windows:
+            reading = self._quotas.get((user.id, f"key:{kind}"))
+            windows = _window_view(reading) if reading is not None else []
+            observed_at = reading.observed_at if reading is not None else None
+            status = _mode(reading, now) if reading is not None else "unknown"
+            note = (
+                "Read from OpenCode's usage endpoint. Reading it spends nothing."
+                if reading is not None
+                else "Not read yet: refresh to ask OpenCode for this key's windows."
+            )
+            if reading is not None and reading.status == "rejected":
+                note += " This key is out of quota: OpenCode refuses its requests until a window resets."
+            action = {"source": f"key:{kind}", "kind": "fetch", "label": "Refresh", "costs_quota": False}
         elif kind == "openrouter" or usage_cfg.mode == "openrouter_key":
             status = _mode_kind(limits, now)
             note = (
@@ -669,7 +717,9 @@ class UsageSnapshot:
             "detail": f"Your own {label} key",
             "status": status,
             "connected": connected,
-            "observed_at": (limits.get("observed_at") if isinstance(limits, Mapping) else None),
+            "observed_at": observed_at
+            if observed_at is not None
+            else (limits.get("observed_at") if isinstance(limits, Mapping) else None),
             "windows": windows,
             "limits": limits,
             "hint": stored.get("hint") if stored else None,
@@ -680,6 +730,54 @@ class UsageSnapshot:
         if metered is not None:
             source["metered"] = metered
         return source
+
+    def _keyed_server_sources(self, name: str, provider: Any, now: float) -> List[dict]:
+        """One card per key of a provider that reports quota windows itself (OpenCode Go).
+
+        Every key is its own allowance, so the page shows each one separately: a
+        spent key names the window that refuses and when it resets, and the
+        operator reads at a glance which subscription still serves.
+        """
+        keys = self._env_credentials.keys(provider)
+        usage_cfg = _provider_usage_config(provider)
+        metered = self._metered_summary([name], None, now) if usage_cfg.show_server_usage else None
+        sources: List[dict] = []
+        for index, key in enumerate(keys):
+            source_id = f"server:{name}:{key.label}"
+            reading = self._quotas.get(("*", source_id))
+            if reading is None:
+                status = "unknown"
+                note = "Not read yet: refresh to ask OpenCode for this key's windows."
+            else:
+                status = _mode(reading, now)
+                note = "Read from OpenCode's usage endpoint. Reading it spends nothing."
+                if reading.status == "rejected":
+                    note += " This key is out of quota: OpenCode refuses its requests until a window resets."
+            source = {
+                "id": source_id,
+                "kind": "server",
+                "label": f"{getattr(provider, 'name', name) or name} · {key.label}",
+                "detail": "A server key of this subscription",
+                "status": status,
+                "connected": True,
+                "observed_at": reading.observed_at if reading is not None else None,
+                "windows": _window_view(reading) if reading is not None else [],
+                "limits": None,
+                "note": note,
+                "error": self._errors.get(("*", source_id)),
+                "action": {
+                    "source": source_id,
+                    "kind": "fetch",
+                    "label": "Refresh",
+                    "costs_quota": False,
+                },
+            }
+            if index == 0 and metered is not None:
+                # Recorded spend is one total for the provider, not one per key:
+                # it belongs on the first card rather than on every one of them.
+                source["metered"] = metered
+            sources.append(source)
+        return sources
 
     def _server_secret(self, provider: Any) -> Optional[str]:
         if provider is None:
@@ -843,6 +941,53 @@ class UsageSnapshot:
                 self._errors.pop((user_id, "key:openrouter"), None)
             except RefreshUnavailable as exc:
                 self._errors[(user_id, "key:openrouter")] = str(exc)
+        elif source == "key:opencode-go":
+            try:
+                credential = (
+                    await self._vault.credential(user_id, "opencode-go")
+                    if self._vault is not None and getattr(self._vault, "enabled", False)
+                    else None
+                )
+                if credential is None:
+                    raise RefreshUnavailable("No OpenCode Go key is connected. Add one on the Plan page.")
+                self._quotas[(user_id, source)] = await fetch_opencode_usage(
+                    PROVIDER_PRESETS["opencode-go"],
+                    credential.secret,
+                    account=f"opencode-go:{user_id}",
+                    transport=self._key_transport,
+                    now=self.clock(),
+                )
+                self._errors.pop((user_id, source), None)
+            except (RefreshUnavailable, OpenCodeUnavailable) as exc:
+                self._errors[(user_id, source)] = str(exc)
+        elif source.startswith("server:") and source.count(":") >= 2:
+            # One key of a subscription that reports its own windows: read that
+            # key alone, and rest it in the key order until the window it named.
+            name, label = source.split(":", 2)[1:]
+            provider = getattr(self._config(), "providers", {}).get(name)
+            key = next(
+                (item for item in self._env_credentials.keys(provider) if item.label == label),
+                None,
+            )
+            try:
+                if provider is None or key is None:
+                    raise RefreshUnavailable(f"No key named '{label}' is set for '{name}'.")
+                reading = await fetch_opencode_usage(
+                    provider.base_url,
+                    key.secret,
+                    account=f"{name}:{label}",
+                    transport=self._key_transport,
+                    now=self.clock(),
+                )
+                self._quotas[("*", source)] = reading
+                self._errors.pop(("*", source), None)
+                until = opencode_refusing_until(reading)
+                if until is not None:
+                    key_health.mark(name, label, until)
+                else:
+                    key_health.clear(name, label)
+            except OpenCodeUnavailable as exc:
+                self._errors[("*", source)] = str(exc)
         elif source.startswith("server:"):
             name = source.split(":", 1)[1]
             provider = getattr(self._config(), "providers", {}).get(name)
@@ -874,6 +1019,7 @@ class UsageSnapshot:
             "claude-code",
             "chatgpt",
             "key:openrouter",
+            "key:opencode-go",
             *(
                 item["id"]
                 for item in state["sources"]

@@ -16,6 +16,7 @@ from agents import ModelSettings
 from agents.model_settings import Reasoning
 from openai import AsyncOpenAI
 
+from core import key_health
 from core.bounded_model import BoundedModel
 from core.compact import get_auto_compact_threshold, max_context_tokens_ceiling
 from core.modalities import IMAGE, TEXT_ONLY
@@ -205,6 +206,18 @@ class ModelProvider:
 
     def sdk_model(self, model_key: str) -> tuple[Any, Any]:
         """Create one Agents SDK model and return it with its config."""
+        model, model_config, _label = self.sdk_models(model_key)[0]
+        return model, model_config
+
+    def sdk_models(self, model_key: str) -> List[tuple]:
+        """Every ``(model, config, key label)`` that reaches *model_key*, in the order to try.
+
+        A provider that lists several keys (``ProviderConfig.api_keys``) gives
+        one model per key: a key that is out of quota or refused hands the
+        request to the next one, exactly as a model that fails hands it to the
+        next model of the chain. A managed client holds no key of its own - its
+        credential is chosen per request - so it is built once.
+        """
         self.access.check_model(self.config, model_key)
         model_config = self.config.get_model(model_key)
         provider_config = self.config.get_provider(model_config.provider)
@@ -213,17 +226,25 @@ class ModelProvider:
             # client for it and never sees a Claude credential. Whether this
             # user may spend that login is still asked, as a key would be.
             self.access.check_cli_login(self.config, model_config.provider)
-            return self.claude_model(model_key, model_config, provider_config), model_config
-        api_key = self.access.api_key(self.config, model_config.provider)
+            return [(self.claude_model(model_key, model_config, provider_config), model_config, None)]
+        built: List[tuple] = []
+        for label, api_key in self.access.api_keys(self.config, model_config.provider):
+            client = self.make_client(
+                api_key=api_key,
+                base_url=provider_config.base_url,
+                timeout=provider_config.timeout,
+                max_retries=provider_config.max_retries,
+                provider_key=model_config.provider,
+            )
+            built.append(
+                (self.model_over(client, model_key, model_config, provider_config), model_config, label)
+            )
+        # A key that said it is out of quota is tried last, not dropped: with no
+        # healthy key left the chain still reaches the provider.
+        return key_health.healthy_first(model_config.provider, built, label=lambda entry: entry[2])
 
-        client = self.make_client(
-            api_key=api_key,
-            base_url=provider_config.base_url,
-            timeout=provider_config.timeout,
-            max_retries=provider_config.max_retries,
-            provider_key=model_config.provider,
-        )
-
+    def model_over(self, client: Any, model_key: str, model_config: Any, provider_config: Any) -> Any:
+        """The Agents SDK model that sends its requests over *client*."""
         model = None
         use_responses = False
         try:
@@ -269,7 +290,7 @@ class ModelProvider:
         cap = getattr(model_config, "max_tokens", None) if self._uses_plan(model_config) else None
         if timeout or cap:
             model = BoundedModel(model, key=model_key, timeout=timeout, max_output_tokens=cap)
-        return model, model_config
+        return model
 
     def claude_model(self, model_key: str, model_config: Any, provider_config: Any) -> Any:
         """The Agents SDK model backed by the official Claude Code CLI (provider ``auth: claude``).

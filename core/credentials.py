@@ -59,6 +59,62 @@ class Credential:
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
+@dataclass(frozen=True)
+class ProviderKey:
+    """One of a provider's keys: how it is named, the secret, and where it came from.
+
+    The name is the key's own label from the config (``main``, ``reserve``), the
+    variable that holds it, or "key N"; it is safe to log. The secret never is.
+    """
+
+    label: str
+    secret: str = field(repr=False)
+    env_var: Optional[str] = None
+    #: Its place in the provider's list, the order requests try keys in.
+    index: int = 0
+
+
+def _declared_keys(provider: Any) -> list:
+    """The provider's key entries, as its schema holds them (a list, or a legacy single)."""
+    declared = getattr(provider, "api_keys", None) or ()
+    if declared:
+        return list(declared)
+    env_var = getattr(provider, "api_key_env", None)
+    secret = getattr(provider, "api_key", None)
+    if env_var or secret:
+        return [{"api_key_env": env_var, "api_key": secret}]
+    return []
+
+
+def _field(entry: Any, name: str) -> Any:
+    """One field of a key entry: an attribute of the schema, or a plain mapping's key."""
+    if isinstance(entry, Mapping):
+        return entry.get(name)
+    return getattr(entry, name, None)
+
+
+def provider_keys(provider: Any, environ: Optional[Mapping[str, str]] = None) -> tuple:
+    """The provider's keys in the order the config lists them, secrets read now.
+
+    A key whose variable is unset is not a key: it is left out, so a provider
+    with two declared keys and one variable set still serves. A plan login
+    (``auth: chatgpt``/``claude``) has no key at all - its credential is the
+    sign-in, not an environment variable.
+    """
+    if getattr(provider, "auth", "api_key") != "api_key":
+        return ()
+    environ = environ if environ is not None else os.environ
+    keys = []
+    for index, entry in enumerate(_declared_keys(provider)):
+        env_var = _field(entry, "api_key_env")
+        secret = _field(entry, "api_key") or (environ.get(env_var) if env_var else None)
+        if not secret:
+            continue
+        label = _field(entry, "name") or env_var or f"key {index + 1}"
+        keys.append(ProviderKey(label=label, secret=secret, env_var=env_var, index=index))
+    return tuple(keys)
+
+
 class CredentialSource(Protocol):
     def available(self, provider: Any) -> bool:
         """Whether a credential for *provider* (a ProviderConfig) exists now."""
@@ -73,13 +129,13 @@ class EnvCredentials:
     def __init__(self, environ: Optional[Mapping[str, str]] = None) -> None:
         self._environ = environ if environ is not None else os.environ
 
+    def keys(self, provider: Any) -> tuple:
+        """Every key of *provider* this environment holds, in configured order."""
+        return provider_keys(provider, self._environ)
+
     def _secret(self, provider: Any) -> Optional[str]:
-        if getattr(provider, "auth", "api_key") == "chatgpt":
-            return None  # a plan login is not an environment variable
-        if getattr(provider, "api_key", None):
-            return provider.api_key
-        name = getattr(provider, "api_key_env", None)
-        return (self._environ.get(name) or None) if name else None
+        keys = self.keys(provider)
+        return keys[0].secret if keys else None
 
     def available(self, provider: Any) -> bool:
         return self._secret(provider) is not None

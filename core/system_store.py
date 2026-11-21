@@ -484,6 +484,11 @@ class BuilderAccess:
                 continue
             if provider.get("api_key"):
                 provider["api_key"] = "<hidden: use api_key_env>"
+            entries = provider.get("api_keys")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("api_key"):
+                        entry["api_key"] = "<hidden: use api_key_env>"
             for name in provider.get("default_headers", {}):
                 if name.lower() in {"authorization", "x-api-key", "api-key", "cookie"}:
                     provider["default_headers"][name] = "<hidden>"

@@ -40,12 +40,15 @@ class ProviderUsageConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["auto", "metered", "openrouter_key", "chatgpt_wham", "claude_cli", "disabled"] = Field(
+    mode: Literal[
+        "auto", "metered", "openrouter_key", "opencode_go", "chatgpt_wham", "claude_cli", "disabled"
+    ] = Field(
         default="auto",
         description=(
             "How usage is shown for this provider: 'auto' chooses from auth/base_url and falls back "
             "to local metered usage; 'openrouter_key' queries OpenRouter's /key endpoint and includes "
-            "local metered usage; 'metered' shows local token/response/cost accounting and any configured "
+            "local metered usage; 'opencode_go' reads each OpenCode Go key's quota windows; "
+            "'metered' shows local token/response/cost accounting and any configured "
             "windows/limits; 'chatgpt_wham' and 'claude_cli' use their subscription telemetry; "
             "'disabled' hides usage details"
         ),
@@ -68,6 +71,37 @@ class ProviderUsageConfig(BaseModel):
     )
 
 
+class ProviderKeyConfig(BaseModel):
+    """One credential of a provider.
+
+    A provider lists its keys in the order they should be tried (``api_keys``),
+    as an agent lists its models: a key that is out of quota, revoked or
+    refused hands the request to the next one. ``name`` labels the key on the
+    Usage page and in logs - it is never a secret and never shown with one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(
+        default="",
+        description="How this key is named on the Usage page and in logs; unset: its variable or 'key N'",
+    )
+    api_key_env: Optional[str] = Field(
+        default=None,
+        description="The environment variable that holds this key",
+    )
+    api_key: Optional[str] = Field(
+        default=None,
+        description="The key itself (not recommended: it then lives in the config file)",
+    )
+
+    @model_validator(mode="after")
+    def _exactly_one_source(self) -> "ProviderKeyConfig":
+        if bool(self.api_key_env) == bool(self.api_key):
+            raise ValueError("a provider key needs exactly one of api_key_env or api_key")
+        return self
+
+
 class ProviderConfig(BaseModel):
     """Configuration for LLM providers."""
 
@@ -75,6 +109,14 @@ class ProviderConfig(BaseModel):
     base_url: str
     api_key_env: Optional[str] = None
     api_key: Optional[str] = None
+    api_keys: List[ProviderKeyConfig] = Field(
+        default_factory=list,
+        description=(
+            "The provider's keys in the order they are tried, as an agent lists its models: a key "
+            "out of quota or refused hands the request to the next one. Unset: the single "
+            "api_key/api_key_env above"
+        ),
+    )
     default_headers: Dict[str, str] = Field(default_factory=dict)
     timeout: int = Field(default=30, ge=1, le=300)
     max_retries: int = Field(default=2, ge=0, le=1000)
@@ -107,6 +149,33 @@ class ProviderConfig(BaseModel):
         default_factory=ProviderUsageConfig,
         description="How this provider's usage and limits are reported on the Usage page",
     )
+
+    @field_validator("api_keys", mode="before")
+    @classmethod
+    def _bare_variable_names(cls, value: Any) -> Any:
+        """``api_keys: [KEY_A, KEY_B]`` reads as a name-less key per variable."""
+        if not isinstance(value, (list, tuple)):
+            return value
+        return [
+            {"api_key_env": item} if isinstance(item, str) and not item.startswith("sk-") else item
+            for item in value
+        ]
+
+    def keys(self) -> List["ProviderKeyConfig"]:
+        """Every declared key in order; a legacy single key reads as a list of one."""
+        if self.api_keys:
+            return list(self.api_keys)
+        if self.api_key_env or self.api_key:
+            return [ProviderKeyConfig(api_key_env=self.api_key_env, api_key=self.api_key)]
+        return []
+
+    @model_validator(mode="after")
+    def _one_form_of_key(self) -> "ProviderConfig":
+        if self.api_keys and (self.api_key_env or self.api_key):
+            raise ValueError(
+                "use either api_keys or api_key/api_key_env, not both: a list already names every key"
+            )
+        return self
 
 
 class ModelConfig(BaseModel):

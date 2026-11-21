@@ -458,7 +458,7 @@ class AgentFactory(
             skipped: list[tuple[str, str]] = []
             for model_key in model_keys:
                 try:
-                    sdk_model, candidate_config = self.models.sdk_model(model_key)
+                    built = self.models.sdk_models(model_key)
                 except (ModelNotInPlan, CredentialError) as refusal:
                     # A fallback excluded by the plan or missing its own login
                     # must not prevent the available models from running.
@@ -466,7 +466,9 @@ class AgentFactory(
                     skipped.append((model_key, str(refusal)))
                     logger.warning("Skipping unavailable model %s: %s", model_key, refusal)
                     continue
-                candidates.append(
+                # One candidate per key the provider lists: an exhausted key
+                # hands the request to the next, as a dead model does.
+                candidates.extend(
                     ModelCandidate(
                         key=model_key,
                         model=sdk_model,
@@ -475,7 +477,10 @@ class AgentFactory(
                         ),
                         vision=getattr(candidate_config, "vision", None),
                         modalities=self.models.input_modalities(model_key),
+                        label=key_label or "",
+                        provider=getattr(candidate_config, "provider", ""),
                     )
+                    for sdk_model, candidate_config, key_label in built
                 )
             if not candidates:
                 raise unavailable[0]
@@ -670,23 +675,26 @@ class AgentFactory(
                         skipped.append((candidate_key, "not in this user's plan"))
                         logger.warning("Skipping model %s for '%s': not in this user's plan", candidate_key, name)
                         continue
-                candidate_model, candidate_cfg = self.models.sdk_model(candidate_key)
+                built = self.models.sdk_models(candidate_key)
             except (ModelNotInPlan, CredentialError, ConfigError) as refusal:
                 unavailable.append(refusal)
                 skipped.append((candidate_key, str(refusal)))
                 logger.warning("Skipping unavailable model %s for '%s': %s", candidate_key, name, refusal)
                 continue
-            if model_cfg is None:
-                model_cfg = candidate_cfg
-            candidates.append(
-                ModelCandidate(
-                    key=candidate_key,
-                    model=candidate_model,
-                    settings=self.models.settings(candidate_cfg),
-                    vision=getattr(candidate_cfg, "vision", None),
-                    modalities=self.models.input_modalities(candidate_key),
+            for candidate_model, candidate_cfg, key_label in built:
+                if model_cfg is None:
+                    model_cfg = candidate_cfg
+                candidates.append(
+                    ModelCandidate(
+                        key=candidate_key,
+                        model=candidate_model,
+                        settings=self.models.settings(candidate_cfg),
+                        vision=getattr(candidate_cfg, "vision", None),
+                        modalities=self.models.input_modalities(candidate_key),
+                        label=key_label or "",
+                        provider=getattr(candidate_cfg, "provider", ""),
+                    )
                 )
-            )
         if not candidates:
             raise unavailable[0]
         resolved_model_key = candidates[0].key
