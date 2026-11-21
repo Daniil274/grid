@@ -250,6 +250,12 @@ function actions(task, planned) {
     buttons.push(h("button.btn.btn--ghost", {
       type: "button", on: { click: () => openDeadlineDialog(task, planned, state, act) },
     }, icon(ICONS.clock, { size: 14 }), task.deadline ? "Deadline" : "Set a deadline"));
+    // The same form that planned it, opened with what the task holds: what to
+    // do, how to check it, the deadline, the release, the rule and the budget.
+    buttons.push(h("button.btn.btn--ghost", {
+      type: "button", title: "Change what the task is, when it is due, how often it repeats or its own budget",
+      on: { click: () => openTaskDialog(state, act, task) },
+    }, icon(ICONS.edit, { size: 14 }), "Edit"));
   }
   buttons.push(h("button.btn.btn--ghost.taskCard__toggle", {
     type: "button", "aria-expanded": String(expanded.has(task.id)),

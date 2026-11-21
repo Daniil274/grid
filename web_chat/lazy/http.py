@@ -54,7 +54,11 @@ def register_lazy_routes(api: APIRouter, current_user: Callable, current_space: 
 
     @api.patch("/api/lazy/tasks/{task_id}")
     async def update_task(task_id: str, body: dict, user: Any = Depends(current_user), space: Any = Depends(current_space)) -> JSONResponse:
-        guarded(lambda: lazy.update_task(user.id, task_id, body, space=space))
+        # The page sends the version it opened the task with, so an edit that
+        # did not see a step that ran meanwhile is refused instead of winning.
+        version = body.get("expected_version")
+        changes = {key: value for key, value in body.items() if key != "expected_version"}
+        guarded(lambda: lazy.update_task(user.id, task_id, changes, expected_version=version, space=space))
         return state(user, space)
 
     @api.post("/api/lazy/tasks/{task_id}/preview")

@@ -2,8 +2,10 @@
  * The lazy agents page's dialogs - native <dialog>s: focus stays inside,
  * Escape closes them.
  *
- * - A new task: the form, and as it is filled in, where the task would land
- *   in the plan (POST /api/lazy/preview) - before anything is saved.
+ * - A task: the form, and as it is filled in, where the task would land in
+ *   the plan (POST /api/lazy/preview) - before anything is saved. The same
+ *   form edits a planned task (PATCH /api/lazy/tasks/{id}): it opens with what
+ *   the task holds and sends only what the user changed.
  * - A deadline: the plan as it is, and as it would be with the new deadline
  *   (POST .../preview), with the effect on the other tasks.
  * - The settings: which subscription, how much of each window, how much to
@@ -17,6 +19,7 @@ import {
   STATES, duration, fromLocalInput, hoursSummary, moment, points, quickDeadlines, toLocalInput, tokens, waitText,
 } from "./format.js";
 import { MISSED_NOTE, REPEAT_CHOICES, REPEAT_HINT, WEEKDAY_OPTIONS, repeatPayload } from "./repeat.js";
+import { taskChanges } from "./edit.js";
 
 const nowOf = (state) => state.now + (Date.now() / 1000 - state.loadedAt);
 
@@ -66,10 +69,11 @@ const releasePicker = (state, initial, onChange) => momentPicker(initial, onChan
  * The task's own weekly points. Empty is no extra limit (the pool's shares
  * still apply) - not zero: 0 is a real zero, and the service honours it.
  */
-function capInput(onChange) {
+function capInput(onChange, initial = null) {
   const input = h("input.control", {
     type: "number", min: "0", step: "0.5", inputmode: "decimal", placeholder: "No own limit",
   });
+  if (initial !== null && initial !== undefined) input.value = String(initial);
   input.addEventListener("input", () => {
     const raw = String(input.value).trim();
     if (raw === "") return onChange(null, "");
@@ -129,9 +133,10 @@ function othersSummary(state, others) {
       other.after.finish_at ? ` · ready ${moment(other.after.finish_at, now)}` : ""))));
 }
 
-// -- a new task ---------------------------------------------------------------------------------
-export function openTaskDialog(state, act) {
+// -- a task: new, or an edit of the planned one --------------------------------------------------
+export function openTaskDialog(state, act, task = null) {
   state.loadedAt ??= Date.now() / 1000;
+  const editing = Boolean(task);
   // The subscriptions come from the server, which reads them from the configured
   // providers: the page keeps no vendor list of its own, and offers every one the
   // server has - open, or closed with the reason. The settings' subscription first.
@@ -141,7 +146,15 @@ export function openTaskDialog(state, act) {
   const offered = [...subscriptions].sort((a, b) =>
     Number(b.key === state.account.key) - Number(a.key === state.account.key)
     || Number(withAgents(b)) - Number(withAgents(a)));
-  const draft = {
+  // An edit opens with what the task holds. Its agent, subscription and the
+  // optional part are not editable - the service fixes the first two when the
+  // task is planned, and the third belongs to the plan's steps.
+  const draft = editing ? {
+    title: task.title, brief: task.brief ?? "", acceptance: task.acceptance ?? "",
+    deadline: task.deadline ?? null, size: task.size, priority: task.priority,
+    system: task.system, agent: task.agent, account: task.account ?? null, cap: task.cap ?? null,
+    repeat_hours: 0, repeat: null, not_before: task.not_before ?? null,
+  } : {
     title: "", brief: "", acceptance: "", optional: "", deadline: null, size: "M", priority: "normal",
     system: null, agent: null, account: null, cap: null,
     repeat_hours: 0, repeat: null, not_before: null,
@@ -152,14 +165,27 @@ export function openTaskDialog(state, act) {
     draft.system = first?.system ?? null;
     draft.agent = first?.agent ?? null;
   };
-  pick(offered.find(withAgents) ?? offered[0] ?? null);
+  if (!editing) pick(offered.find(withAgents) ?? offered[0] ?? null);
   const preview = h("aside.preview", { "aria-live": "polite" }, h("p.preview__muted", { text: "Fill in the task to see where it lands." }));
   const error = h("p.lazyDialog__error", { role: "alert" });
   const refresh = debounce(async () => {
     if (!draft.system) return;
+    const changes = editing ? taskChanges(draft, task) : null;
+    if (editing && !Object.keys(changes).length) {
+      replace(preview, h("p.preview__muted", { text: "Nothing changed yet." }));
+      return;
+    }
     try {
-      const result = await api.lazyPreviewNew(draft);
       error.textContent = "";
+      if (editing) {
+        const result = await api.lazyPreview(task.id, changes);
+        replace(preview,
+          h("h3", { text: "Where it lands after this change" }),
+          planSummary(state, result.after, [], []),
+          othersSummary(state, result.others));
+        return;
+      }
+      const result = await api.lazyPreviewNew(draft);
       replace(preview,
         h("h3", { text: "Where it lands" }),
         planSummary(state, result.plan, result.steps, result.placements),
@@ -174,6 +200,7 @@ export function openTaskDialog(state, act) {
   const field = (label, control, hint) => h("label.field", {}, h("span.field__label", { text: label }), control, hint ? h("span.field__hint", { text: hint }) : null);
   const text = (key, placeholder, area = false) => {
     const control = h(area ? "textarea.control.control--area.control--prose" : "input.control", { placeholder, value: area ? undefined : draft[key] });
+    if (area) control.value = draft[key] ?? "";
     control.addEventListener("input", () => { draft[key] = control.value; refresh(); });
     return control;
   };
@@ -232,9 +259,17 @@ export function openTaskDialog(state, act) {
   // How often the task repeats: a period between rounds (an interval, in hours)
   // or a wall time on a local day (daily/weekly) in the user's own zone. They
   // are different rules and the form keeps them apart; a missed slot is skipped.
+  // The task's rule as the form's one choice: a calendar rule as stored, an
+  // interval in the hours the form speaks (the service keeps seconds), or a
+  // single run. An edit opens on the rule it already has.
+  const storedRule = task?.repeat_calendar ?? null;
+  const storedHours = task && Number(task.repeat) > 0 ? String(Number(task.repeat) / 3600) : "";
   const repeat = {
-    choice: "once", hours: "", time: "04:00", weekday: "mon",
-    timezone: state.settings?.routine?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    choice: storedRule ? storedRule.kind : (storedHours ? "interval" : "once"),
+    hours: storedHours,
+    time: storedRule?.time ?? "04:00",
+    weekday: storedRule?.weekday ?? "mon",
+    timezone: storedRule?.timezone || state.settings?.routine?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
   };
   const repeatProblem = h("span.field__problem", { role: "alert" });
   const budgetProblem = h("span.field__problem", { role: "alert" });
@@ -274,34 +309,45 @@ export function openTaskDialog(state, act) {
   weekdaySelect.addEventListener("change", () => { repeat.weekday = weekdaySelect.value; applyRepeat(); });
   applyRepeat();
 
-  const dialog = dialogShell("task-dialog", "New lazy task",
+  const dialog = dialogShell("task-dialog", editing ? `Edit · ${task.title}` : "New lazy task",
     h("div.lazyDialog__grid", {},
       h("div.lazyDialog__fields", {},
         field("Title", text("title", "Weekly report on the API errors")),
         field("What to do", text("brief", "What the result is, where to look, what to keep in mind", true)),
         field("Done when", text("acceptance", "How to check it: tests pass, the report covers A and B", true),
           "Verification checks exactly this, and its budget is set aside up front."),
-        field("Optional part", text("optional", "Charts, extra examples - first to go when time runs short"),
-          "Kept as a step of its own, dropped first when the deadline is near."),
-        h("div.field", {},
-          h("span.field__label", { text: "Subscription" }),
-          subscriptionCards,
-          h("span.field__hint", {
-            text: "Every subscription this server has. The task spends only the one picked, planned in its own pool.",
-          })),
-        h("label.field", {}, h("span.field__label", { text: "Agent" }), agentSelect, agentHint),
-        field("Deadline", deadlinePicker(state, null, (t) => { draft.deadline = t; refresh(); }),
+        // The agent, the subscription and the optional part are fixed when a
+        // task is planned: an edit says what they are instead of pretending to
+        // change them.
+        editing
+          ? h("div.field", {}, h("span.field__label", { text: "Agent" }),
+            h("span.field__hint", {
+              text: `${task.account_label ?? task.account ?? "Its subscription"} · ${task.agent} · ${task.system}. `
+                + "The agent and the subscription are fixed when a task is planned - start a new task to change them.",
+            }))
+          : [
+            field("Optional part", text("optional", "Charts, extra examples - first to go when time runs short"),
+              "Kept as a step of its own, dropped first when the deadline is near."),
+            h("div.field", {},
+              h("span.field__label", { text: "Subscription" }),
+              subscriptionCards,
+              h("span.field__hint", {
+                text: "Every subscription this server has. The task spends only the one picked, planned in its own pool.",
+              })),
+            h("label.field", {}, h("span.field__label", { text: "Agent" }), agentSelect, agentHint),
+          ],
+        field("Deadline", deadlinePicker(state, draft.deadline, (t) => { draft.deadline = t; refresh(); }),
           "Leave it open and the task runs whenever there is room."),
         field("Repeat", h("div.repeatPicker", {},
           segmented("Repeat", REPEAT_CHOICES, repeat.choice, (value) => { repeat.choice = value; applyRepeat(); }),
           hoursInput, calendarFields, missedNote, repeatProblem), REPEAT_HINT),
-        field("Start no earlier than", releasePicker(state, null, (t) => { draft.not_before = t; refresh(); }),
+        field("Start no earlier than", releasePicker(state, draft.not_before, (t) => { draft.not_before = t; refresh(); }),
           "A release: no step starts before it, even with room. The deadline says when it must be done."),
         field("Own weekly budget", h("div", {}, capInput((value, problem) => {
           draft.cap = value;
           budgetProblem.textContent = problem;
           refresh();
-        }), budgetProblem), "Leave it empty for no extra limit; 0 is a real zero: nothing runs."),
+        }, draft.cap), budgetProblem), "Leave it empty for no extra limit; 0 is a real zero: nothing runs."),
         h("div.field__pair", {},
           field("Size", segmented("Size", [
             ["S", "Small", sizeHint("S")], ["M", "Medium", sizeHint("M")], ["L", "Large", sizeHint("L")],
@@ -332,11 +378,23 @@ export function openTaskDialog(state, act) {
             }
             draft.repeat_hours = chosen.repeat_hours;
             draft.repeat = chosen.repeat;
+            if (editing) {
+              const changes = taskChanges(draft, task);
+              if (!Object.keys(changes).length) {
+                error.textContent = "Nothing to change.";
+                return;
+              }
+              // The version the dialog opened on: a step that ran meanwhile
+              // must not be overwritten by an edit that did not see it.
+              const saved = await act(api.lazyUpdate(task.id, { ...changes, expected_version: task.version }), "Saved");
+              if (saved) dialog.close();
+              return;
+            }
             const next = await act(api.lazyCreate(draft), "Planned");
             if (next) dialog.close();
           },
         },
-      }, icon(ICONS.plus, { size: 14 }), "Plan it")),
+      }, icon(editing ? ICONS.check : ICONS.plus, { size: 14 }), editing ? "Save" : "Plan it")),
   );
   dialog.querySelector("input")?.focus();
   refresh();

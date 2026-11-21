@@ -339,6 +339,17 @@ def test_the_routes_act_for_the_signed_in_user(world):
     assert created["tasks"][0]["id"] == task_id and created["windows"]["five_hour"]["share"] == 10
     assert client.post("/api/lazy/tasks", json={"title": "Doc", "system": "eng", "agent": "payg"}).status_code == 400
     assert client.patch(f"/api/lazy/tasks/{task_id}", json={"priority": "high"}).json()["tasks"][0]["priority"] == "high"
+    # An edit names the version it opened: a task that moved meanwhile is not
+    # overwritten by a caller that did not see the step that ran.
+    edited = client.patch(f"/api/lazy/tasks/{task_id}", json={"title": "Doc 2"}).json()["tasks"][0]
+    assert edited["title"] == "Doc 2" and edited["version"] > 0
+    stale = client.patch(
+        f"/api/lazy/tasks/{task_id}", json={"title": "Doc 3", "expected_version": edited["version"] - 1}
+    )
+    assert stale.status_code == 400 and "changed since you read it" in stale.json()["detail"]
+    assert client.patch(
+        f"/api/lazy/tasks/{task_id}", json={"title": "Doc 3", "expected_version": edited["version"]}
+    ).json()["tasks"][0]["title"] == "Doc 3"
     assert client.patch("/api/lazy/tasks/nope", json={"priority": "high"}).status_code == 404
     paused = client.put("/api/lazy/settings", json={"paused": True}).json()
     assert paused["settings"]["paused"] is True
