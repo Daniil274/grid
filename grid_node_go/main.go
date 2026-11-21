@@ -317,10 +317,19 @@ func installCommand(args []string, stdout, stderr io.Writer, logger *log.Logger)
 	if *pair != "" {
 		paired, path, err := node.Pair(ctx, *server, *pair, *name, *kind, directory)
 		if err != nil {
-			logger.Printf("pairing failed: %v", err)
-			return 1
+			// The code is one-time: a second install with the same command
+			// carries a code that is already spent. The device is paired all
+			// the same, so the saved token finishes the install instead of
+			// failing it.
+			if _, savedErr := state.LoadToken(directory, *server); savedErr == nil {
+				fmt.Fprintf(stdout, "the pairing code was not accepted (%v); the device is already paired, so the token in %s is used\n", err, state.TokenPath(directory))
+			} else {
+				logger.Printf("pairing failed: %v", err)
+				return 1
+			}
+		} else {
+			fmt.Fprintf(stdout, "Paired as %s; the token is kept in %s\n", paired.Device, path)
 		}
-		fmt.Fprintf(stdout, "Paired as %s; the token is kept in %s\n", paired.Device, path)
 	} else if _, err := state.LoadToken(directory, *server); err != nil {
 		fmt.Fprintf(stderr, "no saved token for %s: pass --pair CODE the first time (%v)\n", *server, err)
 		return 1
