@@ -10,6 +10,11 @@ the rest, and the answers come from ``core.codeindex``.
         type: mcp
         server_command: ["python", "-m", "core.codeindex.mcp", "--path", "."]
 
+The config names no ``add_working_directory``: ``--path`` is the only path this
+server takes, and the working-directory argument that flag appends made it exit
+at once with ``unrecognized arguments``. ``python`` here means the interpreter
+Grid runs in (core.factory.mcp), not whatever answers to that name on PATH.
+
 ``--path`` names the workspace. The run that starts this server tells it the
 rest of the filesystem it reaches in ``GRID_RUN_ROOTS`` (core.factory.mcp): the
 project's and the user's spaces beside the workspace, in this server's own

@@ -372,7 +372,6 @@ tools:
   codegraph:
     type: "mcp"
     server_command: ["python", "-m", "core.codeindex.mcp", "--path", "."]
-    add_working_directory: true
     description: "CodeGraph — локальный семантический граф кода (search, context, callers, callees, impact)."
     prompt_addition: |
       CodeGraph индексирует **текущую рабочую директорию агента** (не родительский репозиторий).

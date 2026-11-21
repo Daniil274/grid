@@ -17,6 +17,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.interruption import cancelled_from_outside
@@ -24,6 +27,29 @@ from core.managers.mcp_manager import ResilientMCPServerStdio
 from utils.path_utils import server_roots
 
 logger = logging.getLogger("grid.agent_factory")
+
+
+#: What a config calls the interpreter: ``python``, ``python3``, ``python3.12``.
+_INTERPRETER = re.compile(r"python(3(\.\d+)?)?(\.exe)?", re.IGNORECASE)
+
+
+def host_interpreter(command: str) -> Optional[str]:
+    """The interpreter to run *command* with, when the config only says "python".
+
+    A config names the interpreter by its bare name, and on PATH that is usually
+    another installation - the system one - which has no ``core`` module and
+    dies with ``ModuleNotFoundError: No module named 'core'`` before the server
+    answers anything. Grid's own interpreter is the one that certainly has
+    Grid's code. An absolute path is a decision of the operator's: kept as is.
+    """
+    if os.path.dirname(command):
+        return None
+    return sys.executable if _INTERPRETER.fullmatch(command) else None
+
+
+def _source_root() -> str:
+    """The checkout this Grid runs from, for a child that has to import ``core``."""
+    return str(Path(__file__).resolve().parents[2])
 
 
 class MCPStartError(RuntimeError):
@@ -155,6 +181,20 @@ class McpServers:
             args.insert(0, "-y")
 
         env = {**package_env, **dict(tool_config.env_vars or {})}
+
+        # A config that says `python` means "the interpreter Grid runs in"; a
+        # package names its own interpreter and keeps it. On the host the bare
+        # name on PATH is often the system installation, which cannot import
+        # `core`: the code graph server, and every other `python -m ...` one,
+        # died with `No module named 'core'` before answering a thing.
+        interpreter = host_interpreter(command) if not self.container_id and not package else None
+        if interpreter is not None:
+            logger.debug("MCP tool '%s' runs on Grid's own interpreter %s", tool_name, interpreter)
+            command = interpreter
+            inherited = env.get("PYTHONPATH") or os.environ.get("PYTHONPATH") or ""
+            env["PYTHONPATH"] = os.pathsep.join(
+                [part for part in (_source_root(), inherited) if part]
+            )
 
         # Tell the server every space its run reaches - the workspace and the
         # spaces beside it - in this server's own coordinates: container paths

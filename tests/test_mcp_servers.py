@@ -37,6 +37,53 @@ def _servers(tmp_path):
     return McpServers(config, context_manager=None, container_id=None, container_workdir="/workspace")
 
 
+def test_a_bare_python_in_a_config_means_grids_own_interpreter():
+    """`python` on PATH is often another installation, and it has no `core` module."""
+    from core.factory.mcp import host_interpreter
+
+    for name in ("python", "python3", "python3.12", "Python", "python.exe"):
+        assert host_interpreter(name) == sys.executable, name
+    # An absolute path is the operator's decision; anything else is not ours.
+    assert host_interpreter("/usr/bin/python") is None
+    assert host_interpreter("/root/grid/.venv/bin/python3") is None
+    assert host_interpreter("npx") is None
+
+
+@pytest.mark.asyncio
+async def test_the_code_graph_server_runs_on_grids_own_interpreter(tmp_path, monkeypatch):
+    """`python -m core...` must not end in the system interpreter: it cannot import us."""
+    from core.factory import mcp as mcp_module
+
+    server = _FakeServer()
+    seen = {}
+
+    def capture(**kwargs):
+        seen.update(kwargs["params"])
+        return server
+
+    monkeypatch.setattr(mcp_module, "ResilientMCPServerStdio", capture)
+    tool = SimpleNamespace(
+        type="mcp",
+        server_command=["python", "-m", "core.codeindex.mcp", "--path", "."],
+        env_vars={},
+        add_working_directory=False,
+    )
+    config = SimpleNamespace(
+        get_tool=lambda name: tool,
+        get_working_directory=lambda: str(tmp_path),
+        config=SimpleNamespace(settings=SimpleNamespace(max_tool_output_tokens=None)),
+    )
+    servers = McpServers(config, context_manager=None, container_id=None, container_workdir="/workspace")
+    try:
+        await servers.get("codegraph")
+        assert seen["command"] == sys.executable
+        assert seen["args"] == ["-m", "core.codeindex.mcp", "--path", "."]
+        root = str(__import__("pathlib").Path(mcp_module.__file__).resolve().parents[2])
+        assert seen["env"]["PYTHONPATH"].split(__import__("os").pathsep)[0] == root
+    finally:
+        await servers.close()
+
+
 @pytest.mark.asyncio
 async def test_server_started_in_a_finished_task_still_answers(tmp_path):
     # A web request prepares the agent and ends; the turn runs in another task.
