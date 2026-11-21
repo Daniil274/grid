@@ -1,7 +1,13 @@
 # systemd unit for a Grid web chat with accounts.
 #
-# Paths assume Grid in /opt/grid (with its .venv and .env) and the server's
-# data - accounts and user spaces - in /var/lib/grid-web. With --accounts every
+# Paths assume Grid in /opt/grid (with its .venv) and everything the site owns -
+# its live configuration, its secrets and its data (accounts, user spaces) - in
+# /var/lib/grid-web. Nothing the site runs on is read from /opt/grid beside the
+# code itself: a clone, a stash or a `git clean` there must not take the
+# models, providers, systems or API keys away from a running server. The first
+# start copies the shipped catalogs and system configs into
+# $GRID_CONFIG_DIR/core.user_config and thereafter reads that copy alone.
+# With --accounts every
 # user's agents run in a container of their own, from the sandbox image
 # (`docker build -t grid-agent:latest docker/agent`, or isolation.image in the
 # config). Starting those containers needs the Docker daemon, and membership in
@@ -29,7 +35,9 @@ User=grid
 Group=grid
 SupplementaryGroups=docker
 WorkingDirectory=/opt/grid
-EnvironmentFile=/opt/grid/.env
+# The operator's own, both of them: this machine's secrets and its live config.
+Environment=GRID_CONFIG_DIR=/var/lib/grid-web/config
+EnvironmentFile=-/var/lib/grid-web/.env
 # The server in its own slice, every container it starts in another
 # (deploy/grid-server.slice, deploy/grid-users.slice): the users' commands
 # together cannot take the CPU or memory the chat needs to answer.

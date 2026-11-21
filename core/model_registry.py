@@ -116,11 +116,15 @@ def _discover_default_file(kind: str, base_dir: Optional[Path]) -> Optional[Path
         parts = [part.strip() for part in env_val.split(os.pathsep) if part.strip()]
         if parts:
             return _resolve_reference_path(parts[0], base_dir)
+    from core import user_config
+
     rel = DEFAULT_PROVIDERS_REL if kind == "providers" else DEFAULT_MODELS_REL
     start = (base_dir or Path.cwd()).resolve(strict=False)
     for directory in (start, *start.parents):
         candidate = directory / rel
-        if candidate.is_file():
+        # Adopted once, the file lives in ~/.grid/config and the checkout's copy
+        # may be gone: what counts is that the document can be read at all.
+        if user_config.readable(candidate):
             return candidate.resolve(strict=False)
     return None
 
@@ -164,14 +168,16 @@ def _select_registry_files(
 
 
 def _read_registry_file(path: Path, kind: str) -> Dict[str, Dict[str, Any]]:
-    if not path.is_file():
-        raise ConfigError(f"{kind.capitalize()} registry file {path} not found")
-    if path.stat().st_size > MAX_REGISTRY_BYTES:
-        raise ConfigError(f"{kind.capitalize()} registry file {path} exceeds {MAX_REGISTRY_BYTES} bytes")
+    from core import user_config
+
     # The operator's copy in ~/.grid/config shadows the shipped default, so a
     # git operation on the checkout cannot remove a provider or a model under a
     # running server (core.user_config).
-    from core import user_config
+    live = user_config.live_file(path)
+    if not live.is_file():
+        raise ConfigError(f"{kind.capitalize()} registry file {path} not found")
+    if live.stat().st_size > MAX_REGISTRY_BYTES:
+        raise ConfigError(f"{kind.capitalize()} registry file {path} exceeds {MAX_REGISTRY_BYTES} bytes")
 
     stamp = user_config.stamp(path)
     cached = _FILE_CACHE.get(path)

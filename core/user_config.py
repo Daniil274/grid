@@ -27,6 +27,12 @@ operator has taken over. That is deliberate - a config the operator owns must
 not change under them. ``discard`` (``python -m core.user_config reset``)
 gives the file back to the repository default.
 
+Reads follow the same rule: once a file is adopted the shipped default is not
+consulted at all - not for a key the layer lacks, not even for its existence.
+The server then runs from the layer alone, and rewriting, reverting or deleting
+the checkout's copy changes nothing until the file is discarded. The checkout
+stays what it is: the source of defaults for the files nobody has adopted.
+
 Relative paths inside a document (``../../catalog/providers.yaml``,
 ``action-policy.yaml``) keep resolving against the *repository* location,
 because reads always start from the repository path and only the document
@@ -50,6 +56,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 #: What ``GRID_CONFIG_DIR`` names instead of ``~/.grid/config``.
 ENV_DIR = "GRID_CONFIG_DIR"
+
+#: The environment file (secrets) that belongs to the operator, beside the layer.
+ENV_FILE = ".env"
 
 #: Files an adoption takes over when no explicit list is given.
 GLOBAL_FILES = ("routing.yaml", "catalog/models.yaml", "catalog/providers.yaml")
@@ -80,6 +89,15 @@ def user_config_dir() -> Path:
     return (get_grid_home() / "config").resolve(strict=False)
 
 
+def user_env_file() -> Path:
+    """``~/.grid/.env``: the secrets of this machine, not of the checkout.
+
+    ``git clean``, ``git stash`` and a fresh clone have no business touching
+    them, so the server reads this file over the checkout's own as defaults.
+    """
+    return user_config_dir().parent / ENV_FILE
+
+
 def overlay_for(path: Any) -> Optional[Path]:
     """The user-layer file standing in for *path*, or None for a file outside the checkout.
 
@@ -105,36 +123,44 @@ def _read_mapping(path: Path) -> Any:
     return {} if loaded is None else loaded
 
 
-def _merge(base: Any, override: Any) -> Any:
-    """*override* on top of *base*: mappings merge key by key, anything else replaces."""
-    if isinstance(base, Mapping) and isinstance(override, Mapping):
-        merged: Dict[str, Any] = {key: value for key, value in base.items()}
-        for key, value in override.items():
-            merged[key] = _merge(merged[key], value) if key in merged else value
-        return merged
-    return override
+def live_file(path: Any) -> Path:
+    """The file holding *path*'s configuration as it is in force.
+
+    The adopted file when there is one, the shipped default otherwise - the one
+    path every reader can stat, hash or open without knowing about the layer.
+    """
+    overlay = overlay_for(path)
+    if overlay is not None and overlay.is_file():
+        return overlay
+    return Path(path)
+
+
+def readable(path: Any) -> bool:
+    """Whether *path*'s document exists at all: adopted, or shipped as a default."""
+    return live_file(path).is_file()
 
 
 def load_document(path: Any) -> Any:
-    """*path*'s YAML document with the user layer applied.
+    """*path*'s YAML document as it is in force: the operator's file, else the default.
+
+    An adopted file *is* the document: nothing of the shipped default is merged
+    into it, so a key added to the default does not appear under the operator
+    and a missing or unreadable default changes nothing.
 
     Raises :class:`OverlayError` when the user file is not a mapping: a
     half-readable live config is worse than a refused start.
     """
     target = Path(path)
-    base = _read_mapping(target)
     overlay = overlay_for(target)
     if overlay is None or not overlay.is_file():
-        return base
+        return _read_mapping(target)
     try:
         layer = _read_mapping(overlay)
     except yaml.YAMLError as exc:
         raise OverlayError(f"Invalid YAML in the user config {overlay}: {exc}") from exc
     if not isinstance(layer, Mapping):
         raise OverlayError(f"The user config {overlay} must contain a YAML mapping")
-    if not isinstance(base, Mapping):
-        return layer
-    return _merge(base, layer)
+    return layer
 
 
 def adopted(path: Any) -> bool:
@@ -149,9 +175,7 @@ def current_text(path: Any) -> str:
     Text, unlike :func:`load_document`, keeps the comments and layout of the
     document an editor is about to change.
     """
-    overlay = overlay_for(path)
-    target = overlay if overlay is not None and overlay.is_file() else Path(path)
-    return target.read_text(encoding="utf-8")
+    return live_file(path).read_text(encoding="utf-8")
 
 
 def current_document(path: Any) -> Any:
@@ -241,6 +265,17 @@ def _declared_files(document: Mapping[str, Any], base: Path) -> Iterable[Path]:
             if isinstance(spec, Mapping) and isinstance(spec.get("config"), str):
                 candidate = Path(spec["config"]).expanduser()
                 yield candidate if candidate.is_absolute() else (base / candidate)
+    # Systems created on the web chat's systems page (core.system_store): one
+    # directory each, their config in it, named by the catalog's systems_dir.
+    systems_dir = (document.get("routing") or {}).get("systems_dir")
+    if isinstance(systems_dir, str) and systems_dir.strip():
+        root = Path(systems_dir.strip()).expanduser()
+        root = root if root.is_absolute() else (base / root)
+        if root.is_dir():
+            for entry in sorted(root.iterdir()):
+                candidate = entry / "config.yaml"
+                if entry.is_dir() and candidate.is_file():
+                    yield candidate
     settings = document.get("settings") or {}
     policy = settings.get("action_policy") if isinstance(settings, Mapping) else None
     if isinstance(policy, Mapping):

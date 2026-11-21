@@ -157,7 +157,16 @@ class SystemStore:
         return self.directory(key).exists()
 
     def config_text(self, key: str) -> str:
-        return self.config_path(key).read_text(encoding="utf-8")
+        """The system's config as it is in force: the operator's file, else the stored one."""
+        from core import user_config
+
+        return user_config.current_text(self.config_path(key))
+
+    def _write_config(self, key: str, config_text: str) -> None:
+        """Write a system's config where every other config edit goes (core.user_config)."""
+        from core import user_config
+
+        user_config.write_text(self.config_path(key), config_text)
 
     def _read(self, key: str) -> SystemManifest:
         document = yaml.safe_load((self.root / key / MANIFEST_FILE).read_text(encoding="utf-8")) or {}
@@ -188,18 +197,21 @@ class SystemStore:
         try:
             if skills_from is not None and skills_from.is_dir():
                 shutil.copytree(skills_from, directory / SKILLS_DIR)
-            _write(directory / CONFIG_FILE, config_text)
+            self._write_config(manifest.key, config_text)
             now = time.time()
             manifest = manifest.model_copy(update={"created_at": now, "updated_at": now})
             self._write_manifest(manifest)
         except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
+            from core import user_config
+
+            user_config.discard(self.config_path(manifest.key))
             raise
         return manifest
 
     def write_config(self, key: str, config_text: str) -> SystemManifest:
         self.get(key)
-        _write(self.config_path(key), config_text)
+        self._write_config(key, config_text)
         return self.touch(key)
 
     def update(self, key: str, **changes: Any) -> SystemManifest:
@@ -231,6 +243,10 @@ class SystemStore:
         if self.get(key).status == "published":
             raise StoreError("Withdraw the system before deleting it.")
         shutil.rmtree(self.directory(key))
+        from core import user_config
+
+        # A config adopted from the page outlives the directory it came from.
+        user_config.discard(self.config_path(key))
 
     def _write_manifest(self, manifest: SystemManifest) -> None:
         text = yaml.safe_dump(manifest.model_dump(), allow_unicode=True, sort_keys=False)
@@ -466,8 +482,10 @@ class BuilderAccess:
 
     def providers(self) -> Dict[str, Any]:
         from core.model_registry import resolve_document
+        from core import user_config
 
-        document = yaml.safe_load(Path(self.base_config.config_path).read_text(encoding="utf-8")) or {}
+        # The config in force, not the checkout's default (core.user_config).
+        document = yaml.safe_load(user_config.current_text(self.base_config.config_path)) or {}
         document = resolve_document(document, self.base_config.config_path)
         return self.redact_providers(document.get("providers") or {})
 

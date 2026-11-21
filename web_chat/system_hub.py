@@ -294,8 +294,9 @@ def copy_config(source_path: Path, target_dir: Path, agents: Optional[List[str]]
 def blank_config(base: Config) -> str:
     """A connected coordinator, worker and reviewer using the base model."""
     from core.model_registry import resolve_document
+    from core import user_config
 
-    raw = yaml.safe_load(Path(base.config_path).read_text(encoding="utf-8")) or {}
+    raw = yaml.safe_load(user_config.current_text(base.config_path)) or {}
     raw = resolve_document(raw, base.config_path)
     models = raw.get("models") or {}
     model = base.config.agents[base.get_default_agent()].primary_model
@@ -413,9 +414,11 @@ class SystemHub:
 
     def _builder_key(self) -> Optional[str]:
         """The catalog system whose agents have the builder's tools."""
+        from core import user_config
+
         for key in self._catalog_keys():
             try:
-                raw = yaml.safe_load(self.deployment.system_config_path(key).read_text(encoding="utf-8")) or {}
+                raw = yaml.safe_load(user_config.current_text(self.deployment.system_config_path(key))) or {}
             except (OSError, KeyError, ValueError):
                 continue
             if "builder_create" in (raw.get("tools") or {}):

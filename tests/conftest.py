@@ -8,6 +8,24 @@ import yaml
 import os
 
 
+@pytest.fixture(autouse=True, scope="session")
+def isolated_config_layer(tmp_path_factory):
+    """Tests read the checkout's shipped defaults, never an operator's own layer.
+
+    The live configuration of a real server lives in ``~/.grid/config``
+    (``core.user_config``). A test that quietly read it would pass or fail
+    depending on whose machine runs it - and would edit somebody's models.
+    """
+    directory = tmp_path_factory.mktemp("config-layer")
+    previous = os.environ.get("GRID_CONFIG_DIR")
+    os.environ["GRID_CONFIG_DIR"] = str(directory)
+    yield directory
+    if previous is None:
+        os.environ.pop("GRID_CONFIG_DIR", None)
+    else:
+        os.environ["GRID_CONFIG_DIR"] = previous
+
+
 @pytest.fixture
 def temp_dir(tmp_path):
     """A temporary directory, removed by pytest."""

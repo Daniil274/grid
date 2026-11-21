@@ -208,14 +208,19 @@ def main() -> None:
 
     from dotenv import load_dotenv
 
+    from core import user_config
     from web_chat.deployment import Deployment
     from web_chat.server import create_app
 
-    # Match CLI credentials without requiring a separate shell export. A .env
-    # this process may not read (another owner, mode 600) is skipped: the
-    # server runs on the environment it was given, as the CLI does.
+    # Match CLI credentials without requiring a separate shell export. The
+    # checkout's .env is what the machine was set up with; ~/.grid/.env is the
+    # operator's own and wins, so a clone, a stash or a clean cannot take the
+    # keys away from the running server. A .env this process may not read
+    # (another owner, mode 600) is skipped: the server runs on the environment
+    # it was given, as the CLI does.
     try:
         load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+        load_dotenv(user_config.user_env_file(), override=True)
     except PermissionError as exc:
         logging.getLogger("grid.web_chat").warning(".env is not readable, skipped: %s", exc)
 
@@ -226,8 +231,6 @@ def main() -> None:
     # and providers the running server uses. A read-only home leaves the files on
     # the shipped default instead of refusing to start.
     try:
-        from core import user_config
-
         taken = user_config.ensure_layer()
         if taken:
             print(f"Config layer: {user_config.user_config_dir()} ({len(taken)} file(s) taken over)")

@@ -114,7 +114,11 @@ class Deployment:
             return None
         if self.routing_path is None:
             raise ValueError("A routing catalog is required when --config is not specified")
-        if not self.routing_path.is_file():
+        from core import user_config
+
+        # An adopted catalog is read from ~/.grid/config: the checkout's copy may
+        # be gone, and the server must still start (core.user_config).
+        if not user_config.readable(self.routing_path):
             raise FileNotFoundError(
                 f"Routing catalog not found: {self.routing_path}. "
                 "Pass --routing or use --config for one system."

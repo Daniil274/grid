@@ -88,14 +88,15 @@ def test_the_user_layer_wins_and_a_rollback_of_the_default_cannot_reach_it(proje
     assert "glm-flash" in config.config.models
 
 
-def test_mappings_merge_and_lists_replace(project):
+def test_an_adopted_file_is_the_whole_document(project):
+    """The default is not merged in: what the operator wrote is what runs."""
     user_config.write_text(
         project / "catalog" / "providers.yaml",
         textwrap.dedent(
             """
             providers:
               opencode:
-                timeout: 120
+                name: opencode
                 api_keys:
                   - api_key_env: OPENCODE_API_KEY
                   - api_key_env: OPENCODE_RESERVE_API_KEY
@@ -103,14 +104,64 @@ def test_mappings_merge_and_lists_replace(project):
         ),
     )
     document = user_config.load_document(project / "catalog" / "providers.yaml")
-    provider = document["providers"]["opencode"]
-    # A shipped default's field survives, the user's keys replace as a list.
-    assert provider["base_url"] == "https://opencode.example/v1"
-    assert provider["timeout"] == 120
-    assert [entry["api_key_env"] for entry in provider["api_keys"]] == [
-        "OPENCODE_API_KEY",
-        "OPENCODE_RESERVE_API_KEY",
-    ]
+    assert document["providers"]["opencode"] == {
+        "name": "opencode",
+        "api_keys": [
+            {"api_key_env": "OPENCODE_API_KEY"},
+            {"api_key_env": "OPENCODE_RESERVE_API_KEY"},
+        ],
+    }
+
+
+def test_a_default_that_gains_a_key_does_not_reach_the_operator(project):
+    """`git pull` adds a provider to the shipped catalog; the adopted file stays as it is."""
+    user_config.adopt(project / "catalog" / "providers.yaml")
+    (project / "catalog" / "providers.yaml").write_text(
+        textwrap.dedent(
+            """
+            providers:
+              opencode: {name: opencode, api_key_env: OPENCODE_API_KEY}
+              newcomer: {name: newcomer, api_key_env: NEWCOMER_API_KEY}
+            """
+        ),
+        encoding="utf-8",
+    )
+    providers = user_config.load_document(project / "catalog" / "providers.yaml")["providers"]
+    assert set(providers) == {"opencode"}
+
+
+def test_a_deleted_default_is_still_served_from_the_layer(project):
+    """The checkout loses the file; the server keeps running on the operator's copy."""
+    user_config.adopt(project / "catalog" / "providers.yaml")
+    (project / "catalog" / "providers.yaml").unlink()
+
+    assert user_config.readable(project / "catalog" / "providers.yaml")
+    assert user_config.live_file(project / "catalog" / "providers.yaml") == user_config.overlay_for(
+        project / "catalog" / "providers.yaml"
+    )
+    config = Config(str(project / "config.yaml"))
+    assert "opencode" in config.config.providers
+    assert "glm-flash" in config.config.models
+
+
+def test_the_env_file_belongs_to_the_machine_not_to_the_checkout(project):
+    assert user_config.user_env_file() == user_config.user_config_dir().parent / ".env"
+
+
+def test_a_created_system_config_is_written_to_the_layer(project):
+    """A system made on the site keeps its config with the rest of the live config."""
+    from core.system_store import SystemManifest, SystemStore
+
+    store = SystemStore(project / "systems")
+    text = (project / "config.yaml").read_text(encoding="utf-8")
+    store.create(SystemManifest(key="demo", name="Demo"), text)
+
+    assert user_config.adopted(store.config_path("demo"))
+    assert not store.config_path("demo").is_file()
+    assert store.config_text("demo") == text
+
+    store.delete("demo")
+    assert not user_config.adopted(store.config_path("demo"))
 
 
 def test_an_edit_goes_to_the_user_layer_and_leaves_the_checkout_alone(project):

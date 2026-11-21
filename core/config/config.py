@@ -108,11 +108,12 @@ class Config:
         from core import user_config
 
         policy_path = Path(self._resolve_config_relative_path(reference) or "")
-        if not policy_path.is_file():
+        # The operator's own policy outlives a checkout of another commit, so a
+        # file that only exists in the layer is as present as a shipped one.
+        if not user_config.readable(policy_path):
             raise ConfigError(f"Action policy file {policy_path} not found")
-        if policy_path.stat().st_size > 1024 * 1024:
+        if user_config.live_file(policy_path).stat().st_size > 1024 * 1024:
             raise ConfigError(f"Action policy file {policy_path} exceeds 1 MiB")
-        # The operator's own policy outlives a checkout of another commit.
         document = user_config.load_document(policy_path) or {}
         if not isinstance(document, dict):
             raise ConfigError("Action policy file must contain a YAML mapping")
@@ -151,13 +152,15 @@ class Config:
     def _load_config(self) -> None:
         """Load and validate configuration from YAML file."""
         try:
-            if not self.config_path.exists():
-                raise ConfigError(f"Configuration file {self.config_path} not found")
-
             # The repository file is the shipped default; the operator's copy in
             # ~/.grid/config shadows it, so a stash or a checkout cannot rewrite
             # the live models, providers and agents (core.user_config).
             from core import user_config
+
+            # An adopted config is read from the layer alone: the checkout's copy
+            # may be gone, reverted or rewritten without touching the server.
+            if not user_config.readable(self.config_path):
+                raise ConfigError(f"Configuration file {self.config_path} not found")
 
             raw_config = user_config.load_document(self.config_path)
 
