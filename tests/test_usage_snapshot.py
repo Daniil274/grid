@@ -643,8 +643,8 @@ async def test_a_due_chatgpt_step_reads_the_plan_but_another_pool_does_not(tmp_p
         def __init__(self):
             self.asked = []
 
-        async def ensure_reading(self, user_id, source):
-            self.asked.append((user_id, source))
+        async def ensure_account(self, user_id, account):
+            self.asked.append((user_id, account))
 
     store = LazyStore(tmp_path / "lazy.db")
     snapshot = Snapshot()

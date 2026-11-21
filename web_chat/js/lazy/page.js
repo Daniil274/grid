@@ -105,79 +105,10 @@ function renderHeader() {
   const banners = [];
   if (settings.paused) banners.push(["muted", "Lazy agents are paused: no step starts until you resume them."]);
   if (account.overage_allowed) {
-    banners.push(["danger", "Extra usage is on for this account: going past the plan would be billed. Turn it off in your Claude account to keep lazy work within the subscription."]);
+    banners.push(["danger", "Extra usage is on for this account: going past the plan would be billed. Turn it off in your subscription to keep lazy work within it."]);
   }
   if (account.status === "rejected") banners.push(["warn", "The subscription refused its last request: a limit is reached. Steps wait for the window to reset."]);
   replace($("banners"), banners.map(([tone, text]) => h("p.lazyBanner", { dataset: { tone } }, text)));
-}
-
-// -- the windows ------------------------------------------------------------------------------
-function segment(kind, value, title) {
-  if (value <= 0.05) return null;
-  return h(`span.gauge__seg.gauge__seg--${kind}`, { style: { flexBasis: `${Math.min(100, value)}%` }, title });
-}
-
-function windowCard(name, window) {
-  const free = Math.max(0, 100 - window.used - window.reserved - window.forecast - window.safety);
-  const shareUsed = window.agents + window.reserved;
-  const resets = window.resets_at
-    ? `Resets ${relative(window.resets_at, now())} · ${moment(window.resets_at, now())}`
-    : "Opens with the next use";
-  return h("article.windowCard", { dataset: { window: name } },
-    h("header.windowCard__head", {},
-      h("h3", { text: window.label }),
-      h("span.windowCard__reset", { text: resets })),
-    h("div.windowCard__total", {},
-      h("strong", { text: `${points(window.used)}%` }),
-      h("span", { text: " used" })),
-    h("div.gauge", { role: "img", "aria-label": `${window.label}: ${points(window.used)} of 100 points used` },
-      segment("user", window.user, `You: ${points(window.user)}`),
-      segment("agents", window.agents, `Agents: ${points(window.agents)}`),
-      segment("reserved", window.reserved, `Booked by the running step: ${points(window.reserved)}`),
-      segment("forecast", window.forecast, `Your expected use until the reset: ${points(window.forecast)}`),
-      segment("free", free, `Free: ${points(free)}`),
-      segment("safety", window.safety, `Kept free for you: ${points(window.safety)}`)),
-    h("ul.windowCard__legend", {},
-      h("li", {}, h("i.sw.sw--user"), `You ${points(window.user)}`),
-      h("li", {}, h("i.sw.sw--agents"), `Agents ${points(window.agents)}`),
-      window.reserved > 0 ? h("li", {}, h("i.sw.sw--reserved"), `Booked ${points(window.reserved)}`) : null,
-      h("li", {}, h("i.sw.sw--forecast"), `Your forecast +${points(window.forecast)}`),
-      h("li", {}, h("i.sw.sw--reserve"), `Reserve ${points(window.safety)}`)),
-    h("div.share", {},
-      h("div.share__line", {},
-        h("span", { text: "Agents' share" }),
-        h("span.share__numbers", {},
-          h("strong", { text: points(shareUsed) }), ` of ${points(window.share)} · `,
-          h("strong.share__room", { text: points(window.room) }), " free now")),
-      h("div.share__bar", { role: "img", "aria-label": `Agents used ${points(shareUsed)} of their ${points(window.share)}` },
-        h("span.share__used", { style: { width: `${Math.min(100, (window.agents / Math.max(window.share, 0.01)) * 100)}%` } }),
-        h("span.share__booked", { style: { width: `${Math.min(100, (window.reserved / Math.max(window.share, 0.01)) * 100)}%` } }))),
-  );
-}
-
-function poolQuota(account, windows, secondary = false) {
-  const calibrated = account.calibrated_runs
-    ? `Prices calibrated by ${account.calibrated_runs} run${account.calibrated_runs === 1 ? "" : "s"}`
-    : "Prices are first guesses until a run is measured";
-  const mode = MODES[account.mode] ?? MODES.unknown;
-  return [
-    h("header.lazyQuota__head", {},
-      h("div", {},
-        h("h2", { text: account.label }),
-        h("p", { text: secondary
-          ? `${mode.text(account)} · ${calibrated} · the tasks of agents on this subscription spend it, beside the one above`
-          : `${calibrated} · your rates learned from ${account.learned_readings} interval${account.learned_readings === 1 ? "" : "s"}` }))),
-    h("div.lazyQuota__windows", {}, windowCard("five_hour", windows.five_hour), windowCard("seven_day", windows.seven_day)),
-  ];
-}
-
-function renderQuota() {
-  const { account, windows } = state;
-  // Every other subscription the tasks spend has a pool of its own: its windows follow.
-  replace($("quota"),
-    ...poolQuota(account, windows),
-    ...(state.pools ?? []).flatMap((pool) => poolQuota(pool.account, pool.windows, true)),
-  );
 }
 
 // -- the timeline -----------------------------------------------------------------------------
@@ -417,7 +348,6 @@ function renderTasks() {
 function render() {
   if (!state) return;
   renderHeader();
-  renderQuota();
   renderTimeline();
   renderTasks();
 }

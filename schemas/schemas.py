@@ -71,6 +71,36 @@ class ProviderUsageConfig(BaseModel):
     )
 
 
+class ProviderWindowConfig(BaseModel):
+    """One quota window a subscription reports: how long it is and how it behaves."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="", description="How the window is named for people; unset: its key")
+    hours: float = Field(gt=0, description="The window's length in hours")
+    anchored: bool = Field(
+        default=False,
+        description="Opens with the first use after the last period ended (a rolling window), else resets on a schedule",
+    )
+
+
+class ProviderSubscriptionConfig(BaseModel):
+    """A provider that is a subscription lazy agents may spend, with the windows it reports.
+
+    Declaring it is what makes a provider a subscription - not its vendor: any
+    provider with this block is offered by the lazy page with these windows.
+    A plan login (``auth: chatgpt``/``claude``) declares its windows itself.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="", description="The subscription's name for people; unset: the provider's label or name")
+    windows: Dict[str, ProviderWindowConfig] = Field(
+        default_factory=dict,
+        description="The windows it meters, by the name its quota report uses (e.g. rolling, weekly, monthly)",
+    )
+
+
 class ProviderKeyConfig(BaseModel):
     """One credential of a provider.
 
@@ -106,6 +136,13 @@ class ProviderConfig(BaseModel):
     """Configuration for LLM providers."""
 
     name: str = ""
+    label: Optional[str] = Field(
+        default=None,
+        description=(
+            "The provider's name for people, in pages and in the lazy agents' subscription picker. "
+            "Unset: its name, then its key - no page keeps a list of vendor names of its own"
+        ),
+    )
     base_url: str
     api_key_env: Optional[str] = None
     api_key: Optional[str] = None
@@ -148,6 +185,13 @@ class ProviderConfig(BaseModel):
     usage: ProviderUsageConfig = Field(
         default_factory=ProviderUsageConfig,
         description="How this provider's usage and limits are reported on the Usage page",
+    )
+    subscription: Optional[ProviderSubscriptionConfig] = Field(
+        default=None,
+        description=(
+            "Set when this provider is a subscription lazy agents may spend: its name and the quota "
+            "windows it reports. Any provider may declare one; no page keeps a vendor list"
+        ),
     )
 
     @field_validator("api_keys", mode="before")

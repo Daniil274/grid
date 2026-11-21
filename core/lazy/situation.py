@@ -22,7 +22,7 @@ from typing import Dict, Iterable, Mapping, Optional
 from core.lazy.forecast import UserRates
 from core.lazy.model import Run
 from core.lazy.routine import Routine
-from core.lazy.windows import WINDOWS, WindowSpec
+from core.lazy.windows import WINDOWS, WindowSet, WindowSpec
 from core.quota_telemetry import QuotaReading
 
 #: A reading younger than this needs no forecast on top.
@@ -59,6 +59,8 @@ class Situation:
     windows: Dict[str, WindowNow]
     mode: str
     observed_at: Optional[float] = None
+    #: The subscription's windows and their lengths; ``WINDOWS`` when the caller knows no better.
+    specs: WindowSet = WINDOWS
     #: The provider's last verdict ("allowed", "allowed_warning", "rejected").
     status: str = "allowed"
     overage_allowed: Optional[bool] = None
@@ -87,11 +89,13 @@ def from_reading(
     routine: Routine,
     now: float,
     estimate: bool = False,
+    specs: Optional[WindowSet] = None,
 ) -> Situation:
     """The situation from the latest reading (None: nothing read yet) and the ledger."""
+    windows_specs = specs or WINDOWS
     runs = [run for run in runs if run.account == account]
     windows: Dict[str, WindowNow] = {}
-    for name, spec in WINDOWS.items():
+    for name, spec in windows_specs.items():
         window = reading.windows.get(name) if reading is not None else None
         if window is None:
             used, resets_at, as_of = ASSUMED_USED, (None if spec.anchored else now + spec.length), now
@@ -125,6 +129,7 @@ def from_reading(
         windows=windows,
         mode=mode,
         observed_at=reading.observed_at if reading is not None else None,
+        specs=windows_specs,
         status=reading.status if reading is not None else "allowed",
         overage_allowed=reading.overage_allowed if reading is not None else None,
     )

@@ -43,12 +43,18 @@ class UserRates:
         )
 
     def amount(self, window: str, routine: Routine, start: float, end: float) -> float:
-        """Points the user is expected to spend in [start, end)."""
+        """Points the user is expected to spend in [start, end).
+
+        A window no rate names yet takes the shortest window's rate: without a
+        reading history, that is the conservative guess for any window.
+        """
         if end <= start:
             return 0.0
         busy = routine.busy_seconds(start, end)
         idle = (end - start) - busy
-        return (busy * self.busy.get(window, 0.0) + idle * self.idle.get(window, 0.0)) / HOUR
+        base = min(self.busy.values(), default=0.0) if self.busy else 0.0
+        idle_base = min(self.idle.values(), default=0.0) if self.idle else 0.0
+        return (busy * self.busy.get(window, base) + idle * self.idle.get(window, idle_base)) / HOUR
 
     def learn(self, window: str, routine: Routine, start: float, end: float, spent: float) -> "UserRates":
         """These rates after the user was seen spending *spent* points in [start, end)."""

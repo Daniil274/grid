@@ -33,7 +33,7 @@ from core.lazy.estimate import Calibration
 from core.lazy.forecast import UserRates
 from core.lazy.model import PRIORITIES, Settings, Task
 from core.lazy.situation import Situation
-from core.lazy.windows import DAY, WINDOWS, Periods
+from core.lazy.windows import DAY, Periods
 
 #: Steps start on this grid (seconds).
 SLOT = 300.0
@@ -152,7 +152,7 @@ class _Ledger:
         self.situation = situation
         self.periods: Dict[str, Periods] = {
             name: Periods.from_reset(spec, self.now, situation.windows[name].resets_at)
-            for name, spec in WINDOWS.items()
+            for name, spec in situation.specs.items()
         }
         self.booked: Dict[Tuple[str, int], float] = {}
         self._user: Dict[Tuple[str, int], float] = {}
@@ -235,7 +235,10 @@ def plan(
         started = step.started_at or now
         end = max(now + SLOT, started + step.minutes * 60)
         busy.append((started, end))
-        placements.append(Placement(task.id, step.id, step.kind, started, end, calibration.cost(step.tokens), running=True))
+        placements.append(Placement(
+            task.id, step.id, step.kind, started, end,
+            calibration.cost(step.tokens, situation.specs), running=True,
+        ))
 
     def search(ready: float, cost: Dict[str, float], length: float, my_hours: bool) -> Tuple[Optional[float], Optional[Wait]]:
         t = max(now, ready)
@@ -245,7 +248,7 @@ def plan(
             share = settings.allowance(name).share
             if points > share + 1e-9:
                 return None, Wait(
-                    "too_big", f"The step needs more of the {WINDOWS[name].label.lower()} than the agents' share",
+                    "too_big", f"The step needs more of the {situation.specs[name].label.lower()} than the agents' share",
                     window=name, need=points, room=share,
                 )
         while t < horizon_end:
@@ -268,7 +271,7 @@ def plan(
                         if points > room + 1e-9:
                             nxt = ledger.periods[name].bounds(index)[1]
                             reason = Wait(
-                                "budget", f"Not enough room in the {WINDOWS[name].label.lower()}",
+                                "budget", f"Not enough room in the {situation.specs[name].label.lower()}",
                                 until=nxt, window=name, need=points, room=room,
                             )
                             break
@@ -281,9 +284,9 @@ def plan(
     for task in sorted(tasks, key=_order):
         if task.finished:
             continue
-        cost_left = {name: 0.0 for name in WINDOWS}
+        cost_left = {name: 0.0 for name in situation.specs}
         for step in task.open_steps:
-            for name, points in calibration.cost(step.tokens).items():
+            for name, points in calibration.cost(step.tokens, situation.specs).items():
                 cost_left[name] += points
         result = TaskPlan(task.id, "flexible", cost=cost_left)
         plans[task.id] = result
@@ -314,20 +317,26 @@ def plan(
                 result.state = "paused"
                 result.wait = Wait("pool_paused", "Lazy agents are paused")
             continue
+        # A task's own budget is counted in the subscription's longest window:
+        # that is the one it repeats within, whatever the provider calls it.
+        budget_window = situation.specs.budget().name
         if task.series_id and series_spend is not None:
             # One budget for the whole series over the rolling window, not a
             # fresh one per round.
             spent_week = float(series_spend.get(task.series_id, 0.0))
         else:
-            spent_week = sum(step.used.get("seven_day", 0.0) for step in task.steps if not step.open)
+            spent_week = sum(step.used.get(budget_window, 0.0) for step in task.steps if not step.open)
         finish: Optional[float] = ready if running is not None else None
         blocked = False
         for step in task.steps:
             if step.status != "pending":
                 continue
-            cost = calibration.cost(step.tokens)
-            if task.cap is not None and spent_week + cost.get("seven_day", 0.0) > task.cap + 1e-9:
-                result.wait = result.wait or Wait("cap", "Over this task's own budget cap", need=cost.get("seven_day"), room=max(0.0, task.cap - spent_week))
+            cost = calibration.cost(step.tokens, situation.specs)
+            if task.cap is not None and spent_week + cost.get(budget_window, 0.0) > task.cap + 1e-9:
+                result.wait = result.wait or Wait(
+                    "cap", "Over this task's own budget cap",
+                    need=cost.get(budget_window), room=max(0.0, task.cap - spent_week),
+                )
                 blocked = True
                 break
             length = step.minutes * 60.0
@@ -352,7 +361,7 @@ def plan(
             ledger.book(cost, start)
             busy.append((start, start + length))
             placements.append(Placement(task.id, step.id, step.kind, start, start + length, cost))
-            spent_week += cost.get("seven_day", 0.0)
+            spent_week += cost.get(budget_window, 0.0)
             ready = start + length
             finish = ready
         result.finish_at = None if blocked else finish
@@ -388,7 +397,7 @@ def _projection(
     """Per window, for the chart: periods with their room, and use over time."""
     result: Dict[str, dict] = {}
     end = now + CHART_SPAN
-    for name, spec in WINDOWS.items():
+    for name, spec in situation.specs.items():
         periods = ledger.periods[name]
         allowance = settings.allowance(name)
         rows = []
@@ -482,7 +491,7 @@ def ways_out(
         if ok:
             options.append(Option("my_hours", "Let it run during your hours too", {"task": {"run_now": True}}))
     # 4. A larger share of one window: the least that is enough.
-    for name, spec in WINDOWS.items():
+    for name, spec in situation.specs.items():
         current_share = settings.allowance(name).share
         if current_share >= 100.0:
             continue

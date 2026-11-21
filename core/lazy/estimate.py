@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional
+from typing import Dict, Iterable, List, Mapping, Optional, Union
+
+from core.lazy.windows import WindowSet
 
 #: (tokens, minutes) per step kind and task size.
 SIZES: Dict[str, Dict[str, tuple]] = {
@@ -42,6 +44,11 @@ KINDS: Dict[str, str] = {
 
 #: Points per million tokens, before any run calibrated them.
 DEFAULT_PRICE = {"five_hour": 3.0, "seven_day": 0.45}
+#: For a window no guess names: this much per million at five hours, scaled by
+#: the square root of its length - a long window fills slower, so the same
+#: tokens cost it fewer points. Every run calibrates it like any other price.
+BASE_PRICE = 3.0
+BASE_HOURS = 5.0
 #: How far one run may move a price (as a factor), and how much it counts.
 MAX_STEP = 2.0
 LEARNING = 0.35
@@ -52,8 +59,32 @@ class Calibration:
     price: Dict[str, float] = field(default_factory=lambda: dict(DEFAULT_PRICE))
     samples: int = 0
 
-    def cost(self, tokens: int) -> Dict[str, float]:
-        return {name: tokens / 1_000_000 * price for name, price in self.price.items()}
+    def price_of(self, name: str, spec: Optional[float] = None) -> float:
+        """Points per million tokens in *name*: the learned price, else a guess by its length."""
+        if name in self.price:
+            return self.price[name]
+        if spec is None:
+            return BASE_PRICE
+        hours = max(0.1, spec / 3600.0)
+        return BASE_PRICE * (BASE_HOURS / hours) ** 0.5
+
+    def cost(self, tokens: int, windows: Optional[Union[WindowSet, Iterable[str]]] = None) -> Dict[str, float]:
+        """The step's cost in each window: every window asked for, never a fixed pair.
+
+        *windows* is the subscription's set (names or a :class:`WindowSet`);
+        without it the learned prices are used as they are.
+        """
+        if windows is None:
+            names = list(self.price)
+        elif isinstance(windows, WindowSet):
+            names = windows.names()
+        else:
+            names = list(windows)
+        specs = windows if isinstance(windows, WindowSet) else None
+        return {
+            name: tokens / 1_000_000 * self.price_of(name, specs[name].length if specs is not None else None)
+            for name in names
+        }
 
     def learn(self, tokens: int, used: Mapping[str, float]) -> "Calibration":
         """This calibration after a run of *tokens* measured *used* points."""
@@ -61,10 +92,10 @@ class Calibration:
             return self  # too small to say anything about a price
         price = dict(self.price)
         for name, points in used.items():
-            if name not in price or points < 0:
+            if points < 0:
                 continue
             seen = points / (tokens / 1_000_000)
-            old = price[name]
+            old = price.get(name) or self.price_of(name)
             seen = max(old / MAX_STEP, min(old * MAX_STEP, seen)) if old > 0 else seen
             price[name] = (1 - LEARNING) * old + LEARNING * seen
         return Calibration(price=price, samples=self.samples + 1)

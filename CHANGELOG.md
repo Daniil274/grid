@@ -8,6 +8,16 @@ All notable changes to Grid are recorded here. The format follows
 
 ### Added
 
+- Lazy agents plan on the windows their subscription actually reports, not on a
+  fixed pair: the planner, the situation, the chart and the capacity form all
+  take the window set from the subscription (`core/lazy/windows.py`,
+  `core/lazy/planner.py`, `core/lazy/situation.py`). A provider becomes a lazy
+  subscription by declaring `subscription: {label, windows: {name: {label,
+  hours, anchored}}}` in its config (`schemas/schemas.py`); no vendor list
+  remains in the page or in the accounting (`web_chat/lazy/accounts.py`).
+- The lazy page's subscription picker lists every subscription the server has,
+  open or with the reason it is not (`state.subscriptions`); it appears when a
+  task is created and in the settings, never as cards over the task list.
 - `core/user_config.py`: the operator's own configuration lives outside the
   repository, in `~/.grid/config` (`GRID_CONFIG_DIR` moves it), mirroring the
   checkout's relative paths. A file in that layer replaces its repository

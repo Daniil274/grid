@@ -332,6 +332,80 @@ class UsageSnapshot:
             return reading, False
         return estimated_reading(usage, user_id, settings, now), True
 
+    # -- any subscription's reading, for lazy agents -------------------------------
+    def sources_for(self, account: str) -> List[str]:
+        """The source ids that carry *account*'s windows.
+
+        A plan login has one source; a provider that declares its own
+        subscription may be reported per key - the user's own key, or the
+        server's keys, one source each - so all of them belong to the pool.
+        """
+        if account == CLAUDE_CODE:
+            return ["claude-code"]
+        if account == CHATGPT:
+            return ["chatgpt"]
+        prefix = "subscription:"
+        if not account.startswith(prefix):
+            return []
+        name = account[len(prefix):]
+        provider = getattr(self._config(), "providers", {}).get(name)
+        sources: List[str] = []
+        preset = preset_for(getattr(provider, "base_url", "") or "") if provider is not None else None
+        if preset in PROVIDER_PRESETS:
+            sources.append(f"key:{preset}")
+        sources.append(f"server:{name}")
+        for key in self._env_credentials.keys(provider) if provider is not None else ():
+            sources.append(f"server:{name}:{key.label}")
+        return sources
+
+    def _reading_of(self, user_id: str, source: str) -> Optional[QuotaReading]:
+        if source == "claude-code":
+            return self._quota.latest(CLAUDE_CODE)
+        if source == "chatgpt":
+            return self._chatgpt.get(user_id)
+        if source.startswith("server:"):
+            return self._quotas.get(("*", source))
+        if source.startswith("key:"):
+            return self._quotas.get((user_id, source))
+        return None
+
+    def reading_for_account(self, user_id: str, account: str) -> Optional[QuotaReading]:
+        """The tightest reading of *account*'s sources: the one that decides what fits.
+
+        With several keys behind one subscription, the pool is planned on the
+        worst window among them - that is the allowance a step can really use.
+        """
+        readings = [reading for reading in
+                    (self._reading_of(user_id, source) for source in self.sources_for(account))
+                    if reading is not None]
+        if not readings:
+            return None
+        if len(readings) == 1:
+            return readings[0]
+        windows: Dict[str, WindowReading] = {}
+        for reading in readings:
+            for name, window in reading.windows.items():
+                current = windows.get(name)
+                if current is None or window.used > current.used:
+                    windows[name] = window
+        return QuotaReading(
+            account=account,
+            windows=windows,
+            observed_at=min(reading.observed_at for reading in readings),
+            status="rejected" if any(reading.status == "rejected" for reading in readings) else "allowed",
+            overage_allowed=next((reading.overage_allowed for reading in readings if reading.overage_allowed), None),
+        )
+
+    async def ensure_account(self, user_id: str, account: str) -> None:
+        """Read *account*'s sources when they are older than their TTL.
+
+        Every source here reads for free; the Claude Code probe spends a little
+        quota, so it is never fetched behind the user's back.
+        """
+        due = [source for source in self.sources_for(account) if source != "claude-code"]
+        if due:
+            await self._read_due(user_id, due)
+
     # -- what the page shows ---------------------------------------------------------
     def snapshot(self, user: Any) -> dict:
         now = self.clock()

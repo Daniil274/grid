@@ -48,10 +48,11 @@ from core.lazy.routine import zone
 from core.lazy.schedule import Schedule
 from core.lazy.situation import FRESH, Situation, from_reading
 from core.lazy.store import LazyStore
-from core.lazy.windows import DAY, HOUR, WINDOWS
+from core.lazy.windows import DAY, HOUR
 from core.quota_telemetry import CLAUDE_CODE, QuotaReading, QuotaTelemetry, telemetry
 from web_chat.lazy.accounts import (
-    CHATGPT, LABELS, agent_choice, agent_choices, estimated_reading, pool_key, reports_windows,
+    BY_ACCOUNT, agent_choice, agent_choices, estimated_reading, pool_key, reports_windows,
+    subscription_labels, subscriptions, windows_for,
 )
 from web_chat.lazy.runner import StepOutcome, StepRunner
 
@@ -148,6 +149,8 @@ class LazyAgents:
         self._loop_task: Optional[asyncio.Task] = None
         self._event_loop: Optional[asyncio.AbstractEventLoop] = None
         self._unsubscribe: Optional[Callable[[], None]] = None
+        #: Users whose subscriptions' windows this process has read already.
+        self._windows_known: set = set()
         #: Serialises creations so the same ``request_id`` makes one task, not two.
         self._create_lock = threading.Lock()
         #: Serialises the read-check-write of one edit, so a change named against
@@ -212,6 +215,7 @@ class LazyAgents:
         now = self.clock()
         delay = self.tick
         for user_id in self.store.users():
+            await self._remember_windows(user_id)
             settings = self.store.settings(user_id)
             for account, tasks in self.pools(settings, self.store.tasks(user_id, finished=False)).items():
                 if not tasks or (user_id, account) in self._running:
@@ -228,14 +232,34 @@ class LazyAgents:
                     delay = min(delay, upcoming.start - now)
         return max(1.0, delay)
 
-    async def _read_reading(self, user_id: str, settings: Settings) -> None:
-        """A ChatGPT pool plans on the plan's own windows: read them when they are due."""
-        if self.snapshot is None or settings.account != CHATGPT:
+    async def _remember_windows(self, user_id: str) -> None:
+        """Read the user's subscriptions once per process, so their pools know their periods.
+
+        A task may outlive the page that created it, and the server may restart:
+        without this, a declared subscription would be planned on the default
+        pair until someone opened the page.
+        """
+        if user_id in self._windows_known:
             return
-        ensure = getattr(self.snapshot, "ensure_reading", None)
+        try:
+            async with self.spaces.use(user_id) as space:
+                subscriptions(space)
+        except Exception:  # noqa: BLE001 - an unreadable space keeps the default windows
+            logger.debug("Could not read subscriptions for %s", user_id, exc_info=True)
+        self._windows_known.add(user_id)
+
+    async def _read_reading(self, user_id: str, settings: Settings) -> None:
+        """A pool that reports its windows plans on them: read them when they are due.
+
+        The Claude Code login is never probed behind the user's back: that read
+        spends a little quota, and the local telemetry already reports it.
+        """
+        if self.snapshot is None or settings.account == CLAUDE_CODE:
+            return
+        ensure = getattr(self.snapshot, "ensure_account", None)
         if ensure is not None:
             with suppress(Exception):  # a failed read plans on the estimate, as before
-                await ensure(user_id, CHATGPT)
+                await ensure(user_id, settings.account)
 
     async def ensure_fresh(self, user: Any) -> None:
         """Before the page shows a picture, read the free sources this user may see."""
@@ -250,15 +274,20 @@ class LazyAgents:
     def situation(self, user_id: str, settings: Settings) -> Situation:
         now = self.clock()
         key = pool_key(settings.account, user_id)
-        if reports_windows(settings.account):
+        specs = windows_for(settings.account)
+        if settings.account == CLAUDE_CODE and reports_windows(settings.account):
             reading = self.quota.latest(CLAUDE_CODE) or self.store.latest_reading(CLAUDE_CODE)
             estimate = False
-        elif self.snapshot is not None:
-            # The server's one picture answers for a ChatGPT pool; a pool of any
-            # other subscription keeps its token estimate until it reports windows.
-            reading, estimate = self.snapshot.reading_for(user_id, settings, self.usage, now)
+        elif self.snapshot is not None and getattr(self.snapshot, "sources_for", None):
+            # The server's one picture answers for every subscription it reads:
+            # a plan login or a provider whose own endpoint reports windows.
+            reading = self.snapshot.reading_for_account(user_id, settings.account)
+            estimate = reading is None
         else:
-            reading = estimated_reading(self.usage, user_id, settings, now)
+            reading = estimated_reading(
+                self.usage, user_id, settings, now, specs=specs,
+                source=settings.account.removeprefix("subscription:"),
+            )
             estimate = True
         reserved: Dict[str, float] = {}
         running = self._running.get((user_id, settings.account))
@@ -266,10 +295,11 @@ class LazyAgents:
             task = self.store.task(user_id, running.task_id)
             step = task.step(running.step_id) if task else None
             if step is not None:
-                reserved = self.calibration(settings.account, user_id).cost(step.tokens)
+                reserved = self.calibration(settings.account, user_id).cost(step.tokens, windows_for(settings.account))
         return from_reading(
             reading, account=key, runs=self.store.runs(key, now - 8 * DAY), reserved=reserved,
             rates=self.store.rates(user_id), routine=settings.routine, now=now, estimate=estimate,
+            specs=specs,
         )
 
     def calibration(self, account: str, user_id: str) -> Calibration:
@@ -348,9 +378,9 @@ class LazyAgents:
         if self.store.has_settings(user_id) or space is None:
             return self.store.settings(user_id)
         settings = Settings()
-        accounts = {choice.account for choice in agent_choices(space) if choice.account}
-        if CLAUDE_CODE not in accounts and "chatgpt" in accounts:
-            settings.account = "chatgpt"
+        accounts = [choice.account for choice in agent_choices(space) if choice.account]
+        if settings.account not in accounts and accounts:
+            settings.account = accounts[0]
         if timezone:
             settings.routine = replace(settings.routine, timezone=timezone)
         if persist:
@@ -381,14 +411,18 @@ class LazyAgents:
             merged["placements"] = sorted([*merged["placements"], *extra["placements"]], key=lambda p: p.get("start") or 0)
             merged["tasks"] = {**merged["tasks"], **extra["tasks"]}
         running = next((run for (owner, _), run in self._running.items() if owner == user_id), None)
+        # Every subscription the server has, not a list of vendors kept on the page:
+        # the create form offers these, and a task's own subscription is named from them.
+        offered = subscriptions(space)
+        labels = {subscription.key: subscription.label for subscription in offered}
         return {
             "now": self.clock(),
             "settings": settings.to_dict(),
-            "account": self._account_view(user_id, settings, situation),
+            "account": self._account_view(user_id, settings, situation, labels),
             "windows": self._windows_view(settings, situation, current),
             # The other subscriptions the user's tasks spend, each with its own windows.
             "pools": [
-                {"account": self._account_view(user_id, pool, pool_situation),
+                {"account": self._account_view(user_id, pool, pool_situation, labels),
                  "windows": self._windows_view(pool, pool_situation, pool_plan)}
                 for pool, pool_situation, pool_plan in pictures[1:]
                 if pool_plan.tasks
@@ -397,19 +431,24 @@ class LazyAgents:
             # The user's hours over the chart, in their own zone: the page draws them as they are.
             "my_hours": [list(span) for span in settings.routine.intervals(situation.now - HOUR, situation.now + CHART_SPAN)],
             "tasks": [
-                self._task_view(task, self.calibration(task.account or settings.account, user_id))
+                self._task_view(
+                    task, self.calibration(task.account or settings.account, user_id),
+                    labels, windows_for(task.account or settings.account),
+                )
                 for task in reversed(tasks)
             ],
             "running": {"task_id": running.task_id, "step_id": running.step_id, "started_at": running.started_at} if running else None,
             "agents": [choice.to_dict() for choice in agent_choices(space)],
+            "subscriptions": [subscription.to_dict() for subscription in offered],
             "sizes": {size: {kind: {"tokens": t, "minutes": m} for kind, (t, m) in kinds.items()} for size, kinds in SIZES.items()},
         }
 
-    def _account_view(self, user_id: str, settings: Settings, situation: Situation) -> dict:
+    def _account_view(self, user_id: str, settings: Settings, situation: Situation, labels: dict) -> dict:
         calibration = self.calibration(settings.account, user_id)
         return {
             "key": settings.account,
-            "label": LABELS.get(settings.account, settings.account),
+            "label": labels.get(settings.account, BY_ACCOUNT.get(settings.account).label
+                                if settings.account in BY_ACCOUNT else settings.account),
             "mode": situation.mode,
             "observed_at": situation.observed_at,
             "status": situation.status,
@@ -421,10 +460,12 @@ class LazyAgents:
     @staticmethod
     def _windows_view(settings: Settings, situation: Situation, current: Plan) -> dict:
         windows = {}
-        for name, spec in WINDOWS.items():
+        for name, spec in situation.specs.items():
             now_window = situation.windows[name]
             allowance = settings.allowance(name)
-            projected = current.windows[name]["periods"][0] if current.windows[name]["periods"] else {}
+            plan_window = current.windows.get(name) or {}
+            periods = plan_window.get("periods") or []
+            projected = periods[0] if periods else {}
             windows[name] = {
                 "label": spec.label,
                 **now_window.to_dict(),
@@ -436,12 +477,14 @@ class LazyAgents:
         return windows
 
     @staticmethod
-    def _task_view(task: Task, calibration: Calibration) -> dict:
+    def _task_view(task: Task, calibration: Calibration, labels: dict, specs=None) -> dict:
         data = task.to_dict()
-        data["account_label"] = LABELS.get(task.account, task.account) if task.account else None
+        data["account_label"] = (labels.get(task.account, task.account) if task.account else None)
         for step, view in zip(task.steps, data["steps"]):
             view["title"] = step.title
-            view["estimate"] = {name: round(points, 2) for name, points in calibration.cost(step.tokens).items()}
+            view["estimate"] = {
+                name: round(points, 2) for name, points in calibration.cost(step.tokens, specs).items()
+            }
         return data
 
     # -- tasks ---------------------------------------------------------------------------
@@ -459,7 +502,7 @@ class LazyAgents:
         choice = agent_choice(space, system, agent)
         if choice.problem:
             raise LazyError(choice.problem)
-        if choice.account not in LABELS:
+        if choice.account is None:
             raise LazyError(f"{choice.label} does not run on a subscription lazy agents can spend.")
         size = payload.get("size") or "M"
         if size not in SIZES:
@@ -575,7 +618,10 @@ class LazyAgents:
             "plan": after.tasks[task.id].to_dict(),
             "steps": [
                 {"kind": step.kind, "title": step.title, "tokens": step.tokens, "minutes": step.minutes,
-                 "estimate": {name: round(points, 2) for name, points in calibration.cost(step.tokens).items()}}
+                 "estimate": {
+                     name: round(points, 2)
+                     for name, points in calibration.cost(step.tokens, windows_for(settings.account)).items()
+                 }}
                 for step in task.steps
             ],
             "placements": [p.to_dict() for p in after.placements if p.task_id == task.id],
@@ -779,7 +825,7 @@ class LazyAgents:
         if "allowances" in payload:
             merged["allowances"] = {**current.to_dict()["allowances"], **payload["allowances"]}
         settings = Settings.from_dict(merged)
-        if settings.account not in LABELS:
+        if settings.account not in BY_ACCOUNT:
             raise LazyError("Unknown subscription.")
         if settings.account != current.account:
             # A task without its own subscription spent the settings' one: it
@@ -838,7 +884,10 @@ class LazyAgents:
             if choice.account != settings.account:
                 outcome = StepOutcome(
                     "refused", self.clock(), self.clock(),
-                    reason=choice.problem or f"{choice.label} no longer runs on the {LABELS.get(settings.account)}",
+                    reason=choice.problem or (
+                        f"{choice.label} no longer runs on the "
+                        f"{BY_ACCOUNT[settings.account].label if settings.account in BY_ACCOUNT else settings.account}"
+                    ),
                 )
             else:
                 outcome = await self.runner.run(
@@ -882,7 +931,7 @@ class LazyAgents:
         if self.store.settings(user_id).paused:
             return "Lazy agents were paused"
         running = self._running.get((user_id, settings.account))
-        if running is None or not reports_windows(settings.account):
+        if running is None or settings.account != CLAUDE_CODE or not reports_windows(settings.account):
             return None
         reading = self.quota.latest(CLAUDE_CODE)
         if reading is None or reading.observed_at < running.started_at:
@@ -894,7 +943,7 @@ class LazyAgents:
         # the user's: an old one would book everything since it to the agents
         # (the same rule measure() keeps).
         fresh = running.baseline is not None and running.started_at - running.baseline.observed_at <= FRESH
-        for name, spec in WINDOWS.items():
+        for name, spec in situation.specs.items():
             window = reading.windows.get(name)
             if window is None:
                 continue
@@ -915,18 +964,22 @@ class LazyAgents:
         Measured: the growth between a reading fresh at the start and one taken
         during or after the run, in the same period of every window.
         """
+        specs = windows_for(settings.account)
         if not reports_windows(settings.account):
             used = {
-                name: outcome.tokens / max(1, settings.capacity_tokens.get(name, 1)) * 100.0 for name in WINDOWS
+                name: outcome.tokens / max(
+                    1, int(settings.capacity_tokens.get(name) or spec.length / 3600.0 * 1_000_000),
+                ) * 100.0
+                for name, spec in specs.items()
             }
             return used, "counted"
-        estimate = self.calibration(settings.account, user_id).cost(outcome.tokens)
+        estimate = self.calibration(settings.account, user_id).cost(outcome.tokens, specs)
         end = self.quota.latest(CLAUDE_CODE)
         fresh = baseline is not None and started_at - baseline.observed_at <= FRESH
         if not fresh or end is None or end.observed_at < started_at:
             return estimate, "estimated"
         used: Dict[str, float] = {}
-        for name in WINDOWS:
+        for name in specs:
             before, after = baseline.windows.get(name), end.windows.get(name)
             if before is None or after is None or before.resets_at != after.resets_at:
                 return estimate, "estimated"  # a window reset mid-run: the difference means nothing

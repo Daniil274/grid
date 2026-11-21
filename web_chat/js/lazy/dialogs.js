@@ -132,17 +132,27 @@ function othersSummary(state, others) {
 // -- a new task ---------------------------------------------------------------------------------
 export function openTaskDialog(state, act) {
   state.loadedAt ??= Date.now() / 1000;
-  // Every subscription agent is usable: a task spends its own agent's subscription,
-  // planned in that subscription's pool. The settings' subscription comes first.
-  const usable = state.agents.filter((choice) => choice.account && !choice.problem)
-    .sort((a, b) => Number(b.account === state.account.key) - Number(a.account === state.account.key));
-  const accountLabel = (key) => (key === state.account.key ? state.account.label
-    : state.pools?.find((pool) => pool.account.key === key)?.account.label ?? key);
+  // The subscriptions come from the server, which reads them from the configured
+  // providers: the page keeps no vendor list of its own, and offers every one the
+  // server has - open, or closed with the reason. The settings' subscription first.
+  const subscriptions = state.subscriptions ?? [];
+  const agentsOf = (key) => state.agents.filter((choice) => choice.account === key && !choice.problem);
+  const withAgents = (subscription) => agentsOf(subscription.key).length > 0;
+  const offered = [...subscriptions].sort((a, b) =>
+    Number(b.key === state.account.key) - Number(a.key === state.account.key)
+    || Number(withAgents(b)) - Number(withAgents(a)));
   const draft = {
     title: "", brief: "", acceptance: "", optional: "", deadline: null, size: "M", priority: "normal",
-    system: usable[0]?.system ?? null, agent: usable[0]?.agent ?? null, cap: null,
+    system: null, agent: null, account: null, cap: null,
     repeat_hours: 0, repeat: null, not_before: null,
   };
+  const pick = (subscription) => {
+    draft.account = subscription?.key ?? null;
+    const first = subscription ? agentsOf(subscription.key)[0] : null;
+    draft.system = first?.system ?? null;
+    draft.agent = first?.agent ?? null;
+  };
+  pick(offered.find(withAgents) ?? offered[0] ?? null);
   const preview = h("aside.preview", { "aria-live": "polite" }, h("p.preview__muted", { text: "Fill in the task to see where it lands." }));
   const error = h("p.lazyDialog__error", { role: "alert" });
   const refresh = debounce(async () => {
@@ -167,24 +177,51 @@ export function openTaskDialog(state, act) {
     control.addEventListener("input", () => { draft[key] = control.value; refresh(); });
     return control;
   };
-  const agentSelect = h("select.control", {},
-    state.agents.map((choice) => h("option", {
-      value: `${choice.system}/${choice.agent}`,
-      disabled: !choice.account || !!choice.problem,
-      selected: choice.system === draft.system && choice.agent === draft.agent,
-      title: choice.problem ?? "",
-    }, `${choice.label} · ${choice.system_label}${choice.problem ? " — unavailable" : choice.account !== state.account.key ? ` · ${accountLabel(choice.account)}` : ""}`)));
+  const agentSelect = h("select.control", {});
   const agentHint = h("span.field__hint");
-  const showAccount = () => {
-    const choice = state.agents.find((c) => c.system === draft.system && c.agent === draft.agent);
-    agentHint.textContent = choice ? `Runs on your ${accountLabel(choice.account)}.` : "No agent of yours runs on a subscription.";
+  const renderAgents = () => {
+    const agents = agentsOf(draft.account);
+    replace(agentSelect, ...(agents.length
+      ? agents.map((choice) => h("option", {
+        value: `${choice.system}/${choice.agent}`,
+        selected: choice.system === draft.system && choice.agent === draft.agent,
+      }, `${choice.label} · ${choice.system_label}`))
+      : [h("option", { value: "", disabled: true, selected: true }, "No agent on this subscription")]));
+    const subscription = subscriptions.find((candidate) => candidate.key === draft.account);
+    agentHint.textContent = subscription
+      ? `Spends your ${subscription.label}${subscription.available ? "" : " - not available now"}.`
+      : "Pick a subscription first.";
   };
-  showAccount();
+  renderAgents();
   agentSelect.addEventListener("change", () => {
     [draft.system, draft.agent] = agentSelect.value.split("/");
-    showAccount();
+    renderAgents();
     refresh();
   });
+  const subscriptionCards = h("div.accountCards", { role: "radiogroup", "aria-label": "Subscription" },
+    ...(offered.length ? offered.map((subscription) => {
+      const agents = agentsOf(subscription.key);
+      const reason = subscription.problem
+        ?? (subscription.available ? null : "No credential for it on this server now.")
+        ?? (agents.length ? null : "None of your agents runs on it.");
+      const card = h("button.accountCard", {
+        type: "button", role: "radio", "aria-checked": String(subscription.key === draft.account),
+        disabled: Boolean(reason),
+        on: {
+          click: () => {
+            pick(subscription);
+            for (const other of subscriptionCards.children) other.setAttribute("aria-checked", String(other === card));
+            renderAgents();
+            refresh();
+          },
+        },
+      }, h("strong", { text: subscription.label }),
+      h("span", { text: subscription.detail }),
+      h("span.accountCard__count", {
+        text: reason ?? `${agents.length} agent${agents.length === 1 ? "" : "s"} of yours run on it`,
+      }));
+      return card;
+    }) : [h("p.field__hint", { text: "This server has no subscription a lazy agent can spend." })]));
   const sizes = state.sizes;
   const sizeHint = (size) => {
     const total = Object.entries(sizes[size]).filter(([kind]) => ["scout", "work", "verify"].includes(kind))
@@ -246,6 +283,12 @@ export function openTaskDialog(state, act) {
           "Verification checks exactly this, and its budget is set aside up front."),
         field("Optional part", text("optional", "Charts, extra examples - first to go when time runs short"),
           "Kept as a step of its own, dropped first when the deadline is near."),
+        h("div.field", {},
+          h("span.field__label", { text: "Subscription" }),
+          subscriptionCards,
+          h("span.field__hint", {
+            text: "Every subscription this server has. The task spends only the one picked, planned in its own pool.",
+          })),
         h("label.field", {}, h("span.field__label", { text: "Agent" }), agentSelect, agentHint),
         field("Deadline", deadlinePicker(state, null, (t) => { draft.deadline = t; refresh(); }),
           "Leave it open and the task runs whenever there is room."),
@@ -435,36 +478,58 @@ function slider(label, value, max, onChange, hint) {
 export function openSettingsDialog(state, act) {
   const settings = structuredClone(state.settings);
   const cells = cellsOf(settings.routine.hours);
-  const accounts = new Map();
-  for (const choice of state.agents) {
-    if (choice.account && !choice.problem) accounts.set(choice.account, (accounts.get(choice.account) ?? 0) + 1);
+  // The subscriptions are the server's, not a list kept here: a provider it has
+  // open for this user appears by itself, and one it lacks never does.
+  const offered = state.subscriptions ?? [];
+  const countOf = (key) => state.agents.filter((choice) => choice.account === key && !choice.problem).length;
+  if (offered.length && !offered.some((subscription) => subscription.key === settings.account)) {
+    settings.account = offered[0].key;
   }
+  const selected = () => offered.find((subscription) => subscription.key === settings.account);
   const summary = h("p.field__hint", { text: hoursSummary(settings.routine.hours) });
-  const capacity = h("div.capacity", { hidden: settings.account !== "chatgpt" },
-    h("p.field__hint", { text: "The ChatGPT plan reports nothing about its limits. Say how many tokens fill each window, and use is counted against that." }),
-    h("div.field__pair", {},
-      ["five_hour", "seven_day"].map((name) => {
-        const input = h("input.control", { type: "number", min: "100000", step: "100000", value: String(settings.capacity_tokens[name]) });
-        input.addEventListener("change", () => { settings.capacity_tokens[name] = Number(input.value) || settings.capacity_tokens[name]; });
-        return h("label.field", {}, h("span.field__label", { text: name === "five_hour" ? "5-hour window, tokens" : "Weekly limit, tokens" }), input);
-      })));
+  // Capacity fields follow the windows the subscriptions name themselves: a
+  // subscription with three windows gets three, and none keeps a fixed pair.
+  const quietWindows = () => {
+    const seen = new Map();
+    for (const subscription of offered) {
+      if (subscription.reports_windows !== false) continue;
+      for (const window of subscription.windows ?? []) seen.set(window.name, window.label);
+    }
+    return [...seen].map(([name, label]) => ({ name, label }));
+  };
+  const capacityInputs = () => quietWindows().map(({ name, label }) => {
+    const input = h("input.control", {
+      type: "number", min: "100000", step: "100000", value: String(settings.capacity_tokens[name] ?? 6_000_000),
+    });
+    input.addEventListener("change", () => {
+      settings.capacity_tokens[name] = Number(input.value) || settings.capacity_tokens[name];
+    });
+    return h("label.field", {}, h("span.field__label", { text: `${label}, tokens` }), input);
+  });
+  const capacity = h("div.capacity", { hidden: selected()?.reports_windows !== false || !quietWindows().length },
+    h("p.field__hint", {
+      text: "This subscription reports nothing about its limits. Say how many tokens fill each window, and use is counted against that.",
+    }),
+    h("div.field__pair", {}, capacityInputs()));
   const accountCards = h("div.accountCards", { role: "radiogroup", "aria-label": "Subscription" },
-    [["claude-code", "Claude Code subscription", "Reports both windows with every answer: exact."], ["chatgpt", "ChatGPT plan", "Reports nothing: estimated from your token use."]]
-      .map(([key, label, hint]) => {
-        const count = accounts.get(key) ?? 0;
-        const card = h("button.accountCard", {
-          type: "button", role: "radio", "aria-checked": String(settings.account === key), disabled: count === 0 && settings.account !== key,
-          on: {
-            click: () => {
-              settings.account = key;
-              for (const other of accountCards.children) other.setAttribute("aria-checked", String(other === card));
-              capacity.hidden = key !== "chatgpt";
-            },
+    ...(offered.length ? offered.map((subscription) => {
+      const count = countOf(subscription.key);
+      const card = h("button.accountCard", {
+        type: "button", role: "radio", "aria-checked": String(settings.account === subscription.key),
+        disabled: !subscription.available && settings.account !== subscription.key,
+        on: {
+          click: () => {
+            settings.account = subscription.key;
+            for (const other of accountCards.children) other.setAttribute("aria-checked", String(other === card));
+            capacity.hidden = subscription.reports_windows;
           },
-        }, h("strong", { text: label }), h("span", { text: hint }),
-        h("span.accountCard__count", { text: count ? `${count} agent${count === 1 ? "" : "s"} of yours run on it` : "None of your agents runs on it" }));
-        return card;
+        },
+      }, h("strong", { text: subscription.label }), h("span", { text: subscription.detail }),
+      h("span.accountCard__count", {
+        text: subscription.problem ?? (count ? `${count} agent${count === 1 ? "" : "s"} of yours run on it` : "None of your agents runs on it"),
       }));
+      return card;
+    }) : [h("p.field__hint", { text: "This server has no subscription a lazy agent can spend." })]));
   const allowance = (name, label) => h("fieldset.allowance", {},
     h("legend", { text: label }),
     slider("Agents may use", settings.allowances[name].share, 50, (value) => { settings.allowances[name].share = value; },

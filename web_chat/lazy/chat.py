@@ -41,7 +41,7 @@ from core.lazy.estimate import SIZES
 from core.lazy.model import PRIORITIES, TASK_STATES, Task
 from core.lazy.routine import zone
 from core.lazy.windows import HOUR
-from web_chat.lazy.accounts import LABELS, agent_choices
+from web_chat.lazy.accounts import agent_choices, subscription_labels
 from web_chat.lazy.service import (
     EDITABLE,
     LazyAgents,
@@ -93,9 +93,10 @@ class LazyChat:
     def catalog(self) -> dict:
         """What a task is made of here: the agents, the sizes, the limits."""
         settings = self._agents.store.settings(self._user_id)
+        labels = subscription_labels(self._space)
         return {
             "subscription": settings.account,
-            "subscription_label": LABELS.get(settings.account, settings.account),
+            "subscription_label": labels.get(settings.account, settings.account),
             "agents": [
                 {
                     "system": choice.system,
@@ -386,7 +387,7 @@ class LazyChat:
             "system": task.system,
             "agent": task.agent,
             "account": task.account,
-            "account_label": LABELS.get(task.account) if task.account else None,
+            "account_label": subscription_labels(self._space).get(task.account) if task.account else None,
             "cap": task.cap,
             "run_now": task.run_now,
             "retry_at": task.retry_at,
