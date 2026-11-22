@@ -327,19 +327,31 @@ async def test_a_cancelled_turn_flushes_the_text_it_has(tmp_path=None):
     assert turn._pending == [] and turn._pending_bytes == 0
 
 
-async def test_a_flush_cancelled_mid_send_keeps_the_frames_it_did_not_send():
-    class CancelAfterOne(FakeSession):
-        async def send(self, event):
-            await super().send(event)
-            raise asyncio.CancelledError()
-
-    session = CancelAfterOne()
+async def test_a_flush_cancelled_midway_neither_drops_nor_duplicates_a_frame():
+    """Cancellation can no longer interrupt a send itself: writes belong to
+    the outbox's writer tasks, and a flush only queues frames to them. What a
+    cancelled flush held back still reaches the socket, exactly once.
+    """
+    session = FakeSession()
     turn = AgentTurn(session, "hello", system_key=None, agent_key=None)
     turn._buffer_delta({"type": "token", "content": "one "})
     turn._buffer_delta({"type": "reasoning", "id": "r1", "delta": "two"})
+    flush = asyncio.create_task(turn._flush_deltas())
+    # Let the first frame leave the buffer into the outbox.
+    for _ in range(100):
+        await asyncio.sleep(0)
+        if any(frame.get("content") == "one " for frame in session.sent):
+            break
+    flush.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await turn._flush_deltas()
-    # The frame that was sent left the buffer; the one that was not stays for
-    # the flush in _consume's finally.
+        await flush
+    # Whatever the cancellation kept back - still in the buffer, or already
+    # handed to the writer - one more flush sends, and nothing arrives twice.
+    await turn._flush_deltas()
+    for _ in range(100):
+        await asyncio.sleep(0)
+        if len(session.sent) >= 2:
+            break
     assert [frame["content"] if frame["type"] == "token" else frame["delta"]
-            for frame in turn._pending] == ["two"]
+            for frame in session.sent] == ["one ", "two"]
+    assert turn._pending == []

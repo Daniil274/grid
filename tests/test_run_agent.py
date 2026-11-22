@@ -230,7 +230,10 @@ async def test_the_seed_keeps_the_whole_dialogue_and_compaction_follows_it(facto
 
     # A joining agent whose seeded session is past the threshold is compacted by
     # the standard path, and the summary is made from everything that was seeded.
-    factory.models.compact_threshold = lambda agent_key, compact: 6  # a few tokens
+    # The threshold sits above the summary's own tokens: a compaction must leave
+    # the session smaller than it was (core.factory.sessions), and a summary
+    # that cannot fit is refused rather than written.
+    factory.models.compact_threshold = lambda agent_key, compact: 16  # summary is ~10 tokens
     compact = AsyncMock(return_value=summarized())
     runner = RecordingRunner("Review too.")
     with use(runner), patch("core.factory.sessions.compact_conversation", new=compact):
@@ -349,7 +352,10 @@ async def test_missing_terminal_response_recovers_with_saved_tool_results(factor
     from agents.exceptions import ModelBehaviorError
 
     class InterruptedRunner(ScriptedRunner):
-        async def run(self, agent, run_input, **kwargs):
+        # ``hooks`` is what the turn offers a runner that can take it
+        # (core.factory.turns._AttemptTools.kwargs); this one answers itself
+        # and never hands it to the scripted reply below.
+        async def run(self, agent, run_input, hooks=None, **kwargs):
             if not self.calls:
                 await kwargs["session"].add_items([
                     {"type": "function_call", "call_id": "write1", "name": "write_file", "arguments": "{}"},
@@ -678,6 +684,17 @@ async def test_a_context_overflow_summarizes_the_session_and_retries_once(factor
     with use(ScriptedRunner("First.")):
         await factory.run_agent("worker", "Start")
     context_id = factory.context_manager.get_current_context_id()
+    # A long tool result overflows the context; an overflow compaction must fit
+    # its summary under what the session was (core.factory.sessions), so the
+    # session is made genuinely large rather than a few tokens.
+    session = factory.sessions[("worker", context_id)]
+    await session.add_items([
+        {"type": "function_call", "call_id": "c0", "name": "file_read", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c0", "output": "x" * 400_000},
+    ])
+    # Only the overflow path may compact here: the turn would otherwise run the
+    # pre-turn auto compaction first, and this test measures the overflow one.
+    factory.compact_config.auto.enabled = False
     runner = ScriptedRunner(
         RuntimeError("context_length_exceeded"),
         RuntimeError("context_length_exceeded"),

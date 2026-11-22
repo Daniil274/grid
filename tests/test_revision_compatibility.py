@@ -491,7 +491,9 @@ def test_the_gate_sits_before_any_external_operation():
     from core.factory.turns import TurnRunner
 
     source = inspect.getsource(TurnRunner._run_turn)
-    gate = source.index("admit_turn(self.context_manager")
+    # The call moved into a thread (it awaits the store); the gate's place in
+    # the turn is what this promises, not the shape of the call.
+    gate = source.index("admit_turn")
     assert gate < source.index("recover_abandoned_turn")
     assert gate < source.index("append_message_to")
     assert gate < source.index("_run_with_retries")
