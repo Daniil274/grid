@@ -16,6 +16,7 @@ import { applyStoredTheme } from "../ui/theme.js";
 import { toast } from "../ui/toast.js";
 import { openDeadlineDialog, openSettingsDialog, openTaskDialog } from "./dialogs.js";
 import { STATES, colorSlot, duration, moment, points, relative, stateOf, tokens, waitText } from "./format.js";
+import { drawHistory } from "./history.js";
 import { describeSchedule } from "./repeat.js";
 import { drawTimeline } from "./timeline.js";
 
@@ -122,6 +123,13 @@ function renderTimeline() {
   const host = $("timeline");
   const width = Math.max(720, host.clientWidth || 960);
   replace(host, drawTimeline({ ...state, now: now() }, width, highlight));
+}
+
+function renderHistory() {
+  const host = $("history");
+  if (!host) return;
+  const width = Math.max(720, host.clientWidth || 960);
+  replace(host, drawHistory({ ...state, now: now() }, width, highlight));
 }
 
 // -- the tasks --------------------------------------------------------------------------------
@@ -355,6 +363,7 @@ function render() {
   if (!state) return;
   renderHeader();
   renderTimeline();
+  renderHistory();
   renderTasks();
 }
 
@@ -373,6 +382,8 @@ for (const tab of document.querySelectorAll("#filter [data-filter]")) {
   });
 }
 new ResizeObserver(() => state && renderTimeline()).observe($("timeline"));
+const historyHost = $("history");
+if (historyHost) new ResizeObserver(() => state && renderHistory()).observe(historyHost);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") load();
 });

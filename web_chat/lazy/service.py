@@ -42,6 +42,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from core.lazy.estimate import SIZES, Calibration, checkpoint_of, kinds_for, size_in, sized, verdict_in
+from core.lazy.history import HISTORY_SPAN, history as history_of
 from core.lazy.model import PRIORITIES, Run, Settings, Step, Task, new_id
 from core.lazy.planner import CHART_SPAN, Plan, plan
 from core.lazy.routine import zone
@@ -428,6 +429,9 @@ class LazyAgents:
                 if pool_plan.tasks
             ],
             "plan": merged,
+            # The same chart backwards: the steps that ran and the use the
+            # subscription reported while they did.
+            "history": self.history_view(user_id, [pool.account for pool, _situation, _plan in pictures], situation),
             # The user's hours over the chart, in their own zone: the page draws them as they are.
             "my_hours": [list(span) for span in settings.routine.intervals(situation.now - HOUR, situation.now + CHART_SPAN)],
             "tasks": [
@@ -442,6 +446,24 @@ class LazyAgents:
             "subscriptions": [subscription.to_dict() for subscription in offered],
             "sizes": {size: {kind: {"tokens": t, "minutes": m} for kind, (t, m) in kinds.items()} for size, kinds in SIZES.items()},
         }
+
+    def history_view(self, user_id: str, accounts: List[str], situation: Situation) -> dict:
+        """What the agents did over the span behind now, for the history chart.
+
+        The rows follow the plan's own window set - the subscription the page
+        draws - while the steps come from every pool, so a task that ran on
+        another subscription is still shown where it happened. Both sources are
+        the ledger's: the runs it kept, and the readings the provider gave.
+        """
+        now = self.clock()
+        since = now - HISTORY_SPAN
+        runs: List[Run] = []
+        readings: List[QuotaReading] = []
+        for account in dict.fromkeys(accounts):
+            key = pool_key(account, user_id)
+            runs.extend(self.store.runs(key, since))
+            readings.extend(self.store.readings(key, since))
+        return history_of(runs, readings, situation.specs, now, HISTORY_SPAN)
 
     def _account_view(self, user_id: str, settings: Settings, situation: Situation, labels: dict) -> dict:
         calibration = self.calibration(settings.account, user_id)

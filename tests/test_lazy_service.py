@@ -278,6 +278,25 @@ async def test_without_a_fresh_reading_the_run_is_estimated(world):
     assert world.store.runs("claude-code", NOW)[0].source == "estimated"
 
 
+async def test_the_page_shows_the_work_it_has_already_done(world):
+    """The history chart is the ledger's own picture: its runs and its readings."""
+    world.quota.publish(reading(20, 20, at=NOW))
+    world.clock.now = NOW + 10
+    new_task(world)
+    await run_due(world)
+    world.lazy._on_reading(reading(26, 24, at=NOW + 3600))
+    past = world.lazy.state("u", world.space)["history"]
+    assert past["runs"] == len(past["steps"]) >= 1
+    assert past["tokens"] == sum(step["tokens"] for step in past["steps"])
+    assert past["steps"][0]["task_id"] and past["steps"][0]["step_id"]
+    assert past["since"] == pytest.approx(past["now"] - 7 * 24 * HOUR)
+    # The rows are the subscription's windows, and the curve is what it reported.
+    assert set(past["windows"]) == {"five_hour", "seven_day"}
+    assert past["windows"]["five_hour"]["curve"]["used"] == [26.0]
+    assert past["windows"]["five_hour"]["spent"] == pytest.approx(
+        sum(step["used"].get("five_hour", 0.0) for step in past["steps"]))
+
+
 async def test_a_step_running_when_the_server_stopped_continues(world):
     task = new_task(world)
     task.steps[0].status = "running"

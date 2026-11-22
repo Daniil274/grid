@@ -253,6 +253,7 @@
 .sw--reserve { border: 1px solid color-mix(in srgb, var(--warn) 50%, transparent); background: var(--lz-hatch-reserve); }
 .sw--mine { border: 1px solid var(--line-strong); background: repeating-linear-gradient(45deg, var(--line-strong) 0 1px, transparent 1px 4px); }
 .sw--deadline { width: 3px; height: 12px; border-radius: 1px; background: var(--text-2); }
+.sw--past { width: 14px; height: 9px; border-radius: 2px; background: var(--accent); }
 
 .share {
   display: grid;
@@ -360,6 +361,18 @@
 .tl__deadline { cursor: pointer; }
 .tl__now line { stroke: var(--accent); stroke-width: 1.6; }
 .tl__now text { fill: var(--accent); font-size: 11px; font-weight: 600; }
+
+/* -- the past ------------------------------------------------------------------ */
+.tl__spent { fill: var(--text-3); font-size: 11px; }
+.tl--history .tl__step--past { opacity: 0.75; }
+.tl--history .tl__step--past:hover { opacity: 1; }
+.tl--history .tl__step--past.is-failed {
+  fill: transparent;
+  stroke: var(--c);
+  stroke-width: 1.4;
+  stroke-dasharray: 3 2;
+}
+.lazyHistory .lazyTimeline { padding-bottom: 4px; }
 
 /* -- tasks ----------------------------------------------------------------- */
 .lazyTasks {

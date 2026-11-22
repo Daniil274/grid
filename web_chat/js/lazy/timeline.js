@@ -16,8 +16,8 @@ import { colorSlot, moment, points } from "./format.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const GUTTER = 104;
-const PAD = 12;
+export const GUTTER = 104;
+export const PAD = 12;
 const ROWS = { axis: 26, steps: 40, window: 54, gap: 10 };
 
 function s(tag, attrs = {}, ...children) {
@@ -33,9 +33,7 @@ function s(tag, attrs = {}, ...children) {
 }
 
 /** Where things go: the time span and how a moment maps to x. */
-export function layout({ now, width, span = 7 * 86400, lead = 3600 }) {
-  const start = now - lead;
-  const end = now + span;
+export function spanLayout({ start, end, width }) {
   const inner = Math.max(200, width - GUTTER - PAD);
   const x = (t) => GUTTER + ((Math.min(Math.max(t, start), end) - start) / (end - start)) * inner;
   const days = [];
@@ -47,6 +45,11 @@ export function layout({ now, width, span = 7 * 86400, lead = 3600 }) {
     day = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime() / 1000;
   }
   return { start, end, x, days, inner, width: GUTTER + inner + PAD };
+}
+
+/** Where things go: the time span and how a moment maps to x. */
+export function layout({ now, width, span = 7 * 86400, lead = 3600 }) {
+  return spanLayout({ start: now - lead, end: now + span, width });
 }
 
 /** The area under a series of (t, value 0..100) points, between y0 (0) and y0 - height (100). */
@@ -62,7 +65,9 @@ function windowRow(name, data, geometry, y0, label) {
   const { x } = geometry;
   const height = ROWS.window - 8;
   const bottom = y0 + ROWS.window - 4;
-  const curve = data.curve;
+  // A window with no projection yet still gets its row: the plan covers every
+  // window its subscription meters, however many that is.
+  const curve = data.curve || { t: [], user: [], agents: [] };
   const reserveY = bottom - ((100 - data.safety) / 100) * height;
   const resets = (data.periods || []).slice(1).map((period) => period.start);
   return s("g", { class: "tl__window", "data-window": name },
@@ -89,9 +94,9 @@ export function drawTimeline(state, width, onHover = () => {}) {
   const tasks = new Map(state.tasks.map((task) => [task.id, task]));
   const top = ROWS.axis;
   const stepsY = top + 4;
-  const fiveY = stepsY + ROWS.steps + ROWS.gap;
-  const weekY = fiveY + ROWS.window + 2;
-  const height = weekY + ROWS.window + 6;
+  const windows = Object.entries(state.plan.windows || {});
+  const firstY = stepsY + ROWS.steps + ROWS.gap;
+  const height = firstY + Math.max(1, windows.length) * (ROWS.window + 2) + 6;
 
   const svg = s("svg", {
     class: "tl", width: geometry.width, height, viewBox: `0 0 ${geometry.width} ${height}`,
@@ -125,9 +130,11 @@ export function drawTimeline(state, width, onHover = () => {}) {
   svg.append(axis);
   svg.append(s("text", { x: 10, y: stepsY + ROWS.steps / 2 + 4, class: "tl__label" }, "Steps"));
 
-  // Each window's use, then the steps on top.
-  svg.append(windowRow("five_hour", state.plan.windows.five_hour, geometry, fiveY, "5-hour"));
-  svg.append(windowRow("seven_day", state.plan.windows.seven_day, geometry, weekY, "Weekly"));
+  // Each window's use, in the order the subscription meters them: no pair is
+  // fixed here, so a rolling/weekly/monthly subscription draws three rows.
+  for (const [index, [name, data]] of windows.entries()) {
+    svg.append(windowRow(name, data || {}, geometry, firstY + index * (ROWS.window + 2), data?.label || name));
+  }
 
   const steps = s("g", { class: "tl__steps" });
   for (const placement of state.plan.placements) {
@@ -136,7 +143,7 @@ export function drawTimeline(state, width, onHover = () => {}) {
     const x0 = x(placement.start);
     const w = Math.max(5, x(placement.end) - x0);
     const label = `${task?.title ?? "Task"} · ${placement.kind} · ${moment(placement.start, now)}–${moment(placement.end, now)}`
-      + ` · 5-hour ${points(placement.cost.five_hour)}, weekly ${points(placement.cost.seven_day)} pts`;
+      + ` · ${Object.entries(placement.cost || {}).map(([window, value]) => `${window} ${points(value)}`).join(", ")} pts`;
     const block = s("rect", {
       x: x0, y: stepsY + 6, width: w, height: ROWS.steps - 12, rx: 4,
       class: `tl__step c${colorSlot(placement.task_id)}${placement.running ? " is-running" : ""}`,
