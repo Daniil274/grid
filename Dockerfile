@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 ARG GRID_UID=1000
 ARG GRID_GID=1000
