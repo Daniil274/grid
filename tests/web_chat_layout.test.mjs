@@ -111,3 +111,42 @@ test("the phone composer stays compact and above the fold", async () => {
   assert.ok(has(mediaRule(css, query, ".composerWrap"), "padding: 4px 12px 8px"));
   assert.ok(has(mediaRule(css, query, ".composer"), "padding: 8px 10px 6px"));
 });
+
+test("the lazy page scrolls its own document, not a locked chat shell", async () => {
+  // base.css locks the chat's body (overflow: hidden, height: 100%); a page
+  // that grows past the viewport has to undo both, or the lower task cards
+  // and their Pause/Edit buttons cannot be reached.
+  const css = await read("lazy.css");
+  const page = rule(css, ".lazyPage");
+  assert.ok(has(page, "height: auto"), page);
+  assert.ok(has(page, "overflow: auto"), page);
+});
+
+test("a collapsed execution row is not clipped by the message's paint containment", async () => {
+  const css = await read("reasoning.css");
+  const toggle = rule(css, ".reasoning__toggle");
+  assert.ok(has(toggle, "border-radius: var(--radius-md)"), toggle);
+  // A negative margin hung the row outside the message box, whose
+  // content-visibility clips; the left rounding disappeared with it.
+  assert.ok(has(toggle, "margin-left: 0"), toggle);
+});
+
+test("a message with a wide table opts out of content-visibility clipping", async () => {
+  const css = await read("chat.css");
+  const msg = rule(css, ".msg");
+  assert.ok(has(msg, "content-visibility: auto"), "messages keep the scroll optimisation");
+  const table = rule(css, ".msg:has(.tableScroll)");
+  assert.ok(has(table, "content-visibility: visible"), table);
+});
+
+test("a task card never lays its rows out wider than the card", async () => {
+  // The card is a grid with one auto column, and the title is one nowrap line:
+  // the column took its minimum from that title (~550px), every row - steps,
+  // buttons - was laid out at that width, and `overflow: hidden` cut the right
+  // part of the card off on a phone (~370 CSS px).
+  const css = await read("lazy.css");
+  const card = rule(css, ".taskCard");
+  assert.ok(has(card, "grid-template-columns: minmax(0, 1fr)"), card);
+  // Rows that wrap keep their place instead of starting at the left edge.
+  assert.ok(has(mediaRule(css, "(max-width: 640px)", ".taskCard__actions .lazyMenu"), "margin-left: auto"));
+});

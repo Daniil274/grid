@@ -197,6 +197,14 @@
   from { opacity: 0; transform: translateY(6px); }
 }
 
+/* A table is allowed to grow past the message column (.tableScroll below is
+   centred on it). `content-visibility` above brings paint containment with it,
+   which clipped both overhanging sides; a message that holds a table keeps the
+   normal box so the table can show and scroll as designed. */
+.msg:has(.tableScroll) {
+  content-visibility: visible;
+}
+
 .msg__meta {
   display: flex;
   gap: 8px;

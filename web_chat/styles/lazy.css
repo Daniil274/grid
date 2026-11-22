@@ -7,6 +7,12 @@
   --lz-hatch-reserved: repeating-linear-gradient(45deg, var(--accent) 0 3px, color-mix(in srgb, var(--accent) 35%, transparent) 3px 6px);
   --lz-hatch-forecast: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--text-2) 40%, transparent) 0 2px, transparent 2px 5px);
   --lz-hatch-reserve: repeating-linear-gradient(45deg, color-mix(in srgb, var(--warn) 60%, transparent) 0 2px, transparent 2px 5px);
+  /* base.css locks the chat shell's body (overflow: hidden). A document page
+     scrolls on the body instead, like the tracker and usage pages: without
+     this the lower task cards - and their Pause/Edit buttons - are clipped
+     and unreachable. */
+  height: auto;
+  overflow: auto;
   min-height: 100vh;
   background:
     radial-gradient(1200px 420px at 10% -10%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 70%),
@@ -419,6 +425,11 @@
 .taskCard {
   position: relative;
   display: grid;
+  /* One column, never wider than the card. An `auto` track takes its minimum
+     from the widest child, and the title is one nowrap line: on a phone that
+     minimum is wider than the screen, so every row (steps, buttons) laid out
+     at that width and `overflow: hidden` cut the right part of the card off. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 11px;
   padding: 16px 18px 14px 22px;
   overflow: hidden;
@@ -1171,6 +1182,9 @@
   .lazyHeader__actions .btn { flex: 1; }
   .lazyQuota__windows { grid-template-columns: 1fr; }
   .taskCard__toggle { margin-left: 0; }
+  /* The rows wrap on a narrow screen; the ⋯ keeps to the right edge of
+     whichever line it lands on instead of starting a new one at the left. */
+  .taskCard__actions .lazyMenu { margin-left: auto; }
   .compare { grid-template-columns: 1fr; }
   .compare__arrow { transform: rotate(90deg); justify-self: center; }
   .stepTable { display: block; overflow-x: auto; }

@@ -55,6 +55,9 @@ All notable changes to Grid are recorded here. The format follows
 - A single `api_key` written beside `api_keys` is one more key, tried last,
   rather than a validation error: a key pasted into the file to unblock a
   server is used instead of stopping it.
+- The open execution block of an answer - its status, steps and time - is one
+  rounded surface with roomier text padding, instead of a square headline over
+  loose rows (`web_chat/styles/reasoning.css`).
 
 ### Fixed
 
@@ -63,6 +66,23 @@ All notable changes to Grid are recorded here. The format follows
   once the operator had a file of their own every save was refused as
   "configuration changed since it was loaded" - the page showed one version and
   the server compared another.
+- The lazy agents page scrolls its own document again. The chat shell's locked
+  body (`overflow: hidden`, `height: 100%`) clipped everything below the first
+  screen, so the lower task cards and their Pause/Edit buttons could not be
+  reached (`web_chat/styles/lazy.css`).
+- Wide tables in an answer are no longer cut off at the message column. The
+  message's `content-visibility: auto` brought paint containment with it, which
+  clipped the table that is deliberately centred past the column; a message
+  holding a table now keeps its normal box (`web_chat/styles/chat.css`).
+- A collapsed execution row keeps its left rounding: it no longer hangs 4px
+  into the message's paint clip through a negative margin
+  (`web_chat/styles/reasoning.css`).
+- A lazy task card no longer hides the right part of itself on a phone. The
+  card is a grid with one auto column, and that column took its minimum from
+  the title - a single nowrap line, ~550px - so the steps, the plan line and
+  the buttons were laid out at that width and `overflow: hidden` cut them off
+  at the card's edge; the column is now `minmax(0, 1fr)` and those rows wrap
+  (`web_chat/styles/lazy.css`).
 
 
 ## [0.2.0] - 2026-10-23
