@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Iterator, Mapping, Optional
 import httpx
 from openai import AsyncOpenAI
 
+from core import key_health
 from core.credentials import CredentialError, CredentialSource, EnvCredentials, ManagedAuth
 from core.metering import MeteredCall, MeteredTransport
 from core.pricing import Cost, Price, PriceBook, TokenUsage, charge
@@ -204,12 +205,24 @@ class ModelAccess:
         A provider lists its keys as an agent lists its models: the first key
         that is not out of quota serves, and a key the provider refuses hands
         the request to the next one (core.agent_factory turns this list into
-        the model chain). A managed client holds only the placeholder - its
-        credential is chosen per request by the source - so it has one entry.
+        the model chain). A managed client holds only the placeholder, but it
+        still gets one entry per key the credential source can name, each
+        pinned by label (``ManagedAuth``), so the reserve key is a real
+        fallback on a server with accounts too.
         """
         provider = config.get_provider(provider_key)
         if self.managed:
-            return [("", self.api_key(config, provider_key))]
+            source = self.credentials
+            labels_of = getattr(source, "key_labels", None)
+            labels: list = []
+            if callable(labels_of):
+                offered = labels_of(provider)
+                if isinstance(offered, (list, tuple)):
+                    labels = [item for item in offered if isinstance(item, str)]
+            if not labels:
+                labels = [key.label for key in config.get_api_keys(provider_key)]
+            placeholder = self.api_key(config, provider_key)
+            return [(label, placeholder) for label in labels or [""]]
         keys = config.get_api_keys(provider_key)
         if not keys:
             # Let api_key() say why in its own words (a plan login, no key set).
@@ -226,6 +239,7 @@ class ModelAccess:
         timeout: int = 30,
         max_retries: int = 2,
         provider_key: Optional[str] = None,
+        key_label: Optional[str] = None,
     ) -> AsyncOpenAI:
         """An AsyncOpenAI client for a provider; avoids env proxies, uses the configured one."""
         kwargs: Dict[str, Any] = dict(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=max_retries)
@@ -244,11 +258,37 @@ class ModelAccess:
             )
         kwargs["http_client"] = httpx.AsyncClient(
             transport=transport,
-            auth=ManagedAuth(self.credentials, provider) if provider is not None else None,
+            # A one-off client names no key of its own: it signs with the first
+            # key the provider still has quota on, the same order the agent
+            # chain tries keys in - so a spent subscription does not take the
+            # memory or compaction side calls down with it.
+            auth=ManagedAuth(
+                self.credentials, provider, key_label if key_label is not None else self._healthy_label(config, provider_key)
+            ) if provider is not None else None,
             timeout=float(timeout),
             trust_env=False,
         )
         return AsyncOpenAI(**kwargs)
+
+    def _healthy_label(self, config: Any, provider_key: Optional[str]) -> Optional[str]:
+        """The first key of *provider_key* not resting, or None to let the source choose.
+
+        A provider with fewer than two keys has no order to change; a config
+        that cannot name its keys (a test double) keeps the source's choice.
+        """
+        if not provider_key:
+            return None
+        keys_of = getattr(config, "get_api_keys", None)
+        if not callable(keys_of):
+            return None
+        try:
+            keys = keys_of(provider_key)
+        except Exception:  # noqa: BLE001 - a client is built, not refused, when keys cannot be read
+            return None
+        if not keys or len(keys) < 2:
+            return None
+        ordered = key_health.healthy_first(provider_key, keys, label=lambda key: getattr(key, "label", ""))
+        return getattr(ordered[0], "label", "") or None
 
     # -- spend ------------------------------------------------------------------
     def record_cli_call(self, config: Any, provider_key: str, model: str, usage: Mapping[str, Any]) -> None:

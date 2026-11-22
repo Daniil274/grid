@@ -70,6 +70,24 @@ def exhausted_until(provider: str, label: str, now: Optional[float] = None) -> O
         return until
 
 
+def signature(now: Optional[float] = None) -> str:
+    """The keys resting right now, for a cache whose order depends on them.
+
+    ``healthy_first`` runs when an agent is built; a key that just answered "no
+    quota left" must move behind its reserve on the next turn, not only after a
+    restart. The text changes when a key starts or finishes its rest, so an
+    agent cache that includes it rebuilds at the right moment.
+    """
+    moment = time.time() if now is None else now
+    with _LOCK:
+        resting = sorted(
+            f"{provider}:{label}"
+            for (provider, label), until in _EXHAUSTED.items()
+            if until > moment
+        )
+    return ",".join(resting)
+
+
 def healthy_first(
     provider: str,
     entries: Sequence,

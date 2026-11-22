@@ -161,12 +161,19 @@ class UserCredentials:
         return None
 
     # -- pool --------------------------------------------------------------------
-    def _pool_credential(self, provider: object, entitlement: Entitlement) -> Optional[Credential]:
+    def _pool_credential(
+        self, provider: object, entitlement: Entitlement, label: Optional[str] = None
+    ) -> Optional[Credential]:
         pool = entitlement.pool
         if pool is None or getattr(provider, "auth", "api_key") in (CHATGPT, CLAUDE):
             return None  # a plan login is the user's alone: no pool serves it
         if pool == DEFAULT_POOL:
-            secret = self._env._secret(provider)
+            keys = self._env.keys(provider)
+            if label:
+                chosen = next((key for key in keys if key.label == label), None)
+                secret = chosen.secret if chosen is not None else (keys[0].secret if keys else None)
+            else:
+                secret = keys[0].secret if keys else None
         else:
             variable = self._plans.pool(pool).get(getattr(provider, "api_key_env", None) or "")
             secret = (self._environ.get(variable) or None) if variable else None
@@ -224,6 +231,32 @@ class UserCredentials:
         if self._own is None:
             return ""
         return ",".join(sorted(kind for kind in ALL_OWN_CREDENTIALS if self._own.has(self._user_id, kind)))
+
+    def key_labels(self, provider: object) -> list:
+        """The pool keys this user would try, in order; one unnamed entry otherwise.
+
+        A user's own credential is a single key, and a plan login has none: both
+        are one candidate. The operator's default pool lists the provider's keys
+        so each becomes a candidate, as on an unmanaged run; a named pool holds
+        one key per provider.
+        """
+        entitlement = self._entitlement()
+        if _is_claude(provider) or getattr(provider, "auth", "api_key") in (CHATGPT, CLAUDE):
+            return [""]
+        if self._own_kind(provider, entitlement) is not None:
+            return [""]
+        if entitlement.pool == DEFAULT_POOL:
+            return [key.label for key in self._env.keys(provider)] or [""]
+        return [""]
+
+    async def credential_for(self, provider: object, label: Optional[str] = None) -> Credential:
+        """The credential of one named pool key; an unknown label falls back to the plan's choice."""
+        entitlement = self._entitlement()
+        if label and self._own_kind(provider, entitlement) is None:
+            pooled = self._pool_credential(provider, entitlement, label=label)
+            if pooled is not None:
+                return pooled
+        return await self.credential(provider)
 
     async def credential(self, provider: object) -> Credential:
         entitlement = self._entitlement()

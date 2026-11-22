@@ -370,3 +370,181 @@ models:
     model, model_config = provider.sdk_model("glm-flash")
     assert model is not None and model_config.name == "glm-5.3-flash"
     key_health.clear("opencode")
+
+
+def test_a_server_with_accounts_too_builds_one_candidate_per_key(monkeypatch, tmp_path):
+    """The managed chain of the web chat gets the provider's keys as candidates."""
+    from core.config import Config
+    from core.factory.models import ModelProvider
+    from core.model_access import ModelAccess
+    from web_chat.entitlements import Plans, UserCredentials
+
+    environ = {"OPENCODE_API_KEY": "oc_sk_main", "OPENCODE_RESERVE_API_KEY": "oc_sk_reserve"}
+    key_health.clear("opencode")
+    document = tmp_path / "config.yaml"
+    document.write_text(
+        """
+providers:
+  opencode:
+    name: OpenCode Go
+    base_url: https://opencode.ai/zen/go/v1
+    api_keys:
+      - name: main
+        api_key_env: OPENCODE_API_KEY
+      - name: reserve
+        api_key_env: OPENCODE_RESERVE_API_KEY
+models:
+  glm-flash:
+    name: glm-5.3-flash
+    provider: opencode
+"""
+    )
+    config = Config(str(document))
+    plans = Plans(lambda: config.config)
+    credentials = UserCredentials(
+        "u1", lambda: plans.resolve(admin=True), plans, environ=environ
+    )
+    provider = ModelProvider(config, SimpleNamespace(access=ModelAccess(credentials)), None)
+
+    built = provider.sdk_models("glm-flash")
+    assert [label for _model, _config, label in built] == ["main", "reserve"]
+    # The key that ran out moves behind its reserve on this server too.
+    key_health.rest("opencode", "main", seconds=600)
+    assert [label for _model, _config, label in provider.sdk_models("glm-flash")] == ["reserve", "main"]
+    key_health.clear("opencode")
+
+
+@pytest.mark.asyncio
+async def test_a_managed_request_is_signed_with_the_key_its_label_names():
+    """One candidate per key is only half of it: each signs with its own key."""
+    import httpx
+
+    from core.credentials import ManagedAuth
+    from schemas.schemas import ProviderConfig
+    from web_chat.entitlements import Plans, UserCredentials
+
+    environ = {"OPENCODE_API_KEY": "oc_sk_main", "OPENCODE_RESERVE_API_KEY": "oc_sk_reserve"}
+    provider = ProviderConfig(
+        name="OpenCode Go",
+        base_url="https://opencode.ai/zen/go/v1",
+        api_keys=[
+            {"name": "main", "api_key_env": "OPENCODE_API_KEY"},
+            {"name": "reserve", "api_key_env": "OPENCODE_RESERVE_API_KEY"},
+        ],
+    )
+    plans = Plans(lambda: GridConfig())
+    credentials = UserCredentials(
+        "u1", lambda: plans.resolve(admin=True), plans, environ=environ
+    )
+
+    async def signed_with(label):
+        request = httpx.Request("POST", "https://opencode.ai/zen/go/v1/chat/completions")
+        async for request in ManagedAuth(credentials, provider, label).async_auth_flow(request):
+            return request.headers["authorization"]
+
+    assert await signed_with("main") == "Bearer oc_sk_main"
+    assert await signed_with("reserve") == "Bearer oc_sk_reserve"
+    # No label: the source's own choice, which stays the first key.
+    assert await signed_with(None) == "Bearer oc_sk_main"
+
+
+@pytest.mark.asyncio
+async def test_a_users_own_key_wins_over_the_label_the_pool_named():
+    """A plan with its own credential has one unnamed key; labels never reach it."""
+    from schemas.schemas import ProviderConfig
+    from web_chat.entitlements import Plans, UserCredentials
+
+    provider = ProviderConfig(
+        name="OpenCode Go",
+        base_url="https://opencode.ai/zen/go/v1",
+        api_keys=[{"name": "main", "api_key_env": "OPENCODE_API_KEY"}],
+    )
+    document = {
+        "tiers": {"byok": {"own_credentials": ["opencode-go"]}},
+        "default_tier": "byok",
+    }
+    config = GridConfig(**document)
+    plans = Plans(lambda: config)
+
+    class Stored:
+        def has(self, user_id, kind):
+            return kind == "opencode-go"
+
+        async def credential(self, user_id, kind):
+            from core.credentials import Credential
+
+            return Credential("user-key", "own", charged=False)
+
+    credentials = UserCredentials(
+        "u1",
+        lambda: plans.resolve(admin=False, tier="byok"),
+        plans,
+        own=Stored(),
+        environ={"OPENCODE_API_KEY": "oc_sk_main"},
+    )
+    assert credentials.key_labels(provider) == [""]
+    assert (await credentials.credential_for(provider, "main")).secret == "user-key"
+
+
+def test_the_rest_of_a_key_changes_the_signature_a_cache_is_built_on():
+    key_health.clear("opencode")
+    assert key_health.signature(now=NOW) == ""
+    key_health.mark("opencode", "main", NOW + 60)
+    assert key_health.signature(now=NOW) == "opencode:main"
+    # The rest is over: the key takes its configured place back.
+    assert key_health.signature(now=NOW + 61) == ""
+    key_health.clear("opencode")
+
+
+@pytest.mark.asyncio
+async def test_a_one_off_client_signs_with_the_first_healthy_key(monkeypatch, tmp_path):
+    """Memory and compaction clients name no key: they still avoid a spent one."""
+    from core import model_access
+    from core.config import Config
+    from core.model_access import MANAGED_KEY, ModelAccess
+    from web_chat.entitlements import Plans, UserCredentials
+
+    monkeypatch.setenv("OPENCODE_API_KEY", "oc_sk_main")
+    monkeypatch.setenv("OPENCODE_RESERVE_API_KEY", "oc_sk_reserve")
+    key_health.clear("opencode")
+    document = tmp_path / "config.yaml"
+    document.write_text(
+        """
+providers:
+  opencode:
+    name: OpenCode Go
+    base_url: https://opencode.ai/zen/go/v1
+    api_keys:
+      - name: main
+        api_key_env: OPENCODE_API_KEY
+      - name: reserve
+        api_key_env: OPENCODE_RESERVE_API_KEY
+"""
+    )
+    config = Config(str(document))
+    plans = Plans(lambda: config.config)
+    credentials = UserCredentials("u1", lambda: plans.resolve(admin=True), plans)
+    access = ModelAccess(credentials)
+
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers["authorization"])
+        return httpx.Response(200, json={"choices": [], "usage": {}})
+
+    monkeypatch.setattr(model_access.httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handler))
+
+    async def ask():
+        client = access.client(
+            config, api_key=MANAGED_KEY, base_url="https://opencode.ai/zen/go/v1",
+            provider_key="opencode", key_label=None,
+        )
+        await client.chat.completions.create(model="glm-5.3-flash", messages=[{"role": "user", "content": "hi"}])
+
+    await ask()
+    assert seen == ["Bearer oc_sk_main"]
+    # The main key ran out: the next one-off client signs with the reserve.
+    key_health.rest("opencode", "main", seconds=600)
+    await ask()
+    assert seen == ["Bearer oc_sk_main", "Bearer oc_sk_reserve"]
+    key_health.clear("opencode")

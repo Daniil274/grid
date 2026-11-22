@@ -42,6 +42,7 @@ from core.factory.run_context import (
 from core.factory.sessions import SessionUpkeep
 from core.factory.tools import ToolAssembly
 from core.factory.turns import TOOL_CALL_CORRECTION, TurnRunner
+from core import key_health
 from core.fallback_model import FallbackModel, ModelCandidate
 from core.interruption import RunControl
 from core.managers.session_manager import FileSQLiteSession
@@ -65,9 +66,19 @@ sdk_patches.install()
 
 
 def _load_env() -> None:
-    """Read ``.env`` into the environment; an unreadable file is skipped, not fatal."""
+    """Read the environment files; an unreadable one is skipped, not fatal.
+
+    The checkout's ``.env`` is what the machine was set up with. The operator's
+    own ``~/.grid/.env`` wins over it (core.user_config), so the keys a running
+    server uses do not depend on the working tree being where it was.
+    """
     try:
         load_dotenv()
+        from core import user_config
+
+        layer = user_config.user_env_file()
+        if layer.is_file():
+            load_dotenv(layer, override=True)
     except PermissionError as exc:
         logging.getLogger("grid.agent_factory").warning(".env is not readable, skipped: %s", exc)
 
@@ -571,6 +582,9 @@ class AgentFactory(
                 parts.append(f"{key}:unresolved")
                 continue
             parts.append(f"{key}:{self._stable_dump(model)}@{self._stable_dump(provider)}")
+        # A key that just ran out moves behind its reserve when the agent is
+        # rebuilt (core.key_health.healthy_first); the cache must see that.
+        parts.append(f"keys:{key_health.signature()}")
         return ";".join(parts)
 
     @staticmethod

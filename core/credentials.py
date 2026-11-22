@@ -133,8 +133,14 @@ class CredentialSource(Protocol):
     def available(self, provider: Any) -> bool:
         """Whether a credential for *provider* (a ProviderConfig) exists now."""
 
+    def key_labels(self, provider: Any) -> list:
+        """The labels of the keys this source would try for *provider*, in order."""
+
     async def credential(self, provider: Any) -> Credential:
         """The credential for a request to *provider*; CredentialError when none."""
+
+    async def credential_for(self, provider: Any, label: Optional[str] = None) -> Credential:
+        """The credential for one named key; None means the source's own choice."""
 
 
 class EnvCredentials:
@@ -146,6 +152,10 @@ class EnvCredentials:
     def keys(self, provider: Any) -> tuple:
         """Every key of *provider* this environment holds, in configured order."""
         return provider_keys(provider, self._environ)
+
+    def key_labels(self, provider: Any) -> list:
+        """The labels of the provider's keys this environment holds, in order."""
+        return [key.label for key in self.keys(provider)]
 
     def _secret(self, provider: Any) -> Optional[str]:
         keys = self.keys(provider)
@@ -168,18 +178,42 @@ class EnvCredentials:
             )
         return Credential(secret, "env")
 
+    async def credential_for(self, provider: Any, label: Optional[str] = None) -> Credential:
+        """The credential of *label*; an unknown label falls back to the first key."""
+        if label:
+            for key in self.keys(provider):
+                if key.label == label:
+                    return Credential(key.secret, "env")
+        return await self.credential(provider)
+
 
 class ManagedAuth(httpx.Auth):
-    """Signs each request with the credential the source gives for *provider*."""
+    """Signs each request with the credential the source gives for *provider*.
+
+    *key_label* pins the request to one of the provider's keys when the source
+    can name them (``credential_for``): the web chat builds one model candidate
+    per key, so a key out of quota hands the request to the next candidate
+    instead of every candidate signing with the same first key.
+    """
 
     requires_request_body = False
 
-    def __init__(self, source: CredentialSource, provider: Any) -> None:
+    def __init__(self, source: CredentialSource, provider: Any, key_label: Optional[str] = None) -> None:
         self._source = source
         self._provider = provider
+        self._key_label = key_label
 
     async def async_auth_flow(self, request: httpx.Request) -> AsyncIterator[httpx.Request]:
-        credential = await self._source.credential(self._provider)
+        credential_for = getattr(self._source, "credential_for", None)
+        credential = None
+        if callable(credential_for):
+            # A source that cannot name keys answers with anything else; its
+            # own choice below is then the only one it ever had.
+            offered = await credential_for(self._provider, self._key_label)
+            if isinstance(offered, Credential):
+                credential = offered
+        if credential is None:
+            credential = await self._source.credential(self._provider)
         request.headers["Authorization"] = f"Bearer {credential.secret}"
         for name, value in credential.headers.items():
             request.headers[name] = value

@@ -77,15 +77,23 @@ def test_a_paid_openrouter_route_is_never_the_only_way_out(relative_path, agents
 
 
 def test_engineer_chain_crosses_three_providers():
-    """ChatGPT, then Kimi Code, then OpenCode: no single provider ends a run."""
+    """The engineer runs OpenCode Go, the operator's own subscription.
+
+    The chain moved from a ChatGPT primary to the OpenCode model in d6d5f1e,
+    when the operator pointed the coder at their own key; the reserves the
+    chains here guard are the *provider's* keys (catalog/providers.yaml
+    api_keys), not other providers the operator does not spend.
+    """
     config = _config("examples/coder/config.yaml")
     keys, providers = _chain(config, "engineer")
 
-    assert keys == ["gpt-6.1-sol", "kimi-k3.1-pro", "deepseek-flash-latest"]
-    assert providers == ["chatgpt", "kimi-code", "opencode"]
-    assert len(set(providers)) == len(providers), (
-        "each engineer model must belong to its own provider"
-    )
+    assert keys == ["deepseek-flash-latest"]
+    assert providers == ["opencode"]
+    # The provider itself carries the reserve: a spent subscription hands the
+    # request to the next key (core.key_health), so one provider still serves.
+    # Declared keys, not the ones this process's environment happens to hold.
+    declared = [key.name or key.api_key_env or "config" for key in config.get_provider("opencode").keys()]
+    assert len(declared) >= 2, f"the OpenCode provider must list its keys, got {declared}"
 
 
 def test_the_kimi_route_is_the_one_a_plus_membership_pays_for():

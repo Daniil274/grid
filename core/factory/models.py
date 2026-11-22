@@ -71,6 +71,7 @@ class ModelProvider:
         timeout: int = 30,
         max_retries: int = 2,
         provider_key: Optional[str] = None,
+        key_label: Optional[str] = None,
     ) -> AsyncOpenAI:
         """Create AsyncOpenAI client; avoid proxy for local providers."""
         return self.access.client(
@@ -80,6 +81,7 @@ class ModelProvider:
             timeout=timeout,
             max_retries=max_retries,
             provider_key=provider_key,
+            key_label=key_label,
         )
 
     def client_for(self, model_key: str) -> tuple[AsyncOpenAI, str]:
@@ -235,6 +237,7 @@ class ModelProvider:
                 timeout=provider_config.timeout,
                 max_retries=provider_config.max_retries,
                 provider_key=model_config.provider,
+                key_label=label,
             )
             built.append(
                 (self.model_over(client, model_key, model_config, provider_config), model_config, label)
