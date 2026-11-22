@@ -10,7 +10,10 @@
 
 import { h, replace } from "../lib/dom.js";
 import { api } from "../net/api.js";
+import { applyStoredTheme } from "../ui/theme.js";
 import { copyText, toast } from "../ui/toast.js";
+
+applyStoredTheme();
 
 const $ = (id) => document.getElementById(id);
 const REFRESH_MS = 5000;

@@ -10,8 +10,11 @@
  * is really chosen.
  */
 
+import { applyStoredTheme } from "../ui/theme.js";
 import { GridPage, projectFromSearch } from "./page.js";
 import { probeWebGL } from "./view.js";
+
+applyStoredTheme();
 
 // The build badge lives in the header, beside Refresh: the page sets its words
 // once it has the map's `server` object (a short commit, or a reason).
