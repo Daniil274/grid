@@ -14,7 +14,7 @@
 # laptop, a phone or a server sees the same tools. The server image (the
 # Dockerfile at the repository root) is a different image.
 
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 # The user the container manager runs and execs as. 1000 matches the usual
 # first user of a Linux host, so files the agents create in a bind-mounted
