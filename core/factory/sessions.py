@@ -27,6 +27,7 @@ from core.context_budget import (
     session_transcript,
 )
 from core.interruption import CONTINUATION_TYPE
+from core.managers.session_manager import fast
 
 logger = logging.getLogger("grid.agent_factory")
 
@@ -172,15 +173,15 @@ class SessionUpkeep:
         context = False
         span = await self._turn_span(context_id, messages, start, end) if start is not None else None
         if span is not None and (whole_turn or answer):
-            agent, epoch, session, items, low, high = span
+            agent, epoch, session, turn_items, low, high, total = span
             if whole_turn:
                 cut = list(range(low, high))
             else:
-                answers = [i for i in range(low, high) if _is_assistant_message(items[i])]
+                # The turn's own items are at [low, high) of the session.
+                answers = [i for i in range(low, high) if _is_assistant_message(turn_items[i - low])]
                 cut = answers[-1:]
             if cut:
-                dropped = set(cut)
-                kept = [item for i, item in enumerate(items) if i not in dropped]
+                kept = await self._session_without(session, turn_items, low, high, total, set(cut))
                 await session.clear_session()
                 if kept:
                     await session.add_items(kept)
@@ -208,8 +209,12 @@ class SessionUpkeep:
 
     async def _turn_span(self, context_id: str, messages: list, start: int, end: int) -> Optional[tuple]:
         """Where the turn of ``messages[start:end]`` sits in its agent's session:
-        (agent, epoch, session, items, first item, end item); None when unknown -
-        no mark, or the session was summarized since."""
+        (agent, epoch, session, items, first item, end item, total); None when
+        unknown - no mark, or the session was summarized since.
+
+        *items* are the session's own items of that turn, at ``[low, high)`` of
+        the session's *total*: the history around them is not read here.
+        """
         mark = (messages[start].metadata or {}).get("session_mark") or {}
         agent = mark.get("agent")
         if not agent:
@@ -218,7 +223,6 @@ class SessionUpkeep:
         if epoch != self._session_epoch(context_id, agent):
             return None
         session = self._get_agent_session(agent, context_id)
-        items = await session.get_items()
         following = next(
             (
                 (m.metadata or {})["session_mark"]
@@ -228,10 +232,38 @@ class SessionUpkeep:
             None,
         )
         low = int(mark.get("items", 0))
-        high = int(following["items"]) if following and int(following.get("epoch", 0)) == epoch else len(items)
-        if not 0 <= low <= high <= len(items):
+        # How far the session grew is a count, not a read of every tool result.
+        total = await fast(session, "acount_items")
+        if total is None:
+            total = len(await session.get_items())
+        high = int(following["items"]) if following and int(following.get("epoch", 0)) == epoch else total
+        if not 0 <= low <= high <= total:
             return None
-        return agent, epoch, session, items, low, high
+        return agent, epoch, session, await self._session_items(session, low, high), low, high, total
+
+    @staticmethod
+    async def _session_items(session: Any, start: int, stop: int) -> list:
+        """The session's items at ``[start, stop)``, oldest first."""
+        sliced = await fast(session, "aitems_slice", start, stop)
+        return sliced if sliced is not None else (await session.get_items())[start:stop]
+
+    @staticmethod
+    async def _session_without(
+        session: Any, items: list, low: int, high: int, total: int, dropped: set
+    ) -> list:
+        """The session's items without those at the absolute positions *dropped*.
+
+        *items* are the turn's own items, at ``[low, high)`` of the session's
+        *total*; the history before and after them is read as two slices, not as
+        the whole session (a turn's tool results can be most of it).
+        """
+        kept_turn = [item for index, item in enumerate(items, start=low) if index not in dropped]
+        before = await fast(session, "aitems_slice", 0, low)
+        after = await fast(session, "aitems_slice", high, total)
+        if before is None or after is None:
+            whole = await session.get_items()
+            return [item for index, item in enumerate(whole) if index not in dropped]
+        return [*before, *kept_turn, *after]
 
     async def _copy_sessions(self, source_id: str, target_id: str, messages: list, index: int) -> None:
         """Give *target_id* each agent's session of *source_id* as it was when
@@ -240,8 +272,13 @@ class SessionUpkeep:
         target_epochs = dict(epochs)
         agents = {(m.metadata or {}).get("agent") for m in messages} - {None}
         for agent in sorted(agents):
-            items = await self._get_agent_session(agent, source_id).get_items()
-            if not items:
+            source = self._get_agent_session(agent, source_id)
+            # How much the agent did is a count; its items are read only when the
+            # session cannot copy them itself (a session without the cursor API).
+            total = await fast(source, "acount_items")
+            if total is None:
+                total = len(await source.get_items())
+            if not total:
                 continue
             # The first turn of this agent at or after the cut.
             mark = next(
@@ -253,8 +290,8 @@ class SessionUpkeep:
                 None,
             )
             if mark is None:
-                cut = len(items)  # the agent did nothing after the cut
-            elif int(mark.get("epoch", 0)) == int(epochs.get(agent, 0)) and mark["items"] <= len(items):
+                cut = total  # the agent did nothing after the cut
+            elif int(mark.get("epoch", 0)) == int(epochs.get(agent, 0)) and mark["items"] <= total:
                 cut = mark["items"]
             else:
                 # Summarized since: the copied marks of this agent no longer apply.
@@ -262,7 +299,10 @@ class SessionUpkeep:
                 logger.info("Conversation %s: %s starts from the transcript (session was compacted)", target_id, agent)
                 continue
             if cut:
-                await self._get_agent_session(agent, target_id).add_items(items[:cut])
+                target = self._get_agent_session(agent, target_id)
+                copied = await fast(source, "acopy_prefix_to", target.session_id, cut)
+                if copied is None:
+                    await target.add_items((await source.get_items())[:cut])
         self.context_manager.update_context_metadata(target_id, {"session_epochs": target_epochs})
 
     async def context_usage(self, agent_key: str, context_id: Optional[str] = None) -> Dict[str, int]:
@@ -272,9 +312,14 @@ class SessionUpkeep:
         stored chat, which holds only the visible text.
         """
         context_id = context_id or self.get_active_context_id()
-        items = await self._get_agent_session(agent_key, context_id).get_items()
+        session = self._get_agent_session(agent_key, context_id)
+        counted = await fast(session, "atoken_estimate_and_count")
+        if counted is not None:
+            tokens = counted[0]
+        else:
+            tokens = request_tokens(await session.get_items())
         return {
-            "tokens": request_tokens(items),
+            "tokens": tokens,
             "window": self.models.context_window(agent_key),
             "threshold": self.models.compact_threshold(agent_key, self.compact_config),
         }
@@ -447,6 +492,22 @@ class SessionUpkeep:
             # path earned by failing in a row does not apply to it.
             failures.pop(key, None)
         session = self._get_agent_session(agent_key, context_id)
+        if not force:
+            # Whether there is anything to do is a token count, and a session
+            # counts its own tokens without being read: under the threshold
+            # (the common turn) nothing else happens here.
+            counted = await fast(session, "atoken_estimate_and_count")
+            if counted is not None:
+                estimated, rows = counted
+                if not rows or estimated <= self.models.compact_threshold(agent_key, compact_cfg):
+                    return None
+            if failures.get(key, 0) >= compact_cfg.auto.max_consecutive_failures:
+                logger.warning(
+                    "Auto-compact of %s skipped after %d failures in a row",
+                    agent_key,
+                    failures[key],
+                )
+                return None
         items = await session.get_items()
         if not items:
             return None
@@ -454,13 +515,6 @@ class SessionUpkeep:
         window = self.models.context_window(agent_key)
         if not force:
             if tokens_before <= self.models.compact_threshold(agent_key, compact_cfg):
-                return None
-            if failures.get(key, 0) >= compact_cfg.auto.max_consecutive_failures:
-                logger.warning(
-                    "Auto-compact of %s skipped after %d failures in a row",
-                    agent_key,
-                    failures[key],
-                )
                 return None
         logger.info("Compacting the session of %s: ~%d/%d tokens", agent_key, tokens_before, window)
         summary = await self._summary_of(items, agent_key, auto=not force)

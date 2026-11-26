@@ -186,6 +186,70 @@ class AutoRunTools:
     self.container_id, self._stream_observer, self._initialized_agents.
     """
 
+    def _works_on_device(self, context_id: Optional[str] = None) -> bool:
+        """Whether this run's tools act on a user's device right now.
+
+        Read from the conversation's own choice (``core.factory.execution``),
+        not from the device being connected now: a chat pointed at a device
+        whose node dropped still means that machine, and its tools say so.
+        """
+        reader = getattr(self, "target_device_id", None)
+        if not callable(reader):
+            return False
+        try:
+            return reader(context_id) is not None
+        except Exception:  # noqa: BLE001 - preparation never fails over a missing device
+            logger.debug("Execution target unavailable for auto_run_tools", exc_info=True)
+            return False
+
+    def _project_tools_loader(self) -> Any:
+        """The tool loader of this factory's config, or None without one."""
+        return getattr(getattr(self, "config", None), "project_tools_loader", None)
+
+    def _executes_on_device(self, tool_name: str, tool: Any = None) -> bool:
+        """Whether one auto-run tool works where the code is: on the chat's
+        device when the chat has one.
+
+        Declared by the tool itself - a ``TOOL_EXECUTES_ON_DEVICE`` entry of its
+        module (gathered in ``tools.function_tools`` and
+        ``core.managers.project_tools_loader``, as ``TOOL_ISOLATION`` is) or an
+        attribute of the tool object - so a new device-aware tool declares
+        itself and needs no list here. A tool that declares nothing (the
+        tracker, memory: files of this server) stays on the server.
+        """
+        for attribute in ("executes_on_device", "TOOL_EXECUTES_ON_DEVICE"):
+            declared = getattr(tool, attribute, None)
+            if declared is not None:
+                return bool(declared)
+        if not tool_name:
+            return False
+        try:
+            from tools.function_tools import tool_executes_on_device
+        except Exception:  # pragma: no cover - a deployment without the registry
+            logger.debug("Tool registry unavailable", exc_info=True)
+            return False
+        return bool(tool_executes_on_device(str(tool_name), self._project_tools_loader()))
+
+    def _auto_run_working_dir(
+        self,
+        tool_name: str,
+        server_dir: str,
+        context_id: Optional[str] = None,
+        tool: Any = None,
+    ) -> str:
+        """What ``${working_directory}`` means to one auto-run tool.
+
+        On a device a tool that works where the code is runs in the device's own
+        working folder, and ``.`` is exactly that there; the server's path (or
+        this container's workspace) names another machine's file, or nothing.
+        Tools that stay on the server - the tracker, memory - keep the server's
+        folder, which is where their files are.
+        """
+        # The cheap question first: a run that works here needs no declaration.
+        if self._works_on_device(context_id) and self._executes_on_device(tool_name, tool):
+            return "."
+        return server_dir
+
     def _substitute_tool_params(
         self, tool_params: dict, working_dir: str, user_message: str = ""
     ) -> dict:
@@ -233,15 +297,23 @@ class AutoRunTools:
         async def run_one(step: Step) -> Tuple[str, str]:
             auto_tool = step.spec
             tool_name = auto_tool.get("name")
-            tool_params = self._substitute_tool_params(
-                dict(auto_tool.get("parameters", {})), working_dir, user_message
-            )
+            # The tool is resolved before its folder: where it runs (the device
+            # or the server) is what the tool itself declares, not its name.
             target_tool = next(
                 (t for t in tools if getattr(t, "name", "") == tool_name), None
             ) or self._unlisted_auto_run_tool(tool_name)
+            tool_working_dir = self._auto_run_working_dir(
+                str(tool_name or ""),
+                working_dir,
+                getattr(run_context, "context_id", None),
+                tool=target_tool,
+            )
+            tool_params = self._substitute_tool_params(
+                dict(auto_tool.get("parameters", {})), tool_working_dir, user_message
+            )
             if target_tool and hasattr(target_tool, "on_invoke_tool"):
                 logger.info(
-                    f"Auto-running tool '{tool_name}' for agent '{agent_key}' (cwd={working_dir}, every_run={every_run})"
+                    f"Auto-running tool '{tool_name}' for agent '{agent_key}' (cwd={tool_working_dir}, every_run={every_run})"
                 )
                 try:
                     if hasattr(observer, "tool_call_started"):
@@ -412,7 +484,9 @@ class AutoRunTools:
         observer = getattr(run_context, "stream_observer", None) or self._stream_observer
         # A container's workspace is CONTAINER_WORKDIR, not "/": an init tool
         # told its directory is the filesystem root indexes the whole container
-        # instead of the workspace the agent was given.
+        # instead of the workspace the agent was given. This is the server's
+        # folder; a tool that acts on the device gets the device's own instead
+        # (``_auto_run_working_dir``), so nothing here names another machine.
         working_dir = (
             CONTAINER_WORKDIR
             if getattr(self, "container_id", None)
@@ -432,11 +506,19 @@ class AutoRunTools:
         async def run_one(step: Step) -> Tuple[str, str]:
             spec = step.spec
             tool_name = spec.get("name")
-            tool_params = self._substitute_tool_params(
-                dict(spec.get("parameters", {})), working_dir, ""
-            )
+            # The tool is resolved before its folder: where it runs (the device
+            # or the server) is what the tool itself declares, not its name.
             target_tool = next(
                 (t for t in tools if getattr(t, "name", "") == tool_name), None
+            )
+            tool_working_dir = self._auto_run_working_dir(
+                str(tool_name or ""),
+                working_dir,
+                getattr(run_context, "context_id", None),
+                tool=target_tool,
+            )
+            tool_params = self._substitute_tool_params(
+                dict(spec.get("parameters", {})), tool_working_dir, ""
             )
             if target_tool and hasattr(target_tool, "on_invoke_tool"):
                 logger.info(f"init_tool: running '{tool_name}' for dynamic agent")

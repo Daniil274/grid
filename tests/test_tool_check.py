@@ -293,3 +293,41 @@ def test_the_health_check_asks_who_can_actually_serve_the_model(tmp_path):
     [environment] = diagnose(config, credentials=Source(False, "No credential for provider 'p' on your plan."))
     assert "No credential for provider 'p' on your plan." in environment.problem
     assert "Add your own key in the settings" in environment.hint
+
+
+def _codegraph_config(tmp_path, declared, agents=("a",)):
+    return _config(tmp_path, agents={key: ["codegraph"] for key in agents}, tools={"codegraph": declared})
+
+
+def test_the_code_graph_declared_as_mcp_is_no_mcp_problem(tmp_path):
+    """An old config declares the graph as an MCP server. It is no server: no MCP
+    switch to turn on, no command to find on PATH, no docker - only the nine
+    function tools of this process, which need nothing (core.codeindex.native)."""
+    config = _codegraph_config(
+        tmp_path,
+        {
+            "type": "mcp",
+            "description": "code graph",
+            "server_command": ["python", "-m", "core.codeindex.mcp", "--path", "."],
+        },
+    )
+
+    assert diagnose(config) == []
+
+
+def test_the_code_graph_declared_as_function_tools_is_all_nine(tmp_path):
+    """A config may name the graph honestly, as what it is: function tools of the
+    process. The one key stands for nine tools, each checked as one."""
+    config = _codegraph_config(tmp_path, {"type": "function", "description": "code graph"})
+
+    assert diagnose(config) == []
+
+
+def test_one_code_graph_tool_named_directly_is_a_function_tool(tmp_path):
+    config = _config(
+        tmp_path,
+        agents={"a": ["codegraph_search"]},
+        tools={"codegraph_search": {"type": "function"}},
+    )
+
+    assert diagnose(config) == []

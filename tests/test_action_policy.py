@@ -1493,3 +1493,122 @@ async def test_a_tool_asks_the_user_about_a_step_with_consequences():
         await asyncio.sleep(0.01)
     gate.resolve_review(gate.pending_reviews()[0]["approval_id"], approve=False)
     assert await declined is False
+
+
+# -- whose key judges a call: the operator's, never a user's -------------------
+
+def _policy_config(tmp_path, *, operator_only: bool = False, env_var: str = "POLICY_TEST_KEY"):
+    """A one-system config with a policy in it, and the model its validator names."""
+    from core.config.config import Config
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"""
+settings:
+  default_agent: assistant
+  action_policy:
+    mode: enforce
+    validator:
+      model: validator
+    prompts:
+      action:
+        instructions: Judge the proposed action.
+        criteria:
+          allow: Complies.
+          deny: Violates a rule.
+          review: Ambiguous.
+providers:
+  policy:
+    name: policy
+    base_url: https://policy.example/v1
+    api_key_env: {env_var}
+    operator_only: {str(operator_only).lower()}
+models:
+  validator: {{name: decisions, provider: policy}}
+agents:
+  assistant: {{name: Assistant, model: validator, tools: []}}
+""",
+        encoding="utf-8",
+    )
+    return Config(str(config_path), str(tmp_path))
+
+
+def test_the_policy_validators_key_is_not_kept_in_a_factorys_object(tmp_path, monkeypatch):
+    """The gate signs every judgment with the operator's key, read per request."""
+    from core.agent_factory import AgentFactory
+    from core.credentials import OperatorCredentials
+
+    monkeypatch.setenv("POLICY_TEST_KEY", "operator-key")
+    factory = AgentFactory(
+        config=_policy_config(tmp_path), working_directory=str(tmp_path), tracing_level=None
+    )
+    validator = factory.action_gate.validator
+    assert validator.model.api_key == ""
+    assert isinstance(validator.model.credentials, OperatorCredentials)
+    assert validator.model.credentials.declares(validator.model.provider)
+    assert "operator-key" not in repr(validator.model)
+
+
+async def test_a_managed_users_factory_never_judges_with_its_own_config(tmp_path, monkeypatch):
+    """A user's system may not enable the policy or name the model that judges it.
+
+    Only the operator's config does; without one the policy stays off rather than
+    spending the operator's key on a model the user chose.
+    """
+    from core.agent_factory import AgentFactory
+    from core.credentials import Credential
+    from core.model_access import ModelAccess
+
+    class UserSource:
+        local_cli_login = False
+
+        def available(self, provider):
+            return True
+
+        async def credential(self, provider):
+            return Credential("user-key", "own", charged=False)
+
+    monkeypatch.setenv("POLICY_TEST_KEY", "operator-key")
+    factory = AgentFactory(
+        config=_policy_config(tmp_path),
+        working_directory=str(tmp_path),
+        tracing_level=None,
+        model_access=ModelAccess(UserSource()),
+    )
+    assert factory.allow_system_policy is False
+    assert factory.action_gate is None
+
+
+def test_an_admin_factory_keeps_its_own_systems_policy(tmp_path, monkeypatch):
+    """The local user and admins are the operator: their systems may carry a policy."""
+    from core.agent_factory import AgentFactory
+
+    monkeypatch.setenv("POLICY_TEST_KEY", "operator-key")
+    factory = AgentFactory(
+        config=_policy_config(tmp_path), working_directory=str(tmp_path), tracing_level=None
+    )
+    assert factory.allow_system_policy is True
+    assert factory.action_gate is not None
+
+
+def test_a_users_model_may_not_run_on_an_operator_only_provider(tmp_path, monkeypatch):
+    """Even a plan whose models match is refused the server's own provider."""
+    from core.credentials import OperatorCredentials
+    from core.model_access import ModelAccess, ModelNotInPlan
+
+    monkeypatch.setenv("POLICY_TEST_KEY", "operator-key")
+    config = _policy_config(tmp_path, operator_only=True)
+
+    class UserSource:
+        local_cli_login = True  # an admin, and still not an operator-scoped source
+
+        def available(self, provider):
+            return True
+
+        async def credential(self, provider):
+            raise AssertionError("a user's access must not reach the operator's provider")
+
+    with pytest.raises(ModelNotInPlan, match="server's own calls"):
+        ModelAccess(UserSource()).check_model(config, "validator")
+    # The server's own source may: that is the validator's path.
+    ModelAccess(OperatorCredentials(config)).check_model(config, "validator")

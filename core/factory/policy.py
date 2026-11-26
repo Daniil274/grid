@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 from core.action_policy import ActionGate, ActionRunState, ActionValidator
 from core.config.config import Config
+from core.credentials import OperatorCredentials
 from core.parallel_lanes import guard as lane_guard
 from core.sdk_patches import tool_error_output
 from tools import tool_effect
@@ -32,7 +33,7 @@ class PolicyWiring:
     """
 
     def _build_action_gate(
-        self, policy_config: Optional[Config]
+        self, policy_config: Optional[Config], *, allow_system_policy: bool = True
     ) -> Optional[ActionGate]:
         """Snapshot the policy for this factory. Operator configuration only.
 
@@ -41,9 +42,22 @@ class PolicyWiring:
         in every system config. Whichever base governs, this system's own
         ``action_policy.system`` is added to it, and to no other system's.
         Unknown validator model keys fail here.
+
+        *allow_system_policy* is False for a managed (non-admin) user's space:
+        then only the operator's config may enable a policy or name its
+        validator, and the validator signs with the operator's own credentials
+        (core.credentials.OperatorCredentials) - a user's system can neither
+        choose the model that judges it nor reach the key that pays for it.
         """
         system = getattr(self.config.config.settings.action_policy, "system", None)
-        for candidate in (policy_config, self.config):
+        if not allow_system_policy:
+            # A user's own config never decides the policy, its validator or its
+            # system-specific part: the operator's does, or the policy is off.
+            system = None
+        candidates = [policy_config] if policy_config is not None else []
+        if allow_system_policy:
+            candidates.append(self.config)
+        for candidate in candidates:
             if candidate is None:
                 continue
             base = getattr(candidate.config.settings, "action_policy", None)
@@ -55,7 +69,12 @@ class PolicyWiring:
                 raise ConfigError(f"settings.action_policy.system: {exc}") from exc
             gate = ActionGate(
                 policy,
-                validator=ActionValidator.from_config(candidate, policy=policy),
+                validator=ActionValidator.from_config(
+                    candidate,
+                    policy=policy,
+                    # The operator's key, read per request: never a user's.
+                    credentials=OperatorCredentials(candidate),
+                ),
             )
             logger.info(
                 "Action policy enabled: mode=%s version=%s kinds=%s filters=%s (default %s)",

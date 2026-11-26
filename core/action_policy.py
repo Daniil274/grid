@@ -273,11 +273,17 @@ class ActionValidator:
         self._client: httpx.AsyncClient | None = None
 
     @classmethod
-    def from_config(cls, root_config, *, policy=None, transport=None):
+    def from_config(cls, root_config, *, policy=None, transport=None, credentials=None):
         """Validators on ``root_config``'s models, asking ``policy``'s question.
 
         ``policy`` defaults to the config's own; a factory passes the base policy
         with its system's part added (ActionPolicyConfig.with_system).
+
+        *credentials* is where each request takes its key from
+        (core.credentials.OperatorCredentials): the factory passes the operator's
+        source, so the key is read from the operator's own config at request
+        time and never kept in this object. None keeps the legacy behaviour of
+        an unmanaged, local run.
         """
         policy = policy or root_config.config.settings.action_policy
         config = policy.validator
@@ -296,9 +302,19 @@ class ActionValidator:
             chat = root_config.get_model(key).policy_api == "chat"
             validator_type = ChatActionValidator if chat else cls
             model_type = ChatPolicyModel if chat else DecisionsModel
+            model = model_type.from_config(root_config, key, credentials=credentials)
+            # The validator may only spend the key of a provider this operator
+            # config declares: an unknown one is a startup error, not a run-time
+            # surprise (core.credentials.OperatorCredentials refuses it anyway).
+            declares = getattr(credentials, "declares", None)
+            if callable(declares) and not declares(model.provider):
+                raise ConfigError(
+                    f"settings.action_policy.validator.model={key!r} names provider "
+                    f"{getattr(model.provider, 'name', '')!r}, which this config does not declare"
+                )
             return validator_type(
                 route_config,
-                model_type.from_config(root_config, key),
+                model,
                 policy.prompts,
                 transport=transport,
             )

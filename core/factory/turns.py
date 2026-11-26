@@ -37,6 +37,7 @@ from core.factory.failures import (
     retry_backoff_seconds,
     writes_tool_calls_as_text,
 )
+from core.managers.session_manager import SessionMark, fast, session_mark
 from core.factory.journal import safe_preview
 from core.factory.run_context import (
     GridRunContext,
@@ -221,7 +222,7 @@ ANSWER_CUT_OFF = "the model spent its whole answer budget"
 class _AttemptTools(RunHooks):
     """Track calls that could have effects even if the SDK never saved them."""
 
-    def __init__(self, previous: list) -> None:
+    def __init__(self, previous: SessionMark) -> None:
         self.previous = previous
         self.started: set[Optional[str]] = set()
 
@@ -239,12 +240,14 @@ class _AttemptTools(RunHooks):
             return {"hooks": self}
         return {}
 
-    def uncertain(self, items: list) -> bool:
-        def outputs(history: list) -> set:
-            return {item.get("call_id") for item in history if isinstance(item, dict)
-                    and item.get("type") == "function_call_output" and item.get("call_id")}
+    def uncertain(self, mark: SessionMark) -> bool:
+        """Whether a tool that may have acted has no saved result yet.
 
-        return not self.started <= (outputs(items) - outputs(self.previous))
+        The results this attempt saved are the ones the mark gained over the
+        previous one; a mark taken with the cursor API knows them without the
+        session being read.
+        """
+        return not self.started <= (mark.outputs - self.previous.outputs)
 
 
 _UNSAVED_TOOLS = "Tool effects may already be in place, but their results were not saved; verify before retrying."
@@ -649,7 +652,7 @@ class TurnRunner:
                             # An empty answer after tool calls, as in a top-level
                             # turn: the session keeps the tool results, so ask once
                             # for the report instead of losing the step.
-                            if tools.uncertain(await self._session_mark(session)):
+                            if tools.uncertain(await self._session_mark(session, tools.previous)):
                                 raise AgentError(_UNSAVED_TOOLS) from exc
                             recovered = True
                             logger.warning("Agent %s: recovering a missing final answer once", agent_label)
@@ -686,7 +689,7 @@ class TurnRunner:
                     except Exception as exc:
                         if not is_retriable(exc):
                             raise
-                        saved = await self._session_mark(session)
+                        saved = await self._session_mark(session, saved_before)
                         if tools.uncertain(saved):
                             raise AgentError(_UNSAVED_TOOLS) from exc
                         if saved != saved_before:
@@ -997,7 +1000,7 @@ class TurnRunner:
                             raise
                         if run_ctx.run_control is not None and run_ctx.run_control.stop_requested:
                             raise TurnStopped(StopReason.USER_STOP) from None
-                        saved = await self._session_mark(session)
+                        saved = await self._session_mark(session, attempt_tools.previous)
                         if attempt_tools.uncertain(saved):
                             raise TurnStopped(StopReason.ERROR, _UNSAVED_TOOLS) from stop
                         attempt_tools.previous = saved
@@ -1209,8 +1212,8 @@ class TurnRunner:
                     extra={"retry_count": progress.attempt},
                     context_id=run_ctx.context_id,
                 )
-                session_mark = await self._session_mark(session)
-                attempt_tools = _AttemptTools(session_mark)
+                attempt_mark = await self._session_mark(session)
+                attempt_tools = _AttemptTools(attempt_mark)
                 try:
                     return await self._run_attempt(
                         agent,
@@ -1227,14 +1230,14 @@ class TurnRunner:
                 except TurnStopped:
                     raise
                 except Exception as exc:
-                    saved = await self._session_mark(session)
+                    saved = await self._session_mark(session, attempt_mark)
                     if (is_prompt_too_long_error(exc) or is_retriable(exc)) and attempt_tools.uncertain(saved):
                         raise TurnStopped(StopReason.ERROR, _UNSAVED_TOOLS) from exc
                     if not trimmed and is_prompt_too_long_error(exc) and session is not None:
                         trimmed = True
                         # Whether the failed attempt stored the request: then
                         # the summary holds it, else it is sent again.
-                        stored_request = saved != session_mark
+                        stored_request = saved != attempt_mark
                         compacted = await self.compact_session(
                             agent_key, run_ctx.context_id, force=True, in_turn=stored_request,
                             overflow=True,
@@ -1300,9 +1303,16 @@ class TurnRunner:
             reset_current_factory()
 
     @staticmethod
-    async def _session_mark(session: Optional[SQLiteSession]) -> list:
-        """Snapshot history; equal consecutive messages are different appends."""
-        return await session.get_items() if session is not None else []
+    async def _session_mark(
+        session: Optional[SQLiteSession], previous: Optional[SessionMark] = None
+    ) -> SessionMark:
+        """Where the session stands now; equal consecutive messages are different appends.
+
+        With *previous* - the mark this step started from - only the rows
+        appended since it are read (core.managers.session_manager.session_mark):
+        the tool results of the whole run are not loaded again at every step.
+        """
+        return await session_mark(session, previous)
 
     async def run_agent(
         self,
@@ -1704,9 +1714,12 @@ class TurnRunner:
             # Where this turn starts in the agent's session: a branch forked at
             # this turn's message copies the session up to here (fork_conversation);
             # taken after seeding, so a branch carries the history the agent joined with.
+            started = await fast(session, "acount_items")
+            if started is None:
+                started = len(await session.get_items())
             session_mark = {
                 "agent": agent_key,
-                "items": len(await session.get_items()),
+                "items": started,
                 "epoch": self._session_epoch(active_context_id, agent_key),
             }
             # A transcript in the prompt only when the session could not take

@@ -15,6 +15,14 @@ from schemas import ImageContent, ImageUrl, TextContent
 
 IMAGE_PART_TYPES = ("input_image", "image_url")
 
+# Parts that carry a file rather than text or an image. ContextMessage keeps
+# text and images only, so these become a short text placeholder instead of an
+# invalid part that would fail ContextMessage validation.
+FILE_PART_TYPES = ("input_file", "input_audio", "audio", "file", "video_url")
+
+# What stands in for a file part that carried no file name.
+FILE_PLACEHOLDER = "[Audio message]"
+
 
 @dataclass(frozen=True)
 class AgentInput:
@@ -51,8 +59,14 @@ def parse_agent_input(message: str) -> AgentInput:
 
 
 def context_content(sdk_message: dict) -> List[Any]:
-    """The content of an SDK message as ContextMessage parts (text and images)."""
+    """The content of an SDK message as ContextMessage parts (text and images).
+
+    Audio, video and document parts cannot be stored in ``ContextMessage``:
+    they become a text placeholder (their file name, or ``[Audio message]``)
+    so that the stored conversation always validates.
+    """
     parts: List[Any] = []
+    placeholder: str = FILE_PLACEHOLDER
     for part in sdk_message.get("content") or []:
         kind = part.get("type") if isinstance(part, dict) else None
         if kind == "input_text":
@@ -66,6 +80,15 @@ def context_content(sdk_message: dict) -> List[Any]:
                     ),
                 )
             )
-        else:
-            parts.append(part)
+        elif kind in FILE_PART_TYPES:
+            filename = part.get("filename") if isinstance(part, dict) else None
+            if filename:
+                placeholder = str(filename)
+            continue
+        elif isinstance(part, dict) and isinstance(part.get("text"), str):
+            # Any other text-bearing part (e.g. ``output_text``).
+            parts.append(TextContent(type="text", text=part["text"]))
+        # Anything else cannot be stored in a ContextMessage and is dropped.
+    if not parts:
+        parts.append(TextContent(type="text", text=placeholder))
     return parts

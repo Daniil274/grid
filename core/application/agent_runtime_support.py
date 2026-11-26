@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from agents import SQLiteSession
 
@@ -25,6 +25,7 @@ class AgentRuntimeSupport:
         container_id: Optional[str] = None,
         session_factory: Optional[Callable[[str], SQLiteSession]] = None,
         session_namespace: Optional[str] = None,
+        session_db_path: Optional[str] = None,
         model_access: Optional[ModelAccess] = None,
     ) -> None:
         self.model_manager = ModelManager(config, model_access)
@@ -33,7 +34,13 @@ class AgentRuntimeSupport:
             context_manager=context_manager,
             container_id=container_id,
         )
-        self.session_manager = SessionManager(session_factory=session_factory, namespace=session_namespace)
+        # The file the sessions live in, so the manager can delete the sessions
+        # of a deleted conversation as well as close them (SessionManager).
+        self.session_manager = SessionManager(
+            session_factory=session_factory,
+            namespace=session_namespace,
+            db_path=session_db_path,
+        )
 
     @property
     def access(self) -> ModelAccess:
@@ -58,3 +65,12 @@ class AgentRuntimeSupport:
 
     async def cleanup_sessions(self) -> None:
         await self.session_manager.cleanup_sessions()
+
+    def delete_context_sessions(self, context_ids: Iterable[str]) -> int:
+        """The sessions of conversations that are gone, deleted
+        (SessionManager.delete_context_sessions); the rows removed."""
+        return self.session_manager.delete_context_sessions(context_ids)
+
+    def sessions_stats(self) -> dict:
+        """What the session cache holds now (SessionManager.stats)."""
+        return self.session_manager.stats()

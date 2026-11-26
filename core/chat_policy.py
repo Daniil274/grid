@@ -49,15 +49,18 @@ class ChatPolicyModel(DecisionsModel):
     reasoning: dict | None = None
 
     @classmethod
-    def from_config(cls, config, model_key: str):
+    def from_config(cls, config, model_key: str, *, credentials=None):
         model = config.get_model(model_key)
         provider = config.get_provider(model.provider)
         return cls(
             url=provider.base_url.rstrip("/") + "/chat/completions",
-            api_key=config.get_api_key(model.provider) or "",
+            # With a source the client signs per request: no key is kept here.
+            api_key="" if credentials is not None else (config.get_api_key(model.provider) or ""),
             model_name=model.name,
             timeout=float(model.request_timeout or provider.timeout),
             proxy=config.get_proxy_for_provider(model.provider),
+            credentials=credentials,
+            provider=provider,
             max_tokens=model.max_tokens,
             default_headers=dict(provider.default_headers),
             reasoning=model.reasoning,
@@ -119,8 +122,7 @@ class ChatPolicyModel(DecisionsModel):
         }
         if self.reasoning is not None:
             body["reasoning"] = self.reasoning
-        headers = httpx.Headers(self.default_headers)
-        headers["Authorization"] = f"Bearer {self.api_key}"
+        headers = httpx.Headers(self.headers(dict(self.default_headers)))
         response = await http.post(self.url, headers=headers, json=body)
         response.raise_for_status()
         data = response.json()

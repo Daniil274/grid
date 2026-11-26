@@ -35,7 +35,7 @@ from core.interruption import StopRequested
 from core.tool_packages import build_package_function_tool
 from core.run_stream import interrupted_run_report, run_output_text
 from schemas import AgentConfig, AgentExecution
-from tools import resolve_tool, tool_isolation
+from tools import group_of_tool, resolve_tool, tool_group, tool_isolation
 from tools.message_tools import SAY_PUBLIC, say_public
 from tools.parallel_tools import DEFAULT_MAX_PARALLEL, PARALLEL, parallel_tool
 from utils.exceptions import ConfigError
@@ -60,18 +60,62 @@ class ToolAssembly:
     and TurnRunner.
     """
 
+    def _native_group(self, tool_key: str, tool_cfg: Any = None) -> tuple:
+        """The tools served in this process that a config key stands for, or ().
+
+        Two declarations mean the same nine code-graph tools (core.codeindex.native):
+        the group key a tool module declares (``codegraph``), and an old MCP
+        declaration of the built-in index. Neither starts a server: a child in
+        the agent's container has no ``core`` module to run, so the graph would
+        answer nothing there.
+        """
+        from core.codeindex import native as codeindex_native
+
+        declared = tool_group(tool_key)
+        if declared:
+            return declared
+        if tool_cfg is None:
+            tool_cfg = (getattr(getattr(self.config, "config", None), "tools", None) or {}).get(tool_key)
+        if codeindex_native.serves_codeindex(tool_cfg):
+            return tool_group(codeindex_native.GROUP_KEY)
+        return ()
+
+    def _served_in_process(self, tool_key: str, tool_cfg: Any = None) -> bool:
+        """Whether *tool_key* is answered by tools of this process, not a server."""
+        return bool(self._native_group(tool_key, tool_cfg))
+
     def _mcp_server_for_tool_name(self, name: str) -> Optional[str]:
         """The MCP server key behind a tool name such as ``codegraph_explore``.
 
         Models name the tools they see (``<server>_<tool>``), while a dynamic
-        agent's tool list takes config keys; the longest matching key wins.
+        agent's tool list takes config keys; the longest matching key wins. A key
+        served in this process is no server and names none.
         """
         tools = getattr(getattr(self.config, "config", None), "tools", None) or {}
         servers = [
             key for key, cfg in tools.items()
-            if getattr(cfg, "type", None) == "mcp" and name.startswith(f"{key}_")
+            if getattr(cfg, "type", None) == "mcp"
+            and name.startswith(f"{key}_")
+            and not self._served_in_process(key, cfg)
         ]
         return max(servers, key=len) if servers else None
+
+    def _mcp_server_names(self, tool_keys: List[str]) -> List[str]:
+        """The keys of *tool_keys* that really are MCP servers to start.
+
+        A config that declares the built-in code index as an MCP server keeps
+        loading, but its key is answered in this process (``_native_group``): it
+        is left out here, and its tools arrive as function tools instead.
+        """
+        names: List[str] = []
+        for tool_key in tool_keys:
+            try:
+                tool_cfg = self.config.get_tool(tool_key)
+            except ConfigError:
+                continue
+            if tool_cfg.type == "mcp" and not self._served_in_process(tool_key, tool_cfg):
+                names.append(tool_key)
+        return names
 
     async def _resolve_tools_for_names(
         self, tool_names: List[str]
@@ -95,6 +139,11 @@ class ToolAssembly:
             try:
                 tool_cfg = self.config.get_tool(tool_key)
             except ConfigError:
+                # A model may name one tool of a group the config declares
+                # (``codegraph_search`` for the key ``codegraph``).
+                if group_of_tool(tool_key) is not None:
+                    function_tools.append(tool_key)
+                    continue
                 server = self._mcp_server_for_tool_name(tool_key)
                 if server is not None:
                     if server not in mcp_tools:
@@ -108,7 +157,10 @@ class ToolAssembly:
             elif tool_cfg.type == "agent":
                 agent_tools.append(tool_key)
             elif tool_cfg.type == "mcp":
-                if tool_key not in mcp_tools:
+                if self._served_in_process(tool_key, tool_cfg):
+                    # The code index: function tools of this process, not a server.
+                    function_tools.append(tool_key)
+                elif tool_key not in mcp_tools:
                     mcp_tools.append(tool_key)
 
         resolved: List[Any] = []
@@ -347,6 +399,14 @@ class ToolAssembly:
         for tool_key in tool_keys:
             declared = getattr(getattr(self.config, "config", None), "tools", None) or {}
             tool_cfg = declared.get(tool_key)
+            group = self._native_group(tool_key, tool_cfg)
+            if group:
+                # One key in ``tools:`` may stand for several tools served in
+                # this process (the code graph is nine). Each is resolved as the
+                # function tool it is - its own isolation, its own limit - and
+                # the key itself is not a tool of the registry.
+                tools.extend(self._resolve_function_tools(list(group)))
+                continue
             if getattr(tool_cfg, "tool_package", None):
                 # One @function_tool of a tool package: it runs in the user's
                 # container (or the host cache without one), where the agents'
@@ -403,7 +463,11 @@ class ToolAssembly:
                 if tool_config.type == "function":
                     function_tools.append(tool_name)
                 elif tool_config.type == "mcp":
-                    mcp_tools.append(tool_name)
+                    if self._served_in_process(tool_name, tool_config):
+                        # Served in this process (the code index): function tools.
+                        function_tools.append(tool_name)
+                    else:
+                        mcp_tools.append(tool_name)
                 elif tool_config.type == "agent":
                     agent_tools.append(tool_name)
 

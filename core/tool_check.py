@@ -438,6 +438,16 @@ class _Diagnosis:
                      agent=agent_key, tool=tool_name, hint="Export the API key in the environment or .env")
 
     def _check_mcp_tool(self, agent_key: str, agent: Any, tool_name: str, tool: Any) -> None:
+        from core.codeindex import native
+
+        if native.serves_codeindex(tool):
+            # An old declaration of the built-in code index: Grid answers it with
+            # function tools of this process (tools.codegraph_tools), so there is
+            # no server to start and no MCP switch to turn on - only the tools to
+            # have, and to be allowed where they act.
+            for name in native.TOOL_NAMES:
+                self._check_function_tool(agent_key, name)
+            return
         if not (agent.mcp_enabled or self.config.is_mcp_enabled()):
             self.add(CONFIG, "is an MCP tool, but MCP is off for this agent: its server will not start",
                      agent=agent_key, tool=tool_name,
@@ -475,7 +485,15 @@ class _Diagnosis:
         return info
 
     def _check_function_tool(self, agent_key: str, tool_name: str) -> None:
-        from tools.function_tools import tool_isolation
+        from tools.function_tools import tool_group, tool_isolation
+
+        group = tool_group(tool_name)
+        if group:
+            # One config key, several tools served in this process (the code
+            # graph is nine): each is a function tool of its own, checked as one.
+            for name in group:
+                self._check_function_tool(agent_key, name)
+            return
 
         declared = self.grid.tools.get(tool_name)
         if declared is not None and declared.tool_package:

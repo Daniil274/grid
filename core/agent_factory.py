@@ -14,7 +14,7 @@ import os
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import agents
 from agents import Agent, SQLiteSession
@@ -200,6 +200,7 @@ class AgentFactory(
         confine_tools: bool = False,
         model_access: Optional[ModelAccess] = None,
         review_listener: Optional[Callable[[dict], None]] = None,
+        allow_system_policy: Optional[bool] = None,
     ):
         """
         Initialize Agent Factory.
@@ -231,6 +232,13 @@ class AgentFactory(
                 ActionGate.review_listener). The web chat tells the user's
                 phone there, where no page can (web_chat.push); it must not
                 block - the telling is scheduled.
+            allow_system_policy: Whether this factory's own config may enable
+                the action policy and name its validator. True for a local run
+                and an admin; False for a managed user's space, where only the
+                operator's policy config may (core.factory.policy). None (the
+                default) asks the factory: an unmanaged run, or a managed one
+                whose user may spend this machine's CLI login (the local user
+                and admins, web_chat.entitlements), is trusted with it.
         """
         if tracing_level is not None:
             self._configure_tracing_once(tracing_level)
@@ -245,6 +253,13 @@ class AgentFactory(
         self._system_access_key = None
         self._logs_directory = Path(logs_directory) if logs_directory else None
         self.confine_tools = confine_tools
+        #: The managed credentials and model filter of this factory's user
+        #: (core.model_access); None in an unmanaged, local run. A host
+        #: subprocess of a managed run gets a scrubbed environment.
+        self.model_access = model_access
+        self.allow_system_policy = (
+            self._operator_trusted() if allow_system_policy is None else bool(allow_system_policy)
+        )
         # core.system_store.BuilderAccess, set by an admin's web chat space: the
         # system builder's tools act only with it (tools/system_builder_tools.py).
         self.system_builder = None
@@ -278,6 +293,7 @@ class AgentFactory(
             container_id=self.container_id,
             session_factory=self._create_persistent_sqlite_session,
             session_namespace=session_namespace,
+            session_db_path=self._agent_session_db_path,
             model_access=model_access,
         )
         self.instructions_builder = self._runtime_support.instructions_builder
@@ -316,7 +332,9 @@ class AgentFactory(
         )
 
         # One policy gate per factory, snapshotted from operator configuration.
-        self.action_gate = self._build_action_gate(policy_config)
+        self.action_gate = self._build_action_gate(
+            policy_config, allow_system_policy=self.allow_system_policy
+        )
         # Who hears that a call is held - the web chat tells the user's phone
         # (web_chat.push): a page asleep in a pocket cannot.
         if self.action_gate is not None:
@@ -341,6 +359,19 @@ class AgentFactory(
 
         self._pipeline_registry = PipelineRegistry()
         logger.info("PipelineRegistry initialized")
+
+    def _operator_trusted(self) -> bool:
+        """Whether this factory runs as the operator, not as a managed user.
+
+        An unmanaged run (the CLI, the one local user) is the operator's own. A
+        managed run is trusted only when its credential source says this user
+        may spend the machine's own login - locally, the one user; on a server
+        with accounts, an admin (web_chat.entitlements.UserCredentials).
+        """
+        access = self.model_access
+        if access is None or not getattr(access, "managed", False):
+            return True
+        return bool(getattr(access.credentials, "local_cli_login", False))
 
     def bind_system_access(self, broker: Any, system_key: str) -> None:
         """Host-only binding to the registry of this user space."""
@@ -511,15 +542,10 @@ class AgentFactory(
             # Get tools (function and agent tools only; MCP tools handled via mcp_servers)
             tools = await self._get_agent_tools(agent_config, agent_key=agent_key)
 
-            # Prepare MCP servers for this agent (if enabled)
-            mcp_server_names: list[str] = []
-            for tool_key in agent_config.tools:
-                try:
-                    tool_cfg = self.config.get_tool(tool_key)
-                    if tool_cfg.type == "mcp":
-                        mcp_server_names.append(tool_key)
-                except ConfigError:
-                    continue
+            # Prepare MCP servers for this agent (if enabled). A tool the config
+            # declares as MCP but Grid serves in this process (the code index)
+            # is not one: it arrived as function tools above.
+            mcp_server_names: list[str] = self._mcp_server_names(agent_config.tools)
 
             mcp_servers_list: list[Any] = []
             if mcp_server_names and (
@@ -1039,3 +1065,23 @@ class AgentFactory(
         # Clear caches
         self.clear_cache()
         self._agent_sessions.clear()
+
+    def delete_context_sessions(self, context_ids: Iterable[str]) -> int:
+        """Forget the stored sessions of conversations that are gone.
+
+        Their cached sessions close, and - unless a factory was given no session
+        file - their rows go from it: an agent's history, tool calls included,
+        must not outlive the chat it belongs to. Returns the rows deleted.
+        """
+        return self._runtime_support.delete_context_sessions(context_ids)
+
+    def sessions_stats(self) -> Dict[str, Any]:
+        """What the agents' session cache holds now (web_chat.server's
+        /api/admin/server): how many sessions are open, and the bound."""
+        return self._runtime_support.sessions_stats()
+
+    @property
+    def session_db_path(self) -> str:
+        """The SQLite file the agents' sessions live in."""
+        return self._agent_session_db_path
+
