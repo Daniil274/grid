@@ -52,7 +52,7 @@ from core.lazy.store import LazyStore
 from core.lazy.windows import DAY, HOUR
 from core.quota_telemetry import CLAUDE_CODE, QuotaReading, QuotaTelemetry, telemetry
 from web_chat.lazy.accounts import (
-    BY_ACCOUNT, agent_choice, agent_choices, estimated_reading, pool_key, reports_windows,
+    BY_ACCOUNT, _WINDOW_SETS, agent_choice, agent_choices, estimated_reading, pool_key, reports_windows,
     subscription_labels, subscriptions, windows_for,
 )
 from web_chat.lazy.runner import StepOutcome, StepRunner
@@ -222,12 +222,15 @@ class LazyAgents:
                 if not tasks or (user_id, account) in self._running:
                     continue
                 pool = self.pool_settings(settings, account)
+                # Read the pool's windows before it is planned: a plan computed
+                # on nothing but the token estimate never sees the room a step
+                # needs, and never starts it.
+                await self._read_reading(user_id, pool)
                 current = self.plan_for(user_id, pool, tasks=tasks, offer=False)
                 upcoming = current.next_placement()
                 if upcoming is None:
                     continue
                 if upcoming.start <= now + 1.0:
-                    await self._read_reading(user_id, pool)
                     self._launch(user_id, upcoming.task_id, upcoming.step_id, pool)
                 else:
                     delay = min(delay, upcoming.start - now)
@@ -238,13 +241,15 @@ class LazyAgents:
 
         A task may outlive the page that created it, and the server may restart:
         without this, a declared subscription would be planned on the default
-        pair until someone opened the page.
+        pair until someone opened the page. The same pass re-points tasks whose
+        agent has moved to another of its own subscriptions.
         """
         if user_id in self._windows_known:
             return
         try:
             async with self.spaces.use(user_id) as space:
                 subscriptions(space)
+                self._sync_accounts(user_id, space)
         except Exception:  # noqa: BLE001 - an unreadable space keeps the default windows
             logger.debug("Could not read subscriptions for %s", user_id, exc_info=True)
         self._windows_known.add(user_id)
@@ -261,6 +266,21 @@ class LazyAgents:
         if ensure is not None:
             with suppress(Exception):  # a failed read plans on the estimate, as before
                 await ensure(user_id, settings.account)
+        # A subscription's reading is as much a fact as the login's: keep it,
+        # so the plan survives a restart and the user's rates learn from it.
+        reading = None
+        current = getattr(self.snapshot, "reading_for_account", None)
+        if current is not None:
+            with suppress(Exception):
+                reading = current(user_id, settings.account)
+        if reading is not None:
+            self._keep_reading(reading)
+
+    def _keep_reading(self, reading: QuotaReading) -> None:
+        """Store *reading* when it is newer than the one kept for its account."""
+        kept = self.store.latest_reading(reading.account)
+        if kept is None or reading.observed_at > kept.observed_at:
+            self._on_reading(reading)
 
     async def ensure_fresh(self, user: Any) -> None:
         """Before the page shows a picture, read the free sources this user may see."""
@@ -276,20 +296,13 @@ class LazyAgents:
         now = self.clock()
         key = pool_key(settings.account, user_id)
         specs = windows_for(settings.account)
-        if settings.account == CLAUDE_CODE and reports_windows(settings.account):
-            reading = self.quota.latest(CLAUDE_CODE) or self.store.latest_reading(CLAUDE_CODE)
-            estimate = False
-        elif self.snapshot is not None and getattr(self.snapshot, "sources_for", None):
-            # The server's one picture answers for every subscription it reads:
-            # a plan login or a provider whose own endpoint reports windows.
-            reading = self.snapshot.reading_for_account(user_id, settings.account)
-            estimate = reading is None
-        else:
+        reading, estimate = self._reading_now(user_id, settings.account)
+        if reading is None and settings.account != CLAUDE_CODE and not reports_windows(settings.account):
+            # A plan that reports nothing is counted from the user's tokens.
             reading = estimated_reading(
                 self.usage, user_id, settings, now, specs=specs,
                 source=settings.account.removeprefix("subscription:"),
             )
-            estimate = True
         reserved: Dict[str, float] = {}
         running = self._running.get((user_id, settings.account))
         if running is not None:
@@ -297,11 +310,37 @@ class LazyAgents:
             step = task.step(running.step_id) if task else None
             if step is not None:
                 reserved = self.calibration(settings.account, user_id).cost(step.tokens, windows_for(settings.account))
+        # A monthly window must see the runs of its own month, not a week's.
+        span = max(8 * DAY, specs.budget().length + DAY)
         return from_reading(
-            reading, account=key, runs=self.store.runs(key, now - 8 * DAY), reserved=reserved,
+            reading, account=key, runs=self.store.runs(key, now - span), reserved=reserved,
             rates=self.store.rates(user_id), routine=settings.routine, now=now, estimate=estimate,
             specs=specs,
         )
+
+    def _reading_now(self, user_id: str, account: str) -> Tuple[Optional[QuotaReading], bool]:
+        """(reading, whether it is a token estimate) for the pool of *account*.
+
+        The server's picture answers for every subscription it reads; when it
+        has none yet - a restart before the first read of the process - the
+        reading kept in the ledger is the last known truth, not a fresh guess.
+        """
+        if account == CLAUDE_CODE:
+            return self.quota.latest(CLAUDE_CODE) or self.store.latest_reading(CLAUDE_CODE), False
+        if self.snapshot is not None and getattr(self.snapshot, "reading_for_account", None) is not None:
+            with suppress(Exception):
+                reading = self.snapshot.reading_for_account(user_id, account)
+            if reading is not None:
+                return reading, False
+        stored = self.store.latest_reading(pool_key(account, user_id))
+        if stored is not None and reports_windows(account):
+            return stored, False
+        return None, True
+
+    def _latest_reading(self, user_id: str, account: str) -> Optional[QuotaReading]:
+        """The newest reading of *account*, whatever kind of subscription it is."""
+        reading, _estimate = self._reading_now(user_id, account)
+        return reading
 
     def calibration(self, account: str, user_id: str) -> Calibration:
         return self.store.calibration(pool_key(account, user_id))
@@ -325,6 +364,92 @@ class LazyAgents:
     def pool_settings(settings: Settings, account: str) -> Settings:
         """*settings* for the pool of *account*: the same hours, shares and pause."""
         return settings if account == settings.account else replace(settings, account=account)
+
+    # -- which of its agent's subscriptions a task spends --------------------------------
+    def _account_room(self, user_id: str, settings: Settings, account: str) -> Optional[float]:
+        """The free room of a subscription now, in its tightest window; None when it is spent."""
+        situation = self.situation(user_id, self.pool_settings(settings, account))
+        if situation.status == "rejected":
+            return None
+        rooms = [100.0 - window.used for window in situation.windows.values()]
+        room = min(rooms) if rooms else 100.0
+        return room if room > 0 else None
+
+    def _pick_account(
+        self, user_id: str, settings: Settings, accounts: tuple, current: Optional[str]
+    ) -> Optional[str]:
+        """Which of an agent's own subscriptions *accounts* a task should spend now.
+
+        The agent's own order is its preference: the first subscription with
+        room keeps the work. Only when that one is spent (the provider refused
+        it, or a window has nothing left) does the task move to another of the
+        agent's subscriptions - the one with the most room - instead of waiting
+        for a pool that cannot run it while another one could.
+        """
+        if not accounts:
+            return current
+        if current in accounts and self._account_room(user_id, settings, current) is not None:
+            return current
+        best: Optional[str] = None
+        best_room: Optional[float] = None
+        for account in accounts:
+            room = self._account_room(user_id, settings, account)
+            if room is None:
+                continue
+            if best_room is None or room > best_room:
+                best, best_room = account, room
+        if best is not None:
+            return best
+        # Nothing has room: keep the task where it is if the agent could still
+        # run there (the pool waits for a reset), else move it to its first.
+        return current if current in accounts else accounts[0]
+
+    def _sync_accounts(self, user_id: str, space: Any) -> None:
+        """Point the settings and every open task at a subscription its agent can spend.
+
+        An agent may name models on several subscriptions; that is one agent
+        with several pools, not a fixed home. When the one a task spends is
+        spent (or no agent runs on the settings' own any more), both follow the
+        agent: the task keeps the work, the pool it lands in is the one with
+        room now.
+        """
+        try:
+            tasks = self.store.tasks(user_id, finished=False)
+        except Exception:  # noqa: BLE001 - an unreadable ledger changes nothing
+            return
+        choices: Dict[str, Any] = {}
+        for task in tasks:
+            if not task.system or not task.agent:
+                continue
+            try:
+                choices[task.id] = agent_choice(space, task.system, task.agent)
+            except Exception:  # noqa: BLE001 - one broken agent leaves its task alone
+                continue
+        if not choices:
+            return
+        offered: List[str] = []
+        for choice in choices.values():
+            for account in choice.accounts:
+                if account not in offered:
+                    offered.append(account)
+        settings = self.store.settings(user_id)
+        if offered and settings.account not in offered and self.store.has_settings(user_id):
+            # The settings' own subscription has no agent on it any more: the
+            # page would show a pool nobody can work in.
+            settings = replace(settings, account=offered[0])
+            self.store.save_settings(user_id, settings)
+        for task in tasks:
+            choice = choices.get(task.id)
+            if choice is None or not choice.accounts:
+                continue
+            current = task.account or settings.account
+            target = self._pick_account(user_id, settings, choice.accounts, current)
+            wanted = None if target == settings.account else target
+            if wanted != task.account:
+                # The page names the subscription a task spends from its own
+                # field, so the move needs no note: it is visible where it matters.
+                task.account = wanted
+                self.store.save_task(task)
 
     def plan_for(self, user_id: str, settings: Settings, *, tasks: Optional[List[Task]] = None, offer: bool = True) -> Plan:
         """The plan of the pool *settings* names; its tasks unless *tasks* are given."""
@@ -359,12 +484,14 @@ class LazyAgents:
         moment = self.clock() if now is None else now
         series = {task.id: task.series_id for task in self.store.tasks(user_id) if task.series_id}
         account = pool_key(settings.account, user_id)
+        # A series' cap is counted in the subscription's longest window, whatever it is.
+        budget_window = windows_for(settings.account).budget().name
         spent: Dict[str, float] = {}
         for run in self.store.runs(account, moment - SERIES_WINDOW):
             key = series.get(run.task_id)
             if key is None:
                 continue
-            spent[key] = spent.get(key, 0.0) + run.used.get("seven_day", 0.0)
+            spent[key] = spent.get(key, 0.0) + run.used.get(budget_window, 0.0)
         return spent
 
     def settings_for(
@@ -391,6 +518,10 @@ class LazyAgents:
     def state(self, user_id: str, space: Any, *, timezone: Optional[str] = None) -> dict:
         """Everything the page shows: settings, the windows now, the plan, the tasks, the agents."""
         settings = self.settings_for(user_id, space, timezone)
+        # A task whose agent has several subscriptions follows the one with
+        # room, and the page must show where the work really runs.
+        self._sync_accounts(user_id, space)
+        settings = self.store.settings(user_id)
         tasks = self.store.tasks(user_id)
         pictures = []
         for account, pool_tasks in self.pools(settings, [task for task in tasks if not task.finished]).items():
@@ -847,7 +978,13 @@ class LazyAgents:
         if "allowances" in payload:
             merged["allowances"] = {**current.to_dict()["allowances"], **payload["allowances"]}
         settings = Settings.from_dict(merged)
-        if settings.account not in BY_ACCOUNT:
+        if (
+            settings.account not in BY_ACCOUNT
+            and settings.account not in _WINDOW_SETS
+            and not settings.account.startswith("subscription:")
+        ):
+            # A provider the server has configured is a known subscription even
+            # when no agent runs on it yet: its account is ``subscription:<name>``.
             raise LazyError("Unknown subscription.")
         if settings.account != current.account:
             # A task without its own subscription spent the settings' one: it
@@ -887,7 +1024,7 @@ class LazyAgents:
         task.note(f"{step.title} started" + (" (continuing)" if step.resume else ""), kind="run")
         self.store.save_task(task)
         account = pool_key(settings.account, user_id)
-        baseline = self.quota.latest(CLAUDE_CODE) if reports_windows(settings.account) else None
+        baseline = self._latest_reading(user_id, settings.account) if reports_windows(settings.account) else None
         job = asyncio.create_task(self._run(user_id, task, step, settings), name=f"lazy-{task_id}-{step_id}")
         key = (user_id, settings.account)
         self._running[key] = Running(task_id, step_id, job, now, baseline, account)
@@ -903,7 +1040,11 @@ class LazyAgents:
         try:
             async with self.spaces.use(user_id) as space:
                 choice = agent_choice(space, task.system or "", task.agent or "")
-            if choice.account != settings.account:
+            # The step runs on the agent's own chain; the pool it is planned in is
+            # one of the subscriptions that chain names. A task that moved to
+            # another of its agent's subscriptions is not refused for the one it
+            # used to spend.
+            if not self._spends(choice, settings.account):
                 outcome = StepOutcome(
                     "refused", self.clock(), self.clock(),
                     reason=choice.problem or (
@@ -923,6 +1064,13 @@ class LazyAgents:
             logger.exception("Lazy step %s/%s failed", task.id, step.id)
             outcome = StepOutcome("error", self.clock(), self.clock(), reason=str(exc) or type(exc).__name__)
         self.finish(user_id, task.id, step.id, outcome, settings)
+
+    @staticmethod
+    def _spends(choice: Any, account: str) -> bool:
+        """Whether *choice*'s agent can work while spending the pool *account*."""
+        if choice.account is None and not getattr(choice, "accounts", ()):
+            return False
+        return choice.account == account or account in (getattr(choice, "accounts", ()) or ())
 
     def _remember_conversation(self, user_id: str, task_id: str, context_id: str) -> None:
         """Point the task at the chat its step works in - without undoing a concurrent change.
@@ -953,9 +1101,9 @@ class LazyAgents:
         if self.store.settings(user_id).paused:
             return "Lazy agents were paused"
         running = self._running.get((user_id, settings.account))
-        if running is None or settings.account != CLAUDE_CODE or not reports_windows(settings.account):
+        if running is None or not reports_windows(settings.account):
             return None
-        reading = self.quota.latest(CLAUDE_CODE)
+        reading = self._latest_reading(user_id, settings.account)
         if reading is None or reading.observed_at < running.started_at:
             return None
         if reading.status == "rejected":
@@ -996,7 +1144,7 @@ class LazyAgents:
             }
             return used, "counted"
         estimate = self.calibration(settings.account, user_id).cost(outcome.tokens, specs)
-        end = self.quota.latest(CLAUDE_CODE)
+        end = self._latest_reading(user_id, settings.account)
         fresh = baseline is not None and started_at - baseline.observed_at <= FRESH
         if not fresh or end is None or end.observed_at < started_at:
             return estimate, "estimated"
@@ -1394,7 +1542,10 @@ def _edited(task: Task, changes: dict, now: float, timezone: str = "UTC") -> Tas
         if task.repeats and not task.series_id:
             # A task that starts repeating opens its series with this round.
             task.series_id = task.id
-        notes.append(f"Repeats {task.schedule.describe()}" if task.schedule else "Runs once")
+        if not changes.get("repeat"):
+            # A calendar rule named in the same edit has the last word, and
+            # says where it starts: this block must not also say "Runs once".
+            notes.append(f"Repeats {task.schedule.describe()}" if task.schedule else "Runs once")
     if "repeat" in changes:
         task.repeat, task.repeat_calendar = _repeat_pair(changes["repeat"], timezone)
         if task.repeats and not task.series_id:

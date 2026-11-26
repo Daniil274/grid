@@ -73,6 +73,33 @@ export function points(value) {
   return String(Number(number.toFixed(digits)));
 }
 
+/**
+ * The windows a subscription meters, in the order it names them - any set, of
+ * any length. The subscriptions carry their own; the plan's windows are the
+ * next best, and the pool's agreements the last, so nothing here assumes a
+ * fixed pair of windows.
+ */
+export function windowsOf(state = {}, account = null) {
+  const key = account ?? state.account?.key ?? state.settings?.account;
+  const subscription = (state.subscriptions ?? []).find((item) => item.key === key);
+  if (subscription?.windows?.length) {
+    return subscription.windows.map(({ name, label }) => ({ name, label: label || name }));
+  }
+  const planned = Object.entries(state.windows ?? {});
+  if (planned.length) return planned.map(([name, window]) => ({ name, label: window?.label || name }));
+  return Object.keys(state.settings?.allowances ?? {}).map((name) => ({ name, label: name }));
+}
+
+/** A step's points in those windows, in that order: "3.2 / 12", not a fixed pair. */
+export function pointsOf(cost, windows = []) {
+  const values = cost ?? {};
+  const named = windows.some((window) => window.name in values);
+  const names = named || !Object.keys(values).length
+    ? windows.map((window) => window.name)
+    : Object.keys(values);
+  return names.map((name) => points(values[name] ?? 0)).join(" / ");
+}
+
 /** "1.2M", "350k", "900". */
 export function tokens(value) {
   const number = Number(value) || 0;

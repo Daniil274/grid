@@ -9,10 +9,11 @@ from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
 from core.lazy.budget import Allowance
-from core.lazy.model import Settings
+from core.lazy.model import Run, Settings
 from core.lazy.routine import Routine
 from core.lazy.store import LazyStore
 from core.quota_telemetry import QuotaReading, QuotaTelemetry, WindowReading
+from web_chat.lazy.accounts import windows_for
 from web_chat.lazy.http import register_lazy_routes
 from web_chat.lazy.runner import StepOutcome
 from web_chat.lazy.service import BACKOFF, LazyAgents, LazyError
@@ -484,3 +485,140 @@ async def test_the_next_round_is_an_interval_not_a_calendar_time(world):
     following = next(t for t in world.store.tasks("u", finished=False) if t.title == "Nightly report")
     assert following.deadline == pytest.approx(NOW + 24 * HOUR)
     assert following.repeat == 24 * HOUR
+
+
+# -- one agent, several subscriptions and windows ----------------------------------------
+class SubscriptionConfig(Config):
+    """A config whose providers are subscriptions: an endpoint that reports its own windows."""
+
+    MODELS = {"opus": "claude", "luna": "chatgpt", "zen": "api_key", "zen-reserve": "api_key"}
+    BASE_URLS = {"zen": "https://opencode.ai/zen/go/v1", "zen-reserve": "https://opencode.ai/zen/go/v1"}
+
+    def get_provider(self, key):
+        return SimpleNamespace(
+            auth=self.MODELS[key],
+            # Two providers of one endpoint are two instances of one subscription.
+            name="opencode" if key in self.BASE_URLS else key,
+            base_url=self.BASE_URLS.get(key, ""),
+            label=None,
+            subscription=None,
+        )
+
+
+class SubscriptionRegistry(Registry):
+    def __init__(self, agents, denied=()):
+        self._config = SubscriptionConfig(agents)
+        self._access = Access(denied)
+
+
+def subscription_lazy(tmp_path, agents, name="own.db"):
+    spaces = Spaces(SubscriptionRegistry(agents))
+    store = LazyStore(tmp_path / name)
+    store.save_settings("u", Settings(routine=Routine(hours={}, timezone="UTC")))
+    lazy = LazyAgents(store, spaces, quota=QuotaTelemetry(), runner=Runner(), clock=Clock())
+    return SimpleNamespace(lazy=lazy, store=store, space=spaces.space)
+
+
+def test_one_agent_may_spend_several_of_its_own_subscriptions(world):
+    from web_chat.lazy.accounts import agent_choice
+
+    # The agent's model chain names models on two subscriptions: it is one agent
+    # with two pools, and the first one stays its own preference.
+    choice = agent_choice(world.space, "eng", "engineer")
+    assert choice.accounts == ("claude-code", "chatgpt")
+    assert choice.account == "claude-code"
+    # One model, one subscription.
+    assert agent_choice(world.space, "eng", "chatter").accounts == ("chatgpt",)
+
+
+def test_two_instances_of_one_provider_are_one_subscription_for_the_agent(tmp_path):
+    from web_chat.lazy.accounts import agent_choice
+
+    alone = subscription_lazy(tmp_path, {"writer": ["zen", "zen-reserve"]}, "two.db")
+    choice = agent_choice(alone.space, "eng", "writer")
+    # Both providers report the same subscription's windows: the agent spends
+    # one pool, not two accounts that would take each other's work.
+    assert choice.accounts == ("subscription:opencode",)
+    assert choice.model == "zen"
+
+
+def test_a_task_moves_to_another_of_its_agents_subscriptions_when_its_own_is_spent(world):
+    task = new_task(world)
+    assert world.store.task("u", task.id).account is None  # the settings' own
+    # Nothing is left of the Claude Code windows: the agent's other model is the
+    # only place the work can still run, so the task follows the agent there.
+    world.quota.publish(reading(100, 100, status="rejected"))
+    state = world.lazy.state("u", world.space)
+    assert world.store.task("u", task.id).account == "chatgpt"
+    view = next(item for item in state["tasks"] if item["id"] == task.id)
+    assert view["account"] == "chatgpt" and view["account_label"]
+    assert task.id in state["plan"]["tasks"]
+    # The settings' own subscription is untouched while its own agent still runs there.
+    assert world.store.settings("u").account == "claude-code"
+
+
+def test_a_task_keeps_its_subscription_while_that_one_still_has_room(world):
+    task = new_task(world, agent="chatter")  # on the ChatGPT plan
+    assert world.store.task("u", task.id).account == "chatgpt"
+    world.quota.publish(reading(100, 100, status="rejected"))  # only Claude Code is spent
+    state = world.lazy.state("u", world.space)
+    # The work does not move off the plan that still has room. The plan becomes
+    # the settings' own pool too - no agent is left on the spent one - and the
+    # task stays on it either way.
+    stored = world.store.task("u", task.id)
+    assert (stored.account or world.store.settings("u").account) == "chatgpt"
+    assert state["account"]["key"] == "chatgpt"
+    assert task.id in state["plan"]["tasks"]
+
+
+def test_a_subscriptions_own_windows_replace_the_default_pair(tmp_path):
+    world = subscription_lazy(tmp_path, {"writer": ["zen"]})
+    task = world.lazy.create_task("u", world.space, {"title": "Notes", "system": "eng", "agent": "writer", "size": "S"})
+    assert task.account == "subscription:opencode"
+    # A subscription brings its own windows, of its own lengths: no fixed pair.
+    assert windows_for("subscription:opencode").names() == ["rolling", "weekly", "monthly"]
+    world.lazy._on_reading(QuotaReading("subscription:opencode:u", {
+        "rolling": WindowReading("rolling", 10.0, NOW + 2 * HOUR),
+        "weekly": WindowReading("weekly", 30.0, NOW + 3 * 24 * HOUR),
+        "monthly": WindowReading("monthly", 60.0, NOW + 20 * 24 * HOUR),
+    }, observed_at=NOW))
+    pool = world.lazy.pool_settings(world.store.settings("u"), task.account)
+    situation = world.lazy.situation("u", pool)
+    assert set(situation.windows) == {"rolling", "weekly", "monthly"}
+    assert situation.mode == "live" and situation.windows["monthly"].used == pytest.approx(60.0)
+    planned = world.lazy.plan_for("u", pool)
+    assert set(planned.windows) == {"rolling", "weekly", "monthly"}
+    assert planned.tasks[task.id].state in ("on_track", "flexible", "at_risk")
+    # A series' cap is counted in the subscription's longest window - here its month.
+    repeating = world.lazy.create_task(
+        "u", world.space, {"title": "Nightly", "system": "eng", "agent": "writer", "size": "S",
+                           "cap": 40, "repeat_hours": 24})
+    world.store.add_run(Run(
+        "r1", "u", "subscription:opencode:u", repeating.id, "s1", NOW - HOUR, NOW - 1800,
+        used={"monthly": 7.0, "weekly": 2.0},
+    ))
+    stored = world.store.task("u", repeating.id)
+    assert world.lazy.series_spend("u", pool, [stored]) == {stored.series_id: 7.0}
+
+
+def test_the_settings_take_a_subscription_before_any_agent_names_it(world):
+    task = new_task(world)
+    settings = world.lazy.update_settings("u", {"account": "subscription:opencode"})
+    assert settings.account == "subscription:opencode"
+    assert world.store.settings("u").account == "subscription:opencode"
+    # A task that spent the previous subscription keeps spending it.
+    assert world.store.task("u", task.id).account == "claude-code"
+    with pytest.raises(LazyError, match="Unknown subscription"):
+        world.lazy.update_settings("u", {"account": "opencode"})
+
+
+def test_a_calendar_rule_in_the_same_edit_never_says_runs_once(world):
+    task = new_task(world, repeat_hours=24)
+    edited = world.lazy.update_task("u", task.id, {
+        "repeat_hours": 0,  # the form clears the interval and names a rule
+        "repeat": {"kind": "daily", "time": "04:00", "timezone": "UTC"},
+    })
+    notes = [entry["text"] for entry in edited.history if entry["kind"] == "change"]
+    assert "Runs once" not in notes
+    assert sum(text.startswith("Repeats") for text in notes) == 1
+    assert edited.repeat is None and edited.repeat_calendar is not None

@@ -16,7 +16,8 @@ import { debounce, h, icon, replace } from "../lib/dom.js";
 import { api } from "../net/api.js";
 import { ICONS } from "../ui/icons.js";
 import {
-  STATES, duration, fromLocalInput, hoursSummary, moment, points, quickDeadlines, toLocalInput, tokens, waitText,
+  STATES, duration, fromLocalInput, hoursSummary, moment, pointsOf, quickDeadlines, toLocalInput, tokens, waitText,
+  windowsOf,
 } from "./format.js";
 import { MISSED_NOTE, REPEAT_CHOICES, REPEAT_HINT, WEEKDAY_OPTIONS, repeatPayload } from "./repeat.js";
 import { taskChanges } from "./edit.js";
@@ -94,15 +95,16 @@ function deadlinePicker(state, initial, onChange) {
   return h("div.deadlinePicker", {}, input, h("div.chipRow", {}, quick, none));
 }
 
-function planSummary(state, planned, steps, placements) {
+function planSummary(state, planned, steps, placements, account = null) {
   const now = nowOf(state);
   if (!planned) return h("p.preview__muted", { text: "Fill in the task to see where it lands." });
+  const windows = windowsOf(state, account);
   const rows = (placements || []).map((placement) => {
     const step = steps?.find((s) => s.kind === placement.kind);
     return h("li", {},
       h("span.preview__when", { text: moment(placement.start, now) }),
       h("span.preview__what", { text: step?.title ?? placement.kind }),
-      h("span.preview__cost", { text: `${points(placement.cost.five_hour)} / ${points(placement.cost.seven_day)} pts` }));
+      h("span.preview__cost", { text: `${pointsOf(placement.cost, windows)} pts` }));
   });
   const finish = planned.finish_at ? `Ready ${moment(planned.finish_at, now)} (${duration(planned.finish_at - now)} from now)` : "No time found in the next two weeks";
   const release = planned.scheduled_release && planned.scheduled_release > now + 60
@@ -181,14 +183,14 @@ export function openTaskDialog(state, act, task = null) {
         const result = await api.lazyPreview(task.id, changes);
         replace(preview,
           h("h3", { text: "Where it lands after this change" }),
-          planSummary(state, result.after, [], []),
+          planSummary(state, result.after, [], [], task.account),
           othersSummary(state, result.others));
         return;
       }
       const result = await api.lazyPreviewNew(draft);
       replace(preview,
         h("h3", { text: "Where it lands" }),
-        planSummary(state, result.plan, result.steps, result.placements),
+        planSummary(state, result.plan, result.steps, result.placements, draft.account),
         h("p.preview__total", {
           text: `Estimate: ${result.steps.map((step) => `${step.title} ~${tokens(step.tokens)}`).join(" · ")}`,
         }),
@@ -580,6 +582,7 @@ export function openSettingsDialog(state, act) {
             settings.account = subscription.key;
             for (const other of accountCards.children) other.setAttribute("aria-checked", String(other === card));
             capacity.hidden = subscription.reports_windows;
+            paintAllowances();
           },
         },
       }, h("strong", { text: subscription.label }), h("span", { text: subscription.detail }),
@@ -588,12 +591,29 @@ export function openSettingsDialog(state, act) {
       }));
       return card;
     }) : [h("p.field__hint", { text: "This server has no subscription a lazy agent can spend." })]));
-  const allowance = (name, label) => h("fieldset.allowance", {},
-    h("legend", { text: label }),
-    slider("Agents may use", settings.allowances[name].share, 50, (value) => { settings.allowances[name].share = value; },
-      "Of each period, for all lazy tasks together."),
-    slider("Keep free for you", settings.allowances[name].safety, 40, (value) => { settings.allowances[name].safety = value; },
-      "On top of what you are expected to use."));
+  // The sliders follow the windows the chosen subscription names itself - two,
+  // three or one. A window the state reports brings its own share and safety,
+  // so nothing here knows a window by name.
+  const allowance = (name, label) => {
+    const known = state.windows?.[name] ?? {};
+    settings.allowances[name] ??= { share: known.share ?? 10, safety: known.safety ?? 5 };
+    const value = settings.allowances[name];
+    return h("fieldset.allowance", {},
+      h("legend", { text: label }),
+      slider("Agents may use", value.share, 50, (next) => { value.share = next; },
+        "Of each period, for all lazy tasks together."),
+      slider("Keep free for you", value.safety, 40, (next) => { value.safety = next; },
+        "On top of what you are expected to use."));
+  };
+  // Redrawn when another subscription is picked: its windows are its own.
+  const allowancesHost = h("div.field__pair");
+  const paintAllowances = () => {
+    const windows = windowsOf(state, settings.account);
+    replace(allowancesHost, ...(windows.length
+      ? windows.map(({ name, label }) => allowance(name, label))
+      : [h("p.field__hint", { text: "This subscription names no window for the agents to share." })]));
+  };
+  paintAllowances();
   const toggle = (key, label, hint) => {
     const input = h("input", { type: "checkbox", checked: settings[key] });
     input.addEventListener("change", () => { settings[key] = input.checked; });
@@ -618,7 +638,7 @@ export function openSettingsDialog(state, act) {
     h("section.settingsBlock", {}, h("h3", { text: "Subscription" }), accountCards, capacity),
     h("section.settingsBlock", {},
       h("h3", { text: "How much the agents may take" }),
-      h("div.field__pair", {}, allowance("five_hour", "5-hour window"), allowance("seven_day", "Weekly limit"))),
+      allowancesHost),
     h("section.settingsBlock", {},
       h("h3", { text: "Your hours" }),
       h("p.field__hint", { text: "When the subscription is yours: no step starts in them, and each step ends before they begin." }),

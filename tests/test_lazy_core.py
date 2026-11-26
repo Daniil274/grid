@@ -13,7 +13,7 @@ from core.lazy.planner import plan
 from core.lazy.routine import Routine
 from core.lazy.situation import FRESH, Situation, WindowNow, from_reading
 from core.lazy.store import LazyStore
-from core.lazy.windows import FIVE_HOUR, HOUR, SEVEN_DAY, Periods
+from core.lazy.windows import FIVE_HOUR, HOUR, MONTH, SEVEN_DAY, Periods, WindowSet
 from core.quota_telemetry import QuotaReading, QuotaTelemetry, WindowReading, claude_reading
 
 UTC = timezone.utc
@@ -213,6 +213,41 @@ def test_a_window_whose_period_ended_is_empty_and_closed():
     assert unknown.mode == "unknown" and unknown.windows["seven_day"].used == 50
 
 
+def test_a_stale_monthly_reading_grows_at_a_months_rate():
+    month = 30 * 24 * HOUR
+    old = QuotaReading(
+        "subscription:opencode:u",
+        # Read a day ago, at the start of the month's period: the window has
+        # a full month of length, of which a day is already spent.
+        {"monthly": WindowReading("monthly", used=10.0, resets_at=NOW + month - 24 * HOUR)},
+        observed_at=NOW - 24 * HOUR,
+    )
+    slow = from_reading(old, account="subscription:opencode:u", runs=[], reserved={}, rates=UserRates(),
+                        routine=NO_HOURS, now=NOW, specs=WindowSet.of(MONTH))
+    assert slow.mode == "stale"
+    # A day of the user's idle use in a month's window: 0.0117 points an hour,
+    # not the five-hour window's 0.05 spread over it.
+    assert slow.windows["monthly"].user == pytest.approx(10 + 24 * 0.05 * 168 / 720)
+
+
+def test_an_unknown_situation_does_not_lock_the_pool_out_for_a_whole_window():
+    # Nothing was read yet: a window is taken as half used, and that half
+    # already stands for the user's own spend of the period. Adding a whole
+    # period's forecast on top would lock the pool out of a window for good.
+    rates = UserRates(busy={"five_hour": 0.0, "seven_day": 0.0}, idle={"five_hour": 0.0, "seven_day": 0.35})
+    unknown = from_reading(None, account="claude-code", runs=[], reserved={}, rates=rates, routine=NO_HOURS, now=NOW)
+    assert unknown.mode == "unknown" and unknown.windows["seven_day"].used == 50
+    result = plan([task_of(("scout", 1_000_000, 10))], concept_settings(), unknown, rates, PRICES)
+    assert result.placements and result.placements[0].start == NOW
+    assert result.tasks["t1"].state == "on_track"
+    week = result.windows["seven_day"]["periods"][0]
+    # The week's own forecast is compared with the assumed half, not added to it.
+    assert week["user"] == pytest.approx(0.35 * 168)
+    # The agents' share still stands: the placed step's own week cost (0.5 of
+    # a point) is all that is taken from it, not a whole window.
+    assert week["room"] == pytest.approx(9.5)
+
+
 def test_fresh_is_ten_minutes():
     assert FRESH == 600
 
@@ -256,6 +291,40 @@ def test_the_user_rates_learn_from_clean_intervals_only():
     mixed = Routine(hours={5: [(0, 90)]}, timezone="UTC")
     assert rates.learn("five_hour", mixed, NOW, NOW + 2 * HOUR, spent=5.0) is rates
     assert rates.learn("five_hour", hours, NOW, NOW + 60, spent=5.0) is rates  # too short
+
+
+def test_a_window_without_a_learned_rate_is_guessed_by_its_own_length():
+    rates = UserRates()
+    # The canonical pair is what its own length says, not a special case.
+    assert rates.rates_for("five_hour", 5 * HOUR) == pytest.approx((12.0, 0.5))
+    assert rates.rates_for("seven_day", 7 * 24 * HOUR) == pytest.approx((1.2, 0.05))
+    # A subscription's own windows get their own rates: a shorter window fills
+    # sooner, a month's window must not be planned on a five-hour window's rate.
+    assert rates.rates_for("rolling", 5 * HOUR) == pytest.approx((12.0, 0.5))
+    assert rates.rates_for("weekly", 7 * 24 * HOUR) == pytest.approx((1.2, 0.05))
+    assert rates.rates_for("monthly", 30 * 24 * HOUR) == pytest.approx((0.28, 0.05 * 168 / 720))
+
+
+def test_a_months_idle_use_is_eight_points_not_a_five_hour_rate_spread_over_it():
+    rates = UserRates()
+    month = 30 * 24 * HOUR
+    # 0.0117 points per idle hour over 720 hours: 8.4 points a month.
+    assert rates.amount("monthly", NO_HOURS, NOW, NOW + month, month) == pytest.approx(8.4, rel=1e-6)
+    # The five-hour window keeps the rate the canonical pair states for it.
+    assert rates.amount("five_hour", NO_HOURS, NOW, NOW + 5 * HOUR, 5 * HOUR) == pytest.approx(2.5)
+    # A rate this user taught still wins over the length's default.
+    hours = Routine(hours={5: [(0, 1440)]}, timezone="UTC")
+    assert UserRates().learn("rolling", hours, NOW, NOW + HOUR, spent=20.0).rates_for("rolling", 5 * HOUR)[0] == pytest.approx(20.0)
+
+
+def test_a_window_the_user_never_set_still_gets_a_share():
+    settings = Settings()
+    assert settings.allowance("five_hour") == Allowance(10, 10)
+    assert settings.allowance("seven_day") == Allowance(10, 5)
+    # A subscription's own short, anchored window keeps the five-hour reserve.
+    assert settings.allowance("rolling") == Allowance(10, 10)
+    assert settings.allowance("monthly") == Allowance(10, 5)
+    assert Settings(allowances={"monthly": Allowance(3, 2)}).allowance("monthly") == Allowance(3, 2)
 
 
 def test_calibration_moves_toward_measured_prices_within_bounds():

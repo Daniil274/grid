@@ -108,7 +108,7 @@ def from_reading(
         user = max(0.0, used - seen)
         if not estimate and now - as_of > FRESH:
             # Unseen since the reading: assume the user spent what they usually do.
-            user += rates.amount(name, routine, max(as_of, start), now)
+            user += rates.amount(name, routine, max(as_of, start), now, spec.length)
         windows[name] = WindowNow(
             name=name,
             used=min(100.0, user + agents),

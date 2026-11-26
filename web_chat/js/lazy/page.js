@@ -14,8 +14,11 @@ import { api } from "../net/api.js";
 import { ICONS } from "../ui/icons.js";
 import { applyStoredTheme } from "../ui/theme.js";
 import { toast } from "../ui/toast.js";
+import { bindBugReportTriggers } from "../ui/report-dialog.js";
 import { openDeadlineDialog, openSettingsDialog, openTaskDialog } from "./dialogs.js";
-import { STATES, colorSlot, duration, moment, points, relative, stateOf, tokens, waitText } from "./format.js";
+import {
+  STATES, colorSlot, duration, moment, points, pointsOf, relative, stateOf, tokens, waitText, windowsOf,
+} from "./format.js";
 import { drawHistory } from "./history.js";
 import { describeSchedule } from "./repeat.js";
 import { drawTimeline } from "./timeline.js";
@@ -138,12 +141,23 @@ function chip(stateKey) {
   return h("span.stateChip", { dataset: { tone: info.tone }, title: info.hint }, info.label);
 }
 
+/** The windows the task's own subscription meters, in the order it names them. */
+function taskWindows(task) {
+  return windowsOf(state, task.account || state.account?.key);
+}
+
+/** "5-hour window 3, weekly limit 12": each window by the name it gives itself. */
+function spentText(cost, windows) {
+  const names = windows.length ? windows : Object.entries(cost ?? {}).map(([name]) => ({ name, label: name }));
+  return names.map((window) => `${window.label.toLowerCase()} ${points(cost?.[window.name] ?? 0)}`).join(", ");
+}
+
 function stepPill(step, task) {
   const running = step.status === "running";
   const measured = Object.keys(step.used || {}).length > 0;
   const cost = measured ? step.used : step.estimate;
   const detail = `${step.title}: ${step.status} · ~${tokens(step.tokens)} tokens, ${step.minutes} min`
-    + ` · 5-hour ${points(cost.five_hour)}, weekly ${points(cost.seven_day)} pts ${measured ? "used" : "estimated"}`
+    + ` · ${spentText(cost, taskWindows(task))} pts ${measured ? "used" : "estimated"}`
     + (step.reason ? ` · ${step.reason}` : "");
   return h("li.stepPill", { dataset: { status: step.status, optional: step.optional ? "true" : "false" }, title: detail },
     icon(STEP_MARK[step.status] ?? STEP_MARK.pending, { size: 12, className: "stepPill__mark" }),
@@ -274,6 +288,7 @@ function actions(task, planned) {
 
 function details(task) {
   if (!expanded.has(task.id)) return null;
+  const windows = taskWindows(task);
   const block = (label, text) => (text?.trim() ? h("div.taskDetails__block", {}, h("h4", { text: label }), h("p", { text })) : null);
   return h("div.taskDetails", {},
     h("div.taskDetails__brief", {},
@@ -283,12 +298,16 @@ function details(task) {
       h("tbody", {}, task.steps.map((step) => h("tr", { dataset: { status: step.status } },
         h("td", {}, step.title, step.optional ? h("span.stepPill__tag", { text: "optional" }) : null),
         h("td", { text: step.status + (step.attempts > 1 ? ` · ${step.attempts} tries` : "") }),
-        h("td", { text: `${points(step.estimate.five_hour)} / ${points(step.estimate.seven_day)}` }),
-        h("td", { text: Object.keys(step.used || {}).length ? `${points(step.used.five_hour)} / ${points(step.used.seven_day)}` : "–" }),
+        h("td", { text: pointsOf(step.estimate, windows) }),
+        h("td", { text: Object.keys(step.used || {}).length ? pointsOf(step.used, windows) : "–" }),
         h("td", { text: step.tokens_used ? tokens(step.tokens_used) : `~${tokens(step.tokens)}` }),
         h("td.stepTable__summary", { text: step.summary || step.reason || "" }),
       )))),
-    h("p.stepTable__note", { text: "Points: 5-hour window / weekly limit." }),
+    h("p.stepTable__note", {
+      text: windows.length
+        ? `Points: ${windows.map((window) => window.label.toLowerCase()).join(" / ")}.`
+        : "Points: in the windows of the task's subscription.",
+    }),
     task.history?.length
       ? h("ol.history", {}, [...task.history].reverse().map((entry) => h("li", { dataset: { kind: entry.kind } },
         h("time", { text: moment(entry.at, now()), datetime: new Date(entry.at * 1000).toISOString() }),
@@ -315,7 +334,11 @@ function taskCard(task) {
       : null,
     // The release is not the deadline: it is when the round may start at all.
     task.not_before && task.not_before > now() + 60 ? `Released ${moment(task.not_before, now())}` : null,
-    task.cap != null ? `Own budget ${points(task.cap)} pts/week` : null,
+    // The task's own budget is counted in its longest window - the subscription
+    // names it, so the card says which one instead of assuming a week.
+    task.cap != null
+      ? `Own budget ${points(task.cap)} pts / ${(taskWindows(task).at(-1)?.label ?? "window").toLowerCase()}`
+      : null,
   ].filter(Boolean);
   return h("article.taskCard", { dataset: { task: task.id, state: key }, class: `c${colorSlot(task.id)}` },
     h("header.taskCard__head", {},
@@ -391,4 +414,5 @@ setInterval(() => {
   if (document.visibilityState === "visible" && !busy()) load();
 }, REFRESH_MS);
 setInterval(() => state && !busy() && render(), TICK_MS);
+bindBugReportTriggers();
 load();

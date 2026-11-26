@@ -163,10 +163,21 @@ class _Ledger:
         if key not in self._user:
             start, end = self.periods[name].bounds(index)
             routine = self.settings.routine
+            length = self.situation.specs[name].length
             if index == 0:
-                value = self.situation.windows[name].user + self.rates.amount(name, routine, self.now, end)
+                known = self.situation.windows[name].user
+                forecast = self.rates.amount(name, routine, self.now, end, length)
+                if self.situation.mode == "unknown":
+                    # Nothing was read yet: the window is taken as half used
+                    # (ASSUMED_USED), which already stands for the user's spend
+                    # of this period. Adding a whole period's forecast on top
+                    # would book the same use twice and lock the pool out of a
+                    # window nobody has spent anything of.
+                    value = max(known, forecast)
+                else:
+                    value = known + forecast
             else:
-                value = self.rates.amount(name, routine, start, end)
+                value = self.rates.amount(name, routine, start, end, length)
             self._user[key] = value
         return self._user[key]
 
@@ -421,10 +432,14 @@ def _projection(
             index = periods.index(t)
             start, _stop = periods.bounds(index)
             if index == 0:
-                used_user = situation.windows[name].user + rates.amount(name, settings.routine, now, t)
+                known = situation.windows[name].user
+                forecast = rates.amount(name, settings.routine, now, t, spec.length)
+                # Same rule as ``_Ledger.user_plus``: in an unknown situation the
+                # window is already taken as half used, forecast included.
+                used_user = max(known, forecast) if situation.mode == "unknown" else known + forecast
                 used_agents = situation.windows[name].agents
             else:
-                used_user = rates.amount(name, settings.routine, start, t)
+                used_user = rates.amount(name, settings.routine, start, t, spec.length)
                 used_agents = 0.0
             used_agents += sum(
                 p.cost.get(name, 0.0) for p in placements

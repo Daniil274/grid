@@ -22,8 +22,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from core.credentials import preset_for
 from core.lazy.model import Settings
-from core.lazy.windows import FIVE_HOUR, SEVEN_DAY, WINDOWS, WindowSet, WindowSpec
+from core.lazy.windows import DAY, FIVE_HOUR, HOUR, SEVEN_DAY, WINDOWS, WindowSet, WindowSpec
 from core.quota_telemetry import CLAUDE_CODE, QuotaReading, WindowReading
 
 #: The ChatGPT plan's ledger account; the one lazy agents plan without reported windows.
@@ -67,6 +68,20 @@ PROTOCOLS: Dict[str, Protocol] = {
     ),
 }
 BY_ACCOUNT: Dict[str, Protocol] = {protocol.account: protocol for protocol in PROTOCOLS.values()}
+#: The windows a provider *preset* reports, for a config that does not repeat
+#: what its endpoint already says it meters. Not a vendor list of what may be
+#: spent - a provider is still a subscription by its credential, and any
+#: provider may declare its own windows instead of using these.
+PRESET_WINDOWS: Dict[str, tuple] = {
+    "opencode-go": (
+        "OpenCode Go",
+        WindowSet.of(
+            WindowSpec("rolling", "5-hour window", 5 * HOUR, anchored=True),
+            WindowSpec("weekly", "Weekly limit", 7 * DAY, anchored=False),
+            WindowSpec("monthly", "Monthly limit", 30 * DAY, anchored=False),
+        ),
+    ),
+}
 #: Every account whose windows this process has seen, plan logins included.
 _WINDOW_SETS: Dict[str, WindowSet] = {account: protocol.windows for account, protocol in BY_ACCOUNT.items()}
 
@@ -126,6 +141,23 @@ def protocol_of(provider: Any) -> Optional[Protocol]:
     protocol = PROTOCOLS.get(getattr(provider, "auth", "api_key"))
     if protocol is not None:
         remember_windows(protocol.account, protocol.windows)
+        return protocol
+    # Some endpoints report their own windows whatever the config says (OpenCode
+    # Go): a provider there is a subscription by what it meters, and its plan is
+    # the account of its config name, so its readings land on the same pool.
+    known = PRESET_WINDOWS.get(preset_for(getattr(provider, "base_url", "") or ""))
+    if known is None:
+        return None
+    label, windows = known
+    name = str(getattr(provider, "name", "") or "").strip() or "subscription"
+    protocol = Protocol(
+        account=f"subscription:{name}",
+        label=str(getattr(provider, "label", "") or "").strip() or label,
+        reports_windows=bool(windows),
+        detail=f"Reports its own windows ({len(windows)}): exact.",
+        windows=windows,
+    )
+    remember_windows(protocol.account, protocol.windows)
     return protocol
 
 
@@ -186,12 +218,18 @@ class AgentChoice:
     account_label: Optional[str] = None
     #: Why it cannot run lazy work, in words for the user; None when it can.
     problem: Optional[str] = None
+    #: Every subscription the agent's own models may spend, in its model order:
+    #: ``account`` is the one it prefers, and the rest are the pools that take
+    #: the work when the first one is out of quota (one agent, several
+    #: subscriptions - several instances of one provider included).
+    accounts: tuple = ()
 
     def to_dict(self) -> dict:
         return {
             "system": self.system, "agent": self.agent, "label": self.label, "system_label": self.system_label,
             "account": self.account, "account_label": self.account_label,
             "model": self.model, "problem": self.problem,
+            "accounts": list(self.accounts),
         }
 
 
@@ -233,7 +271,14 @@ def configured_providers(space: Any) -> List[tuple]:
 
 
 def agent_choice(space: Any, system: str, agent: str, labels: Optional[Dict[str, str]] = None) -> AgentChoice:
-    """The subscription *agent* of *system* would spend for this user, and its model."""
+    """The subscription *agent* of *system* would spend for this user, and its model.
+
+    Every model of the agent is read, not just the first usable one: an agent
+    whose ``model:`` chain names models on several subscriptions (or on
+    several instances of one provider, each with its own keys) can run on any
+    of them, and the caller may pick the one that still has room. The first
+    one stays the agent's own preference, and is ``account``.
+    """
     registry = space.registry
     label = registry.agent_label(system, agent)
     system_label = next((info.name for info in registry.systems() if info.key == system), system)
@@ -244,6 +289,7 @@ def agent_choice(space: Any, system: str, agent: str, labels: Optional[Dict[str,
     except Exception as exc:  # noqa: BLE001 - a broken system is reported, not raised
         return AgentChoice(system, agent, label, system_label, None, None, None, f"Cannot be used: {exc}")
     problems: List[str] = []
+    found: List[tuple] = []  # (account, model key, account label), in the agent's own order
     for key in agent_config.model_keys():
         try:
             access.check_model(config, key)
@@ -257,16 +303,18 @@ def agent_choice(space: Any, system: str, agent: str, labels: Optional[Dict[str,
             continue
         protocol = protocol_of(provider)
         if protocol is None:
-            return AgentChoice(
-                system, agent, label, system_label, None, key, None,
-                "Runs on a pay-per-use API, not a subscription: lazy work is not offered on it.",
-            )
+            problems.append("Runs on a pay-per-use API, not a subscription: lazy work is not offered on it.")
+            continue
         account_label = (labels or {}).get(protocol.account) or provider_label(provider, protocol)
-        return AgentChoice(system, agent, label, system_label, protocol.account, key, account_label)
-    return AgentChoice(
-        system, agent, label, system_label, None, None, None,
-        problems[0] if problems else "None of its models is available to you.",
-    )
+        found.append((protocol.account, key, account_label))
+    if not found:
+        return AgentChoice(
+            system, agent, label, system_label, None, None, None,
+            problems[0] if problems else "None of its models is available to you.",
+        )
+    account, model_key, account_label = found[0]
+    accounts = tuple(dict.fromkeys(entry[0] for entry in found))
+    return AgentChoice(system, agent, label, system_label, account, model_key, account_label, None, accounts)
 
 
 def agent_choices(space: Any) -> List[AgentChoice]:

@@ -210,7 +210,16 @@ class Settings:
     capacity_tokens: Dict[str, int] = field(default_factory=lambda: {"five_hour": 6_000_000, "seven_day": 60_000_000})
 
     def allowance(self, window: str) -> Allowance:
-        return self.allowances.get(window) or DEFAULT_ALLOWANCES.get(window) or Allowance()
+        """What the agents may take from *window*: the user's own word, else a default.
+
+        A window the user never set still gets a sane share: the anchored short
+        windows (a five-hour one, or any subscription's ``rolling``) keep the
+        same reserve as the five-hour window, longer ones the weekly reserve.
+        """
+        found = self.allowances.get(window) or DEFAULT_ALLOWANCES.get(window)
+        if found is not None:
+            return found
+        return Allowance(10.0, 10.0) if window in ("five_hour", "rolling") else Allowance(10.0, 5.0)
 
     def to_dict(self) -> dict:
         return {
