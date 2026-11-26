@@ -141,6 +141,14 @@ class ImportRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=80)
 
 
+class CustomizeRequest(BaseModel):
+    """What a personal copy of a preset is called; the copy's own name by default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+
+
 class ProbeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -486,10 +494,29 @@ class SystemHub:
                         by=record.username or record.user_id,
                         at=record.at,
                     )
-        elif store is not None:
-            for manifest in store.published():
-                item("library", manifest.key, manifest.name, manifest.description, "published",
-                     origin=manifest.origin.model_dump(), updated_at=manifest.updated_at)
+        else:
+            if store is not None:
+                for manifest in store.published():
+                    item("library", manifest.key, manifest.name, manifest.description, "published",
+                         origin=manifest.origin.model_dump(), updated_at=manifest.updated_at,
+                         updated=manifest.updated_at)
+            # The presets this account may make its own (core.system_store:
+            # BuilderAccess.copy_into_store); the builder itself is a tool,
+            # not something to customize.
+            builder = self._builder_key()
+            access = space._builder_access() if getattr(space, "built_systems", None) is not None else None
+            own = self._own_copies(space)
+            for key, system in (self.deployment.catalog.config.routing.systems.items()
+                                if self.deployment.catalog is not None else []):
+                if self._admins_only(key) or key == builder:
+                    continue
+                copy = own.get(key)
+                item("catalog", key, key.replace("_", " ").replace("-", " ").title(), system.description, "catalog",
+                     requires=list(system.requires),
+                     customized_key=copy.key if copy is not None else None,
+                     chat_key=access.system_key(copy.key) if copy is not None and access is not None else key,
+                     customized_status=(("active" if copy.status == "published" else copy.status)
+                                        if copy is not None else None))
         mine = space.user_systems
         if mine is not None:
             for system in mine.list():
@@ -507,8 +534,10 @@ class SystemHub:
             access = space._builder_access()
             for manifest in built.list():
                 item("built", manifest.key, manifest.name, manifest.description,
-                     "active" if manifest.status == "published" else manifest.status,
+                     "customized" if manifest.override_of and manifest.status == "published"
+                     else "active" if manifest.status == "published" else manifest.status,
                      chat_key=access.system_key(manifest.key), updated_at=manifest.updated_at,
+                     override_of=manifest.override_of or None,
                      submission=self._built_submission_view(user.id, manifest.key))
         builder = self._builder_key()
         return {
@@ -606,20 +635,47 @@ class SystemHub:
                 "activity": self.activity.summary(chat_key, names=names),
             }
         if kind == "catalog":
-            self._admin(user)
-            if key not in self._catalog_keys():
+            # A user reads the presets it may make its own - enough to decide,
+            # without the operator's own config text.
+            if key not in self._catalog_keys() or (self._admins_only(key) and not user.is_admin):
                 raise HTTPException(status_code=404, detail="No such catalog system")
             system = self.deployment.catalog.config.routing.systems[key]
-            return {
+            own = None if user.is_admin else self._own_copies(space).get(key)
+            access = (
+                space._builder_access()
+                if not user.is_admin and getattr(space, "built_systems", None) is not None
+                else None
+            )
+
+            def load_copy():
+                # A user's own version of the preset is what its page inspects.
+                if own is not None and access is not None:
+                    return access.load(own.key, str(space.workspace_path))
+                return space.fresh_config(key)
+
+            detail = {
                 "kind": kind,
                 "key": key,
                 "name": key.replace("_", " ").replace("-", " ").title(),
                 "description": system.description,
                 "status": "catalog",
                 "requires": list(system.requires),
-                "inspection": inspect_system(lambda: space.fresh_config(key), requires=system.requires, confined=confined),
-                "activity": self.activity.summary(key, names=names),
+                "inspection": inspect_system(load_copy, requires=system.requires, confined=confined),
+                # The builder itself is every account's tool, not a system to copy.
+                "customizable": not user.is_admin and key != self._builder_key(),
+                "customized": self._customized_view(space, key),
+                "override_of": None,
+                # A preset is not edited as raw YAML here: an account changes
+                # its own version in the settings drawer, where the same forms
+                # every system has draw the document (web_chat.user_settings).
+                "editable": "settings",
             }
+            if user.is_admin:
+                from core import user_config
+
+                detail["config_yaml"] = user_config.current_text(self.deployment.system_config_path(key))
+                detail["activity"] = self.activity.summary(key, names=names)
+            return detail
         if kind == "created":
             self._admin(user)
             store = self.store
@@ -723,6 +779,29 @@ class SystemHub:
         return space.user_systems
 
     @staticmethod
+    def _own_copies(space: UserSpace) -> Dict[str, SystemManifest]:
+        """The systems this space keeps as its own versions of presets, by the preset's key."""
+        store = getattr(space, "built_systems", None)
+        if store is None:
+            return {}
+        return {manifest.override_of: manifest for manifest in store.list() if manifest.override_of}
+
+    def _customized_view(self, space: UserSpace, key: str) -> Optional[Dict[str, Any]]:
+        """This account's own version of the catalog system *key*, as the page shows it."""
+        manifest = self._own_copies(space).get(key)
+        access = space._builder_access() if getattr(space, "built_systems", None) is not None else None
+        if manifest is None or access is None:
+            return None
+        return {
+            "key": manifest.key,
+            "chat_key": access.system_key(manifest.key),
+            "name": manifest.name,
+            "status": "active" if manifest.status == "published" else manifest.status,
+            "active": manifest.status == "published",
+            "updated_at": manifest.updated_at,
+        }
+
+    @staticmethod
     def _built(space: UserSpace) -> SystemStore:
         store = getattr(space, "built_systems", None)
         if store is None:
@@ -734,7 +813,11 @@ class SystemHub:
         manifest = self._manifest(store, key)
         access = space._builder_access()
         try:
-            if manifest.status == "published" and (config_yaml is not None or (changes and set(changes) - {"name"})):
+            # An account's own systems stay its own to change, active or not - an
+            # active copy of a preset especially: it is edited where it is, not
+            # forked. A shared published system is the operator's to withdraw first.
+            locked = manifest.status == "published" and (access.shared if access is not None else True)
+            if locked and (config_yaml is not None or (changes and set(changes) - {"name"})):
                 raise StoreError("Prepare a new draft with builder_fork, or deactivate this system before changing its behavior.")
             if config_yaml is not None:
                 access.validate(config_yaml, key)
@@ -761,8 +844,97 @@ class SystemHub:
                 store.delete(key)
         except (StoreError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+        # The write is in force for this space at once: its registry drops the
+        # loaded config and factory, so the next turn runs the edited system.
+        space.refresh_extras()
         access.done(key, "deleted" if delete else "edited")
         return {"ok": True, "key": key}
+
+    # -- a preset, made the account's own -------------------------------------------
+    async def customize(self, user: User, space: UserSpace, kind: str, key: str,
+                        name: Optional[str] = None) -> Dict[str, Any]:
+        """Copy a preset (a catalog or library system) into the account's own store, active.
+
+        A user's version of a preset is a plain private system
+        (core.system_store.BuilderAccess.copy_into_store): the server's models
+        and providers, its agents, tools and skills, and none of the operator's
+        files. It keeps the preset's key and records ``override_of``, so this
+        account's space offers and routes it in place of the preset
+        (web_chat.systems.SystemRegistry). Doing it twice returns the copy.
+        """
+        self._admin_copy_refused(user)
+        store = getattr(space, "built_systems", None)
+        access = space._builder_access()
+        if store is None or access is None:
+            raise HTTPException(status_code=400, detail="Your own systems need a server with accounts.")
+        if kind == "catalog":
+            if key not in self._catalog_keys() or self._admins_only(key):
+                raise HTTPException(status_code=404, detail="No such catalog system")
+            if key == self._builder_key():
+                raise HTTPException(status_code=400, detail="The system builder is not a system to make your own.")
+        elif kind == "library":
+            manifest = self._manifest(self.deployment.created_store, key)
+            if manifest.status != "published":
+                raise HTTPException(status_code=404, detail="No such published system")
+        else:
+            raise HTTPException(status_code=400, detail="Only a catalog or a library system can be made your own.")
+        copy = self._own_copies(space).get(key)
+        if copy is None:
+            try:
+                # A library system lives in the shared store, not in the
+                # account's: the copy names where its original is.
+                copy = access.copy_into_store(
+                    key, key, name, override=True, publish=True,
+                    source_store=self.deployment.created_store if kind == "library" else None,
+                )
+            except (StoreError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+        if copy.status != "published":
+            try:
+                store.set_status(copy.key, "published")
+            except (StoreError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+        access.done(copy.key, "customized", f"from the {kind} system {key}")
+        await self.configs_changed()
+        return {
+            "ok": True,
+            "kind": "built",
+            "key": copy.key,
+            "name": copy.name,
+            "chat_key": access.system_key(copy.key),
+            "override_of": copy.override_of or key,
+            "status": "active",
+        }
+
+    async def reset(self, user: User, space: UserSpace, key: str) -> Dict[str, Any]:
+        """Throw the account's own version of a preset away; the preset applies again."""
+        self._admin_copy_refused(user)
+        store = self._built(space)
+        manifest = self._manifest(store, key)
+        if not manifest.override_of:
+            raise HTTPException(status_code=400, detail="This system is not a copy of a preset; delete it instead.")
+        try:
+            store.set_status(key, "draft")
+            store.delete(key)
+        except (StoreError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        # What the settings drawer keeps of the edit goes with the copy, or the
+        # preset's page would still show changes that no longer run.
+        from web_chat import user_settings
+
+        user_settings.forget(space, manifest.override_of)
+        space._builder_access().done(key, "reset", f"back to the preset {manifest.override_of}")
+        await self.configs_changed()
+        return {"ok": True, "key": key, "restored": manifest.override_of}
+
+    @staticmethod
+    def _admin_copy_refused(user: User) -> None:
+        """An admin changes a preset where it lives; a copy would only shadow its own catalog."""
+        if user.is_admin:
+            raise HTTPException(
+                status_code=400,
+                detail="Admins change the catalog and the shared store directly; a personal copy is for accounts.",
+            )
 
     @staticmethod
     def _user_system(mine, key: str) -> UserSystem:
@@ -793,8 +965,7 @@ class SystemHub:
                 raise HTTPException(status_code=404, detail="No such published system")
             description = manifest.description
         else:
-            self._admin(user)
-            if body.key not in self._catalog_keys():
+            if body.key not in self._catalog_keys() or (self._admins_only(body.key) and not user.is_admin):
                 raise HTTPException(status_code=404, detail="No such catalog system")
             description = self.deployment.catalog.config.routing.systems[body.key].description
         if not description.strip():
@@ -936,8 +1107,11 @@ class SystemHub:
     # -- user systems --------------------------------------------------------------
     def create_mine(self, user: User, space: UserSpace, spec: UserSystemSpec) -> Dict[str, Any]:
         built = getattr(space, "built_systems", None)
-        if built is not None and len(built.list()) + len(self._mine(space).list()) >= self.deployment.personal_agents_policy.max_systems:
-            raise HTTPException(status_code=400, detail="Your system limit includes systems made with the builder.")
+        if built is not None:
+            # Your own versions of presets are not systems of their own: they do not use up the limit.
+            made = len([manifest for manifest in built.list() if not manifest.override_of])
+            if made + len(self._mine(space).list()) >= self.deployment.personal_agents_policy.max_systems:
+                raise HTTPException(status_code=400, detail="Your system limit includes systems made with the builder.")
         system = self._change_mine(space, lambda mine: mine.create(spec))
         self.activity.record_event(system.key, "created", by=self._who(user))
         return system.model_dump()
@@ -1344,6 +1518,24 @@ def register_system_routes(
     @api.post("/api/systems/submissions/{submission_id}/decline")
     async def decline_submission(submission_id: str, body: NoteRequest, user: User = Depends(admin)) -> JSONResponse:
         return JSONResponse(hub.decline_submission(user, submission_id, body.note))
+
+    @api.post("/api/systems/{kind}/{key}/customize")
+    async def customize(
+        kind: str, key: str, body: Optional[CustomizeRequest] = None,
+        user: User = Depends(current_user), space: UserSpace = Depends(current_space),
+    ) -> JSONResponse:
+        """Make a preset this account's own: a copy in its store, active for its space."""
+        return JSONResponse(
+            await hub.customize(user, space, kind, key, body.name if body is not None else None),
+            status_code=status.HTTP_201_CREATED,
+        )
+
+    @api.post("/api/systems/built/{key}/reset")
+    async def reset_built(
+        key: str, user: User = Depends(current_user), space: UserSpace = Depends(current_space)
+    ) -> JSONResponse:
+        """Throw this account's own version of a preset away; the preset applies again."""
+        return JSONResponse(await hub.reset(user, space, key))
 
     # Last: "/api/systems/{kind}/{key}" would otherwise catch the routes above.
     @api.get("/api/systems/{kind}/{key}")

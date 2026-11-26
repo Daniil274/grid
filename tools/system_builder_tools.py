@@ -90,8 +90,23 @@ def _created(access: BuilderAccess, key: str, *, writable: bool) -> SystemManife
     try:
         manifest = access.store.get(check_key(key))
     except StoreError as exc:
+        # Editing a preset the owner has no copy of yet makes that copy on the
+        # spot (Copy-on-Write): the preset keeps standing aside for this account
+        # from now on, active at once, and the same write lands in it.
+        if writable and not access.shared and key in access.examples():
+            try:
+                return access.copy_into_store(key, key=key, override=True, publish=True)
+            except StoreError as copy_exc:
+                raise _Refused(str(copy_exc)) from None
+        if key in access.catalog_systems():
+            raise _Refused(
+                f"'{key}' is a preset system, not one of yours: builder_fork it into your own store first - "
+                f"builder_fork(system='{key}', key='{key}', name=...) keeps it as your own version of the preset."
+            ) from None
         raise _Refused(str(exc)) from None
-    if writable and manifest.status == "published":
+    # A published system of a private store is still its owner's to change - an
+    # active copy of a preset especially: it must stay editable without a fork.
+    if writable and manifest.status == "published" and access.shared:
         raise _Refused(
             f"'{key}' is published: use builder_fork to prepare and test a new draft, "
             "or withdraw it on the systems page first."
@@ -161,12 +176,23 @@ def _catalog(access: BuilderAccess) -> Dict[str, Any]:
         key: {
             "description": " ".join(system.description.split()),
             "config": str(access.catalog_systems().get(key)),
+            "copy_with": (
+                "builder_read it as an example; builder_fork(system=<key>, key=<key>, name=...) copies it into "
+                "your store as your own version of it (the preset then stands aside for you), and "
+                "builder_fork(system=<key>, key=<other>, name=...) copies it as a separate system"
+            ),
         }
         for key, system in (access.catalog.config.routing.systems.items() if access.catalog is not None else [])
         if key in examples
     }
     created = [
-        {"key": manifest.key, "name": manifest.name, "status": manifest.status, "description": manifest.description}
+        {
+            "key": manifest.key,
+            "name": manifest.name,
+            "status": manifest.status,
+            "description": manifest.description,
+            "own_version_of": manifest.override_of or None,
+        }
         for manifest in access.store.list()
     ]
     models = {
@@ -205,8 +231,13 @@ def _catalog(access: BuilderAccess) -> Dict[str, Any]:
         "private_rules": [] if access.shared else [
             "Only this user's systems are listed and writable. Leave a draft for the owner to activate on /systems.",
             "You may edit owned active systems. Never change their lifecycle status yourself.",
+            "A preset (catalog) system is read and written like your own: reading it gives the copy you would "
+            "edit, and the first write keeps the preset's key as your own active version of it (Copy-on-Write). "
+            "builder_fork makes a separate system instead.",
             "Copy providers unchanged and use the catalog's model keys and names.",
-            "Use shared tools, or tool_package (MCP tools, or type: function tools naming a @function_tool). No project_tools imports or server_command.",
+            "Use shared tools, or tool_package (MCP tools, or type: function tools naming a @function_tool). "
+            "settings.project_tools works only with the shared tool sets the server's own systems name, unchanged; "
+            "no server_command.",
             "Keep allow_path_override: true and config_directory: .; omit logs_directory and routing.",
         ],
         "shared_tools": shared,
@@ -272,7 +303,19 @@ def builder_read(context: RunContextWrapper, system: str, path: str = "config.ya
     """
     try:
         access = _access(context)
-        root = _system_root(access, system)
+        # A preset this account already made its own is read as its own copy; one
+        # it has not is shown as the copy a write would make, so an edit of it is
+        # written straight back without a separate fork.
+        own = None
+        if not access.shared and system in access.examples():
+            if access.store.exists(system):
+                own = access.store.directory(system)
+            elif path in ("config.yaml", "./config.yaml"):
+                try:
+                    return access.privatize_text(system)
+                except (StoreError, ValueError) as exc:
+                    raise _Refused(str(exc)) from None
+        root = own or _system_root(access, system)
         target = _inside(root, path)
     except _Refused as exc:
         return str(exc)
@@ -352,7 +395,7 @@ def builder_create(context: RunContextWrapper, key: str, name: str, description:
         check_key(key)
         if key in access.catalog_systems() or access.store.exists(key) or key.startswith(("us_", "ub_")):
             raise _Refused(f"The key '{key}' is taken.")
-        if access.max_systems is not None and len(access.store.list()) + access.count_other() >= access.max_systems:
+        if access.max_systems is not None and access.counted_systems() + access.count_other() >= access.max_systems:
             raise _Refused(f"At most {access.max_systems} systems of your own are allowed.")
         access.validate(config_yaml, key)
         config_yaml = _validate_config(config_yaml, access.store.directory(key))
@@ -602,20 +645,47 @@ async def builder_evaluate(context: RunContextWrapper, system: str) -> str:
 
 @function_tool
 def builder_fork(context: RunContextWrapper, system: str, key: str, name: str) -> str:
-    """Copy an owned system into a new draft to test changes without editing an active version.
+    """Copy a system into a new draft: one of yours, or a preset to make your own.
+
+    A preset (see builder_catalog.catalog) is copied into the user's own store,
+    standalone: the models this server offers, the providers from the catalog,
+    its agents, tools and skills, without the operator's files. Use the preset's
+    own key to keep the copy as your version of that preset - your chats then
+    use it instead of the preset - or another key to make a separate system.
 
     Reports are not copied: the new draft needs its own package tests and
     acceptance run. The original remains available for comparison and rollback.
+
+    Args:
+        system: the system to copy: a preset's key from builder_catalog, or one of your own
+        key: the copy's key; the system's own key makes it your version of that preset
+        name: the name people see
     """
     import shutil
     from core.system_quality import acceptance_suite, load_evidence, save_evidence, system_files
     try:
         access = _access(context)
+        if system in access.catalog_systems():
+            check_key(key)
+            if not access.shared and system not in access.examples():
+                raise _Refused(f"'{system}' is not offered to accounts.")
+            if key.startswith(("us_", "ub_")):
+                raise _Refused(f"The key '{key}' is reserved.")
+            own_version = key == system and not access.shared
+            if key != system and key in access.catalog_systems():
+                raise _Refused(f"The key '{key}' is a preset's key.")
+            if access.store.exists(key):
+                raise _Refused(f"You already have a system '{key}'; read and change that one.")
+            created = access.copy_into_store(system, key, name, override=own_version)
+            access.done(created.key, "customized" if own_version else "forked", f"from the preset {system}")
+            return _answer({"created": created.key, "chat_system": access.system_key(created.key),
+                            "own_version_of": created.override_of or None,
+                            "health": _health(access, created.key)})
         source = _created(access, system, writable=False)
         check_key(key)
         if key in access.catalog_systems() or access.store.exists(key) or key.startswith(("us_", "ub_")):
             raise _Refused(f"The key '{key}' is taken.")
-        if access.max_systems is not None and len(access.store.list()) + access.count_other() >= access.max_systems:
+        if access.max_systems is not None and access.counted_systems() + access.count_other() >= access.max_systems:
             raise _Refused(f"At most {access.max_systems} systems of your own are allowed.")
         root = access.store.directory(system)
         files = system_files(root)

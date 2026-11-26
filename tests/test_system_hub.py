@@ -104,12 +104,28 @@ personal_agents:
 """ + PROVIDERS
 
 
+def write_catalog(directory: Path) -> None:
+    """The catalog a server always has, in *directory*.
+
+    A private copy stores no provider: it selects models by key and takes their
+    providers from the catalog in force, so a directory that stands in for a
+    server carries one.
+    """
+    registry = yaml.safe_load(PROVIDERS)
+    (directory / "catalog").mkdir(exist_ok=True)
+    (directory / "catalog" / "models.yaml").write_text(
+        yaml.safe_dump({"models": registry["models"]}), encoding="utf-8")
+    (directory / "catalog" / "providers.yaml").write_text(
+        yaml.safe_dump({"providers": registry["providers"]}), encoding="utf-8")
+
+
 @pytest.fixture
 def deployment(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
     (tmp_path / "base" / "skills").mkdir(parents=True)
     (tmp_path / "base" / "config.yaml").write_text(BASE, encoding="utf-8")
     (tmp_path / "base" / "skills" / "style.md").write_text("Write plainly.", encoding="utf-8")
+    write_catalog(tmp_path)
     (tmp_path / "routing.yaml").write_text(CATALOG, encoding="utf-8")
     return Deployment(routing_path=str(tmp_path / "routing.yaml"))
 
@@ -457,7 +473,10 @@ def test_a_private_builder_system_is_frozen_and_imported_as_admin_draft(deployme
     config = yaml.safe_load(BASE)
     config["settings"]["allow_path_override"] = True
     config["settings"]["config_directory"] = "."
-    config["providers"] = access.providers()
+    # Providers are the server's: a private system names none, it selects models.
+    config.pop("providers", None)
+    config.pop("providers_file", None)
+    config.pop("models_file", None)
     config["tools"] = {}
     for agent in config["agents"].values():
         agent["tools"] = []
@@ -551,3 +570,141 @@ def test_the_routing_probe_puts_the_tested_system_among_the_candidates(deploymen
     assert probe["hits"] == 1
     assert set(seen["candidates"]) == {"base", key}
     assert client.post("/api/systems/probe", headers=ALICE, json={"kind": "created", "key": "x", "messages": ["a"]}).status_code == 403
+
+
+# -- presets, made the account's own ---------------------------------------------------
+def test_a_user_reads_and_customizes_a_preset(deployment, tmp_path):
+    client = client_for(deployment, tmp_path)
+    overview = client.get("/api/systems", headers=ALICE).json()
+    presets = [item for item in overview["items"] if item["kind"] == "catalog"]
+    assert [item["key"] for item in presets] == ["base"]
+    assert presets[0]["customized_key"] is None
+
+    detail = client.get("/api/systems/catalog/base", headers=ALICE).json()
+    assert detail["customizable"] is True and detail["customized"] is None
+    # A preset is not edited as raw YAML on this page: the settings drawer holds
+    # its forms (web_chat.user_settings). Nothing of the operator's own text
+    # reaches the page.
+    assert "config_yaml" not in detail
+    assert detail["inspection"]["loaded"]
+    settings = client.get("/api/settings?target=base", headers=ALICE).json()
+    assert settings["config"]["agents"] and settings["files"][0]["key"] == "base"
+
+    made = client.post("/api/systems/catalog/base/customize", headers=ALICE)
+    assert made.status_code == 201, made.text
+    copy = made.json()
+    assert copy["key"] == "base" and copy["override_of"] == "base" and copy["status"] == "active"
+    assert copy["chat_key"].startswith("ub_")
+    # Doing it again returns the same copy instead of a second one.
+    assert client.post("/api/systems/catalog/base/customize", headers=ALICE).json()["chat_key"] == copy["chat_key"]
+    assert [manifest.key for manifest in space_of(deployment, "alice").built_systems.list()] == ["base"]
+
+    # This account now lists and routes its own version in place of the preset.
+    assert "base" in [s["key"] for s in client.get("/api/chat/bootstrap", headers=ROOT).json()["systems"]]
+    mine = [s["key"] for s in client.get("/api/chat/bootstrap", headers=ALICE).json()["systems"]]
+    assert copy["chat_key"] in mine and "base" not in mine
+    # And nobody else gets it.
+    theirs = [s["key"] for s in client.get("/api/chat/bootstrap", headers=BOB).json()["systems"]]
+    assert "base" in theirs and copy["chat_key"] not in theirs
+    assert client.get("/api/systems/catalog/base", headers=BOB).json()["customized"] is None
+
+    overview = client.get("/api/systems", headers=ALICE).json()
+    preset = next(item for item in overview["items"] if item["kind"] == "catalog")
+    assert preset["customized_key"] == "base" and preset["customized_status"] == "active"
+    built = next(item for item in overview["items"] if item["kind"] == "built")
+    assert built["override_of"] == "base" and built["status"] == "customized"
+    assert client.get("/api/systems/catalog/base", headers=ALICE).json()["customized"]["key"] == "base"
+
+    # The copy is a private system: the original config's own settings are still not editable.
+    assert client.get("/api/systems/built/base", headers=ALICE).json()["override_of"] == "base"
+    assert client.get("/api/systems/built/base", headers=BOB).status_code == 404
+
+    # Reset throws the copy away and the preset applies again.
+    reset = client.post("/api/systems/built/base/reset", headers=ALICE)
+    assert reset.status_code == 200 and reset.json()["restored"] == "base"
+    after = [s["key"] for s in client.get("/api/chat/bootstrap", headers=ALICE).json()["systems"]]
+    assert "base" in after and copy["chat_key"] not in after
+    assert client.post("/api/systems/built/base/reset", headers=ALICE).status_code == 404
+    # An admin changes the preset where it lives instead.
+    assert client.post("/api/systems/catalog/base/customize", headers=ROOT).status_code == 400
+
+
+def test_an_admins_only_preset_is_not_offered_to_users(deployment, tmp_path):
+    routing = Path(deployment.routing_path)
+    (routing.parent / "secret").mkdir()
+    (routing.parent / "secret" / "config.yaml").write_text(BASE, encoding="utf-8")
+    catalog = yaml.safe_load(routing.read_text())
+    catalog["routing"]["systems"]["secret"] = {
+        "config": "secret/config.yaml", "description": "Kept for admins", "admins_only": True,
+    }
+    routing.write_text(yaml.safe_dump(catalog))
+    deployment = Deployment(routing_path=str(routing))
+    client = client_for(deployment, tmp_path)
+
+    overview = client.get("/api/systems", headers=ALICE).json()
+    assert "secret" not in [item["key"] for item in overview["items"] if item["kind"] == "catalog"]
+    assert client.get("/api/systems/catalog/secret", headers=ALICE).status_code == 404
+    assert client.post("/api/systems/catalog/secret/customize", headers=ALICE).status_code == 404
+    assert space_of(deployment, "alice").built_systems.list() == []
+    assert client.get("/api/systems/catalog/secret", headers=ROOT).status_code == 200
+
+
+BUILDER_SYSTEM = """
+settings: {default_agent: builder}
+tools:
+  builder_create: {type: function, description: Create}
+agents:
+  builder:
+    name: Builder
+    description: Makes systems
+    model: m1
+    tools: [builder_create]
+""" + PROVIDERS
+
+
+def test_the_builder_itself_is_not_a_system_to_make_your_own(deployment, tmp_path):
+    routing = Path(deployment.routing_path)
+    (routing.parent / "builder").mkdir()
+    (routing.parent / "builder" / "config.yaml").write_text(BUILDER_SYSTEM, encoding="utf-8")
+    catalog = yaml.safe_load(routing.read_text())
+    catalog["routing"]["systems"]["builder"] = {
+        "config": "builder/config.yaml", "description": "Making systems", "admins_only": False,
+    }
+    routing.write_text(yaml.safe_dump(catalog))
+    deployment = Deployment(routing_path=str(routing))
+    client = client_for(deployment, tmp_path)
+
+    overview = client.get("/api/systems", headers=ALICE).json()
+    assert "builder" not in [item["key"] for item in overview["items"] if item["kind"] == "catalog"]
+    detail = client.get("/api/systems/catalog/builder", headers=ALICE).json()
+    assert detail["customizable"] is False
+    refused = client.post("/api/systems/catalog/builder/customize", headers=ALICE)
+    assert refused.status_code == 400 and "builder" in refused.json()["detail"]
+    assert space_of(deployment, "alice").built_systems.list() == []
+
+
+def test_a_preset_copy_keeps_the_builder_working_for_that_user(deployment, tmp_path):
+    """The copy is a plain private system: the builder may change it, like any other of the user's."""
+    client = client_for(deployment, tmp_path)
+    key = client.post("/api/systems/catalog/base/customize", headers=ALICE).json()["key"]
+    detail = client.get(f"/api/systems/built/{key}", headers=ALICE).json()
+    assert detail["status"] == "active" and detail["override_of"] == "base"
+    assert detail["inspection"]["loaded"] and detail["inspection"]["config"] == []
+
+    # Active or not, the copy is edited where it is - no fork, no withdrawing first.
+    document = yaml.safe_load(detail["config_yaml"])
+    document["agents"]["helper"]["description"] = "Does the work my way"
+    saved = client.put(f"/api/systems/built/{key}/config", headers=ALICE,
+                       json={"yaml": yaml.safe_dump(document)})
+    assert saved.status_code == 200, saved.text
+    edited = client.get(f"/api/systems/built/{key}", headers=ALICE).json()
+    assert edited["status"] == "active"
+    assert yaml.safe_load(edited["config_yaml"])["agents"]["helper"]["description"] == "Does the work my way"
+    assert "Does the work my way" not in (Path(deployment.routing_path).parent / "base" / "config.yaml").read_text()
+
+    # The preset's own page no longer carries a raw editor; the change is read
+    # back through the settings drawer, which shows this account's version.
+    preset = client.get("/api/systems/catalog/base", headers=ALICE).json()
+    assert "config_yaml" not in preset
+    assert client.get("/api/settings?target=base", headers=ALICE).json()["customized"] is True
+

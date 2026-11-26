@@ -17,6 +17,7 @@ import { api } from "../net/api.js";
 import { chipPicker, field } from "../settings/fields.js";
 import { applyStoredTheme } from "../ui/theme.js";
 import { toast } from "../ui/toast.js";
+import { bindBugReportTriggers } from "../ui/report-dialog.js";
 
 applyStoredTheme();
 
@@ -42,6 +43,7 @@ const STATUS_LABEL = {
   published: "published",
   archived: "archived",
   active: "active for me",
+  customized: "customized",
   submitted: "submitted",
   pending: "waiting for admins",
   imported: "imported",
@@ -90,7 +92,9 @@ function filters() {
   if (admin) all.push(["draft", "Drafts"], ["published", "Published"], ["submitted", "Submitted"]);
   else if (state.overview?.items.some((item) => item.kind === "library")) all.push(["published", "Library"]);
   if (mineOn) all.push(["mine", "Mine"]);
-  if (admin) all.push(["catalog", "Catalog"], ["archived", "Archived"]);
+  // The presets are for everyone: read one, then make it your own.
+  if (state.overview?.items.some((item) => item.kind === "catalog")) all.push(["catalog", "Catalog"]);
+  if (admin) all.push(["archived", "Archived"]);
   return all;
 }
 
@@ -138,6 +142,7 @@ function renderList() {
                 `${item.turns} turn${item.turns === 1 ? "" : "s"}`,
                 item.errors ? `${item.errors} failed` : null,
                 item.last_at ? `last ${when(item.last_at)}` : null,
+                item.customized_key ? "your own version" : null,
               ]
                 .filter(Boolean)
                 .join(" · "),
@@ -186,6 +191,9 @@ function tabs() {
   const list = [["overview", "Overview"]];
   if (detail.kind !== "submission") list.push(["test", "Test"]);
   list.push(["activity", "Activity"]);
+  // An account's own system stays editable here whatever its status (active
+  // included). A preset is not: its forms are in the settings drawer, where a
+  // change becomes this account's own version of it (web_chat.user_settings).
   if (["created", "mine", "built"].includes(detail.kind)) list.push(["edit", "Edit"]);
   return list;
 }
@@ -226,8 +234,17 @@ function renderDetail() {
 }
 
 function origin(detail) {
-  if (detail.kind === "built") return `your system · made with the builder · changed ${when(detail.updated_at)}`;
-  if (detail.kind === "catalog") return `${detail.key} · written by the operator in the catalog; edit it in the chat's settings`;
+  if (detail.kind === "built") {
+    return detail.override_of
+      ? `${detail.key} · your own version of the preset ${detail.override_of} · changed ${when(detail.updated_at)}`
+      : `${detail.key} · your system · made with the builder · changed ${when(detail.updated_at)}`;
+  }
+  if (detail.kind === "catalog") {
+    const own = detail.customized
+      ? ` · your own version is ${detail.customized.active ? "in use" : "a draft"} (${when(detail.customized.updated_at)})`
+      : " · a preset of this server; change it in Settings to make it yours";
+    return `${detail.key} · written by the operator${own}`;
+  }
   if (detail.kind === "library") return `${detail.key} · shared system · published ${when(detail.published_at)}`;
   if (detail.kind === "created") {
     const from = detail.origin?.kind === "user"
@@ -266,14 +283,32 @@ function actions(detail, line) {
         void act(line, () => api.submitBuiltSystem(key, note), "Submitted: the admins will look at it");
       }));
     }
+    if (detail.override_of) {
+      buttons.push(button("Start over from the original", "ghost", () => {
+        if (!confirm(`Throw your version of ${detail.override_of} away? The original preset applies again.`)) return;
+        void act(line, () => api.resetBuiltSystem(key), "Back to the original", null);
+      }));
+    }
     buttons.push(button("Delete", "danger", () => {
       if (confirm(`Delete ${detail.name} and its files?`)) void act(line, () => api.deleteBuiltSystem(key), "Deleted", null);
     }));
   }
   if (detail.kind === "catalog") {
-    buttons.push(openInChat(key));
+    buttons.push(openInChat(detail.customized ? detail.customized.chat_key : key));
+    // A preset is changed as a form, not as raw YAML: the settings drawer is
+    // where its agents, models, tools and prompts live - and where a change
+    // becomes this account's own version of it.
+    buttons.push(
+      h("a.btn.btn--primary", {
+        href: `/?settings=${encodeURIComponent(key)}`,
+        text: detail.customized ? "Edit my version in Settings" : "Edit in Settings",
+      }),
+    );
   }
-  if (detail.kind === "library") buttons.push(openInChat(key));
+  if (detail.kind === "library") {
+    buttons.push(openInChat(key));
+    if (!state.overview?.admin) buttons.push(customizeButton(detail, "library", line));
+  }
   if (detail.kind === "created") {
     if (detail.status !== "archived") buttons.push(openInChat(key));
     if (detail.status === "draft") {
@@ -340,6 +375,17 @@ function actions(detail, line) {
   return buttons;
 }
 
+/** A copy of a preset in this account's own store; its chats use it instead of the preset. */
+function customizeButton(detail, kind, line) {
+  return button("Customize for me", "primary", () => {
+    if (detail.customized) return void select("built", detail.customized.key);
+    // Straight to the editor: a copy exists to be changed.
+    state.tab = "edit";
+    void act(line, () => api.customizeSystem(kind, detail.key), "It is yours now: your chats use your version",
+      (copy) => ({ kind: "built", key: copy.key }));
+  });
+}
+
 function button(text, tone, onClick) {
   return h(`button.btn.btn--${tone}`, { type: "button", text, on: { click: onClick } });
 }
@@ -347,7 +393,9 @@ function button(text, tone, onClick) {
 function tabBody(detail) {
   if (state.tab === "test") return testTab(detail);
   if (state.tab === "activity") return activityTab(detail);
-  if (state.tab === "edit") return ["created", "built"].includes(detail.kind) ? createdEditor(detail) : mineEditor(detail);
+  if (state.tab === "edit") {
+    return ["created", "built"].includes(detail.kind) ? createdEditor(detail) : mineEditor(detail);
+  }
   return overviewTab(detail);
 }
 
@@ -627,8 +675,10 @@ function activityTab(detail) {
 
 // -- created systems: details and config ------------------------------------------
 function createdEditor(detail) {
-  const describe = detail.kind === "built" ? api.describeBuiltSystem : api.describeSystem;
-  const saveConfig = detail.kind === "built" ? api.saveBuiltSystemConfig : api.saveSystemConfig;
+  // The systems an account built itself (kind "built") and an admin's created
+  // systems (kind "created"). A preset is edited in the settings drawer.
+  const describeOwn = detail.kind === "built" ? api.describeBuiltSystem : api.describeSystem;
+  const saveOwnConfig = detail.kind === "built" ? api.saveBuiltSystemConfig : api.saveSystemConfig;
   const draft = { name: detail.name, description: detail.description, requires: (detail.requires ?? []).join(", ") };
   const name = input({ value: draft.name });
   const description = area({ rows: 4 });
@@ -650,12 +700,14 @@ function createdEditor(detail) {
         "div.systemActions",
         {},
         button("Save", "primary", () =>
-          act(detailsLine, () =>
-            describe(detail.key, {
+          act(detailsLine, async () => {
+            const result = await describeOwn(detail.key, {
               name: name.value.trim(),
               description: description.value.trim(),
               requires: requires.value.split(",").map((item) => item.trim()).filter(Boolean),
-            }), "Saved"),
+            });
+            return { ...result, key: detail.key };
+          }, "Saved"),
         ),
       ),
       detailsLine,
@@ -669,7 +721,11 @@ function createdEditor(detail) {
           : `The system's Grid config (${detail.config_path}). Saving checks it against the config schema; the health check runs again on the Overview.`,
       ),
       yaml,
-      h("div.systemActions", {}, button("Save config", "primary", () => act(yamlLine, () => saveConfig(detail.key, yaml.value), "Config saved"))),
+      h("div.systemActions", {}, button("Save config", "primary", () =>
+        act(yamlLine, async () => {
+          const result = await saveOwnConfig(detail.key, yaml.value);
+          return { ...result, key: detail.key };
+        }, "Config saved"))),
       yamlLine,
     ),
   );
@@ -849,12 +905,16 @@ function newSystem() {
   renderList();
   const views = [];
   if (state.overview.builder) views.push(["builder", "Describe it to the builder"]);
+  if (state.overview.items.some((item) => item.kind === "catalog")) views.push(["preset", "Start from a preset"]);
   if (admin && created) views.push(["created", "Blank or a copy"]);
   if (users?.enabled) views.push(["mine", "Of my own agents"]);
   let chosen = views[0][0];
   const body = h("div");
   const draw = () =>
-    replace(body, chosen === "builder" ? newWithBuilder() : chosen === "created" ? newCreated() : mineEditor(null, { creating: true }));
+    replace(body, chosen === "builder" ? newWithBuilder()
+      : chosen === "created" ? newCreated()
+      : chosen === "preset" ? newFromPreset()
+      : mineEditor(null, { creating: true }));
   replace(
     nodes.detail,
     h("div.reviewCase__head", {}, h("h2", { text: "New system" })),
@@ -907,6 +967,48 @@ function newWithBuilder() {
         location.assign(`/?system=${encodeURIComponent(state.overview.builder)}${prompt ? `&prompt=${encodeURIComponent(prompt)}` : ""}`);
       }),
     ),
+  );
+}
+
+function newFromPreset() {
+  const presets = (state.overview?.items ?? []).filter((item) => item.kind === "catalog");
+  const line = statusLine();
+  return section(
+    "",
+    hintText(
+      "A preset is a system the operator wrote for everyone. Change it in Settings: its agents, models, tools and " +
+        "prompts are there as forms, and saving keeps your version under the preset's own key for you alone - your chats " +
+        "use it instead of the preset, and nobody else sees it. Start over from the original whenever you like.",
+    ),
+    presets.length
+      ? h(
+          "div",
+          {},
+          presets.map((item) =>
+            h(
+              "div.memberCard",
+              {},
+              h(
+                "div.memberCard__head",
+                {},
+                h("span", { text: item.name }),
+                item.customized_key ? h("span.statusChip", { dataset: { status: "customized" }, text: "yours" }) : null,
+              ),
+              item.description ? h("p.systemSection__hint", { text: item.description }) : null,
+              h(
+                "div.systemActions",
+                {},
+                h("a.btn.btn--primary", {
+                  href: `/?settings=${encodeURIComponent(item.key)}`,
+                  text: item.customized_key ? "Edit my version" : "Edit in Settings",
+                }),
+                button("Read it", "ghost", () => void select("catalog", item.key)),
+              ),
+            ),
+          ),
+        )
+      : hintText("This server offers no presets to accounts."),
+    line,
   );
 }
 
@@ -979,6 +1081,7 @@ function newCreated() {
 }
 
 nodes.newButton.addEventListener("click", () => newSystem());
+bindBugReportTriggers();
 
 loadOverview()
   .then(() => {

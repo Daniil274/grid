@@ -67,7 +67,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, TypeVar
+from typing import Any, Callable, Dict, Iterable, List, Optional, TypeVar
 
 from core.agent_factory import AgentFactory
 from core.config import Config
@@ -96,6 +96,7 @@ from web_chat.push import PushSender
 from web_chat.spend import SpaceMeter
 from web_chat.system_activity import SystemActivity
 from web_chat.systems import ExtraSystem, Resolution, SystemRegistry
+from web_chat.trace_store import DB_NAME as TRACE_STEPS_DB, TraceStepStore, migrate_conversation
 from web_chat.user_systems import UserSystemError, UserSystems, UserSystemStore
 from web_chat.turns import TurnBoard
 
@@ -530,11 +531,20 @@ class UserSpace:
             # Every chat is named by its id: starting the space must not add an empty one.
             create_initial_context=False,
             persist_path=str(self.conversations_path),
+            # A chat with a turn on it is never let go of memory: the turn writes
+            # into that bucket (core.context.ContextManager.evict).
+            busy_probe=self.turns.is_busy,
             store=ConversationStore(
                 conversation_directory(self.conversations_path),
                 ConversationCodec.from_secrets(os.environ.get("GRID_SECRETS_KEY")),
             ),
         )
+        # The heavy half of every turn's trace, beside the conversations: what a
+        # step holds and the message only names (web_chat.trace_store). A chat
+        # keeps its steps' identity and timings; the payloads are read per step.
+        self.trace_store = TraceStepStore(self.conversations_path.parent / TRACE_STEPS_DB)
+        # Chats whose stored traces were already checked for heavy steps.
+        self._traces_settled: set[str] = set()
 
         self.personal_agents = (
             PersonalAgents(
@@ -698,8 +708,9 @@ class UserSpace:
                         key, str(self.workspace_path)
                     ).bind_workspace(binding),
                     routable=manifest.status == "published",
-                    badge="mine",
+                    badge="customized" if manifest.override_of else "mine",
                     requires=tuple(manifest.requires),
+                    overrides=manifest.override_of,
                 ))
         return extras
 
@@ -815,6 +826,10 @@ class UserSpace:
             context_manager=self.conversations,
             container_id=container_id,
             policy_config=self.deployment.policy_config,
+            # Only the operator of this machine (the local single user, or an
+            # admin) may let a system's own policy judge its tools; a server
+            # with accounts judges every user with the operator's own config.
+            allow_system_policy=bool(self.admin or self.local_cli_login),
             session_db_path=str(self.layout.agent_sessions) if self.layout else None,
             # Preserve the default system's historical session IDs. Other
             # systems get distinct IDs even if they reuse its agent keys.
@@ -1011,7 +1026,7 @@ class UserSpace:
         """The memory levels chat *context_id* has besides its user's
         (core.factory.memory): level -> (key, title). Its own - one per space,
         or per conversation for a chat without one - and its project's."""
-        if not context_id or self.conversations.conversation_view(context_id) is None:
+        if not context_id or not self.conversations.has_context(context_id):
             return {}
         root = self.conversations.branch_root(context_id)
         metadata = self.conversations.get_context_metadata(context_id)
@@ -1041,7 +1056,7 @@ class UserSpace:
         and the memory of the chats themselves - is forgotten. The spaces released."""
         in_use = {
             str((view.get("metadata") or {}).get(CHAT_SPACE_KEY))
-            for view in self.conversations.conversation_views()
+            for view in self.conversations.conversation_rows()
         }
         released = [space_id for space_id in sorted(space_ids) if space_id not in in_use]
         if self.chat_spaces:
@@ -1055,6 +1070,9 @@ class UserSpace:
         forgotten = {*released, *(context_id for context_id in deleted if SPACE_ID.fullmatch(context_id))}
         forgotten -= in_use
         await asyncio.to_thread(self._forget_memory, "chat", forgotten)
+        # The agents' own history of the chats is theirs alone: it goes with
+        # them, from the caches and from the session file (SessionManager).
+        await asyncio.to_thread(self._forget_sessions, deleted)
         return released
 
     async def release_project(self, project_id: str) -> None:
@@ -1091,6 +1109,66 @@ class UserSpace:
                     manager.forget_all()
             except Exception:  # noqa: BLE001 - memory that cannot go now stays; the chat is gone anyway
                 logger.warning("Could not forget the %s memory %s of %s", level, key, self.user_id, exc_info=True)
+
+    def _forget_sessions(self, deleted: List[str]) -> int:
+        """Delete the agents' stored sessions of chats *deleted*; the rows removed.
+
+        Every factory this space built keeps its history in the same session
+        file, and its manager closes the chats' cached sessions and deletes
+        their rows (core.managers.session_manager.delete_context_sessions): the
+        first one deletes, the rest find nothing left to delete. A chat nobody
+        ran an agent in had no session, and costs nothing.
+        """
+        context_ids = [context_id for context_id in deleted if context_id]
+        if not context_ids:
+            return 0
+        removed = 0
+        for _system, factory in self._built_factories():
+            drop = getattr(factory, "delete_context_sessions", None)
+            if not callable(drop):
+                continue
+            try:
+                removed += drop(context_ids)
+            except Exception:  # noqa: BLE001 - a session left behind is small; the chat is gone anyway
+                logger.warning(
+                    "Could not delete the agent sessions of %s", context_ids, exc_info=True
+                )
+        return removed
+
+    def runtime_stats(self) -> Dict[str, Any]:
+        """What this space holds in memory now: its chats and the agents' sessions.
+
+        The admin page reads it per live space beside the process's own memory
+        (web_chat.server's /api/admin/server): a space whose chats are all cold
+        is catalog rows, and one whose sessions are closed holds no history but
+        the file's. ``databases`` names the files this space owns, for the page
+        to measure.
+        """
+        chats = self.conversations.stats()
+        cached, max_cached = 0, None
+        for _system, factory in self._built_factories():
+            stats_of = getattr(factory, "sessions_stats", None)
+            if not callable(stats_of):
+                continue
+            try:
+                stats = stats_of()
+            except Exception:  # noqa: BLE001 - telemetry never fails a request
+                logger.debug("Could not read the sessions of a factory", exc_info=True)
+                continue
+            cached += int(stats.get("cached") or 0)
+            limit = stats.get("max_cached")
+            max_cached = limit if max_cached is None else max_cached + int(limit or 0)
+        databases: Dict[str, Any] = {"catalog": chats.get("catalog")}
+        if self.layout is not None:
+            databases["agent_sessions"] = str(self.layout.agent_sessions)
+            if self.layout.memory is not None:
+                databases["memory"] = str(self.layout.memory)
+        return {
+            "user": self.user_id,
+            "chats": chats,
+            "sessions": {"open": cached, "max_cached": max_cached},
+            "databases": databases,
+        }
 
     def empty_trash(self, older_than: float = TRASH_SECONDS) -> int:
         """Remove the spaces in the trash longer than *older_than* seconds; how many."""
@@ -1141,6 +1219,10 @@ class UserSpace:
         measured again when stale."""
         await self.sweep_chat_runtimes()
         await self.prune_empty_chats()
+        # Chats nobody worked on for a while go back to being catalog rows: the
+        # space of a working user holds a few open chats, not every chat ever
+        # (core.context.ContextManager.evict; a turn's chat and a dirty one stay).
+        await asyncio.to_thread(self.conversations.evict)
         await asyncio.to_thread(self.empty_trash)
         self.storage_used()
 
@@ -1155,18 +1237,20 @@ class UserSpace:
         from datetime import datetime
 
         busy = set(self.turns.claimed()) | {context for context, _turn, _task in self.turns.running_turns()}
-        views = self.conversations.conversation_views()
+        # The catalog's rows, not the chats: which of them hold nothing is
+        # answered by their counts, and no conversation is parsed to find out.
+        rows = self.conversations.conversation_rows()
         roots = {
-            (view.get("metadata") or {}).get("branch_root")
-            for view in views
-            if (view.get("metadata") or {}).get("branch_root")
+            (row.get("metadata") or {}).get("branch_root")
+            for row in rows
+            if (row.get("metadata") or {}).get("branch_root")
         }
         now = datetime.now()
         doomed: List[str] = []
-        for view in views:
-            context_id, metadata = view["id"], view.get("metadata") or {}
+        for row in rows:
+            context_id, metadata = row["id"], row.get("metadata") or {}
             if (
-                view["messages"]
+                row["message_count"]
                 or context_id in busy
                 or context_id in roots
                 or metadata.get("active_branch")
@@ -1177,7 +1261,7 @@ class UserSpace:
             ):
                 continue
             try:
-                age = (now - datetime.fromisoformat(str(view.get("updated_at")))).total_seconds()
+                age = (now - datetime.fromisoformat(str(row.get("updated_at")))).total_seconds()
             except (TypeError, ValueError):
                 continue
             # One the server made by itself (an older server, at every start) was
@@ -1193,6 +1277,9 @@ class UserSpace:
         spaces = self.chat_space_ids(doomed)
         for context_id in doomed:
             self.conversations.delete_context(context_id)
+        # Pruned chats were empty, so they hold no steps - unless one was
+        # lightened just before its last message went; the rows go with them.
+        self.forget_trace_steps(doomed)
         await self.release_chats(doomed, spaces)
         logger.info("Deleted %d empty chat(s) of %s", len(doomed), self.user_id)
         return doomed
@@ -1704,13 +1791,15 @@ class UserSpace:
     _push_transport: Optional[Callable[[dict[str, Any], str, Any], None]] = None
 
     def _chat_title(self, context_id: str) -> str:
-        """What the user calls the chat a notification is about."""
+        """What the user calls the chat a notification is about.
+
+        Read from that chat's catalog row: telling a phone about an answer must
+        not parse every conversation of the space to name one.
+        """
         from web_chat.views import conversation_title
 
-        for view in self.context_manager().conversation_views():
-            if view["id"] == context_id:
-                return conversation_title(view)
-        return "New chat"
+        row = self.context_manager().conversation_summary(context_id)
+        return conversation_title(row) if row is not None else "New chat"
 
     def _tell(self, message: dict[str, Any]) -> None:
         """Send one notification beside the turn, if anyone is subscribed."""
@@ -1855,6 +1944,60 @@ class UserSpace:
                 setter(value, folder, context_id=context_id, user_id=self.user_id)
         return True
 
+    # -- the heavy half of a turn's trace -----------------------------------
+    async def lighten_traces(self, context_id: str) -> bool:
+        """Move a stored chat's heavy trace steps out of RAM, once.
+
+        A chat written before the step store existed kept whole tool payloads in
+        its messages' ``metadata["trace"]`` - megabytes in RAM and in the
+        conversation's file for steps nobody is reading. Opening it moves them
+        into ``trace_steps.sqlite`` and leaves the slim copy the chat renders, the
+        shape a turn written today gets (web_chat.session.AgentTurn._persist_trace).
+        A chat already checked costs nothing; one a turn is writing in is left
+        for the next open.
+        """
+        if context_id in self._traces_settled or self.turns.is_busy(context_id):
+            return False
+        return await asyncio.to_thread(self._lighten_traces, context_id)
+
+    def _lighten_traces(self, context_id: str) -> bool:
+        """lighten_traces off the event loop: it reads a chat and writes its steps."""
+        try:
+            changed = migrate_conversation(self.trace_store, self.conversations, context_id)
+        except Exception:  # noqa: BLE001 - a chat must open even if lightening fails
+            logger.exception("Could not lighten the trace steps of %s", context_id)
+            return False
+        self._traces_settled.add(context_id)
+        return changed
+
+    def copy_trace_steps(self, source_id: str, target_id: str) -> int:
+        """Give a branch or fork the steps of the messages it inherited.
+
+        Only the messages the new chat holds: a fork is a prefix of its parent,
+        and a step of a message that is not there is a copy nobody can reach.
+        """
+        view = self.conversations.conversation_view(target_id)
+        if view is None:
+            return 0
+        ids = {
+            (getattr(message, "metadata", None) or {}).get("message_id")
+            for message in view["messages"]
+        }
+        store = getattr(self, "trace_store", None)
+        if store is None:
+            return 0
+        return store.copy_context(source_id, target_id, {str(i) for i in ids if isinstance(i, str) and i})
+
+    def forget_trace_steps(self, context_ids: Iterable[str]) -> int:
+        """Delete the steps of chats that are gone (delete_conversation, pruning)."""
+        store = getattr(self, "trace_store", None)
+        if store is None:
+            return 0
+        ids = list(context_ids)
+        for context_id in ids:
+            self._traces_settled.discard(context_id)
+        return store.delete_contexts(ids)
+
     # -- lifecycle -----------------------------------------------------------
     @property
     def idle(self) -> bool:
@@ -1866,21 +2009,31 @@ class UserSpace:
         its pool replaces it with a new one (web_chat.spaces)."""
         await self.turns.close()
         manager = getattr(self, "conversations", None)
-        save = getattr(manager, "save", None)
-        if callable(save):
+        close = getattr(manager, "close", None)
+        if callable(close):
             try:
                 # A turn may have written its answer just as the space
-                # retired. The strict save is a barrier: it waits for a
-                # background save that started earlier and pushes what the
-                # turns have not saved yet, so nothing the user has read
-                # goes away with the space (see core.context.save).
-                await asyncio.to_thread(save, strict=True)
+                # retired. close() is the strict save - a barrier that waits
+                # for a background save started earlier - and then stops the
+                # manager: its saver thread, its store's writer and its exit
+                # hook. Nothing the user has read goes away with the space,
+                # and the space itself is not kept alive by the process
+                # (core.context.close).
+                await asyncio.to_thread(close)
             except Exception:
-                logger.exception("Could not save conversations while closing the space")
-        store = getattr(manager, "store", None)
-        if store is not None:
-            # What the turns wrote last is on disk before the space goes.
-            await asyncio.to_thread(store.flush, durable=True)
+                logger.exception("Could not close the conversations of the space")
+        else:
+            # A manager without close() (a host of its own): save what the
+            # turns wrote last and leave the store as it is.
+            save = getattr(manager, "save", None)
+            if callable(save):
+                try:
+                    await asyncio.to_thread(save, strict=True)
+                except Exception:
+                    logger.exception("Could not save conversations while closing the space")
+            store = getattr(manager, "store", None)
+            if store is not None:
+                await asyncio.to_thread(store.flush, durable=True)
         pending = list(self._background)
         for task in pending:
             task.cancel()
@@ -1899,6 +2052,14 @@ class UserSpace:
             manager = getattr(self, "_container_manager", None)
             if manager is not None and self.container_id:
                 await asyncio.to_thread(manager.stop_container, self.user_id, self.container_id)
+            # The steps of every chat go with the space: the file is this
+            # space's own, and a retired space is never used again (its pool
+            # builds a new one). Closed after the conversations, so a last save
+            # cannot outlive the store its traces name.
+            store = getattr(self, "trace_store", None)
+            if store is not None:
+                await asyncio.to_thread(store.close)
+            getattr(self, "_traces_settled", set()).clear()
 
     # -- conversation metadata --------------------------------------------
     def context_manager(self) -> ContextManager:
@@ -1967,12 +2128,12 @@ class UserSpace:
         """The ids of every conversation, grouped by its ``project_id``.
 
         A conversation without a project answers under the ``None`` key (the
-        rail's "no project"). This scans every context's metadata, so it is
-        ``O(n)`` in the number of conversations - fine at the sizes a space
-        holds; a ``updated_at``-bucket cache is a later, deliberate change.
+        rail's "no project"). The catalog answers for every chat - its own
+        metadata, no conversation parsed - so grouping a space costs one row
+        per chat, however big the chats are.
         """
         grouped: Dict[Optional[str], List[str]] = {}
-        for view in self.conversations.conversation_views():
-            project_id = (view.get("metadata") or {}).get("project_id") or None
-            grouped.setdefault(project_id, []).append(view["id"])
+        for row in self.conversations.conversation_rows():
+            project_id = (row.get("metadata") or {}).get("project_id") or None
+            grouped.setdefault(project_id, []).append(row["id"])
         return grouped

@@ -31,6 +31,36 @@ from web_chat.space import UserSpace
 
 logger = logging.getLogger("grid.web_chat.spaces")
 
+#: The C library's heap trimmer, resolved once; None where it does not exist.
+_malloc_trim: Optional[Callable[[int], int]] = None
+_malloc_trim_known = False
+
+
+def release_memory() -> None:
+    """Ask the C library to give the freed heap back to the system.
+
+    A retired space frees gigabytes of conversation data, but the allocator
+    keeps that memory in its arenas for reuse, where the OS still counts it as
+    resident. ``malloc_trim(0)`` returns what can be returned. Best effort by
+    nature: glibc has it, musl and others do not, and nothing here depends on
+    the answer.
+    """
+    global _malloc_trim, _malloc_trim_known
+    if not _malloc_trim_known:
+        _malloc_trim_known = True
+        try:
+            import ctypes
+
+            _malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+        except (OSError, AttributeError):  # no glibc here: nothing to trim with
+            _malloc_trim = None
+    if _malloc_trim is None:
+        return
+    try:
+        _malloc_trim(0)
+    except Exception:  # a trim that fails is not a reason to fail a sweep
+        logger.debug("malloc_trim failed", exc_info=True)
+
 
 @dataclass
 class _Entry:
@@ -132,6 +162,9 @@ class SpacePool:
                             await maintain()
                         except Exception:
                             logger.exception("Upkeep of the space of %s failed", user_id)
+        if retired:
+            # The heap of the retired spaces is free, but still ours until asked.
+            await asyncio.to_thread(release_memory)
         return retired
 
     def _expired(self, entry: _Entry) -> bool:
@@ -141,6 +174,7 @@ class SpacePool:
         """Close and drop the user's space; the caller holds the user's lock."""
         space = self._entries.pop(user_id).space
         await self._close(space)
+        await asyncio.to_thread(release_memory)
 
     async def close(self) -> None:
         """Close every space, running turns included: the server is going down."""

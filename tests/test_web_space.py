@@ -453,3 +453,43 @@ async def test_closing_the_space_saves_what_the_conversations_hold(
         assert [message.content for message in view["messages"]] == ["Keep me"]
     finally:
         await reopened.close()
+
+
+async def test_a_space_keeps_only_the_chats_it_works_on_in_memory(
+    minimal_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chat nobody works on goes back to its catalog row, and maintain() is
+    what lets it go; a turn's chat stays, because the space told the manager
+    which chats a turn holds (ContextManager(busy_probe=space.turns.is_busy))."""
+    monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
+    root = minimal_config.parent / "users" / "u1"
+    space = UserSpace(
+        Deployment(config_path=str(minimal_config)), user_id="u1", layout=SpaceLayout.under(root)
+    )
+    try:
+        manager = space.context_manager()
+        held, seen = manager.start_new_context(), manager.start_new_context()
+        for context_id in (held, seen):
+            manager.append_message_to(context_id, "user", f"in {context_id}")
+        manager.save(strict=True)
+        assert set(manager._hot_buckets()) == {held, seen}
+
+        # A turn works in the first chat: its bucket is not let go of.
+        owner = object()
+        assert space.turns.claim(held, owner=owner) is True
+        assert manager.evict(limit=0, idle_seconds=0) == []
+        assert held in manager._hot_buckets()
+
+        # The turn is over and the chat has been idle past the manager's TTL
+        # (moved to zero here): the upkeep of the space lets the chat go, and it
+        # opens whole again from its own file.
+        space.turns.release(held, owner)
+        manager._hot_seconds = 0.0
+        await space.maintain()
+        assert held not in manager._hot_buckets()
+        assert manager.conversation_summary(held)["cold"] is True
+        view = manager.conversation_view(held)
+        assert [message.content for message in view["messages"]] == [f"in {held}"]
+    finally:
+        await space.close()

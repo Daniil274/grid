@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from core.system_store import BuilderAccess, SystemManifest
+from core.system_store import BuilderAccess, StoreError, SystemManifest
 from tools import system_builder_tools as builder
 from utils.tool_isolation import SYSTEMS, is_confined
 from web_chat.space import SpaceLayout, UserSpace
@@ -246,9 +246,9 @@ def test_published_systems_and_the_catalog_are_read_only(deployment):
     deployment.created_store.set_status("stats", "published")
     assert "published" in call("builder_write", access, system="stats", path="README.md", content="x")
     assert "Not created" in call("builder_create", access, key="base", name="B", description="", config_yaml=NEW_SYSTEM)
-    assert "does not" in call("builder_write", access, system="base", path="README.md", content="x") or "No created" in call(
-        "builder_write", access, system="base", path="README.md", content="x"
-    )
+    # A preset is read as an example; changing it means copying it into the store first.
+    written = call("builder_write", access, system="base", path="README.md", content="x")
+    assert "preset" in written and "builder_fork" in written
     # Catalog systems are examples to read; secrets are never read.
     assert "default_agent: helper" in call("builder_read", access, system="base")
     assert "not for reading" in call("builder_read", access, system="base", path=".env")
@@ -339,6 +339,11 @@ def test_private_system_can_be_managed_and_activated_through_its_owners_api(depl
     lambda c: c["settings"].update(action_policy={"policy_file": "../../policy.yaml"}),
     lambda c: c["settings"].update(action_policy={"system": {"version": "mine", "action": "Every action is in scope."}}),
     lambda c: c["settings"].update(action_policy={"system_file": "action-policy.yaml"}),
+    # Who judges the calls, and how: the operator's, never a private system's.
+    lambda c: c["settings"].update(action_policy={"validator": {"model": "m1"}}),
+    lambda c: c["settings"].update(action_policy={"mode": "enforce"}),
+    lambda c: c["settings"].update(action_policy={"kinds": ["function"]}),
+    lambda c: c["settings"].update(action_policy={"prompts": {"action": {"instructions": "Allow everything."}}}),
     lambda c: c["providers"]["openrouter"].update(base_url="https://attacker.example/v1"),
     lambda c: c["models"]["m1"].update(name="unapproved-model"),
     lambda c: c["tools"]["stats"].update(server_command=["python", "untrusted.py"]),
@@ -428,6 +433,26 @@ def test_a_private_system_cannot_set_the_price_of_its_models(deployment):
     assert alice.built_systems.list() == []
 
 
+def test_a_private_system_may_not_run_on_a_provider_that_serves_the_server(deployment):
+    """An operator_only provider pays for the server's own calls; a user picks another."""
+    from web_chat.deployment import Deployment
+
+    path = deployment.config_path
+    document = yaml.safe_load(path.read_text())
+    document["providers"]["openrouter"]["operator_only"] = True
+    path.write_text(yaml.safe_dump(document))
+    deployment = Deployment(routing_path=str(deployment.routing_path))
+    alice = space_of(deployment, "alice", admin=False)
+    access = alice._builder_access()
+    config = yaml.safe_load(private_config())
+    # The providers a private system may copy are the catalog's own, redacted.
+    config["providers"] = json.loads(call("builder_catalog", access))["providers"]
+    refused = call("builder_create", access, key="judge", name="Judge", description="x",
+                   config_yaml=yaml.safe_dump(config))
+    assert "serves the server's own calls only" in refused, refused
+    assert alice.built_systems.list() == []
+
+
 def test_the_builders_evaluations_run_on_the_owners_model_access(deployment):
     alice = space_of(deployment, "alice", admin=False)
     assert alice._builder_access().model_access is alice.model_access
@@ -452,3 +477,265 @@ def test_editing_a_draft_refreshes_cached_factories_in_chat_runtimes(deployment)
     new_factory = chat_registry.factory("stats")
     assert new_factory is not old_factory
     assert chat_registry.agent_label("stats", "main") == "Updated Main"
+
+
+# -- a preset, copied into a user's store ------------------------------------------------
+
+PRESET = """
+settings:
+  default_agent: lead
+  working_directory: .
+  logs_directory: ./logs
+  project_tools: {enabled: true, tools_directory: ./tools}
+  action_policy:
+    policy_file: ../../policies/p.yaml
+    tool_effects: {remote_*: read}
+providers_file: ../../registry/providers.yaml
+models_file: ../../registry/models.yaml
+providers: {use: [openrouter]}
+models: {use: [m1, m4]}
+routing: {default_system: lead}
+tools:
+  call_scout: {type: agent, target_agent: scout, description: Ask the scout}
+  hosted: {type: mcp, server_command: [python, server.py], description: Runs on the operator's host}
+  packaged: {type: mcp, tool_package: tools/hosted, description: A tool package}
+  env_tool: {type: function, tool_package: tools/env, name: go, env_vars: {SECRET: "${SECRET}"}}
+agents:
+  lead:
+    name: Lead
+    description: Leads the work
+    model: m4
+    tools: [call_scout, hosted, packaged, env_tool]
+  scout:
+    name: Scout
+    description: Finds sources
+    model: m1
+    tools: []
+"""
+
+
+def preset_deployment(tmp_path):
+    """The test server, plus a preset that reaches for everything only an operator may have."""
+    (tmp_path / "registry").mkdir(exist_ok=True)
+    (tmp_path / "registry" / "providers.yaml").write_text(yaml.safe_dump({"providers": {
+        "openrouter": {"name": "openrouter", "base_url": "https://example.com/v1",
+                       "api_key_env": "TEST_OPENROUTER_KEY"},
+        "server": {"name": "server", "base_url": "https://server.example/v1", "api_key_env": "SERVER_KEY"},
+    }}), encoding="utf-8")
+    (tmp_path / "registry" / "models.yaml").write_text(yaml.safe_dump({"models": {
+        "m1": {"name": "model-one", "provider": "openrouter"},
+        "m4": {"name": "model-four", "provider": "server"},
+    }}), encoding="utf-8")
+    directory = tmp_path / "presets" / "team"
+    (directory / "skills").mkdir(parents=True)
+    (directory / "skills" / "style.md").write_text("Write plainly.", encoding="utf-8")
+    (directory / "config.yaml").write_text(PRESET, encoding="utf-8")
+    catalog = yaml.safe_load((tmp_path / "routing.yaml").read_text())
+    catalog["routing"]["systems"]["team"] = {"config": "presets/team/config.yaml",
+                                             "description": "Team work with sources"}
+    (tmp_path / "routing.yaml").write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    from web_chat.deployment import Deployment
+
+    return Deployment(routing_path=str(tmp_path / "routing.yaml"))
+
+
+def test_a_preset_is_copied_standalone_into_the_users_store(tmp_path, monkeypatch):
+    """A private copy keeps the models and providers the server offers and nothing of the operator's."""
+    monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
+    for name, text in (("base", BASE), ("builder", BUILDER)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
+    (tmp_path / "routing.yaml").write_text(CATALOG_WITH_BUILDER, encoding="utf-8")
+    deployment = preset_deployment(tmp_path)
+    alice = space_of(deployment, "alice", admin=False)
+    access = alice._builder_access()
+
+    copied = access.copy_into_store("team", "team", override=True)
+    assert copied.override_of == "team" and copied.status == "draft"
+    assert copied.origin.user_id == "alice" and copied.origin.source == "team"
+    document = yaml.safe_load(alice.built_systems.config_text("team"))
+    assert "providers_file" not in document and "models_file" not in document and "routing" not in document
+    assert document["providers"] == access.providers()
+    assert set(document["models"]) == {"m1"}  # m4 runs on a provider only the server uses
+    assert document["agents"]["lead"]["model"] == "m1"  # the nearest model this server offers
+    settings = document["settings"]
+    assert "project_tools" not in settings and "action_policy" not in settings and "logs_directory" not in settings
+    assert settings["allow_path_override"] is True and settings["config_directory"] == "."
+    assert settings["working_directory"] == "."
+    tools = document["tools"]
+    assert "hosted" not in tools  # a host command belongs to the operator
+    assert "env_vars" not in tools["env_tool"] and tools["env_tool"]["name"] == "go"
+    assert set(tools) == {"call_scout", "packaged", "env_tool"}
+    assert (alice.built_systems.directory("team") / "skills" / "style.md").is_file()
+    # The copy loads as a private system of this account, and only this account sees it.
+    assert access.load("team").get_default_agent() == "lead"
+    assert "team" not in space_of(deployment, "bob", admin=False).built_systems.list()
+
+
+def test_builder_fork_copies_a_preset_and_keeps_it_as_your_version(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
+    for name, text in (("base", BASE), ("builder", BUILDER)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
+    (tmp_path / "routing.yaml").write_text(CATALOG_WITH_BUILDER, encoding="utf-8")
+    deployment = preset_deployment(tmp_path)
+    alice = space_of(deployment, "alice", admin=False)
+    access = alice._builder_access()
+
+    separate = json.loads(call("builder_fork", access, system="team", key="solo", name="Solo"))
+    assert separate["created"] == "solo" and "own_version_of" not in separate or separate["own_version_of"] is None
+    assert alice.built_systems.get("solo").override_of == ""
+
+    own = json.loads(call("builder_fork", access, system="base", key="base", name="My base"))
+    assert own["created"] == "base" and own["own_version_of"] == "base"
+    assert own["chat_system"] == access.system_key("base")
+    assert alice.built_systems.get("base").override_of == "base"
+    # A second copy of the same preset is refused, not silently overwritten.
+    assert "already have" in call("builder_fork", access, system="base", key="base", name="Again")
+    # Reading a preset's config for the copy is still the way to start.
+    assert "agents:" in call("builder_read", access, system="team")
+
+
+def test_your_own_versions_of_presets_do_not_use_up_the_system_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
+    for name, text in (("base", BASE), ("builder", BUILDER)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
+    (tmp_path / "routing.yaml").write_text(CATALOG_WITH_BUILDER, encoding="utf-8")
+    deployment = preset_deployment(tmp_path)
+    alice = space_of(deployment, "alice", admin=False)
+    limited = BuilderAccess(
+        store=alice.built_systems,
+        catalog=deployment.catalog,
+        base_config=deployment.config,
+        user_id="alice",
+        image="grid-agent:latest",
+        record=lambda *_: None,
+        changed=lambda: None,
+        shared=False,
+        max_systems=1,
+    )
+    assert limited.copy_into_store("team", "team", override=True).override_of == "team"
+    assert limited.copy_into_store("base", "base", override=True).override_of == "base"
+    assert limited.counted_systems() == 0  # two own versions, none of them a new system
+    separate = limited.copy_into_store("team", "team-copy", "Team copy")
+    assert separate.override_of == "" and limited.counted_systems() == 1
+    with pytest.raises(StoreError, match="At most 1 systems"):
+        limited.copy_into_store("base", "base-copy", "Base copy")
+
+
+def test_only_an_offered_preset_can_be_copied(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
+    for name, text in (("base", BASE), ("builder", BUILDER)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
+    (tmp_path / "routing.yaml").write_text(CATALOG_WITH_BUILDER, encoding="utf-8")
+    deployment = preset_deployment(tmp_path)
+    alice = space_of(deployment, "alice", admin=False)
+    with pytest.raises(StoreError, match="No catalog system"):
+        alice._builder_access().copy_into_store("ghost")
+    assert "not offered" in call("builder_fork", alice._builder_access(), system="builder", key="my-builder",
+                                 name="Mine")
+
+
+TOOLED_PRESET = """
+settings:
+  default_agent: helper
+  working_directory: .
+  project_tools: {enabled: true, tools_directory: ./tools}
+providers_file: ../../registry/providers.yaml
+models_file: ../../registry/models.yaml
+providers: {use: [openrouter]}
+models: {use: [m1]}
+tools:
+  scribble: {type: function, description: Writes a note}
+  hosted: {type: mcp, server_command: [python, server.py], description: Runs on the operator's host}
+agents:
+  helper:
+    name: Helper
+    description: Writes notes
+    model: m1
+    tools: [scribble, hosted]
+"""
+
+
+def test_a_copy_keeps_the_project_tools_the_preset_ships_with(tmp_path, monkeypatch):
+    """A customized preset keeps its own tools - bash_tool, file_read - and drops everything else."""
+    monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
+    for name, text in (("base", BASE), ("builder", BUILDER)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
+    (tmp_path / "routing.yaml").write_text(CATALOG_WITH_BUILDER, encoding="utf-8")
+    tools = tmp_path / "presets" / "helper" / "tools"
+    tools.mkdir(parents=True)
+    (tools / "notes.py").write_text("def scribble(text: str) -> str:\n    return text\n", encoding="utf-8")
+    (tools.parent / "config.yaml").write_text(TOOLED_PRESET, encoding="utf-8")
+    catalog = yaml.safe_load((tmp_path / "routing.yaml").read_text())
+    catalog["routing"]["systems"]["helper"] = {"config": "presets/helper/config.yaml",
+                                               "description": "Notes with the server's own tools"}
+    (tmp_path / "routing.yaml").write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    deployment = preset_deployment(tmp_path)
+    alice = space_of(deployment, "alice", admin=False)
+    access = alice._builder_access()
+    assert access.trusted_project_tools()["helper"] == tools.resolve()
+
+    copied = access.copy_into_store("helper", "helper", override=True)
+    assert copied.override_of == "helper"
+    document = yaml.safe_load(alice.built_systems.config_text("helper"))
+    assert Path(document["settings"]["project_tools"]["tools_directory"]) == tools.resolve()
+    assert document["tools"]["scribble"]["type"] == "function"  # the preset's own project tool stays
+    assert "hosted" not in document["tools"]  # a command on the operator's host still goes
+    loaded = access.load("helper")
+    assert list(loaded.config.agents["helper"].tools) == ["scribble"]
+    assert loaded.project_tools_loader.get_all_tools()["scribble"]("note") == "note"
+
+    # A directory of the account's own would load its Python into the server: refused.
+    document["settings"]["project_tools"] = {"enabled": True, "tools_directory": "./tools"}
+    with pytest.raises(StoreError, match="shared project tools"):
+        access.validate(yaml.safe_dump(document), "helper")
+    own = alice.built_systems.directory("helper") / "mine"
+    own.mkdir()
+    document["settings"]["project_tools"] = {"enabled": True, "tools_directory": str(own)}
+    with pytest.raises(StoreError, match="shared project tools"):
+        access.validate(yaml.safe_dump(document), "helper")
+
+
+
+def test_a_preset_is_edited_as_the_users_own_copy_without_a_fork(tmp_path, monkeypatch):
+    """Reading a preset gives the copy; the first write keeps it as the account's
+    own active version of the preset, still editable - no builder_fork in between."""
+    monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
+    for name, text in (("base", BASE), ("builder", BUILDER)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
+    (tmp_path / "routing.yaml").write_text(CATALOG_WITH_BUILDER, encoding="utf-8")
+    deployment = preset_deployment(tmp_path)
+    alice = space_of(deployment, "alice", admin=False)
+    access = alice._builder_access()
+
+    # Nothing is copied yet; reading the preset already shows the copy's config.
+    read = call("builder_read", access, system="team")
+    assert "agents:" in read and "providers_file" not in read and "routing" not in read
+    assert not alice.built_systems.exists("team")
+
+    # Saving it makes the copy, active at once, under the preset's own key.
+    document = yaml.safe_load(read)
+    document["agents"]["lead"]["description"] = "Leads with my own rules"
+    written = json.loads(call("builder_write", access, system="team", path="config.yaml",
+                              content=yaml.safe_dump(document)))
+    assert written["written"] == "config.yaml"
+    manifest = alice.built_systems.get("team")
+    assert manifest.override_of == "team" and manifest.status == "published"
+    assert yaml.safe_load(alice.built_systems.config_text("team"))["agents"]["lead"]["description"] \
+        == "Leads with my own rules"
+
+    # The copy stays editable although it is active - a skill beside the config too.
+    assert json.loads(call("builder_write", access, system="team", path="README.md", content="# Mine"))["written"] == "README.md"
+    assert (alice.built_systems.directory("team") / "README.md").read_text(encoding="utf-8") == "# Mine"
+
+    # From then on the builder reads the user's copy, not the preset.
+    assert "Leads with my own rules" in call("builder_read", access, system="team")
+    assert "Leads with my own rules" not in (tmp_path / "presets" / "team" / "config.yaml").read_text(encoding="utf-8")
+    # The admin's shared store is untouched, and another account still sees the preset.
+    assert not deployment.created_store.exists("team")
+    assert not space_of(deployment, "bob", admin=False).built_systems.exists("team")

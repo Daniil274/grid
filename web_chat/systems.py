@@ -64,6 +64,9 @@ class ExtraSystem:
     routable: bool
     badge: str
     requires: Tuple[str, ...] = ()
+    #: The catalog system this one is the owner's own copy of (core.system_store's
+    #: ``override_of``): while it is routable, the original stands aside here.
+    overrides: str = ""
 
 
 class SystemNotReady(RuntimeError):
@@ -172,6 +175,11 @@ class SystemRegistry:
         self._extras_source = extras
         self._extras: Dict[str, ExtraSystem] = {}
         self._extra_configs: Dict[str, Config] = {}
+        #: The system key each extra's config was customized under: the preset's
+        #: own key for a private copy of it, else the extra's key.
+        self._extra_customized: Dict[str, str] = {}
+        #: The catalog systems this space's own copies stand in for: original -> the copy.
+        self._overrides: Dict[str, str] = {}
         self.refresh_extras()
         # One trusted resolver per user space. The broker checks visible keys
         # before config(), which otherwise falls back to the base system.
@@ -212,8 +220,12 @@ class SystemRegistry:
                     continue
                 extras[extra.key] = extra
         self._extras = extras
+        self._overrides = {
+            extra.overrides: key for key, extra in extras.items() if extra.overrides and extra.routable
+        }
         for key in dropped | set(extras):
             self._extra_configs.pop(key, None)
+            self._extra_customized.pop(key, None)
             self._factories.pop(key, None)
             self._issues.pop(key, None)
 
@@ -229,10 +241,15 @@ class SystemRegistry:
         return await self._choose(message, candidates, self.default_key(), None)
 
     def _hidden(self) -> set:
-        """The catalog systems this space may not use: admins-only ones for a user."""
+        """The catalog systems this space does not use: admins-only ones for a user,
+
+        and the presets this space has a routable copy of - its owner's own
+        version is what the picker lists and the router picks.
+        """
+        hidden = set(self._overrides)
         if getattr(self, "_admin", True) or self._catalog is None:
-            return set()
-        return {key for key, system in self._catalog.config.routing.systems.items() if system.admins_only}
+            return hidden
+        return hidden | {key for key, system in self._catalog.config.routing.systems.items() if system.admins_only}
 
     def _route_candidates(self) -> Dict[str, str]:
         """What the router picks a system from: the catalog's and the routable extras."""
@@ -289,7 +306,12 @@ class SystemRegistry:
         return [system.key for system in self.systems()]
 
     def default_key(self) -> str:
-        return self._router.default_system() if self.has_catalog else self._base_key
+        if not self.has_catalog:
+            return self._base_key
+        default = self._router.default_system()
+        # A space that keeps its own copy of the default system falls back to it,
+        # not to the preset it replaced.
+        return self._overrides.get(default, default)
 
     def config(self, system_key: str) -> Config:
         extra = self._extras.get(system_key)
@@ -299,6 +321,14 @@ class SystemRegistry:
                 # private system's ``UserSystems.build`` loads a plain base
                 # config); the space's binding is applied here, once.
                 self._extra_configs[system_key] = self._bind(extra.load())
+                # A system of the space is its owner's as well as a preset's
+                # copy: their own agents apply to it. A copy of a preset is
+                # customized under the preset's key (that is what the agents
+                # name), a system of the user's own under its own key.
+                if self._customize is not None:
+                    target = extra.overrides or system_key
+                    self._customize(target, self._extra_configs[system_key])
+                    self._extra_customized[system_key] = target
             return self._extra_configs[system_key]
         routed = self.has_catalog and system_key in self._router.systems()
         config = self._router.system_config(system_key) if routed else self._base_config
@@ -316,7 +346,12 @@ class SystemRegistry:
         """
         if self._customize is None:
             return {}
-        return {key: self._customize(key, config) for key, config in self._customized.items()}
+        changed = {key: self._customize(key, config) for key, config in self._customized.items()}
+        for key, target in self._extra_customized.items():
+            config = self._extra_configs.get(key)
+            if config is not None:
+                changed[key] = self._customize(target, config)
+        return changed
 
     def factory(self, system_key: str) -> Any:
         """The factory for a system, built on first use and cached after."""
