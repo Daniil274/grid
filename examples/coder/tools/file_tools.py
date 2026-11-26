@@ -633,3 +633,13 @@ TOOL_EFFECTS = {
     "file_append": _effects.write("filepath"),
     "file_edit": _effects.write("filepath"),
 }
+
+#: These tools work where the code is: on the chat's device when it has one,
+#: through the node's ``fs_*`` methods, so an auto-run ``${working_directory}``
+#: of them means the device's own folder (read by core.factory.auto_run).
+TOOL_EXECUTES_ON_DEVICE = {
+    "file_read": True,
+    "file_write": True,
+    "file_append": True,
+    "file_edit": True,
+}

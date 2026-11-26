@@ -534,3 +534,11 @@ TOOL_EFFECTS = {
     "glob_tool": _effects.read("directory"),
     "grep_tool": _effects.read("directory"),
 }
+
+#: These tools search where the code is: on the chat's device when it has one
+#: (the node's ``fs_glob``/``fs_grep``), so an auto-run ``${working_directory}``
+#: of them means the device's own folder (read by core.factory.auto_run).
+TOOL_EXECUTES_ON_DEVICE = {
+    "glob_tool": True,
+    "grep_tool": True,
+}

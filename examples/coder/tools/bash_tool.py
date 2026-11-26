@@ -140,11 +140,15 @@ def _run_in_container(command: str, container_id: str, relative_dir: str, timeou
 
 
 def _run_command(
-    command: str, work_path: Path, timeout: int
+    command: str, work_path: Path, timeout: int, env: Optional[dict] = None
 ) -> tuple:
     """
     Run *command* inside *work_path* on this machine and return (returncode, stdout, stderr).
     Only for runs without a container (see bash_tool).
+
+    *env* is the environment the command inherits: a managed user's shell
+    gets the server's environment with the operator's keys taken out
+    (``_host_environment``), so ``env`` in that shell names nothing secret.
     """
     encoding = _detect_encoding()
 
@@ -161,10 +165,37 @@ def _run_command(
     try:
         # In a process group of its own: a timeout ends what the command
         # started too, not only its shell (utils.process_limits).
-        result = run_host_command(shell_cmd, shell=True, timeout=timeout, encoding=encoding)
+        result = run_host_command(
+            shell_cmd, shell=True, timeout=timeout, encoding=encoding, env=env
+        )
         return result.returncode, result.stdout, result.stderr
     except subprocess.TimeoutExpired:
         raise TimeoutError(f"Command exceeded timeout of {timeout} seconds")
+
+
+def _host_environment(factory) -> Optional[dict]:
+    """What a host shell may see: nothing of the operator's, for a managed user.
+
+    A server that runs accounts builds its users' agents with a managed
+    ModelAccess (core.model_access). Those agents' commands must not be able
+    to read the operator's keys out of ``os.environ`` - ``.env`` and
+    ``~/.grid/.env`` are in this process's environment, and a shell started
+    from it inherits them all. The local, unmanaged run (a single user who
+    is the operator) keeps its environment unchanged.
+    """
+    try:
+        from core.credentials import scrubbed_environment
+    except Exception:  # pragma: no cover - a deployment without core.credentials
+        return None
+    access = getattr(factory, "model_access", None)
+    if not getattr(access, "managed", False):
+        return None
+    config = getattr(factory, "config", None)
+    try:
+        return scrubbed_environment(None, config)
+    except Exception:  # pragma: no cover - never hand a shell the raw env on error
+        import os
+        return scrubbed_environment(os.environ, None)
 
 
 def _device_target():
@@ -284,7 +315,9 @@ def bash_tool(
             container_dir = container_path(resolved_dir, factory)
             returncode, stdout, stderr = _run_in_container(command, container_id, container_dir, timeout)
         else:
-            returncode, stdout, stderr = _run_command(command, work_path, timeout)
+            returncode, stdout, stderr = _run_command(
+                command, work_path, timeout, env=_host_environment(factory)
+            )
     except TimeoutError as exc:
         return f"⏱️ {exc}"
     except Exception as exc:
@@ -317,4 +350,11 @@ from utils import tool_effects as _effects  # noqa: E402
 
 TOOL_EFFECTS = {
     "bash_tool": _effects.run("command", "working_dir"),
+}
+
+#: A command runs where the code is: on the chat's device when it has one (the
+#: node's ``shell_exec``), so an auto-run ``${working_directory}`` of it means
+#: the device's own folder (read by core.factory.auto_run).
+TOOL_EXECUTES_ON_DEVICE = {
+    "bash_tool": True,
 }
