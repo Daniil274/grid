@@ -30,14 +30,50 @@
     });
     return buffer;
   }
+  // The same reading rules as js/lib/speakable.js, kept here because this
+  // file is a classic script loaded before the modules. Paths are read by
+  // name, a bare slash pair (`STT/TTS`) whole, and raw payloads stay silent.
+  var SIMPLE_SEGMENT = /^[A-Za-z0-9@$]+$/;
+  function segmentWords(part) {
+    return part
+      .replace(/\.[A-Za-z][\w]{0,4}$/, "")
+      .replace(/^[~$]+/, "")
+      .replace(/[_.-]+/g, " ")
+      .replace(/\*/g, " ")
+      .trim();
+  }
+  function humanizePath(token) {
+    var segments = String(token || "").split(/[/\\]/)
+      .filter(function (part) { return part && part !== "*" && part !== "." && part !== ".."; });
+    if (!segments.length) return "";
+    var words = segments.map(segmentWords).filter(Boolean);
+    if (!words.length) return "";
+    var hasExtension = segments.some(function (part) { return /\.[A-Za-z][\w]{0,4}$/.test(part); });
+    var slashPair = segments.length > 1 && !hasExtension
+      && segments.every(function (part) { return SIMPLE_SEGMENT.test(part); });
+    return slashPair ? words.join(" ") : words[words.length - 1];
+  }
   function speechText(text) {
     return String(text || "")
-      .replace(/```[\s\S]*?(?:```|$)/g, " ")
+      .replace(/(^|\n)[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?\n[ \t]*(?:```|~~~)[ \t]*(?=\n|$)/g, "\n")
+      .replace(/(^|\n)[ \t]*(?:```|~~~)[\s\S]*$/g, "\n")
+      .replace(/```[^`]*```|~~~[^~]*~~~/g, " ")
+      .replace(/<!--[\s\S]*?-->/g, " ")
+      .replace(/<(script|style|svg|iframe|template)\b[\s\S]*?<\/\1\s*>/gi, " ")
+      .replace(/<\/?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*)?\/?>/g, " ")
       .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
       .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/^\s*\|.*\|\s*$/gm, " ")
+      .replace(/\bdata:[^\s)]+/gi, " ")
+      .replace(/\b[0-9a-f]{16,}\b/gi, " ")
       .replace(/https?:\/\/\S+/g, " ")
       .replace(/(?:Context ID|Контекст ID):\s*ctx-[\w-]+/gi, " ")
-      .replace(/<[^>]*>/g, " ").replace(/[`*_#>|~]/g, " ")
+      .replace(/(^|[\s(`])((?:~|\.{1,2})?\/[\w@.*~$/\\-]+|[A-Za-z]:\\[\w@.*~$\\/-]+|[\w@.*~$-]*(?:[/\\][\w@.*~$-]+)+|[\w@*-]+\.[A-Za-z]\w{0,4})(?=[\s,;:)\]!?`]|$)/g,
+        function (match, lead, token) {
+          return /[^\x00-\x7F]/.test(token) ? match : lead + humanizePath(token);
+        })
+      .replace(/[`*_#>|~]/g, " ")
+      .replace(/(\w)_(?=\w)/g, "$1 ")
       .replace(/\s+/g, " ").trim();
   }
   function splitIntoChunks(text, limit = 500) {

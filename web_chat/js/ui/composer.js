@@ -52,9 +52,23 @@ export function createComposer({
   const uploads = () => store.get().uploads ?? { enabled: false, max_file_mb: 25, max_files: 10 };
   const count = (kind) => attachments.filter((item) => item.kind === kind).length;
 
+  // The field's height follows its text, so whatever fills it in code - a
+  // dictation result, a prompt chip, "edit message" - has to grow it exactly as
+  // typing does. While the recording bar stands in for the input (see
+  // `.composer.is-recording .composer__input`) the field has no layout at all
+  // and `scrollHeight` reads 0: writing that as the height left a slit of a
+  // field once it was shown again. A measurement that cannot be taken is
+  // remembered and taken by the next sync that finds the field laid out.
+  let needsMeasure = false;
+
   const resize = () => {
+    if (!input.scrollHeight) {
+      needsMeasure = true;
+      return;
+    }
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, MAX_HEIGHT_PX)}px`;
+    needsMeasure = false;
   };
 
   // The label is the button's text node; the icon before it stays.
@@ -64,14 +78,16 @@ export function createComposer({
   const hasContent = () => Boolean(input.value.trim()) || attachments.length > 0;
   const pending = () => attachments.some((item) => item.pending);
 
-  const syncButtons = ({ streaming, stopping, resumable, restartPending, compacting }) => {
+  const syncButtons = ({ streaming, stopping, resumable, restartPending, compacting, transcribing = false }) => {
     // While the agent works a message can still be sent: the chosen delivery
     // (or the decision model) says when it reaches the agent.
     const recording = root.classList.contains("is-recording");
     sendButton.hidden = Boolean(audioButton) && (recording || !hasContent());
     if (audioButton) {
       audioButton.hidden = !recording && hasContent();
-      audioButton.disabled = !recording && Boolean(streaming || restartPending || compacting);
+      // A recording being recognized is not a recording to stop: the button
+      // waits for the transcription instead of starting a new one.
+      audioButton.disabled = transcribing || (!recording && Boolean(streaming || restartPending || compacting));
     }
     // Only tie the delivery menu to the streaming state, never to the input's
     // text: toggling it on every keystroke shoved the Send / Stop buttons
@@ -83,16 +99,20 @@ export function createComposer({
       ? "The agent is finishing its current step - click to stop it right now"
       : "Stop after the current step";
     stopButton.setAttribute("aria-label", stopping ? "Stop now" : "Stop after the current step");
-    sendButton.disabled = restartPending || compacting || pending() || !hasContent();
+    sendButton.disabled = transcribing || restartPending || compacting || pending() || !hasContent();
     continueButton.disabled = Boolean(restartPending || compacting);
-    continueButton.hidden = recording || streaming || !resumable;
+    continueButton.hidden = recording || transcribing || streaming || !resumable;
     attachButton.disabled = count("image") >= MAX_IMAGES && (!uploads().enabled || count("file") >= uploads().max_files);
     fileInput.setAttribute("accept", uploads().enabled ? "" : ACCEPTED_TYPES.join(","));
     attachButton.title = uploads().enabled ? "Attach files (or paste / drop them)" : "Attach images (or paste / drop them)";
     attachButton.setAttribute("aria-label", uploads().enabled ? "Attach files" : "Attach images");
     input.setAttribute("aria-busy", String(streaming || compacting));
   };
-  const sync = () => syncButtons(store.get());
+  const sync = () => {
+    syncButtons(store.get());
+    // The field is back on screen (or was filled while hidden): measure it now.
+    if (needsMeasure) resize();
+  };
 
   const renderTray = () => {
     tray.replaceChildren(

@@ -53,12 +53,24 @@ export function createAudioRecorder({ onSend, onState = () => {}, onError = () =
       if (id !== epoch) { pendingStream.getTracks().forEach((track) => track.stop()); return; }
       stream = pendingStream;
       context = new AudioContextClass();
-      await context.audioWorklet.addModule('/voice-capture.js');
+      // The worklet is served from the static bundle (PUBLIC_STATIC_FILES in
+      // web_chat/server.py), the same path voice.js uses.
+      const workletAvailable = Boolean(context.audioWorklet && globalThis.AudioWorkletNode);
+      if (workletAvailable) await context.audioWorklet.addModule('/static/voice-capture.js');
       if (id !== epoch) return;
       source = context.createMediaStreamSource(stream);
-      worklet = new AudioWorkletNode(context, 'grid-voice-capture');
+      const receive = (data) => { if (recording && id === epoch && data?.length) chunks.push(new Float32Array(data)); };
+      if (workletAvailable) {
+        worklet = new AudioWorkletNode(context, 'grid-voice-capture');
+        worklet.port.onmessage = (event) => receive(event.data);
+      } else {
+        // Older browsers (and contexts without audioWorklet) have no worklet
+        // module: sample the microphone through a script processor instead of
+        // failing the recording outright.
+        worklet = context.createScriptProcessor(4096, 1, 1);
+        worklet.onaudioprocess = (event) => receive(event.inputBuffer?.getChannelData(0));
+      }
       zeroGain = context.createGain(); zeroGain.gain.value = 0;
-      worklet.port.onmessage = (event) => { if (recording && id === epoch && event.data?.length) chunks.push(new Float32Array(event.data)); };
       source.connect(worklet); worklet.connect(zeroGain); zeroGain.connect(context.destination);
       timer = setTimeout(() => { if (id === epoch) void stop(); }, MAX_SECONDS * 1000);
     } catch (error) {
@@ -71,8 +83,11 @@ export function createAudioRecorder({ onSend, onState = () => {}, onError = () =
     const data = chunks, sampleRate = context?.sampleRate ?? TARGET_RATE; chunks = []; cleanup(); state(false);
     try {
       if (!data.length) throw new Error('No audio was captured');
-      const url = wavDataUrl(encodeWav(data, sampleRate));
-      await onSend?.(url);
+      const wav = encodeWav(data, sampleRate);
+      // The data URL keeps existing callers working; the raw ArrayBuffer is
+      // what the chat needs to transcribe the recording before anything is
+      // sent (POST /api/voice/transcribe takes raw audio/wav bytes).
+      await onSend?.(wavDataUrl(wav), wav);
     } catch (error) { onError(error); }
   }
   return { start, stop, cancel, get recording() { return recording; } };

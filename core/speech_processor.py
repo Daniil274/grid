@@ -50,13 +50,80 @@ except ImportError:
 
 
 def prepare_text_for_tts(text: str) -> str:
-    """Replaces Latin words with Cyrillic transliteration for Silero."""
+    """Make text speakable: drop code/HTML/markdown, then transliterate Latin.
+
+    Called for the local Silero backend (and by Telegram/API callers), so it
+    must never hand raw markup - fenced code, HTML tags, base64 blobs, paths -
+    to the synthesiser. Unspeakable parts are removed *before* transliteration.
+    """
+    if not text:
+        return ""
+
+    # Whole blocks nobody wants to hear.
+    cleaned = _FENCED_CODE_RE.sub(" ", text)
+    cleaned = _UNCLOSED_FENCE_RE.sub(" ", cleaned)
+    cleaned = _UNSPOKEN_HTML_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _HTML_COMMENT_RE.sub(" ", cleaned)
+    # Raw machine payloads.
+    cleaned = _DATA_URL_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\b[0-9a-fA-F]{16,}\b", " ", cleaned)
+
+    # Markdown structure: keep the words, drop the punctuation.
+    cleaned = _IMAGE_RE.sub(" ", cleaned)
+    cleaned = _LINK_RE.sub(r"\1", cleaned)
+    cleaned = _TABLE_SEPARATOR_RE.sub("", cleaned)
+    # Table rows ("| name | value |") read as plain words, not slashes.
+    cleaned = _TABLE_PIPE_RE.sub(" ", cleaned)
+    cleaned = _HEADING_RE.sub("", cleaned)
+    cleaned = _BLOCKQUOTE_RE.sub("", cleaned)
+    cleaned = _LIST_BULLET_RE.sub("", cleaned)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = _EMPHASIS_RE.sub("", cleaned)
+
+    # Paths (``src/app.py``, ``/user/grid/...``, ``C:\\...``) read as words.
+    cleaned = _PATH_TOKEN_RE.sub(lambda m: _humanize_path_like(m.group(0)), cleaned)
+
+    # Collapse whitespace, keeping paragraph breaks.
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+
     def replace_latin_word(m):
         word = m.group(0)
         if not re.search(r"[a-zA-Z]", word):
             return word
         return _latin_to_cyrillic(word)
-    return re.sub(r"[a-zA-Z0-9]+", replace_latin_word, text)
+    return re.sub(r"[a-zA-Z0-9]+", replace_latin_word, cleaned).strip()
+
+
+_FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
+_UNCLOSED_FENCE_RE = re.compile(r"(?:```|~~~).*", re.DOTALL)
+_UNSPOKEN_HTML_BLOCK_RE = re.compile(
+    r"<(script|style|svg|template)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_DATA_URL_RE = re.compile(r"data:[^\s)\]]+")
+_TABLE_SEPARATOR_RE = re.compile(r"^[ \t]*\|?[ \t:|-]+\|[ \t:|-]*$", re.MULTILINE)
+_TABLE_PIPE_RE = re.compile(r"[ \t]*\|[ \t]*")
+_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]*", re.MULTILINE)
+_BLOCKQUOTE_RE = re.compile(r"^[ \t]*>[ \t]?", re.MULTILINE)
+_LIST_BULLET_RE = re.compile(r"^[ \t]*(?:[-*+\u2022]|\d+[.)])[ \t]+", re.MULTILINE)
+_EMPHASIS_RE = re.compile(r"(\*\*|__|\*|_|~~|`)")
+# A single whitespace-free token containing a slash or backslash - that is a
+# path, a URL or a pair like "STT/TTS". Separators are read as "slash" by a
+# synthesiser and the old rule kept only the last segment, so turn them into
+# gaps while keeping every segment.
+_PATH_TOKEN_RE = re.compile(r"(?<!\S)(?=[^\s]*[\\/])[^\s]+")
+
+
+def _humanize_path_like(token: str) -> str:
+    """Turns a path-ish token into plain words without dropping any segment."""
+    cleaned = re.sub(r"[\\/._~$:=?&%#@+,;]+", " ", token)
+    cleaned = cleaned.replace("_", " ").replace("-", " ")
+    return cleaned.strip()
 
 
 # ─── Main class ─────────────────────────────────────────────────────────
@@ -89,17 +156,37 @@ class SpeechProcessor:
         from faster_whisper import WhisperModel
         stt = self._config.get("stt", {})
         device = stt.get("device", "cuda")
+        compute_type = stt.get("compute_type", "float16")
+        # ``model`` names the same thing as ``model_size`` for the local engine;
+        # explicit model wins so one config field means one model everywhere.
+        model_name = stt.get("model") or stt.get("model_size", "large-v3")
         device_index = stt.get("device_index")
         model_kwargs = {}
         if device_index is not None:
             model_kwargs["device_index"] = device_index
-        self._whisper = WhisperModel(
-            stt.get("model_size", "large-v3"),
-            device=device,
-            compute_type=stt.get("compute_type", "float16"),
-            **model_kwargs,
-        )
-        self.stt_model = stt.get("model_size", "large-v3")
+        try:
+            self._whisper = WhisperModel(
+                model_name,
+                device=device,
+                compute_type=compute_type,
+                **model_kwargs,
+            )
+        except Exception as exc:
+            # A CPU-only machine with the default device: cuda must not make
+            # recognition permanently unavailable - retry on CPU in int8.
+            if str(device).lower() != "cuda":
+                raise
+            logger.warning(
+                "Whisper could not load on CUDA (%s); falling back to CPU int8.", exc
+            )
+            device = "cpu"
+            compute_type = "int8"
+            self._whisper = WhisperModel(
+                model_name,
+                device=device,
+                compute_type=compute_type,
+            )
+        self.stt_model = model_name
         self.stt_device = device
         logger.info(f"Whisper loaded (model={self.stt_model}, device={device}).")
 
@@ -147,6 +234,10 @@ class SpeechProcessor:
         import torch
         tts_cfg = self._config.get("tts", {})
         model_path = tts_cfg.get("model_path", "speech-text/model.pt")
+        # ``model`` may name the same .pt file: one field, one model, as in STT.
+        model_field = str(tts_cfg.get("model") or "").strip()
+        if model_field.lower().endswith((".pt", ".onnx")):
+            model_path = model_field
 
         # Absolute path: relative to project root (next to core/)
         if not Path(model_path).is_absolute():
@@ -194,11 +285,16 @@ class SpeechProcessor:
         """Synchronous Whisper call (called in executor). Errors propagate to the caller."""
         self._load_whisper_model()
         stt = self._config.get("stt", {})
-        language = stt.get("language")
+        # The settings pane offers "auto" for language detection; faster-whisper
+        # means "detect it yourself" by *no* language at all, and rejects the
+        # literal string.
+        language = str(stt.get("language") or "").strip()
+        if language.lower() in {"", "auto", "none", "detect"}:
+            language = None
         segments, info = self._whisper.transcribe(
             path,
             beam_size=int(stt.get("beam_size", 5)),
-            language=language or None,
+            language=language,
             condition_on_previous_text=False,
             initial_prompt=stt.get("initial_prompt") or None,
         )
@@ -207,6 +303,36 @@ class SpeechProcessor:
         return text
 
     # ── TTS ──────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _local_voice(tts_cfg) -> str:
+        """The Silero voice: ``speaker`` and ``voice`` mean the same thing.
+
+        ``speaker: xenia`` is the shipped default, so a configured ``voice``
+        wins over it - otherwise ``voice: aidar`` would keep speaking as Xenia.
+        """
+        voice = str(tts_cfg.get("voice") or "").strip()
+        speaker = str(tts_cfg.get("speaker") or "").strip()
+        if speaker and speaker.lower() != "xenia":
+            return speaker
+        return voice or speaker or "xenia"
+
+    @staticmethod
+    def _apply_pronunciations(text: str, pronunciations) -> str:
+        """Replace ``pronunciations`` entries as whole words, case-insensitively."""
+        if not isinstance(pronunciations, dict) or not pronunciations:
+            return text
+        spoken = text
+        for source, pronunciation in pronunciations.items():
+            if not str(source):
+                continue
+            spoken = re.sub(
+                rf"(?<!\w){re.escape(str(source))}(?!\w)",
+                str(pronunciation),
+                spoken,
+                flags=re.IGNORECASE,
+            )
+        return spoken
 
     async def synthesize(self, text: str, out_dir: str, speaker: Optional[str] = None, format: str = "ogg") -> str:
         """
@@ -237,10 +363,12 @@ class SpeechProcessor:
         self._load_silero_model()
 
         tts_cfg = self._config.get("tts", {})
-        effective_speaker = speaker or tts_cfg.get("speaker", "xenia")
+        effective_speaker = speaker or self._local_voice(tts_cfg)
         sample_rate = tts_cfg.get("sample_rate", 48000)
 
-        prepared = prepare_text_for_tts(text).strip()
+        prepared = prepare_text_for_tts(
+            self._apply_pronunciations(text, tts_cfg.get("pronunciations"))
+        ).strip()
         
         # Split long text into chunks to avoid "Model couldn't generate your text, probably it's too long"
         # Max length for Silero ~800-1000 characters.
@@ -343,7 +471,7 @@ class SpeechProcessor:
         self._load_silero_model()
 
         tts_cfg = self._config.get("tts", {})
-        effective_speaker = speaker or tts_cfg.get("speaker", "xenia")
+        effective_speaker = speaker or self._local_voice(tts_cfg)
         sample_rate = tts_cfg.get("sample_rate", 48000)
 
         out_path = Path(out_dir)

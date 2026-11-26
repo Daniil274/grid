@@ -2,6 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
+const {speechText,splitIntoChunks}=require('../web_chat/voice.js');
 const flush=async()=>{for(let i=0;i<25;i++)await Promise.resolve();};
 function harness(decide, tts=false){
  const nodes=new Map(), intervals=[], submitted=[], decisions=[], audios=[], commands=[];
@@ -63,4 +64,31 @@ test('acoustic onset pauses speech; semantic ignore resumes the same audio',asyn
  await h.utterance('Ага');await h.tick();
  assert.equal(h.audios[0].pauses,1);assert.equal(h.audios[0].plays,2);
  assert.equal(h.submitted.length,0);h.ui.cleanup();await speaking;
+});
+
+test('voice speech text skips code, tags and raw payloads',()=>{
+ assert.equal(speechText('```js\nvar x = 1;\n```'),'');
+ assert.equal(speechText('~~~\nnot read\n~~~'),'');
+ assert.equal(speechText('a <b>bold</b> word'),'a bold word');
+ assert.equal(speechText('x <script>alert(1)</script> y'),'x y');
+ assert.equal(speechText('warn <!-- hidden --> now'),'warn now');
+ assert.equal(speechText('| a | b |\n| --- | --- |'),'');
+ assert.equal(speechText('shot data:image/png;base64,AAAA here'),'shot here');
+ assert.equal(speechText('hash 0123456789abcdef0123456789abcdef end'),'hash end');
+});
+
+test('voice speech text reads slash pairs and paths without losing the sense',()=>{
+ assert.equal(speechText('STT/TTS'),'STT TTS');
+ assert.equal(speechText('switch yes/no'),'switch yes no');
+ assert.equal(speechText('input/output'),'input output');
+ assert.equal(speechText('see /api/workspace/files/project/docs/spec.pdf'),'see spec');
+ assert.equal(speechText('open `src/app.py` now'),'open app now');
+ assert.equal(speechText('и/или это'),'и/или это');
+ assert.equal(speechText('upgrade to v2.11.0'),'upgrade to v2.11.0');
+});
+
+test('voice chunks stay inside the synthesis limit',()=>{
+ const chunks=splitIntoChunks('word '.repeat(400));
+ assert.ok(chunks.length>1);
+ for(const chunk of chunks)assert.ok(chunk.length<=500,chunk.length);
 });

@@ -25,7 +25,9 @@ Routes (registered via ``register_voice_routes(app, deployment)``):
 - ``GET  /api/voice/status``
 - ``POST /api/voice/transcribe``  — raw ``audio/wav`` body (not multipart),
   mono PCM16, 8–48 kHz, ≤ 60 s, ≤ 4 MiB → ``{"text", "elapsed_ms"}``.
-- ``POST /api/voice/synthesize`` — ``{"text"}`` ≤ 4000 chars → WAV bytes.
+- ``POST /api/voice/synthesize`` — ``{"text"}`` ≤ 4000 chars → WAV bytes,
+  or MP3 bytes when a remote provider answered and no ``ffmpeg`` is there
+  to transcode them; the browser plays both.
 - ``POST /api/voice/warmup``     — ``{"tts": false}``, STT always, TTS
   optional, executed off the event loop.
 """
@@ -38,6 +40,7 @@ import importlib.util
 import logging
 import os
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -63,6 +66,7 @@ DEFAULT_VOICE_CONFIG: Dict[str, Any] = {
     # Off unless the config turns it on (voice.enabled: true).
     "enabled": False,
     "stt": {
+        "backend": "faster-whisper",
         "model_size": "small",
         "device": "cuda",
         "compute_type": "int8_float16",
@@ -79,7 +83,50 @@ DEFAULT_VOICE_CONFIG: Dict[str, Any] = {
 }
 
 OPENROUTER_TTS_URL = "https://openrouter.ai/api/v1/audio/speech"
+OPENAI_TTS_URL = "https://api.openai.com/v1/audio/speech"
+OPENAI_STT_BASE_URL = "https://api.openai.com/v1"
+OPENROUTER_STT_BASE_URL = "https://openrouter.ai/api/v1"
 TEMPORARY_TTS_STATUSES = {429, 502, 503, 524, 529}
+
+#: Provider/backend names that keep the local engine.
+LOCAL_STT_BACKENDS = frozenset({"", "auto", "local", "none", "faster-whisper", "faster_whisper", "fasterwhisper"})
+LOCAL_TTS_BACKENDS = frozenset({"", "auto", "local", "none", "silero", "windows"})
+
+#: faster-whisper model sizes. A remote provider must never be sent one of
+#: these as a model id (``small`` is the local default, not an OpenAI model).
+LOCAL_WHISPER_MODELS = frozenset(
+    {
+        "tiny",
+        "tiny.en",
+        "base",
+        "base.en",
+        "small",
+        "small.en",
+        "medium",
+        "medium.en",
+        "large",
+        "large-v1",
+        "large-v2",
+        "large-v3",
+        "large-v3-turbo",
+        "turbo",
+        "distil-small.en",
+        "distil-medium.en",
+        "distil-large-v2",
+        "distil-large-v3",
+    }
+)
+
+#: Silero's default speaker. Kept so a legacy ``speaker: xenia`` never leaks
+#: into a remote provider's ``voice`` (and never overrides ``voice: aidar``).
+DEFAULT_LOCAL_TTS_VOICE = "xenia"
+
+DEFAULT_REMOTE_STT_MODELS = {"openai": "whisper-1", "openrouter": "openai/whisper-large-v3"}
+DEFAULT_REMOTE_TTS_MODELS = {"openai": "gpt-4o-mini-tts", "openrouter": "x-ai/grok-voice-tts-1.0"}
+DEFAULT_REMOTE_TTS_VOICES = {"openai": "alloy", "openrouter": "eve"}
+DEFAULT_REMOTE_STT_MODEL = "whisper-1"
+DEFAULT_REMOTE_TTS_MODEL = "tts-1"
+DEFAULT_REMOTE_TTS_VOICE = "alloy"
 
 MAX_UPLOAD_SIZE = 4 * 1024 * 1024  # 4 MiB
 MAX_AUDIO_DURATION_SEC = 60
@@ -313,6 +360,11 @@ class VoiceService:
 
         tts_raw = raw.get("tts") if isinstance(raw.get("tts"), dict) else {}
         model_path = tts_raw.get("model_path")
+        # For the local engine ``model`` and ``model_path`` name the same file:
+        # ``model: speech-text/model.pt`` must not be mistaken for a remote id.
+        local_model = str(tts_raw.get("model") or "").strip()
+        if not model_path and local_model.lower().endswith((".pt", ".onnx")):
+            model_path = local_model
         if model_path:
             path = Path(str(model_path))
             if not path.is_absolute():
@@ -339,30 +391,295 @@ class VoiceService:
 
     # ── Status (no imports, no model loading) ─────────────────────────────
 
+    # ── Provider / backend resolution ─────────────────────────────────────
+
+    def _provider_entries(self) -> Dict[str, Any]:
+        """Provider definitions: the config's ``providers`` section, then the registry.
+
+        The registry (``catalog/providers.yaml`` plus the config) wins on a name
+        clash; a provider declared only in this document still resolves.
+        """
+        entries: Dict[str, Any] = {}
+        try:
+            raw = self._deployment.voice_config_dict() or {}
+            providers = raw.get("providers") if isinstance(raw, dict) else None
+            if isinstance(providers, dict):
+                entries.update(providers)
+        except Exception:
+            pass
+        try:
+            registry = self._deployment.model_registry()
+            providers = getattr(registry, "providers", None)
+            if isinstance(providers, dict) and providers:
+                entries.update(providers)
+        except Exception:
+            pass
+        return entries
+
+    def _resolve_provider(self, provider_key: Any) -> Dict[str, Any]:
+        """The definition of *provider_key* (base URL, key source, headers...)."""
+        key = str(provider_key or "").strip()
+        if not key:
+            return {}
+        entry = self._provider_entries().get(key)
+        if entry is None:
+            return {}
+        if hasattr(entry, "model_dump"):
+            try:
+                entry = entry.model_dump()
+            except Exception:
+                entry = dict(vars(entry))
+        resolved = dict(entry) if isinstance(entry, dict) else {}
+        # A provider may list several keys (api_keys) without a single
+        # api_key_env: the first one is the natural default for voice.
+        if not resolved.get("api_key_env") and not resolved.get("api_key"):
+            for key in resolved.get("api_keys") or []:
+                if isinstance(key, dict) and (key.get("api_key_env") or key.get("api_key")):
+                    resolved["api_key_env"] = key.get("api_key_env")
+                    resolved["api_key"] = key.get("api_key")
+                    break
+        return resolved
+
+    @staticmethod
+    def _provider_is_local(provider: Any) -> bool:
+        name = str(provider or "").strip().lower()
+        return not name or name in {"local", "none", "faster-whisper", "faster_whisper", "fasterwhisper"}
+
+    @staticmethod
+    def _is_local_whisper_model(model: Any) -> bool:
+        """Whether *model* names a faster-whisper size rather than a remote id."""
+        return str(model or "").strip().lower() in LOCAL_WHISPER_MODELS
+
+    @staticmethod
+    def _remote_stt_model(stt: Dict[str, Any], name: str) -> str:
+        """The model id to send to a provider: explicit, else a working default.
+
+        ``small`` (or any faster-whisper size) in ``stt.model`` is a leftover of
+        the local setup, not a model the provider knows, so it is ignored.
+        """
+        model = str(stt.get("model") or "").strip()
+        if model and not VoiceService._is_local_whisper_model(model):
+            return model
+        return DEFAULT_REMOTE_STT_MODELS.get(name, DEFAULT_REMOTE_STT_MODEL)
+
+    def _stt_is_remote(self, config: Dict[str, Any]) -> bool:
+        stt = config.get("stt", {}) if isinstance(config.get("stt"), dict) else {}
+        provider = stt.get("provider")
+        backend = str(stt.get("backend") or "faster-whisper").strip().lower()
+        if not self._provider_is_local(provider):
+            return True
+        if backend in LOCAL_STT_BACKENDS:
+            return False
+        return True
+
+    def _stt_backend_name(self, config: Dict[str, Any]) -> str:
+        stt = config.get("stt", {}) if isinstance(config.get("stt"), dict) else {}
+        provider = str(stt.get("provider") or "").strip()
+        if provider and not self._provider_is_local(provider):
+            return provider
+        backend = str(stt.get("backend") or "faster-whisper").strip()
+        return backend or "faster-whisper"
+
+    @staticmethod
+    def _transcriptions_url(base_url: str) -> str:
+        url = str(base_url or "").strip().rstrip("/")
+        if not url:
+            return ""
+        if url.endswith("/audio/transcriptions"):
+            return url
+        return f"{url}/audio/transcriptions"
+
+    def _effective_stt(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """STT settings with the provider resolved into URL, key, headers, model."""
+        stt = dict(config.get("stt") or {}) if isinstance(config.get("stt"), dict) else {}
+        effective: Dict[str, Any] = dict(stt)
+        remote = self._stt_is_remote(config)
+        effective["remote"] = remote
+        effective["backend_name"] = self._stt_backend_name(config)
+        provider_key = str(stt.get("provider") or "").strip()
+        provider = self._resolve_provider(provider_key) if provider_key else {}
+
+        if not remote:
+            effective["model"] = stt.get("model") or stt.get("model_size") or "small"
+            return effective
+
+        backend = str(stt.get("backend") or "").strip().lower()
+        name = provider_key.lower() or backend or "openai"
+        base_url = stt.get("base_url") or provider.get("base_url") or ""
+        if not base_url:
+            if name == "openai":
+                base_url = OPENAI_STT_BASE_URL
+            elif name == "openrouter":
+                base_url = OPENROUTER_STT_BASE_URL
+        effective["url"] = self._transcriptions_url(str(base_url))
+        env = (
+            stt.get("api_key_env")
+            or provider.get("api_key_env")
+            or ("OPENAI_API_KEY" if name == "openai" else "OPENROUTER_API_KEY")
+        )
+        effective["api_key_env"] = env
+        effective["api_key"] = (
+            stt.get("api_key") or provider.get("api_key") or (os.getenv(str(env)) if env else None)
+        )
+        effective["model"] = self._remote_stt_model(stt, name)
+        headers = provider.get("default_headers")
+        effective["headers"] = dict(headers) if isinstance(headers, dict) else {}
+        effective["timeout"] = float(stt.get("timeout") or provider.get("timeout") or 60.0)
+        return effective
+
+    def _tts_backend(self, config: Dict[str, Any]) -> str:
+        tts = config.get("tts", {}) if isinstance(config.get("tts"), dict) else {}
+        backend = str(tts.get("backend") or "silero").strip().lower()
+        provider = str(tts.get("provider") or "").strip()
+        if backend == "auto":
+            if provider:
+                return provider.lower()
+            model_path = Path(str(tts.get("model_path", "")))
+            if model_path.is_file():
+                return "silero"
+            return "windows" if windows_speech.available() else "silero"
+        if provider:
+            return provider.lower()
+        return backend or "silero"
+
+    def _tts_is_remote(self, config: Dict[str, Any]) -> bool:
+        return self._tts_backend(config) not in LOCAL_TTS_BACKENDS
+
+    @staticmethod
+    def _speech_url(base_url: str) -> str:
+        url = str(base_url or "").strip().rstrip("/")
+        if not url:
+            return ""
+        if url.endswith("/audio/speech"):
+            return url
+        if url.endswith("/audio"):
+            return f"{url}/speech"
+        return f"{url}/audio/speech"
+
+    @staticmethod
+    def local_tts_voice(tts: Dict[str, Any]) -> str:
+        """The Silero/Windows voice: ``voice`` and ``speaker`` mean the same.
+
+        ``speaker: xenia`` is the shipped default, so a configured ``voice``
+        wins over it (otherwise ``voice: aidar`` next to the default speaker
+        would silently keep speaking as Xenia).
+        """
+        voice = str(tts.get("voice") or "").strip()
+        speaker = str(tts.get("speaker") or "").strip()
+        if speaker and speaker.lower() != DEFAULT_LOCAL_TTS_VOICE:
+            return speaker
+        return voice or speaker or DEFAULT_LOCAL_TTS_VOICE
+
+    @staticmethod
+    def _remote_tts_model(tts: Dict[str, Any], name: str) -> str:
+        """The provider's model: explicit, else its working default."""
+        model = str(tts.get("model") or "").strip()
+        if model and not model.endswith((".pt", ".onnx")):
+            return model
+        return DEFAULT_REMOTE_TTS_MODELS.get(name, DEFAULT_REMOTE_TTS_MODEL)
+
+    @staticmethod
+    def _remote_tts_voice(tts: Dict[str, Any], name: str) -> str:
+        """The provider's voice; the local default ``xenia`` is not sent as is."""
+        voice = str(tts.get("voice") or "").strip()
+        if voice:
+            return voice
+        speaker = str(tts.get("speaker") or "").strip()
+        if speaker and speaker.lower() != DEFAULT_LOCAL_TTS_VOICE:
+            return speaker
+        return DEFAULT_REMOTE_TTS_VOICES.get(name, DEFAULT_REMOTE_TTS_VOICE)
+
+    def _effective_tts(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """TTS settings with the provider resolved into URL, key, headers, model, voice."""
+        tts = dict(config.get("tts") or {}) if isinstance(config.get("tts"), dict) else {}
+        backend = self._tts_backend(config)
+        effective: Dict[str, Any] = dict(tts)
+        effective["backend"] = backend
+        effective["remote"] = backend not in LOCAL_TTS_BACKENDS
+        if not effective["remote"]:
+            effective["voice"] = self.local_tts_voice(tts)
+            return effective
+
+        provider_key = str(tts.get("provider") or "").strip()
+        provider = self._resolve_provider(provider_key) if provider_key else {}
+        name = (provider_key or backend or "openrouter").lower()
+        base_url = tts.get("base_url") or provider.get("base_url") or ""
+        if base_url:
+            effective["url"] = self._speech_url(str(base_url))
+        elif name == "openai":
+            effective["url"] = OPENAI_TTS_URL
+        elif name == "openrouter":
+            effective["url"] = OPENROUTER_TTS_URL
+        else:
+            # No base URL anywhere: leave it empty so status explains what is
+            # missing instead of silently posting at an unrelated provider.
+            effective["url"] = ""
+
+        env = (
+            tts.get("api_key_env")
+            or provider.get("api_key_env")
+            or ("OPENAI_API_KEY" if name == "openai" else "OPENROUTER_API_KEY")
+        )
+        effective["api_key_env"] = env
+        effective["api_key"] = (
+            tts.get("api_key") or provider.get("api_key") or (os.getenv(str(env)) if env else None)
+        )
+        effective["model"] = self._remote_tts_model(tts, name)
+        effective["voice"] = self._remote_tts_voice(tts, name)
+        headers = provider.get("default_headers")
+        effective["headers"] = dict(headers) if isinstance(headers, dict) else {}
+        effective["response_format"] = tts.get("response_format") or "mp3"
+        effective["timeout"] = float(tts.get("timeout") or provider.get("timeout") or 60.0)
+        return effective
+
     def get_status(self) -> Dict[str, Any]:
         config = self.voice_config()
         stt_cfg = config.get("stt", {})
         tts_cfg = config.get("tts", {})
 
-        stt_available = _module_available("faster_whisper")
+        stt_remote = self._stt_is_remote(config)
+        effective_stt = self._effective_stt(config)
+        stt_backend = self._stt_backend_name(config)
+        stt_provider = str(stt_cfg.get("provider") or "").strip() or None
+        if stt_remote:
+            # The model may come from DEFAULT_REMOTE_STT_MODELS: judging by the
+            # raw config would call a perfectly working provider broken.
+            stt_available = bool(
+                effective_stt.get("url")
+                and effective_stt.get("model")
+                and effective_stt.get("api_key")
+            )
+            stt_model = effective_stt.get("model")
+            stt_device = "remote"
+        else:
+            stt_available = _module_available("faster_whisper")
+            stt_model = stt_cfg.get("model") or stt_cfg.get("model_size", "small")
+            stt_device = stt_cfg.get("device", "cuda")
+
         torch_available = _module_available("torch")
         model_path = Path(str(tts_cfg.get("model_path", "")))
         tts_model_found = model_path.exists()
         backend = self._tts_backend(config)
+        tts_remote = backend not in LOCAL_TTS_BACKENDS
+        effective_tts = self._effective_tts(config)
+        tts_provider = str(tts_cfg.get("provider") or "").strip() or (backend if tts_remote else None)
         windows_available = backend == "windows" and windows_speech.available()
-        openrouter_available = backend == "openrouter" and bool(
-            os.getenv(str(tts_cfg.get("api_key_env", "OPENROUTER_API_KEY")))
-            and tts_cfg.get("model") and tts_cfg.get("voice")
+        remote_available = tts_remote and bool(
+            effective_tts.get("url")
+            and effective_tts.get("api_key")
+            and effective_tts.get("model")
         )
 
         issues: list = []
-        if not stt_available:
+        if stt_remote and not stt_available:
+            issues.append(self._remote_stt_issue(effective_stt))
+        elif not stt_remote and not stt_available:
             issues.append(
                 "faster-whisper is not installed; STT unavailable "
                 "(pip install faster-whisper)"
             )
-        if backend == "openrouter" and not openrouter_available:
-            issues.append("OpenRouter TTS needs model, voice and its API key environment variable.")
+        if tts_remote and not remote_available:
+            issues.append(self._remote_tts_issue(effective_tts))
         elif backend == "windows" and not windows_available:
             issues.append("Windows speech is unavailable; install a Russian Windows voice or configure Silero.")
         elif backend == "silero" and not torch_available:
@@ -372,53 +689,103 @@ class VoiceService:
                 f"Silero TTS model not found at {model_path}; "
                 "set voice.tts.model_path or place speech-text/model.pt"
             )
-        if not config.get("enabled", False):
+        if not self.enabled(config):
             issues.append("Voice features are disabled in configuration")
 
         status = {
-            "enabled": bool(config.get("enabled", False)),
+            "enabled": self.enabled(config),
             "stt_available": stt_available,
-            "tts_available": openrouter_available or windows_available or (backend == "silero" and torch_available and tts_model_found),
+            "tts_available": remote_available or windows_available or (backend == "silero" and torch_available and tts_model_found),
+            "stt_backend": stt_backend,
+            "stt_provider": stt_provider,
+            "tts_provider": tts_provider,
             "tts_backend": backend,
             "stt_ready": self._stt_ready,
             "tts_ready": self._tts_ready,
             "issues": issues,
-            "stt_model": stt_cfg.get("model_size", "small"),
-            "stt_device": stt_cfg.get("device", "cuda"),
-            "tts_device": "remote" if backend == "openrouter" else tts_cfg.get("device", "cpu"),
+            "stt_model": stt_model,
+            "stt_device": stt_device,
+            "tts_model": (
+                effective_tts.get("model")
+                if tts_remote
+                else (str(model_path) if backend == "silero" else None)
+            ),
+            "tts_voice": (
+                effective_tts.get("voice") if tts_remote else self.local_tts_voice(tts_cfg)
+            ),
+            "providers": self.providers_status(),
+            "tts_device": "remote" if tts_remote else tts_cfg.get("device", "cpu"),
         }
         return status
 
-    def _tts_backend(self, config: Dict[str, Any]) -> str:
-        tts = config.get("tts", {})
-        backend = tts.get("backend", "silero")
-        if backend == "auto":
-            return "silero" if Path(tts["model_path"]).is_file() else ("windows" if windows_speech.available() else "silero")
-        if backend not in {"silero", "windows", "openrouter"}:
-            raise VoiceUnavailableError("voice.tts.backend must be auto, silero, windows or openrouter")
-        return backend
+    def _remote_stt_issue(self, effective_stt: Dict[str, Any]) -> str:
+        """A human-readable reason remote STT is not usable yet."""
+        missing = []
+        if not effective_stt.get("url"):
+            missing.append("a base URL (voice.stt.base_url or voice.stt.provider)")
+        if not effective_stt.get("model"):
+            missing.append("a model (voice.stt.model)")
+        if not effective_stt.get("api_key"):
+            env = effective_stt.get("api_key_env") or "OPENAI_API_KEY"
+            missing.append(f"an API key in {env}")
+        if not missing:
+            return "Remote STT is not configured."
+        return "Remote STT needs " + ", ".join(missing) + "."
 
-    @staticmethod
-    def _openrouter_synthesize(text: str, directory: str, tts: Dict[str, Any]) -> str:
-        key_env = str(tts.get("api_key_env", "OPENROUTER_API_KEY"))
-        api_key = os.getenv(key_env)
+    def _remote_tts_issue(self, effective_tts: Dict[str, Any]) -> str:
+        """A human-readable reason remote TTS is not usable yet."""
+        missing = []
+        if not effective_tts.get("url"):
+            missing.append("a base URL (voice.tts.base_url or voice.tts.provider)")
+        if not effective_tts.get("model"):
+            missing.append("a model (voice.tts.model)")
+        if not effective_tts.get("api_key"):
+            env = effective_tts.get("api_key_env") or "OPENROUTER_API_KEY"
+            missing.append(f"an API key in {env}")
+        if not missing:
+            return "Remote TTS is not configured."
+        return "Remote TTS needs " + ", ".join(missing) + "."
+
+    def providers_status(self) -> Dict[str, Any]:
+        """Every known provider with its key source and whether the key is set.
+
+        The settings UI lists this so a user picks a provider that actually
+        works instead of guessing whether ``OPENAI_API_KEY`` exists.
+        """
+        result: Dict[str, Any] = {}
+        for name in self._provider_entries():
+            entry = self._resolve_provider(name)
+            env = entry.get("api_key_env")
+            api_key = entry.get("api_key")
+            result[str(name)] = {
+                "base_url": entry.get("base_url"),
+                "api_key_env": env,
+                "has_key": bool(api_key or (env and os.getenv(str(env)))),
+            }
+        return result
+
+    def _openrouter_synthesize(self, text: str, directory: str, tts: Dict[str, Any]) -> str:
+        """Remote OpenAI-compatible TTS: any provider, ``openai`` or ``openrouter``."""
+        effective = self._effective_tts({"tts": dict(tts or {})})
+        api_key = effective.get("api_key")
         if not api_key:
-            raise VoiceUnavailableError(f"OpenRouter TTS API key is missing in {key_env}")
-        spoken_text = text
-        for source, pronunciation in (tts.get("pronunciations") or {}).items():
-            spoken_text = re.sub(rf"(?<!\w){re.escape(str(source))}(?!\w)", str(pronunciation), spoken_text, flags=re.IGNORECASE)
+            key_env = effective.get("api_key_env") or "OPENROUTER_API_KEY"
+            raise VoiceUnavailableError(f"Remote TTS API key is missing in {key_env}")
+        spoken_text = self._apply_pronunciations(text, tts.get("pronunciations"))
+        headers = {"Authorization": f"Bearer {api_key}"}
+        headers.update(effective.get("headers") or {})
         body = {
-            "model": str(tts.get("model", "x-ai/grok-voice-tts-1.0")),
-            "voice": str(tts.get("voice", "eve")),
+            "model": str(effective.get("model")),
+            "voice": str(effective.get("voice")),
             "input": spoken_text,
-            "response_format": "mp3",
+            "response_format": str(effective.get("response_format") or "mp3"),
         }
         response = None
-        with httpx.Client(timeout=float(tts.get("timeout", 60)), trust_env=False) as client:
+        with httpx.Client(timeout=float(effective.get("timeout", 60)), trust_env=False) as client:
             for attempt in range(4):
                 response = client.post(
-                    str(tts.get("base_url", OPENROUTER_TTS_URL)),
-                    headers={"Authorization": f"Bearer {api_key}"},
+                    str(effective.get("url") or OPENROUTER_TTS_URL),
+                    headers=headers,
                     json=body,
                 )
                 if response.status_code not in TEMPORARY_TTS_STATUSES or attempt == 3:
@@ -427,30 +794,72 @@ class VoiceService:
         assert response is not None
         response.raise_for_status()
         content_type = response.headers.get("content-type", "").split(";", 1)[0]
-        if content_type != "audio/mpeg" or len(response.content) < 1024:
-            raise RuntimeError(f"OpenRouter TTS returned {content_type or 'unknown content'} instead of MP3 audio")
-        mp3_path = Path(directory) / "openrouter-speech.mp3"
-        wav_path = Path(directory) / "openrouter-speech.wav"
-        mp3_path.write_bytes(response.content)
+        content = response.content
+        wav_path = Path(directory) / "remote-speech.wav"
+        if content_type in {"audio/wav", "audio/x-wav", "audio/wave"} or content[:4] == b"RIFF":
+            wav_path.write_bytes(content)
+            return str(wav_path)
+        # ``content_type`` is what the provider says; the first frames are what
+        # the bytes are. A provider that mislabels its payload must not send a
+        # JSON error body to the browser as if it were speech.
+        mp3_signature = content[:3] == b"ID3" or (
+            len(content) >= 2 and content[0] == 0xFF and (content[1] & 0xE0) == 0xE0
+        )
+        if content_type not in {"audio/mpeg", "audio/mp3"} and not mp3_signature:
+            raise RuntimeError(
+                f"Remote TTS returned {content_type or 'unknown content'} instead of WAV or MP3 audio"
+            )
+        if content_type in {"audio/mpeg", "audio/mp3"} and not mp3_signature and len(content) < 1024:
+            raise RuntimeError(
+                f"Remote TTS returned {content_type or 'unknown content'} instead of WAV or MP3 audio"
+            )
+        mp3_path = Path(directory) / "remote-speech.mp3"
+        mp3_path.write_bytes(content)
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            # Every browser plays MP3 natively (``new Audio(URL.createObjectURL(blob))``),
+            # so a host without ffmpeg still speaks: the bytes go out as they came.
+            return str(mp3_path)
         result = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(mp3_path),
-             "-ac", "1", "-ar", str(int(tts.get("sample_rate", 24000))), "-c:a", "pcm_s16le", str(wav_path)],
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(mp3_path),
+             "-ac", "1", "-ar", str(int(tts.get("sample_rate", effective.get("sample_rate", 24000)))), "-c:a", "pcm_s16le", str(wav_path)],
             capture_output=True, timeout=45,
         )
         if result.returncode or not wav_path.exists():
             detail = result.stderr.decode("utf-8", errors="replace")[-600:]
-            raise RuntimeError(f"Could not decode OpenRouter TTS audio: {detail}")
+            raise RuntimeError(f"Could not decode remote TTS audio: {detail}")
         return str(wav_path)
 
     def _synthesize_file(self, text: str, directory: str) -> str:
         config = self._processor._config
         backend = self._tts_backend(config)
-        if backend == "openrouter":
+        if backend not in LOCAL_TTS_BACKENDS:
             return self._openrouter_synthesize(text, directory, config["tts"])
         if backend == "windows":
-            return windows_speech.synthesize(text, directory, sample_rate=int(config["tts"].get("sample_rate", 24000)))
+            spoken_text = self._apply_pronunciations(text, config["tts"].get("pronunciations"))
+            return windows_speech.synthesize(spoken_text, directory, sample_rate=int(config["tts"].get("sample_rate", 24000)))
         return self._processor._sync_synthesize(text, directory, None, "wav")
 
+    @staticmethod
+    def _apply_pronunciations(text: str, pronunciations: Any) -> str:
+        """Replace ``pronunciations`` entries (whole words, no case sensitivity).
+
+        The same dictionary serves every engine: local Silero, Windows and the
+        remote providers all speak only the words it defines.
+        """
+        if not isinstance(pronunciations, dict) or not pronunciations:
+            return text
+        spoken = text
+        for source, pronunciation in pronunciations.items():
+            if not str(source):
+                continue
+            spoken = re.sub(
+                rf"(?<!\w){re.escape(str(source))}(?!\w)",
+                str(pronunciation),
+                spoken,
+                flags=re.IGNORECASE,
+            )
+        return spoken
     # ── Busy-slot bookkeeping (bounded backlog: exactly one slot per engine)
 
     def _try_acquire(self, engine: str) -> bool:
@@ -493,8 +902,57 @@ class VoiceService:
 
     # ── Worker thread bodies (temp dir lifecycle fully inside the thread) ──
 
+    def _remote_transcribe(self, wav_bytes: bytes, stt: Dict[str, Any]) -> str:
+        """POST ``audio.wav`` to an OpenAI-compatible ``/audio/transcriptions``."""
+        url = str(stt.get("url") or "")
+        if not url:
+            raise VoiceUnavailableError("Remote STT has no base URL; set voice.stt.base_url or voice.stt.provider")
+        api_key = stt.get("api_key")
+        if not api_key:
+            key_env = stt.get("api_key_env") or "OPENAI_API_KEY"
+            raise VoiceUnavailableError(f"Remote STT API key is missing in {key_env}")
+        headers = {"Authorization": f"Bearer {api_key}"}
+        headers.update(stt.get("headers") or {})
+        data = {"model": str(stt.get("model"))}
+        # The settings pane offers "auto": a provider detects the language when
+        # none is sent, and does not accept the literal string.
+        language = str(stt.get("language") or "").strip()
+        if language.lower() in {"", "auto", "none", "detect"}:
+            language = None
+        if language:
+            data["language"] = str(language)
+        prompt = stt.get("initial_prompt")
+        if prompt:
+            data["prompt"] = str(prompt)
+        files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
+
+        response = None
+        with httpx.Client(timeout=float(stt.get("timeout") or 60.0), trust_env=False) as client:
+            for attempt in range(4):
+                response = client.post(url, headers=headers, files=files, data=data)
+                if response.status_code not in TEMPORARY_TTS_STATUSES or attempt == 3:
+                    break
+                time.sleep(min(4.0, 0.5 * (2**attempt)))
+        assert response is not None
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError:
+            return response.text.strip()
+        if isinstance(payload, dict):
+            return str(payload.get("text") or "").strip()
+        return str(payload).strip()
+
     def _stt_work(self, wav_bytes: bytes) -> Dict[str, Any]:
         try:
+            config = getattr(self._processor, "_config", None) or self.voice_config()
+            effective = self._effective_stt(config)
+            if effective.get("remote"):
+                started = time.monotonic()
+                text = self._remote_transcribe(wav_bytes, effective)
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                self._stt_ready = True
+                return {"text": text, "elapsed_ms": elapsed_ms}
             with tempfile.TemporaryDirectory(prefix="grid-voice-stt-") as tmp:
                 audio_path = str(Path(tmp) / "audio.wav")
                 Path(audio_path).write_bytes(wav_bytes)
@@ -518,6 +976,10 @@ class VoiceService:
 
     def _stt_warmup_work(self) -> Dict[str, Any]:
         try:
+            config = getattr(self._processor, "_config", None) or self.voice_config()
+            if self._stt_is_remote(config):
+                # No local model to load: a remote endpoint has no warmup.
+                return {"warmed": True, "remote": True}
             with tempfile.TemporaryDirectory(prefix="grid-voice-stt-warmup-") as tmp:
                 audio_path = str(Path(tmp) / "silence.wav")
                 Path(audio_path).write_bytes(_silence_wav())
@@ -547,13 +1009,85 @@ class VoiceService:
     # ── Public operations ─────────────────────────────────────────────────
 
     def _ensure_enabled(self, config: Dict[str, Any]) -> None:
-        if not config.get("enabled", False):
-            raise VoiceDisabledError("Voice features are disabled in configuration")
+        if not self.enabled(config):
+            raise VoiceDisabledError(
+                "Voice features are disabled in configuration: install faster-whisper "
+                "(speech in) and torch with the Silero model (speech out), configure "
+                "voice.stt.provider / voice.tts.provider, or set voice.enabled: true"
+            )
+
+    #: Names that keep the local engine; a ``provider`` of this shape says
+    #: nothing new about whether the user wants voice at all.
+    _LOCAL_PROVIDER_NAMES = frozenset(
+        {
+            "",
+            "auto",
+            "local",
+            "none",
+            "faster-whisper",
+            "faster_whisper",
+            "fasterwhisper",
+            "silero",
+            "windows",
+        }
+    )
+
+    def enabled(self, config: Optional[Dict[str, Any]] = None) -> bool:
+        """Whether speech is offered: ``voice.enabled``, or a working engine.
+
+        ``voice.enabled: true`` is the plain switch. A user who configured a
+        remote STT or TTS provider (``voice.stt.provider: openai`` and the
+        like) has asked for voice by that very act, so the routes must not
+        answer 403 "disabled" to a setup that is complete. The same holds for
+        a local engine that is actually installed - ``faster-whisper`` for
+        speech in, ``torch`` with the Silero model (or Windows voices) for
+        speech out: refusing those would hide a working microphone and
+        read-aloud button behind a config default.
+        """
+        config = self.voice_config() if config is None else config
+        if config.get("enabled") is True:
+            return True
+        for section in ("stt", "tts"):
+            part = config.get(section)
+            if not isinstance(part, dict):
+                continue
+            provider = str(part.get("provider") or "").strip().lower()
+            if provider not in self._LOCAL_PROVIDER_NAMES:
+                return True
+        return self._local_engine_available(config)
+
+    def _local_engine_available(self, config: Dict[str, Any]) -> bool:
+        """Whether a local engine named by *config* exists on this machine.
+
+        Cheap probes only: an import spec, a file, a platform check. Missing
+        bits do not hide the controls from the page; the routes then answer
+        503 with the exact dependency to install (``get_status`` lists it).
+        """
+        if not self._stt_is_remote(config) and _module_available("faster_whisper"):
+            return True
+        backend = self._tts_backend(config)
+        if backend not in LOCAL_TTS_BACKENDS:
+            return False
+        if backend == "windows":
+            return windows_speech.available()
+        tts = config.get("tts") if isinstance(config.get("tts"), dict) else {}
+        model_path = Path(str(tts.get("model_path", "")))
+        return _module_available("torch") and model_path.is_file()
 
     async def transcribe(self, wav_bytes: bytes) -> Dict[str, Any]:
         config = self._refresh_processor_config()
         self._ensure_enabled(config)
-        if not _module_available("faster_whisper"):
+        if self._stt_is_remote(config):
+            effective = self._effective_stt(config)
+            if not (
+                effective.get("url")
+                and effective.get("model")
+                and effective.get("api_key")
+            ):
+                raise VoiceUnavailableError(
+                    self._remote_stt_issue(effective)
+                )
+        elif not _module_available("faster_whisper"):
             raise VoiceUnavailableError(
                 "faster-whisper is not installed; STT unavailable "
                 "(pip install faster-whisper)"
@@ -567,13 +1101,16 @@ class VoiceService:
         config = self._refresh_processor_config()
         self._ensure_enabled(config)
         backend = self._tts_backend(config)
-        if backend == "openrouter":
-            tts = config.get("tts", {})
-            if not os.getenv(str(tts.get("api_key_env", "OPENROUTER_API_KEY"))):
-                raise VoiceUnavailableError("OpenRouter TTS API key is unavailable.")
-        if backend == "windows" and not windows_speech.available():
+        if backend not in LOCAL_TTS_BACKENDS:
+            effective = self._effective_tts(config)
+            if not effective.get("api_key"):
+                key_env = effective.get("api_key_env") or "OPENROUTER_API_KEY"
+                raise VoiceUnavailableError(f"Remote TTS API key is unavailable in {key_env}.")
+            if not (effective.get("url") and effective.get("model")):
+                raise VoiceUnavailableError("Remote TTS is not configured: set voice.tts.model and a provider/base_url.")
+        elif backend == "windows" and not windows_speech.available():
             raise VoiceUnavailableError("Windows speech is unavailable.")
-        if backend == "silero" and not _module_available("torch"):
+        elif backend == "silero" and not _module_available("torch"):
             raise VoiceUnavailableError(
                 "torch is not installed; TTS unavailable (pip install torch)"
             )
@@ -697,10 +1234,20 @@ def register_voice_routes(
             raise
         except Exception as exc:
             raise _error_response(exc, "Speech synthesis failed") from exc
+        # The bytes say what they are: WAV from the local engine, or MP3 when a
+        # remote provider answered and the host has no ffmpeg to transcode it.
+        # The browser plays either (``new Audio(URL.createObjectURL(blob))``),
+        # but only when the MIME type matches the payload.
+        if wav_bytes[:4] == b"RIFF":
+            media_type, filename = "audio/wav", "speech.wav"
+        elif wav_bytes[:4] == b"OggS":
+            media_type, filename = "audio/ogg", "speech.ogg"
+        else:
+            media_type, filename = "audio/mpeg", "speech.mp3"
         return Response(
             content=wav_bytes,
-            media_type="audio/wav",
-            headers={"Content-Disposition": 'inline; filename="speech.wav"'},
+            media_type=media_type,
+            headers={"Content-Disposition": f'inline; filename="{filename}"'},
         )
 
     @app.post("/api/voice/warmup", dependencies=dependencies)

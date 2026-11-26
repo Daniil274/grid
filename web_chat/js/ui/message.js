@@ -13,6 +13,7 @@ import { decorateDiagrams } from "../lib/diagrams.js";
 import { renderMarkdown, renderMarkdownBlocks } from "../lib/markdown.js";
 import { decorateMath } from "../lib/math.js";
 import { scopeWorkspaceLinks } from "../lib/workspace-links.js";
+import { speakableText } from "../lib/speakable.js";
 import { ICONS } from "./icons.js";
 import { createActivityView } from "./activity.js";
 import { renderUiBlock } from "./ui-block.js";
@@ -22,7 +23,7 @@ const ROLE_LABEL = { assistant: "Grid", user: "You", system: "System" };
 
 /** Button title and glyph per speech state. */
 const SPEECH_UI = {
-  idle: { icon: "volume", title: "Read this answer aloud" },
+  idle: { icon: "volume", title: "Read aloud" },
   loading: { icon: "volume", title: "Preparing audio…" },
   speaking: { icon: "volumeOff", title: "Stop reading" },
   error: { icon: "volume", title: "Audio failed - click to retry" },
@@ -154,7 +155,8 @@ function contextSize(tokens) {
  *   version of an edited message
  * @param {?string} [options.messageId] the stored message's id
  * @param {?{index: number, total: number, targets: string[]}} [options.versions]
- * @param {(id: string) => void} [options.onSpeak] assistant messages only
+ * @param {(id: string) => void} [options.onSpeak] user and assistant messages:
+ *   read this message aloud
  * @param {(answer: {id: string, text: string}) => void} [options.onReport] assistant
  *   messages only: report a problem with this answer for review
  * @param {() => void} [options.onContinue] resumes an interrupted turn
@@ -218,10 +220,29 @@ export function createMessage({
   let storedId = messageId;
   let editing = false;
 
-  const speakButton =
-    isAssistant && onSpeak
-      ? actionButton(SPEECH_UI.idle.title, ICONS.volume, () => onSpeak(id), "msgAction--speak")
-      : null;
+  // Both sides of the conversation can be read aloud: a request is worth
+  // hearing back when it was dictated or wants repeating, an answer once it
+  // is whole. An answer's text grows while it streams, so its button waits.
+  const canSpeak = (isAssistant || role === "user") && Boolean(onSpeak);
+  const speakButton = canSpeak
+    ? actionButton(SPEECH_UI.idle.title, ICONS.volume, () => {
+        if (!speakButton.disabled) onSpeak(id);
+      }, "msgAction--speak")
+    : null;
+  let streaming = false;
+  /** Match the button to what is on screen: no sayable text, no button. */
+  const refreshSpeak = () => {
+    if (!speakButton) return;
+    const sayable = Boolean(speakableText(text));
+    speakButton.hidden = !sayable && !streaming;
+    speakButton.disabled = streaming || !sayable;
+    const state = speakButton.dataset.speech ?? "idle";
+    const ui = SPEECH_UI[state] ?? SPEECH_UI.idle;
+    const title = streaming ? "Read aloud (available when this answer is complete)" : ui.title;
+    speakButton.title = title;
+    speakButton.setAttribute("aria-label", title);
+  };
+  refreshSpeak();
 
   // "Restore files": shown once the turn this message started changed files.
   let currentCheckpoint = null;
@@ -283,7 +304,7 @@ export function createMessage({
     speakButton,
     executionModeButton,
     isAssistant && onReport
-      ? actionButton("Report a problem with this answer", ICONS.inspect, () => startReport(), "msgAction--report")
+      ? actionButton("Сообщить о баге или проблеме с ответом", ICONS.bug, () => startReport(), "msgAction--report")
       : null,
     isAssistant && onFork ? actionButton("Fork: a new chat up to here", ICONS.fork, () => stored(() => onFork(storedId))) : null,
     onDelete
@@ -550,10 +571,20 @@ export function createMessage({
       // A reconnect redraws nothing twice: the activity view dedupes by step.
       if (nextEvents?.length) activity?.apply(nextEvents);
       if (nextContextTokens) setContextTokens(nextContextTokens);
+      refreshSpeak();
     },
 
     /** The prompt size of the turn's last model call, beside the actions. */
     setContextTokens,
+
+    /**
+     * An answer is still streaming. Its speak button is disabled until the
+     * turn ends: reading half an answer is not what the button promises.
+     */
+    setStreaming(value) {
+      streaming = Boolean(value);
+      refreshSpeak();
+    },
 
     /** Show an interface the answer just presented, once. */
     addUiBlock(block) {
@@ -580,9 +611,10 @@ export function createMessage({
       if (!speakButton) return;
       const ui = SPEECH_UI[state] ?? SPEECH_UI.idle;
       speakButton.dataset.speech = state;
-      speakButton.title = ui.title;
-      speakButton.setAttribute("aria-label", ui.title);
       speakButton.replaceChildren(icon(ICONS[ui.icon], { size: 14 }));
+      // Title, availability and visibility all come from one place, so a
+      // state change cannot override "not sayable" or "still streaming".
+      refreshSpeak();
       // A speaking message keeps its controls visible: the stop must be there
       // the moment the audio turns out to be wrong.
       root.classList.toggle("is-speaking", state === "speaking" || state === "loading");
@@ -624,6 +656,7 @@ export function createMessage({
     setText(next) {
       text = next ?? "";
       paint();
+      refreshSpeak();
     },
 
     /** Append a streamed token; repainting is coalesced into one frame. */

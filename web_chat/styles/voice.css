@@ -180,7 +180,16 @@
   }
 }
 
-/* Voice off on this server (voice.enabled): no read-aloud buttons either. */
-body:not([data-voice="on"]) .msgAction--speak {
-  display: none;
+/* The read-aloud button is always in the transcript, whatever `voice` says:
+   without a speech engine pressing it explains why in a toast. An answer still
+   streaming, or a message with nothing sayable in it, keeps the button in
+   place but cannot press it yet. */
+.msgAction--speak:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.msgAction--speak:disabled:hover {
+  background: transparent;
+  color: var(--text-3);
 }

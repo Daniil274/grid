@@ -84,6 +84,8 @@ def runtime_accepts_audio(runtime: Any, audio: AudioAttachment) -> bool:
 
     Responses and CLI transports do not implement the chat audio normalization.
     OpenAI-compatible providers other than OpenRouter accept WAV/MP3 only here.
+    The OpenCode Go gateway (``opencode.ai``) advertises models with audio input
+    but does not route audio at all, so a recording there must be transcribed.
     """
     from core.vision_model import VisionChatCompletionsModel
 
@@ -94,6 +96,8 @@ def runtime_accepts_audio(runtime: Any, audio: AudioAttachment) -> bool:
         if not isinstance(model, VisionChatCompletionsModel):
             continue
         host = getattr(getattr(getattr(model, "_client", None), "base_url", None), "host", "")
+        if "opencode.ai" in (host or ""):
+            continue
         if audio.mime_type in {"audio/wav", "audio/mpeg"} or host == "openrouter.ai":
             return True
     return False

@@ -23,31 +23,78 @@ import { speakableText } from "../lib/speakable.js";
 const BOUNDARY = /[^.!?…\n]*[.!?…]+["')\]]*\s+|[^\n]*\n+/y;
 /** Below this, a "sentence" is punctuation noise; keep buffering. */
 const MIN_CHUNK = 24;
+/** A hard ceiling per request. The endpoint refuses anything above 4000
+ * characters (HTTP 422), so a "sentence" that never ends - a log line, a
+ * pasted paragraph, a table read as prose - must be cut well below it. */
+export const MAX_SENTENCE_LENGTH = 3500;
 /** Sentences synthesized ahead of the one playing. */
 const LOOKAHEAD = 2;
 /** Backoff between retries while the single synthesis slot is taken. */
 const BUSY_RETRY_MS = 250;
 const BUSY_RETRIES = 12;
 
+/** Where to cut *text* so no piece is longer than `limit`: a word boundary
+ * when one is near, the limit itself otherwise. */
+function cutPoint(text, limit) {
+  if (text.length <= limit) return text.length;
+  const space = text.lastIndexOf(" ", limit);
+  return space > limit / 2 ? space : limit;
+}
+
+/** Append *text* broken into pieces of at most `MAX_SENTENCE_LENGTH`. */
+function pushBroken(chunks, text) {
+  let rest = text.trim();
+  while (rest.length > MAX_SENTENCE_LENGTH) {
+    const at = cutPoint(rest, MAX_SENTENCE_LENGTH);
+    const head = rest.slice(0, at).trim();
+    if (head) chunks.push(head);
+    rest = rest.slice(at).trim();
+  }
+  if (rest) chunks.push(rest);
+}
+
 /**
  * Split off every complete sentence at the head of `text`.
+ *
+ * No returned chunk is longer than `MAX_SENTENCE_LENGTH`: a stretch without a
+ * full stop is cut at a word boundary instead of being sent whole.
+ *
+ * @param {string} text
+ * @param {{flush?: boolean}} [options] `flush` treats the remainder as final
+ *   text rather than a buffer that may still grow
  * @returns {{chunks: string[], rest: string}}
  */
-export function takeSentences(text) {
+export function takeSentences(text, { flush = false } = {}) {
+  const source = String(text ?? "");
   const chunks = [];
   let index = 0;
-  while (index < text.length) {
+  while (index < source.length) {
     BOUNDARY.lastIndex = index;
-    const match = BOUNDARY.exec(text);
+    const match = BOUNDARY.exec(source);
     if (!match) break;
     const chunk = match[0].trim();
     index = BOUNDARY.lastIndex;
     if (!chunk) continue;
+    if (chunk.length > MAX_SENTENCE_LENGTH) pushBroken(chunks, chunk);
     // Merge runts ("Fig. 2.") into the sentence they belong to.
-    if (chunk.length < MIN_CHUNK && chunks.length) chunks[chunks.length - 1] += ` ${chunk}`;
-    else chunks.push(chunk);
+    else if (chunk.length < MIN_CHUNK && chunks.length
+      && chunks[chunks.length - 1].length + chunk.length + 1 <= MAX_SENTENCE_LENGTH) {
+      chunks[chunks.length - 1] += ` ${chunk}`;
+    } else chunks.push(chunk);
   }
-  return { chunks, rest: text.slice(index) };
+  let rest = source.slice(index);
+  if (flush) {
+    pushBroken(chunks, rest);
+    rest = "";
+  } else if (rest.length > MAX_SENTENCE_LENGTH) {
+    // Keep the caller's buffer bounded even mid-sentence: emit what fits and
+    // leave the remainder for the next push or for `close`.
+    const at = cutPoint(rest, MAX_SENTENCE_LENGTH);
+    const head = rest.slice(0, at).trim();
+    if (head) chunks.push(head);
+    rest = rest.slice(at);
+  }
+  return { chunks, rest };
 }
 
 /** One message being spoken: an ordered pipeline of sentences. */
@@ -88,7 +135,9 @@ class Utterance {
     this._closed = true;
     const tail = this._buffer;
     this._buffer = "";
-    this._enqueue([tail]);
+    // A tail without a full stop is still capped: a message may have no
+    // punctuation for thousands of characters.
+    this._enqueue(takeSentences(tail, { flush: true }).chunks);
   }
 
   _enqueue(chunks) {

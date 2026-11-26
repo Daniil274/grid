@@ -95,12 +95,16 @@ def endings(text: str) -> Dict[str, str]:
 
 
 def _chats(space: Any) -> List[Dict[str, str]]:
-    """Recent conversations a phrase may name: one row per conversation."""
+    """Recent conversations a phrase may name: one row per conversation.
+
+    From the chat catalog: naming a chat out loud must not parse every chat
+    of the space (core.conversation_catalog).
+    """
     manager = space.context_manager()
     rows = []
-    for view in manager.conversation_views():
+    for view in manager.conversation_rows():
         metadata = view["metadata"]
-        if metadata.get("branch_root") or not view["messages"]:
+        if metadata.get("branch_root") or not view["message_count"]:
             continue
         title = metadata.get("title") or next(
             (str(m.content)[:60] for m in view["messages"] if getattr(m, "role", "") == "user"), "Untitled"
@@ -138,7 +142,21 @@ def _decision_model(deployment: Any):
     if not key:
         raise HTTPException(503, "Configure voice.decision_model for semantic turn control")
     _, source = deployment.voice_source()
-    return DecisionsModel.from_config(source, key), key
+    return DecisionsModel.from_config(source, key, **_operator_key(deployment)), key
+
+
+def _operator_key(deployment: Any) -> dict:
+    """The server's own key for its own calls, as DecisionsModel.from_config takes it.
+
+    ``web_chat.deployment`` hands out OperatorCredentials, and the key is then
+    read per request and never kept in the model object. A deployment that
+    describes only voice settings (tests, a host that wires its own) keeps the
+    legacy path: the key comes from the config's environment as before.
+    """
+    source = getattr(deployment, "operator_credentials", None)
+    if not callable(source):
+        return {}
+    return {"credentials": source()}
 
 
 async def _ask(model: DecisionsModel, state: dict, questions: dict) -> dict:
