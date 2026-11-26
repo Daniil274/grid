@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import functools
 import gzip
 import hashlib
 import json
@@ -30,7 +31,7 @@ import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Callable, Dict, Iterable, Optional, Tuple
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -47,6 +48,9 @@ _KEY_ID_BYTES = 8
 _NONCE_BYTES = 12
 #: Seconds between attempts while writing fails (a full disk, say).
 RETRY_PAUSE = 2.0
+#: How long a single read waits for a write that is mid-flight, so it never
+#: lands between "taken out of the queue" and "replaced the file".
+READ_SETTLE_SECONDS = 5.0
 
 
 class StoreError(RuntimeError):
@@ -149,6 +153,7 @@ class ConversationStore:
         self._failed = False
         self._condition = threading.Condition()
         self._thread: Optional[threading.Thread] = None
+        self._atexit_cb: Optional[Callable[[], bool]] = None
         self._closed = False
 
     # -- reading ---------------------------------------------------------------
@@ -158,6 +163,118 @@ class ConversationStore:
 
     def path_of(self, context_id: str) -> Path:
         return self.directory / f"{context_id}{SUFFIX}"
+
+    def read(self, context_id: str) -> Optional[str]:
+        """One conversation's JSON, or None when the store does not hold it.
+
+        Read after write: a conversation with a write still queued is answered
+        from the queue, so a caller never sees a stale file behind a newer
+        :meth:`put` (or a file that a queued :meth:`remove` already deleted).
+        The file is unpacked here, in the calling thread - one conversation,
+        never the whole directory.
+        """
+        with self._condition:
+            for queued_id, text, _manifest, _done in reversed(self._checkpoints):
+                if queued_id == context_id:
+                    return text
+            if context_id in self._pending:
+                return self._pending[context_id]
+            # The writer takes an item out of the queue before it writes it: in
+            # that window the queue is empty and the file is not there yet.
+            # Waiting it out is what makes read-after-write hold.
+            if self._busy:
+                self._condition.wait_for(lambda: not self._busy, timeout=READ_SETTLE_SECONDS)
+        path = self.path_of(context_id)
+        if not path.is_file():
+            return None
+        return unpack(path.read_bytes(), context_id, self.codec)
+
+    def read_one(self, context_id: str) -> Optional[str]:
+        """One conversation's JSON, read without touching the others.
+
+        The name the catalog's sync uses (core.context.ContextManager): a start
+        reads the conversations that are new or have changed one at a time, and
+        nothing else in the directory is opened.
+
+        A damaged file is moved aside and answered as None, exactly as
+        :meth:`read_all` does for the whole directory; a sealed file raises
+        :class:`KeyMissing` instead, because a missing key must stop the start
+        rather than hide every chat behind ``.unreadable`` files.
+        """
+        try:
+            return self.read(context_id)
+        except KeyMissing:
+            raise
+        except (StoreError, OSError, EOFError, ValueError) as exc:
+            self.quarantine(context_id, exc)
+            return None
+
+    def quarantine(self, context_id: str, reason: Any = None) -> None:
+        """Move a conversation's unreadable file aside; it is never deleted.
+
+        The same rule a whole-directory read follows (:meth:`read_all`): a
+        damaged file is kept under ``.unreadable`` and logged, so what it holds
+        can still be looked at, and the space loads without it.
+        """
+        path = self.path_of(context_id)
+        kept = path.with_name(path.name + ".unreadable")
+        logger.error("Conversation %s cannot be read (%s); kept as %s", context_id, reason, kept.name)
+        try:
+            os.replace(path, kept)
+        except OSError:
+            logger.error("Could not move %s aside", path.name)
+
+    def ids(self) -> set:
+        """The conversations the store holds, from their files' names.
+
+        Nothing is unpacked: the directory listing is the record, adjusted by
+        what the queue still owes - a queued write counts as stored, a queued
+        removal as gone.
+        """
+        with self._condition:
+            if self._busy:
+                # Mid-write: the item is out of the queue and not yet a file.
+                self._condition.wait_for(lambda: not self._busy, timeout=READ_SETTLE_SECONDS)
+            # The listing is taken under the lock: a file is added or removed by
+            # the writer while it holds this lock and marks itself busy, so a
+            # name seen here is a name the queue agrees with.
+            found = self._stored_names()
+            for context_id, text in self._pending.items():
+                if text is None:
+                    found.discard(context_id)
+                else:
+                    found.add(context_id)
+            for context_id, text, _manifest, _done in self._checkpoints:
+                if text is None:
+                    found.discard(context_id)
+                else:
+                    found.add(context_id)
+        return found
+
+    def _stored_names(self) -> set:
+        """The conversation ids the directory holds; the caller holds the lock."""
+        found = set()
+        if self.directory.is_dir():
+            for path in self.directory.glob(f"*{SUFFIX}"):
+                found.add(path.name[: -len(SUFFIX)])
+        return found
+
+    def stat(self, context_id: str) -> Optional[Tuple[int, int]]:
+        """``(size_bytes, mtime_ns)`` of one conversation's file; None when it
+        is not stored. Used to tell an unchanged file from a rewritten one
+        without unpacking either."""
+        with self._condition:
+            if context_id in self._pending and self._pending[context_id] is None:
+                return None
+            if context_id not in self._pending and self._busy:
+                # The writer may have this very file out of the queue and not
+                # yet in place: stat would answer for the gap.
+                self._condition.wait_for(lambda: not self._busy, timeout=READ_SETTLE_SECONDS)
+        try:
+            stored = self.path_of(context_id).stat()
+        except OSError:
+            return None
+        return (stored.st_size, stored.st_mtime_ns)
 
     def read_all(self) -> Tuple[dict, Dict[str, str]]:
         """(manifest, {id: JSON}) of the stored conversations. A damaged file is
@@ -239,13 +356,27 @@ class ConversationStore:
             self._sync_directory()
         return done and not failed
 
-    def close(self) -> None:
+    def close(self, timeout: float = 5.0) -> None:
+        """Write what is queued and stop the writer; the store holds nothing after.
+
+        The exit hook registered when the writer started is taken off here: a
+        store that was closed with its space must not be kept alive by the
+        ``atexit`` module until the process ends. Closing twice is harmless.
+        """
         self.flush()
         with self._condition:
             self._closed = True
             self._condition.notify_all()
         if self._thread is not None:
-            self._thread.join(timeout=5)
+            self._thread.join(timeout=timeout)
+        self._forget_exit_hook()
+
+    def _forget_exit_hook(self) -> None:
+        """Take this store's ``atexit`` hook off, once."""
+        with self._condition:
+            callback, self._atexit_cb = self._atexit_cb, None
+        if callback is not None:
+            atexit.unregister(callback)
 
     def _queue(self, context_id: str, text: Optional[str]) -> None:
         with self._condition:
@@ -254,9 +385,11 @@ class ConversationStore:
             self._condition.notify_all()
 
     def _start(self) -> None:
-        if self._thread is None:
+        if self._atexit_cb is None:
             # A daemon thread dies with the process: what it holds is written first.
-            atexit.register(self.flush, timeout=10.0)
+            # The hook is kept so close() can take it off again.
+            self._atexit_cb = functools.partial(self.flush, timeout=10.0)
+            atexit.register(self._atexit_cb)
         if self._thread is None or not self._thread.is_alive():
             self._closed = False
             self._thread = threading.Thread(target=self._run, name="conversation-writer", daemon=True)

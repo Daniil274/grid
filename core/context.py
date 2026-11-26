@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 import copy
 import json
+from collections import OrderedDict
 from pathlib import Path
 import uuid
 from utils.logger import Logger
@@ -30,7 +31,8 @@ from core.interruption import (
 from schemas import ContextMessage, AgentExecution
 from utils.exceptions import ContextError
 from utils.image_utils import ImageUtils
-from core.conversation_store import ConversationStore
+from core.conversation_store import ConversationStore, KeyMissing, StoreError
+from core.conversation_catalog import ContextCatalog, catalog_path
 from core import revisions as revision_contracts
 # Tracing is handled automatically by Agents SDK
 
@@ -39,9 +41,29 @@ logger = Logger.get_logger("context")
 #: The parts of a conversation's JSON document, encoded and reused one by one.
 _DOCUMENT_PARTS = ("conversation", "executions", "metadata")
 
+#: How many written conversations keep their encoded parts in memory. The parts
+#: save re-encoding an unchanged conversation on every tool call, and they are
+#: only worth that for the few chats being worked on: a space of hundreds of
+#: chats otherwise holds the encoded JSON of all of them, twice over.
+MAX_ENCODED_PARTS = 2
+
 #: Pause before a background save that failed is tried again, so a store that
 #: keeps refusing (a full disk, say) cannot spin the saver thread.
 SAVE_RETRY_PAUSE = 0.5
+
+#: How many conversations stay parsed in memory, when the catalog is there to
+#: read the rest back one at a time (core.conversation_catalog). A conversation
+#: being worked on stays; one nobody touched for a while goes back to being a
+#: row, so a space of hundreds of chats does not hold all of them in RAM.
+MAX_HOT_CHATS = 24
+
+#: How long an unused conversation may stay parsed. The least recently used go
+#: first once MAX_HOT_CHATS is exceeded; this is the second reason to let a
+#: conversation go - a chat opened this morning is not this afternoon's work.
+HOT_CHAT_SECONDS = 15 * 60
+
+#: How much of a chat's first user message the catalog keeps for its title.
+CATALOG_PREVIEW_CHARS = 4000
 
 #: Statuses of ``pending_agent_run`` while its turn has not ended.
 ACTIVE_RUN_STATUSES = ("running", "retrying")
@@ -160,6 +182,10 @@ class ContextManager:
         read_only: bool = False,
         create_initial_context: bool = True,
         store: Optional["ConversationStore"] = None,
+        catalog: Optional["ContextCatalog"] = None,
+        max_hot_chats: int = MAX_HOT_CHATS,
+        hot_chat_seconds: float = HOT_CHAT_SECONDS,
+        busy_probe: Optional[Callable[[str], bool]] = None,
     ):
         """
         Initialize context manager.
@@ -174,6 +200,12 @@ class ContextManager:
             store: Keep each conversation in a file of its own (core.conversation_store)
                 instead of *persist_path*, which is then only read once, to move
                 its conversations into the store
+            catalog: The index of every conversation's row (core.conversation_catalog);
+                made beside the store when not given
+            max_hot_chats: How many conversations stay parsed in memory (see evict)
+            hot_chat_seconds: How long an unused conversation may stay parsed
+            busy_probe: Asked whether a turn holds a conversation, so evict() never
+                lets go of the chat it is working in (web_chat.turns.is_busy)
         """
         self.max_history = max_history
         self.persist_path = Path(persist_path) if persist_path else None
@@ -205,7 +237,29 @@ class ContextManager:
         self._save_seq = 0
         self._save_written_seq = 0
         self._saver: Optional[threading.Thread] = None
+        # Taken off again by close(): a daemon thread and an ``atexit`` hook both
+        # keep their owner alive, and an unloaded space must be able to go.
+        self._atexit_cb: Optional[Callable[[], None]] = None
+        self._closed = False
+        # One closer at a time: close() saves, joins and unregisters, and a
+        # second call must find the work already done.
+        self._close_lock = Lock()
         self.store = store
+        # The row of every conversation - metadata, counts, first words - so a
+        # list, a title or a 404 check never parses a chat (core.conversation_catalog).
+        self._catalog: Optional[ContextCatalog] = catalog if store is not None or catalog is not None else None
+        # One loader at a time; a cold conversation is parsed outside the manager
+        # lock and swapped in here (ensure_loaded, _parse_cold). Re-entrant: the
+        # loader records the conversation as used, and that takes the same lock.
+        self._load_lock = threading.RLock()
+        # The conversations parsed in memory right now, least recently used
+        # first: what evict() lets go of when there are too many (or too old).
+        self._hot: "OrderedDict[str, float]" = OrderedDict()
+        self._max_hot = max(0, int(max_hot_chats))
+        self._hot_seconds = float(hot_chat_seconds)
+        # A host that knows which conversations a turn is on (web_chat.turns):
+        # asked before a conversation is let go, so a running turn keeps its chat.
+        self.busy_probe: Optional[Callable[[str], bool]] = busy_probe
         self._dirty: set = set()  # contexts changed since the store last got them
         # Conversations created in this process and not pinned yet: only those
         # may be pinned (core.revisions). A loaded one without a manifest is
@@ -218,6 +272,9 @@ class ContextManager:
         self._detached: Dict[str, Any] = _empty_bucket()
 
         # Load from persistence if available (but don't auto-activate old contexts)
+        if self.store is not None:
+            if self._catalog is None:
+                self._catalog = ContextCatalog(catalog_path(self.store.directory))
         if self.store is not None and self.store.exists:
             self._load_from_store()
         elif self.persist_path and self.persist_path.exists():
@@ -263,23 +320,474 @@ class ContextManager:
         """Create a context bucket if it does not exist and return its ID."""
         context_key = context_id or self._generate_context_id()
         if context_key not in self._contexts:
-            self._contexts[context_key] = {
-                "conversation": [],
-                "executions": [],
-                "metadata": {},
-                "revision_history": [],
-                "created_at": datetime.now().isoformat(),
-                "updated_at": datetime.now().isoformat(),
-            }
+            # A conversation created here is a full bucket, never a catalog row:
+            # there is no file behind it yet to read it back from.
+            self._contexts[context_key] = self._new_bucket()
+            self._note_hot(context_key)
             self._new_contexts.add(context_key)
         return context_key
+
+    @staticmethod
+    def _new_bucket() -> Dict[str, Any]:
+        """An empty conversation as this process creates it (never a catalog row)."""
+        now = datetime.now().isoformat()
+        return {
+            "conversation": [],
+            "executions": [],
+            "metadata": {},
+            "revision_history": [],
+            "created_at": now,
+            "updated_at": now,
+        }
 
     def _activate_context(self, context_id: str) -> str:
         """Make a context bucket (created if needed) the manager's active one."""
         context_key = self._create_context(context_id)
         self._current_context_id = context_key
-        self._contexts[context_key]["updated_at"] = datetime.now().isoformat()
+        bucket = self._contexts.get(context_key)
+        if bucket is not None and not bucket.get("cold"):
+            # A cold row is the catalog's: its updated_at is the file's, and
+            # naming the chat active must not rewrite it as if it had changed.
+            bucket["updated_at"] = datetime.now().isoformat()
         return context_key
+
+
+    # -- the catalog's rows, and the conversations parsed from them -----------
+
+    def _hot_buckets(self) -> Dict[str, Dict[str, Any]]:
+        """The conversations parsed into memory right now.
+
+        A start holds the catalog's rows, not the chats: a conversation is here
+        once something asked for its messages or executions (or it was created
+        in this process). What a list, a title or a 404 check needs is the row,
+        so a listing leaves this empty however many chats the space holds.
+        """
+        return {
+            context_id: bucket
+            for context_id, bucket in list(self._contexts.items())
+            if not bucket.get("cold")
+        }
+
+    def _note_hot(self, context_id: str) -> None:
+        """Record *context_id* as the most recently used conversation."""
+        with self._load_lock:
+            self._hot.pop(context_id, None)
+            self._hot[context_id] = time.monotonic()
+
+    def ensure_loaded(self, context_id: Optional[str], *, evict: bool = True) -> Optional[Dict[str, Any]]:
+        """The bucket of *context_id*, parsed from the store on first use.
+
+        A start parses no conversation (see _load_from_store): what it holds for
+        each chat is a catalog row. This reads the row's conversation - one
+        file, in the calling thread and outside the manager's lock, so a list of
+        chats never waits for another chat's messages - and swaps it in for the
+        row. A conversation whose file went is dropped rather than brought back
+        empty: a deleted chat must not be resurrected by opening it.
+        """
+        if not context_id:
+            return None
+        bucket = self._contexts.get(context_id)
+        if bucket is None:
+            return None
+        if not bucket.get("cold"):
+            self._note_hot(context_id)
+            return bucket
+        loaded = self._parse_cold(context_id)
+        if evict:
+            self._maybe_evict()
+        return loaded
+
+    def _parse_cold(self, context_id: str) -> Optional[Dict[str, Any]]:
+        """Parse one stored conversation into memory, replacing its catalog row."""
+        with self._load_lock:
+            bucket = self._contexts.get(context_id)
+            if bucket is None or not bucket.get("cold"):
+                if bucket is not None:
+                    self._note_hot(context_id)
+                return bucket
+            try:
+                text = self.store.read_one(context_id)
+            except StoreError:
+                # A sealed file without its key is a configuration problem, not
+                # an empty chat: the caller must see it (see ConversationStore).
+                raise
+            except Exception:
+                logger.exception("Conversation %s could not be read; left as its row", context_id)
+                return bucket
+            if text is None:
+                # The file went after the catalog listed it: the row goes too.
+                self._contexts.pop(context_id, None)
+                self._hot.pop(context_id, None)
+                if self._catalog is not None:
+                    self._catalog.delete(context_id)
+                return None
+            loaded = self._bucket_from(json.loads(text))
+            self._contexts[context_id] = loaded
+            self._note_hot(context_id)
+            return loaded
+
+    def _cold_bucket(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """A conversation as it is before it is opened: its row, no messages."""
+        first = record.get("first_user")
+        if first is None and record.get("messages"):
+            # A catalog row (core.conversation_catalog) keeps the first user
+            # message under "messages", the shape a list already reads.
+            first = record["messages"][0]
+        first_messages: List[ContextMessage] = []
+        if isinstance(first, dict) and first.get("role") and first.get("timestamp"):
+            try:
+                first_messages = [ContextMessage(**first)]
+            except (TypeError, ValueError):
+                first_messages = []
+        return {
+            # Not a conversation: a row of the catalog, read whole by
+            # ensure_loaded when something asks for its messages.
+            "cold": True,
+            "conversation": [],
+            "executions": [],
+            "metadata": copy.deepcopy(record.get("metadata") or {}),
+            "created_at": record.get("created_at"),
+            "updated_at": record.get("updated_at"),
+            "message_count": int(record.get("message_count") or 0),
+            "visible_count": int(record.get("visible_count") or 0),
+            "first_messages": first_messages,
+        }
+
+    def _catalog_record(self, context_id: str, bucket: Dict[str, Any]) -> Dict[str, Any]:
+        """A conversation's catalog row: metadata, exact counts, first words.
+
+        Only what a list, a title and a branch tree read is kept - never the
+        messages. A row is cheap to hold for every chat of a space, which is the
+        point: the chats themselves are files, read one at a time.
+        """
+        conversation = bucket.get("conversation") or []
+        metadata = bucket.get("metadata") if isinstance(bucket.get("metadata"), dict) else {}
+        visible = 0
+        first_user: Optional[Dict[str, Any]] = None
+        for message in conversation:
+            if is_tool_result(message) or (getattr(message, "metadata", None) or {}).get("type") == COMPACTED_TYPE:
+                continue
+            visible += 1
+            if first_user is None and getattr(message, "role", None) == "user":
+                first_user = {
+                    "role": "user",
+                    "content": self._preview_text(
+                        message.get_text_content() if hasattr(message, "get_text_content") else getattr(message, "content", "")
+                    ),
+                    "timestamp": getattr(message, "timestamp", None) or "",
+                }
+        return {
+            "context_id": context_id,
+            "metadata": metadata,
+            "message_count": len(conversation),
+            "visible_count": visible,
+            "first_user": first_user,
+            "created_at": bucket.get("created_at"),
+            "updated_at": bucket.get("updated_at"),
+        }
+
+    def _record_from_document(self, context_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """A catalog row built from a conversation's stored JSON, unparsed.
+
+        Indexing a start reads the file's JSON once and keeps the row: building
+        every message object of every chat just to count them is the parse a
+        start exists to avoid.
+        """
+        conversation = data.get("conversation_history") or []
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        visible = 0
+        first_user: Optional[Dict[str, Any]] = None
+        for entry in conversation:
+            if not isinstance(entry, dict):
+                continue
+            role = entry.get("role")
+            content = entry.get("content")
+            entry_metadata = entry.get("metadata") or {}
+            if role == "assistant" and isinstance(content, str) and content.startswith("Tool result of "):
+                continue
+            if entry_metadata.get("type") == COMPACTED_TYPE:
+                continue
+            visible += 1
+            if first_user is None and role == "user":
+                first_user = {
+                    "role": "user",
+                    "content": self._preview_text(content),
+                    "timestamp": entry.get("timestamp") or "",
+                }
+        return {
+            "context_id": context_id,
+            "metadata": metadata,
+            "message_count": len(conversation),
+            "visible_count": visible,
+            "first_user": first_user,
+            "created_at": data.get("created_at"),
+            "updated_at": data.get("updated_at"),
+        }
+
+    @staticmethod
+    def _preview_text(content: Any) -> str:
+        """The text of a message's content, as much of it as a row keeps."""
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = " ".join(
+                str(part.get("text") or "") if isinstance(part, dict) else ""
+                for part in content
+                if not isinstance(part, dict) or part.get("type") in (None, "text")
+            )
+        else:
+            text = str(content or "")
+        text = " ".join(text.split())
+        return text[:CATALOG_PREVIEW_CHARS]
+
+    # -- what a list reads: rows, never the chats -----------------------------
+
+    def conversation_rows(self, ids: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+        """Every conversation as its catalog row; no chat is parsed.
+
+        A row holds what a sidebar, a title and a branch tree need: the chat's
+        metadata, its exact counts and its first user message. A conversation
+        that is open is described from memory, a cold one from the row a start
+        left (or an eviction wrote), so a list request touches no file.
+        """
+        with safe_lock(self._lock, timeout=5.0):
+            wanted = list(self._contexts) if ids is None else [key for key in ids if key in self._contexts]
+            rows = [self._row_of(context_id, self._contexts[context_id]) for context_id in wanted]
+        rows.sort(key=lambda row: row.get("updated_at") or row.get("created_at") or "", reverse=True)
+        return rows
+
+    def conversation_summary(self, context_id: str) -> Optional[Dict[str, Any]]:
+        """One conversation's catalog row (see conversation_rows), or None."""
+        with safe_lock(self._lock, timeout=5.0):
+            bucket = self._contexts.get(context_id)
+            return self._row_of(context_id, bucket) if bucket is not None else None
+
+    def _row_of(self, context_id: str, bucket: Dict[str, Any]) -> Dict[str, Any]:
+        """One conversation as a row; the caller holds the lock."""
+        if bucket.get("cold"):
+            return {
+                "id": context_id,
+                "metadata": copy.deepcopy(bucket.get("metadata") or {}),
+                "messages": list(bucket.get("first_messages") or []),
+                "message_count": int(bucket.get("message_count") or 0),
+                "visible_count": int(bucket.get("visible_count") or 0),
+                "created_at": bucket.get("created_at"),
+                "updated_at": bucket.get("updated_at"),
+                "cold": True,
+            }
+        record = self._catalog_record(context_id, bucket)
+        first_user = next(
+            (message for message in (bucket.get("conversation") or []) if getattr(message, "role", None) == "user"),
+            None,
+        )
+        return {
+            "id": context_id,
+            "metadata": copy.deepcopy(record["metadata"]),
+            "messages": [first_user] if first_user is not None else [],
+            "message_count": record["message_count"],
+            "visible_count": record["visible_count"],
+            "created_at": record["created_at"],
+            "updated_at": record["updated_at"],
+            "cold": False,
+        }
+
+    def search_conversations(self, query: str, limit: int = 50) -> List[Dict[str, Any]]:
+        """The rows of the conversations whose title or first words hold *query*.
+
+        The search runs over the catalog's index (an FTS5 table, else the same
+        text), so finding a chat never parses one. Without a store there is no
+        catalog: the loaded conversations are searched the same way in memory.
+        """
+        if self._catalog is not None:
+            ids = self._catalog.search(query, limit)
+        else:
+            terms = (query or "").strip().casefold()
+            if not terms:
+                return []
+            ids = [
+                row["id"]
+                for row in self.conversation_rows()
+                if terms in " ".join(
+                    [str(row.get("metadata", {}).get("title") or "")]
+                    + [str(getattr(message, "content", "")) for message in row.get("messages") or []]
+                ).casefold()
+            ][:limit]
+        return self.conversation_rows(ids)
+
+    # -- letting a conversation go --------------------------------------------
+
+    def evict(
+        self,
+        *,
+        limit: Optional[int] = None,
+        idle_seconds: Optional[float] = None,
+        busy: Optional[Callable[[str], bool]] = None,
+        keep: Iterable[str] = (),
+    ) -> List[str]:
+        """Let go of the parsed buckets of the conversations nobody is working on.
+
+        A conversation goes back to being a catalog row when there are more
+        than *limit* of them parsed, or when it was last used longer than
+        *idle_seconds* ago. What is never let go: the active conversation, one
+        *keep* names, one a running turn holds (*busy*, web_chat.turns), and one
+        with a change not yet written - its bucket is the only copy of it. The
+        row is written before the bucket is dropped, so opening the chat again
+        gives back exactly what it held.
+
+        Returns the ids that were let go.
+        """
+        if self.store is None or self._catalog is None or self._closed:
+            return []
+        limit = self._max_hot if limit is None else limit
+        idle = self._hot_seconds if idle_seconds is None else idle_seconds
+        now = time.monotonic()
+        with self._load_lock:
+            hot = [
+                context_id for context_id in self._hot
+                if not self._contexts.get(context_id, {"cold": True}).get("cold")
+            ]
+            if not hot:
+                return []
+            order = {context_id: self._hot.get(context_id, 0.0) for context_id in hot}
+        protected = set(keep)
+        if self._current_context_id is not None:
+            protected.add(self._current_context_id)
+        probe = busy if busy is not None else self.busy_probe
+        candidates = []
+        for context_id in hot:
+            if context_id in protected:
+                continue
+            if probe is not None and probe(context_id):
+                continue
+            if context_id in self._dirty or context_id in self._revision_writes:
+                # A change of it is not on disk: the bucket is its only copy.
+                continue
+            candidates.append(context_id)
+        doomed = [context_id for context_id in candidates if now - order[context_id] >= idle]
+        excess = len(hot) - max(0, int(limit))
+        for context_id in candidates:
+            if excess <= 0:
+                break
+            if context_id in doomed:
+                continue
+            doomed.append(context_id)
+            excess -= 1
+        if not doomed:
+            return []
+        indexed: List[Dict[str, Any]] = []
+        evicted: List[str] = []
+        with safe_lock(self._lock, timeout=5.0):
+            for context_id in doomed:
+                bucket = self._contexts.get(context_id)
+                if bucket is None or bucket.get("cold"):
+                    continue
+                if context_id in self._dirty or context_id in self._revision_writes:
+                    # It changed after the check: its bucket is the only copy
+                    # of that change, so it stays until the save has it.
+                    continue
+                indexed.append(self._catalog_record(context_id, bucket))
+                self._contexts[context_id] = self._cold_bucket(indexed[-1])
+                with self._parts_lock:
+                    self._parts.pop(context_id, None)
+                evicted.append(context_id)
+        if not evicted:
+            return []
+        # The file's identity is measured outside the lock: the store may be
+        # finishing a write, and the manager's lock is not the place to wait.
+        for record in indexed:
+            stat = self.store.stat(record["context_id"])
+            if stat is not None:
+                record["size"], record["mtime_ns"] = stat
+        try:
+            self._catalog.put_many(indexed)
+        except Exception:
+            logger.exception("Could not index %d let-go conversation(s)", len(indexed))
+        with self._load_lock:
+            for context_id in evicted:
+                self._hot.pop(context_id, None)
+        logger.debug("Let go of %d parsed conversation(s)", len(evicted))
+        return evicted
+
+    def _maybe_evict(self) -> None:
+        """Let go of conversations beyond the hot limit (see evict)."""
+        if self.store is None or self._catalog is None or self._max_hot <= 0:
+            return
+        with self._load_lock:
+            hot = len([context_id for context_id in self._hot if context_id in self._contexts])
+        if hot <= self._max_hot:
+            return
+        try:
+            self.evict(limit=self._max_hot, idle_seconds=float("inf"))
+        except ContextError:
+            # Another thread is saving; the next call tries again.
+            logger.debug("Could not let go of a conversation: the manager lock is busy")
+
+    def stats(self) -> Dict[str, Any]:
+        """What this manager holds now: parsed chats, hot ones, catalog rows.
+
+        The web server's admin page reads this beside the process's own memory
+        (web_chat.runtime_status, /api/admin/server): a space whose chats are
+        all cold is a catalog row each, not a corpus kept in RAM. ``catalog`` is
+        the index file to measure - None in a manager without a store.
+        """
+        with self._load_lock:
+            known = len(self._contexts)
+            loaded = sum(
+                1
+                for context_id in self._contexts
+                if not (self._contexts.get(context_id) or {}).get("cold")
+            )
+            hot = sum(1 for context_id in self._hot if context_id in self._contexts)
+        catalog_rows = None
+        if self._catalog is not None:
+            try:
+                catalog_rows = self._catalog.count()
+            except Exception:  # noqa: BLE001 - telemetry never fails a request
+                logger.debug("Could not count the chat catalog rows", exc_info=True)
+        return {
+            "chats_known": known,
+            "chats_loaded": loaded,
+            "chats_hot": hot,
+            "max_hot": self._max_hot,
+            "catalog_rows": catalog_rows,
+            "catalog": str(self._catalog.path) if self._catalog is not None else None,
+            "store": str(getattr(self.store, "directory", "")) if self.store is not None else None,
+        }
+
+    def _index_catalog(self) -> None:
+        """Index every parsed conversation with the file it now has on disk.
+
+        Called by close(), after the store was flushed: from then on a start
+        compares each row with its file and reads none of them. Only the parsed
+        conversations are here - the cold ones are catalog rows already.
+        """
+        if self._catalog is None or self.store is None:
+            return
+        records = []
+        with safe_lock(self._lock, timeout=5.0):
+            parsed = [(context_id, self._contexts[context_id]) for context_id in self._hot
+                      if not self._contexts.get(context_id, {"cold": True}).get("cold")]
+        for context_id, bucket in parsed:
+            record = self._catalog_record(context_id, bucket)
+            stat = self.store.stat(context_id)
+            if stat is None:
+                # Never written: it holds nothing a row should promise.
+                continue
+            record["size"], record["mtime_ns"] = stat
+            records.append(record)
+        try:
+            self._catalog.put_many(records)
+        except Exception:
+            logger.exception("Could not index the space's conversations")
+
+    def _forget_catalog_rows(self, context_ids: Iterable[str]) -> None:
+        """Drop the rows of conversations that are gone."""
+        if self._catalog is None:
+            return
+        try:
+            self._catalog.delete_many(list(context_ids))
+        except Exception:
+            logger.exception("Could not drop %d chat catalog row(s)", len(list(context_ids)))
 
     # -- which conversation the methods without a context id act on ----------
 
@@ -319,16 +827,23 @@ class ContextManager:
         bound = self._bound.get()
         return bound if bound is not None else self._current_context_id
 
-    def _target_bucket(self, context_id: Optional[str] = None) -> Dict[str, Any]:
+    def _target_bucket(self, context_id: Optional[str] = None, *, load: bool = True) -> Dict[str, Any]:
         """The bucket a call acts on.
 
         A named or bound conversation that does not exist - deleted while its
         turn ran - is never replaced by another one: the call gets a throwaway
         bucket, so what it writes goes nowhere instead of into another chat.
+
+        A cold conversation (a catalog row a start left) is read whole first -
+        ``load=False`` for the calls that only need its metadata, which the row
+        already holds. This is the safety net under the explicit ensure_loaded
+        calls: a method that reaches a bucket through here gets a real one.
         """
         target = self._target_id(context_id)
-        bucket = self._contexts.get(target) if target is not None else None
-        if bucket is not None:
+        if target is None:
+            return self._detached
+        bucket = self.ensure_loaded(target) if load else self._contexts.get(target)
+        if bucket is not None and (not load or not bucket.get("cold")):
             return bucket
         if context_id is not None or self._bound.get() is not None:
             logger.debug("Context %s is gone; a write to it is dropped", target)
@@ -361,7 +876,7 @@ class ContextManager:
 
     @property
     def _metadata(self) -> Dict[str, Any]:
-        return self._target_bucket()["metadata"]
+        return self._target_bucket(load=False)["metadata"]
 
     def activate_context(self, context_id: str) -> str:
         """Public helper to switch to a specific context ID, creating it if needed."""
@@ -375,6 +890,11 @@ class ContextManager:
         with safe_lock(self._lock, timeout=5.0):
             new_id = self._create_context(context_id)
             bucket = self._contexts[new_id]
+            if bucket.get("cold"):
+                # The id names a stored conversation: a new chat empties it
+                # rather than merging into messages it was not read for.
+                bucket = self._contexts[new_id] = self._new_bucket()
+                self._note_hot(new_id)
             bucket["conversation"] = []
             bucket["executions"] = []
             bucket["metadata"] = {}
@@ -422,8 +942,9 @@ class ContextManager:
         An empty one is what a chat looks like between opening it and its first
         turn; it carries no history a revision could protect.
         """
+        bucket = self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
-            bucket = self._contexts.get(context_id)
+            bucket = bucket if bucket is not None else self._contexts.get(context_id)
             if bucket is None:
                 return False
             return bool(bucket.get("conversation") or bucket.get("executions"))
@@ -436,8 +957,9 @@ class ContextManager:
         revisions existed (legacy; a turn adopts it by re-pinning, see
         :meth:`repin_revision`).
         """
+        bucket = self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
-            bucket = self._contexts.get(context_id)
+            bucket = bucket if bucket is not None else self._contexts.get(context_id)
             if bucket is None:
                 return None
             manifest = bucket.get("revision")
@@ -445,8 +967,9 @@ class ContextManager:
 
     def revision_status(self, context_id: str) -> str:
         """``pinned``, ``tampered``, ``new``, ``legacy`` or ``unknown``."""
+        bucket = self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
-            bucket = self._contexts.get(context_id)
+            bucket = bucket if bucket is not None else self._contexts.get(context_id)
             if bucket is None:
                 return "unknown"
             manifest = bucket.get("revision")
@@ -539,6 +1062,7 @@ class ContextManager:
 
     def _write_revision(self, context_id: str, propose: Callable[[dict], bool]) -> bool:
         """Publish a revision only after its conversation has been checkpointed."""
+        self.ensure_loaded(context_id)
         if self.store is None or self.read_only:
             with safe_lock(self._lock):
                 bucket = self._contexts.get(context_id)
@@ -598,8 +1122,9 @@ class ContextManager:
 
     def revision_history(self, context_id: str) -> List[Dict[str, Any]]:
         """The append-only history of a conversation's previous pins, oldest first."""
+        bucket = self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
-            bucket = self._contexts.get(context_id)
+            bucket = bucket if bucket is not None else self._contexts.get(context_id)
             if bucket is None:
                 return []
             history = bucket.get("revision_history")
@@ -643,6 +1168,7 @@ class ContextManager:
         max_executions: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """Return a copied, redacted view of one context bucket."""
+        self.ensure_loaded(context_id)
         try:
             with safe_lock(self._lock, timeout=5.0):
                 bucket = self._contexts.get(context_id)
@@ -700,6 +1226,7 @@ class ContextManager:
         include_full: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Return sanitized conversation messages for one context."""
+        self.ensure_loaded(context_id)
         try:
             with safe_lock(self._lock, timeout=5.0):
                 bucket = self._contexts.get(context_id)
@@ -733,6 +1260,7 @@ class ContextManager:
         include_full: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Return sanitized execution history for one context."""
+        self.ensure_loaded(context_id)
         try:
             with safe_lock(self._lock, timeout=5.0):
                 bucket = self._contexts.get(context_id)
@@ -1119,14 +1647,19 @@ class ContextManager:
                 self._request_save()
 
     def get_metadata(self, key: str, default: Any = None, *, context_id: Optional[str] = None) -> Any:
-        """Metadata of *context_id*, by default this task's conversation."""
+        """Metadata of *context_id*, by default this task's conversation.
+
+        Read from the catalog's row when the conversation is not open: a title
+        or a routing key is asked for a hundred times a page, and none of those
+        asks should parse a chat.
+        """
         with safe_lock(self._lock, timeout=5.0):
-            return self._target_bucket(context_id)["metadata"].get(key, default)
+            return self._target_bucket(context_id, load=False)["metadata"].get(key, default)
 
     def get_all_metadata(self, *, context_id: Optional[str] = None) -> Dict[str, Any]:
         """All metadata of *context_id*, by default this task's conversation."""
         with safe_lock(self._lock, timeout=5.0):
-            return self._target_bucket(context_id)["metadata"].copy()
+            return self._target_bucket(context_id, load=False)["metadata"].copy()
 
     def get_context_metadata(self, context_id: str) -> Dict[str, Any]:
         """A copy of one context's metadata; empty for an unknown context."""
@@ -1141,6 +1674,10 @@ class ContextManager:
 
         Returns False for an unknown context when ``create`` is False.
         """
+        if context_id in self._contexts:
+            # Metadata is written through the conversation's own bucket, so the
+            # chat is read first: a row's metadata is a copy, not the record.
+            self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             if context_id not in self._contexts and not create:
                 return False
@@ -1157,6 +1694,7 @@ class ContextManager:
 
     def conversation_view(self, context_id: str) -> Optional[Dict[str, Any]]:
         """Copies of one context's messages and metadata, or None if unknown."""
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             if bucket is None:
@@ -1179,6 +1717,11 @@ class ContextManager:
         with safe_lock(self._lock, timeout=5.0):
             if self._contexts.pop(context_id, None) is None:
                 return False
+            with self._load_lock:
+                self._hot.pop(context_id, None)
+            # The row goes now, not with the write: a list built from the
+            # catalog must not show a chat the user has just deleted.
+            self._forget_catalog_rows([context_id])
             self._mark_changed(context_id)
             if self._current_context_id == context_id:
                 # Never leave the manager pointing at a context that is gone.
@@ -1196,6 +1739,7 @@ class ContextManager:
         when: Callable[[ContextMessage], bool],
     ) -> bool:
         """Merge *updates* into the last message of a context if ``when`` accepts it."""
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             conversation = bucket["conversation"] if bucket else []
@@ -1222,31 +1766,53 @@ class ContextManager:
         turn's answer. Only a build that stored no turn ids falls back to the
         newest untagged message ``when`` accepts, and never past a tagged one.
         """
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
-            bucket = self._contexts.get(context_id)
-            conversation = bucket["conversation"] if bucket else []
-            target: Optional[ContextMessage] = None
-            for message in reversed(conversation):
-                if (message.metadata or {}).get("turn_id") == turn_id and when(message):
-                    target = message
-                    break
-            if target is None:
-                # A build that stored no turn ids: the newest untagged message
-                # ``when`` accepts is the turn's record (a report after it is
-                # not, so this never lands on a sub-agent's output). A tagged
-                # message ends the search: older untagged ones are other turns.
-                for message in reversed(conversation):
-                    if (message.metadata or {}).get("turn_id"):
-                        break
-                    if when(message):
-                        target = message
-                        break
+            target = self._turn_message(context_id, turn_id, when)
             if target is None:
                 return False
             target.metadata = {**(target.metadata or {}), **updates}
             self._mark_changed(context_id)
             self._request_save()
             return True
+
+    def turn_message_id(
+        self, context_id: str, turn_id: str, when: Callable[[ContextMessage], bool]
+    ) -> Optional[str]:
+        """The stable id of the message a turn's record belongs on, or None.
+
+        The very message :meth:`update_turn_message_metadata` would merge into,
+        found the same way, so a caller can key something else - a heavy trace
+        step kept outside the conversation (web_chat.trace_store) - by the id the
+        later write lands on. None for a message written before every message got
+        an id (``with_message_id``): there is nothing to key it by then.
+        """
+        with safe_lock(self._lock, timeout=5.0):
+            target = self._turn_message(context_id, turn_id, when)
+            if target is None:
+                return None
+            message_id = (target.metadata or {}).get("message_id")
+            return message_id if isinstance(message_id, str) and message_id else None
+
+    def _turn_message(
+        self, context_id: str, turn_id: str, when: Callable[[ContextMessage], bool]
+    ) -> Optional[ContextMessage]:
+        """The message of turn *turn_id* ``when`` accepts; the caller holds the lock."""
+        bucket = self._contexts.get(context_id)
+        conversation = bucket["conversation"] if bucket else []
+        for message in reversed(conversation):
+            if (message.metadata or {}).get("turn_id") == turn_id and when(message):
+                return message
+        # A build that stored no turn ids: the newest untagged message ``when``
+        # accepts is the turn's record (a report after it is not, so this never
+        # lands on a sub-agent's output). A tagged message ends the search:
+        # older untagged ones are other turns.
+        for message in reversed(conversation):
+            if (message.metadata or {}).get("turn_id"):
+                break
+            if when(message):
+                return message
+        return None
 
     def update_message_metadata_by_id(
         self,
@@ -1263,6 +1829,7 @@ class ContextManager:
         """
         if not isinstance(message_id, str) or not message_id:
             return False
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             conversation = bucket["conversation"] if bucket else []
@@ -1298,6 +1865,7 @@ class ContextManager:
         """
         if not isinstance(message_id, str) or not message_id:
             return None
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             conversation = bucket["conversation"] if bucket else []
@@ -1324,6 +1892,7 @@ class ContextManager:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Add a message to *context_id*, active or not. False if it is unknown."""
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             if bucket is None:
@@ -1384,6 +1953,7 @@ class ContextManager:
         Returns (branch id, slot). Raises KeyError for an unknown context or
         message, ValueError for a message that is not the user's.
         """
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             if bucket is None:
@@ -1448,6 +2018,7 @@ class ContextManager:
         Unlike a branch it is not part of the original's family: the rail shows
         it as a chat of its own, named after the original. Returns its id.
         """
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             if bucket is None:
@@ -1468,6 +2039,7 @@ class ContextManager:
 
     def remove_messages(self, context_id: str, message_ids: Iterable[str]) -> int:
         """Delete the messages of *context_id* with these ids; how many went."""
+        self.ensure_loaded(context_id)
         doomed = set(message_ids)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
@@ -1485,6 +2057,7 @@ class ContextManager:
 
     def shift_session_marks(self, context_id: str, agent: str, epoch: int, after: int, delta: int) -> None:
         """Move *agent*'s marks at item *after* or later by *delta*: its session lost items."""
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             if bucket is None:
@@ -1520,6 +2093,10 @@ class ContextManager:
         single version are left out.
         """
         family = self.family(context_id)
+        # Versions live in the branches, not in the chat: each one is read on
+        # demand, one file at a time, so the answer is complete for a cold branch.
+        for key in family:
+            self.ensure_loaded(key)
         with safe_lock(self._lock, timeout=5.0):
             buckets = {key: self._contexts[key] for key in family if key in self._contexts}
             # slot -> version id -> (first seen, latest (updated_at, context))
@@ -1565,6 +2142,7 @@ class ContextManager:
 
     def pending_interruption(self, context_id: str) -> Optional[Interruption]:
         """The unresumed interruption *context_id* ends with, or None."""
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             last = _last_turn_message(bucket["conversation"]) if bucket else None
@@ -1576,6 +2154,7 @@ class ContextManager:
         Returns it and marks it resumed in one step under the lock, so two turns
         can never both continue the same interruption. None when there is none.
         """
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             last = _last_turn_message(bucket["conversation"]) if bucket else None
@@ -1602,6 +2181,7 @@ class ContextManager:
         record says. Returns the recorded interruption, or None when there was
         nothing to recover.
         """
+        self.ensure_loaded(context_id)
         with safe_lock(self._lock, timeout=5.0):
             bucket = self._contexts.get(context_id)
             if bucket is None:
@@ -1660,6 +2240,7 @@ class ContextManager:
         max_items: int = 100,
     ) -> List[Dict[str, Any]]:
         """Append an event dict to a metadata list and persist it."""
+        self.ensure_loaded(self._target_id())
         with safe_lock(self._lock, timeout=5.0):
             metadata = self._metadata
             current = metadata.get(key)
@@ -2031,6 +2612,30 @@ class ContextManager:
         executions = bucket.get("executions") or []
         metadata = bucket.get("metadata") if isinstance(bucket.get("metadata"), dict) else {}
 
+        if bucket.get("cold"):
+            # A catalog row: its counts are exact, its last message is not here.
+            # Naming one no longer opens the chat (see conversation_rows).
+            return {
+                "id": context_id,
+                "is_active": is_active,
+                "created_at": bucket.get("created_at"),
+                "updated_at": bucket.get("updated_at"),
+                "message_count": int(bucket.get("message_count") or 0),
+                "execution_count": 0,
+                "agent": metadata.get("last_invocation", {}).get("agent")
+                if isinstance(metadata.get("last_invocation"), dict) else None,
+                "user_id": metadata.get("user_id"),
+                "history_strategy": None,
+                "instruction_length": None,
+                "section_count": 0,
+                "has_assembly": isinstance(metadata.get("last_context_assembly"), dict),
+                "pending_status": None,
+                "tool_event_count": 0,
+                "last_message_role": None,
+                "last_message_preview": None,
+                "metadata_keys": sorted(str(key) for key in metadata.keys()),
+            }
+
         last_invocation = metadata.get("last_invocation") if isinstance(metadata.get("last_invocation"), dict) else {}
         assembly = metadata.get("last_context_assembly") if isinstance(metadata.get("last_context_assembly"), dict) else None
         pending = self._sanitize_pending_run_unlocked(metadata.get("pending_agent_run"))
@@ -2278,6 +2883,11 @@ class ContextManager:
         goes to a thread as well, so the caller - the event loop of a chat turn -
         gets on with its work instead of waiting for tens of megabytes of JSON.
         """
+        if self._closed:
+            # Closed (see close): its store is closed with it, so a late change
+            # has nowhere to go and must not start a writer again.
+            logger.debug("Save requested after close(); ignored")
+            return
         if self.store is None or self.read_only:
             self._save_to_file()
             return
@@ -2288,18 +2898,29 @@ class ContextManager:
             self._save_cond.notify()
 
     def _start_saver(self) -> None:
-        if self._saver is None:
+        if self._atexit_cb is None:
             # Whatever is still only in memory is written when the process ends.
-            atexit.register(self._flush_at_exit)
+            # The hook is kept, so close() can take it off again: ``atexit``
+            # would otherwise hold this manager (and every conversation in it)
+            # until the process ends.
+            self._atexit_cb = self._flush_at_exit
+            atexit.register(self._atexit_cb)
+        if self._closed:
+            # A closed manager writes nothing more: no thread is started again.
+            return
         if self._saver is None or not self._saver.is_alive():
             self._saver = threading.Thread(target=self._saver_loop, name="context-saver", daemon=True)
             self._saver.start()
 
     def _saver_loop(self) -> None:
-        """Write what was asked for, until the process ends (the thread is a daemon)."""
-        while True:
+        """Write what was asked for until close() says to end."""
+        while not self._closed:
             with self._save_cond:
-                self._save_cond.wait_for(lambda: self._save_requested)
+                # Woken by a request or by close(); a request still queued at
+                # close was carried by the strict save close() makes first.
+                self._save_cond.wait_for(lambda: self._save_requested or self._closed)
+                if not self._save_requested:
+                    return
                 self._save_requested = False
                 seq = self._save_seq
             failed = False
@@ -2314,7 +2935,8 @@ class ContextManager:
             if failed:
                 # Paused, so a store that keeps refusing does not spin this thread;
                 # a request made meanwhile is still there when the pause is over.
-                time.sleep(SAVE_RETRY_PAUSE)
+                with self._save_cond:
+                    self._save_cond.wait(timeout=SAVE_RETRY_PAUSE)
                 continue
             with self._save_cond:
                 # This run - or a strict save that overtook it - has every change
@@ -2340,6 +2962,8 @@ class ContextManager:
         ready = self._dirty.difference(self._revision_writes)
         for context_id in ready:
             bucket = self._contexts.get(context_id)
+            if bucket is not None and bucket.get("cold"):
+                bucket = self.ensure_loaded(context_id, evict=False)
             if bucket is None:
                 jobs.append((context_id, None, {}, 0))
                 continue
@@ -2426,17 +3050,46 @@ class ContextManager:
         for context_id, snapshot, parts, version in jobs:
             if snapshot is None:
                 self.store.remove(context_id)
+                self._forget_catalog_rows([context_id])
                 continue
             with self._parts_lock:
                 if self._versions.get(context_id, 0) != version:
                     # Changed (or saved) meanwhile: a newer save carries it.
                     continue
             parts = self._fill_parts(parts, snapshot)
-            with self._parts_lock:
-                if self._versions.get(context_id, 0) == version:
-                    self._parts.setdefault(context_id, {}).update(parts)
             self.store.put(context_id, self._compose(parts, snapshot))
+            # What was written stays encoded for the hot conversations only
+            # (see _settle_parts); the rest of the space is the store's to hold.
+            self._settle_parts(context_id, version, parts)
         self.store.set_manifest(self._store_manifest())
+
+    def _settle_parts(self, context_id: str, version: int, parts: Optional[Dict[str, str]] = None) -> None:
+        """Settle the encoded parts of a conversation written at *version*.
+
+        The parts exist so a change of one part does not re-encode the others
+        while it waits to be written - a tool call writes the run record, not
+        the messages of the whole chat. They are a copy of what the file now
+        holds, though, so only the few most recently written conversations keep
+        them (:data:`MAX_ENCODED_PARTS`): the one being worked on stays cheap,
+        and a space of hundreds of chats does not carry the encoded JSON of all
+        of them, which is what filled the server's memory.
+
+        A conversation changed while it was being written is left alone: its
+        change dropped its own parts already (_mark_changed), and the next save
+        encodes it again.
+        """
+        with self._parts_lock:
+            if self._versions.get(context_id, 0) == version:
+                # A snapshot taken before this write is stale now.
+                self._versions[context_id] = version + 1
+                if parts is not None:
+                    self._parts[context_id] = dict(parts)
+            # Most recently written, last: the order is the age of a copy.
+            kept = self._parts.pop(context_id, None)
+            if kept is not None:
+                self._parts[context_id] = kept
+            while len(self._parts) > MAX_ENCODED_PARTS:
+                self._parts.pop(next(iter(self._parts)), None)
 
     def _store_manifest(self) -> dict:
         return {"version": 1, "active_context_id": self._current_context_id}
@@ -2454,38 +3107,115 @@ class ContextManager:
             if self._current_context_id is not None:
                 # Its updated_at may have moved without anything else changing.
                 self._dirty.add(self._current_context_id)
-            written = []
             ready = self._dirty.difference(self._revision_writes)
             for context_id in ready:
                 bucket = self._contexts.get(context_id)
+                if bucket is not None and bucket.get("cold"):
+                    # A changed conversation is always parsed: its row is not a
+                    # copy the change could be written from. Read it first.
+                    bucket = self.ensure_loaded(context_id, evict=False)
                 if bucket is None:
                     self.store.remove(context_id)
+                    self._forget_catalog_rows([context_id])
+                    with self._parts_lock:
+                        self._parts.pop(context_id, None)
                     continue
-                self.store.put(context_id, self._encoded_context(context_id, bucket))
-                written.append(context_id)
-            self._dirty.difference_update(ready)
-            if written:
                 with self._parts_lock:
-                    for context_id in written:
-                        # A snapshot taken before this save is stale now; the
-                        # background writer checks the version right before put.
-                        self._versions[context_id] = self._versions.get(context_id, 0) + 1
+                    version = self._versions.get(context_id, 0)
+                self.store.put(context_id, self._encoded_context(context_id, bucket))
+                # Written at this version: a snapshot taken before this save is
+                # stale, and only the hot conversations keep their parts.
+                self._settle_parts(context_id, version)
+            self._dirty.difference_update(ready)
             self.store.set_manifest(self._store_manifest())
             with self._save_cond:
                 self._save_written_seq = max(self._save_written_seq, carried)
                 self._save_cond.notify_all()
 
     def _load_from_store(self) -> None:
-        """Every conversation of the store; its JSON stays cached until it changes."""
+        """Every conversation of the store as a catalog row; no chat is parsed.
+
+        A start with an up-to-date catalog opens no conversation at all: each
+        row remembers the size and modification time of the file it was indexed
+        from, and a file that still matches them is not read. The files that are
+        new or have changed are read one at a time - indexed into the row that
+        is kept, and let go again - so a space of a hundred chats never holds a
+        hundred of them, and a chat is parsed when it is opened (ensure_loaded).
+        """
         try:
-            _, found = self.store.read_all()
+            stored = self.store.ids()
         except Exception:
-            logger.exception("Conversation store %s cannot be read", self.store.directory)
+            logger.exception("Conversation store %s cannot be listed", self.store.directory)
             raise
-        for context_id, text in found.items():
-            self._contexts[context_id] = self._bucket_from(json.loads(text))
-            self._encoded[context_id] = text
-        logger.info("Loaded %d conversation(s) from %s", len(found), self.store.directory)
+        rows = self._catalog.rows() if self._catalog is not None else {}
+        gone = set(rows).difference(stored)
+        if gone and self._catalog is not None:
+            self._catalog.delete_many(gone)
+            for context_id in gone:
+                rows.pop(context_id, None)
+        changed: List[Tuple[str, Tuple[int, int]]] = []
+        for context_id in sorted(stored):
+            stat = self.store.stat(context_id)
+            if stat is None:
+                # Listed a moment ago and gone now: nothing to index.
+                rows.pop(context_id, None)
+                continue
+            row = rows.get(context_id)
+            if row is not None and (row.get("size"), row.get("mtime_ns")) == (stat[0], stat[1]):
+                continue
+            changed.append((context_id, stat))
+        # Read every changed file before a damaged one is moved aside: a missing
+        # secrets key stops the start with nothing touched (see read_all), so a
+        # start that only lacks its key never leaves chats behind *.unreadable*.
+        texts: Dict[str, str] = {}
+        locked: List[str] = []
+        damaged: List[Tuple[str, Exception]] = []
+        for context_id, _stat in changed:
+            try:
+                text = self.store.read(context_id)
+            except KeyMissing:
+                locked.append(context_id)
+                continue
+            except (StoreError, OSError, EOFError, ValueError) as exc:
+                damaged.append((context_id, exc))
+                continue
+            if text is not None:
+                texts[context_id] = text
+        if locked:
+            raise KeyMissing(
+                f"{len(locked)} conversation file(s) in {self.store.directory} are sealed with a key "
+                f"this server does not have (first: {locked[0]}). Set GRID_SECRETS_KEY to the key they "
+                "were written with - a rotated key goes after the new one, comma-separated."
+            )
+        for context_id, exc in damaged:
+            self.store.quarantine(context_id, exc)
+            rows.pop(context_id, None)
+            if self._catalog is not None:
+                self._catalog.delete(context_id)
+        read = 0
+        for context_id, stat in changed:
+            text = texts.get(context_id)
+            if text is None:
+                # Gone, or moved aside as damaged: either way it is not a chat
+                # a list may show.
+                rows.pop(context_id, None)
+                if self._catalog is not None:
+                    self._catalog.delete(context_id)
+                continue
+            # Indexed from the document itself, not from a parsed bucket: a
+            # start must not build every message object of every chat to count them.
+            record = self._record_from_document(context_id, json.loads(text))
+            record["size"], record["mtime_ns"] = stat
+            if self._catalog is not None:
+                self._catalog.put(record)
+            rows[context_id] = record
+            read += 1
+        for context_id, record in rows.items():
+            self._contexts[context_id] = self._cold_bucket(record)
+        logger.info(
+            "Loaded %d conversation(s) from %s (%d read, %d from the catalog)",
+            len(rows), self.store.directory, read, len(rows) - read,
+        )
 
     def _move_into_store(self) -> None:
         """Write the conversations read from *persist_path* into the store, then
@@ -2614,6 +3344,58 @@ class ContextManager:
             with safe_lock(self._lock):
                 self._save_to_file(strict=strict)
 
+    def close(self, timeout: float = 10.0) -> None:
+        """Finish writing and let go of everything this manager holds.
+
+        A strict save puts what the turns wrote last on disk, then the saver
+        thread is told to end, the store's writer is closed, and the ``atexit``
+        hook this manager registered is taken off. Without that, ``atexit`` and
+        a daemon thread keep a retired space - its conversations, and the JSON
+        of every one of them - alive until the process exits (see
+        web_chat.spaces, which retires the spaces of idle users).
+
+        The manager writes nothing afterwards; calling close twice is harmless.
+        """
+        with self._close_lock:
+            if self._closed:
+                return
+            # From here on nothing new is queued; a request already asked for is
+            # carried by the save below, which waits for every older snapshot.
+            self._closed = True
+            persistent = self.store is not None or self.persist_path is not None
+            if persistent and not self.read_only:
+                try:
+                    self.save(strict=True)
+                except Exception:
+                    logger.exception("Could not save conversations while closing the context manager")
+            with self._save_cond:
+                self._save_cond.notify_all()
+            saver = self._saver
+            if saver is not None and saver is not threading.current_thread():
+                saver.join(timeout=timeout)
+            store = self.store
+            if store is not None:
+                # Every write is on disk by now: the catalog can record what
+                # each conversation's file is, so the next start reads none of
+                # them (core.conversation_catalog).
+                self._index_catalog()
+                try:
+                    store.close(timeout=timeout)
+                except Exception:
+                    logger.exception("Could not close the conversation store")
+            catalog = self._catalog
+            if catalog is not None:
+                catalog.close()
+            callback, self._atexit_cb = self._atexit_cb, None
+            if callback is not None:
+                atexit.unregister(callback)
+            self._contexts.clear()
+            with self._parts_lock:
+                self._parts.clear()
+                self._versions.clear()
+            self._encoded.clear()
+            self._dirty.clear()
+
     def _load_from_file(self, auto_activate: bool = True, normalize_and_save: bool = True) -> None:
         """
         Load context from persistence file.
@@ -2632,6 +3414,10 @@ class ContextManager:
                 for context_id, bucket in contexts_data.items():
                     # Messages are normalized: file images become base64.
                     self._contexts[context_id] = self._bucket_from(bucket)
+                    # Read from the file, so they are parsed buckets: the hot
+                    # set is what evict() may let go of (there is no catalog
+                    # to read them back from in this mode).
+                    self._note_hot(context_id)
 
                 # Only activate context if auto_activate is True
                 if auto_activate:

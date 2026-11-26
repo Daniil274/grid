@@ -15,7 +15,7 @@ import logging
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,6 +24,30 @@ from agents.tracing.traces import Trace
 from agents.tracing.spans import Span
 
 logger = logging.getLogger("grid.timeline")
+
+#: What one span's input or output may hold, in characters. A tool that returns
+#: a whole file, or an agent that reads a GUI tree, would otherwise write
+#: megabytes per step into a database a page reads: the timeline keeps the shape
+#: of the exchange, not its whole payload.
+MAX_SPAN_PAYLOAD_CHARS = int(os.environ.get("GRID_TIMELINE_MAX_PAYLOAD", "65536"))
+#: What a payload cut at that limit ends with.
+TRUNCATED_SUFFIX = " ... [truncated]"
+#: How many finished traces one process writes between timeline prunes; 0 turns
+#: the automatic prune off (an operator's own maintenance still can call it).
+PRUNE_EVERY_TRACES = int(os.environ.get("GRID_TIMELINE_PRUNE_EVERY", "200"))
+#: What a prune keeps: traces younger than this many days (0 keeps every age)...
+PRUNE_MAX_AGE_DAYS = int(os.environ.get("GRID_TIMELINE_PRUNE_DAYS", "14"))
+#: ...and at most this many of them, newest first (0 keeps every trace).
+PRUNE_MAX_TRACES = int(os.environ.get("GRID_TIMELINE_PRUNE_TRACES", "5000"))
+#: Rows deleted per statement, so a prune never holds the write lock for long.
+_PRUNE_BATCH = 200
+
+#: How many pages one compaction may hand back (about a second of work, ~16 MiB).
+#: An incremental vacuum step returns the pages of one transaction at a time -
+#: roughly one page per call - so a timeline larger than this budget shrinks over
+#: the next prunes instead of holding a prune for minutes.
+_VACUUM_PAGES = 4096
+
 
 # ─── Default DB path ─────────────────────────────────────────────────────────
 _DEFAULT_DB = Path(
@@ -93,6 +117,14 @@ def _dumps(v: Any) -> str | None:
         return str(v)
 
 
+def _payload(v: Any) -> str | None:
+    """*v* as a span column keeps it: JSON, cut to MAX_SPAN_PAYLOAD_CHARS."""
+    text = _dumps(v)
+    if text is None or MAX_SPAN_PAYLOAD_CHARS <= 0 or len(text) <= MAX_SPAN_PAYLOAD_CHARS:
+        return text
+    return text[:MAX_SPAN_PAYLOAD_CHARS] + TRUNCATED_SUFFIX
+
+
 class ExecutionTracer(TracingExporter):
     """
     Writes traces and spans from Agents SDK to SQLite.
@@ -104,6 +136,9 @@ class ExecutionTracer(TracingExporter):
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._ws_callbacks: list[Callable[[dict], None]] = []
+        #: Finished traces since the last automatic prune, and whether one runs now.
+        self._finished = 0
+        self._pruning = False
         self._init_db()
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -171,6 +206,139 @@ class ExecutionTracer(TracingExporter):
             return dict(row) if row else None
 
     # ──────────────────────────────────────────────────────────────────────────
+    # Rotation: a timeline keeps the recent past, not every step ever taken
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def prune(
+        self,
+        max_age_days: int = PRUNE_MAX_AGE_DAYS,
+        max_traces: int = PRUNE_MAX_TRACES,
+    ) -> dict:
+        """Drop the traces the timeline no longer needs, with their nodes.
+
+        Two rules, both optional (0 turns one off): traces older than
+        *max_age_days*, and all but the newest *max_traces*. Deleted in batches
+        of :data:`_PRUNE_BATCH` traces with their nodes, so a busy timeline is
+        never held long; afterwards the WAL is checkpointed and truncated, and
+        the file is offered the chance to shrink (incremental_vacuum, where the
+        database was created for it). Slow by nature - callers run it in a
+        thread (:meth:`_maybe_prune` does, on the exporter's own thread).
+
+        Returns ``{"traces": n, "nodes": m, "bytes": size}``.
+        """
+        deleted = {"traces": 0, "nodes": 0}
+        cutoff = (
+            (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
+            if max_age_days and max_age_days > 0
+            else None
+        )
+        while True:
+            doomed = self._doomed_traces(cutoff, max_traces)
+            if not doomed:
+                break
+            marks = ",".join("?" * len(doomed))
+            with self._connect() as conn:
+                deleted["nodes"] += conn.execute(
+                    f"DELETE FROM nodes WHERE trace_id IN ({marks})", doomed
+                ).rowcount
+                deleted["traces"] += conn.execute(
+                    f"DELETE FROM traces WHERE id IN ({marks})", doomed
+                ).rowcount
+        if deleted["traces"] or deleted["nodes"]:
+            self._compact()
+            logger.info(
+                "Pruned the timeline: %d trace(s), %d node(s), %d bytes left",
+                deleted["traces"], deleted["nodes"], self._size(),
+            )
+        deleted["bytes"] = self._size()
+        return deleted
+
+    def _doomed_traces(self, cutoff: str | None, max_traces: int) -> list[str]:
+        """The next batch of traces to delete: too old, or past the newest *max_traces*."""
+        found: list[str] = []
+        age_order = "COALESCE(started_at, replace(created_at, ' ', 'T'))"
+        with self._connect() as conn:
+            if cutoff:
+                found = [
+                    row[0]
+                    for row in conn.execute(
+                        f"SELECT id FROM traces WHERE {age_order} < ?"
+                        f" ORDER BY {age_order} ASC LIMIT ?",
+                        (cutoff, _PRUNE_BATCH),
+                    ).fetchall()
+                ]
+            if len(found) < _PRUNE_BATCH and max_traces and max_traces > 0:
+                # Everything after the newest *max_traces*: the offset counts
+                # the rows the age rule already doomed, which only makes this
+                # batch smaller, never wrong.
+                found += [
+                    row[0]
+                    for row in conn.execute(
+                        f"SELECT id FROM traces ORDER BY {age_order} DESC LIMIT ? OFFSET ?",
+                        (_PRUNE_BATCH - len(found), max_traces),
+                    ).fetchall()
+                ]
+        # A trace can answer both rules: delete it once.
+        return list(dict.fromkeys(found))
+
+    def _compact(self) -> None:
+        """Give the deleted space back: truncate the WAL, vacuum what can be vacuumed."""
+        try:
+            with self._connect() as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                # A step takes only a page or two back, so the free list is
+                # emptied step by step within the pass budget: a pruned timeline
+                # is then as small as its traces, not as small as one step left it.
+                for _ in range(_VACUUM_PAGES):
+                    free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+                    if free <= 0:
+                        break
+                    conn.execute(f"PRAGMA incremental_vacuum({min(free, 1000)})")
+                # The steps above wrote to the WAL themselves: truncate it once
+                # more, or the file keeps what the vacuum just gave back.
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:  # a busy timeline loses nothing: the pages are free anyway
+            logger.warning("Compacting the timeline failed", exc_info=True)
+
+    def _size(self) -> int:
+        """The bytes the timeline file holds now (its WAL included)."""
+        total = 0
+        for suffix in ("", "-wal"):
+            try:
+                total += Path(f"{self._db_path}{suffix}").stat().st_size
+            except OSError:
+                continue
+        return total
+
+    def _maybe_prune(self, finished: bool) -> None:
+        """Prune every PRUNE_EVERY_TRACES finished traces, on a thread of its own.
+
+        A run costs microseconds; a prune costs a write. Keeping the two apart
+        is what lets the timeline grow forever without the exporter ever
+        waiting for it.
+        """
+        if not finished or PRUNE_EVERY_TRACES <= 0:
+            return
+        with self._lock:
+            self._finished += 1
+            if self._finished < PRUNE_EVERY_TRACES or self._pruning:
+                return
+            self._finished = 0
+            self._pruning = True
+        threading.Thread(
+            target=self._prune_in_background, name="grid-timeline-prune", daemon=True
+        ).start()
+
+    def _prune_in_background(self) -> None:
+        try:
+            self.prune()
+        except Exception:  # noqa: BLE001 - upkeep must never break the export path
+            logger.warning("Pruning the timeline failed", exc_info=True)
+        finally:
+            with self._lock:
+                self._pruning = False
+
+    # ──────────────────────────────────────────────────────────────────────────
     # TracingExporter interface
     # ──────────────────────────────────────────────────────────────────────────
 
@@ -231,6 +399,8 @@ class ExecutionTracer(TracingExporter):
                 )
 
         self._notify_ws({"event": "trace_update", "trace": row})
+        # A run that just ended may be one trace past what the timeline keeps.
+        self._maybe_prune(row["ended_at"] is not None)
 
     def _handle_span(self, data: dict) -> None:
         span_id = data.get("id") or ""
@@ -299,8 +469,8 @@ class ExecutionTracer(TracingExporter):
             "parent_id": data.get("parent_id"),
             "node_type": span_type,
             "name": name,
-            "input_data": _dumps(input_data),
-            "output_data": _dumps(output_data),
+            "input_data": _payload(input_data),
+            "output_data": _payload(output_data),
             "started_at": started_at,
             "ended_at": ended_at,
             "duration_ms": duration,
@@ -341,6 +511,17 @@ class ExecutionTracer(TracingExporter):
     # ──────────────────────────────────────────────────────────────────────────
 
     def _init_db(self) -> None:
+        # auto_vacuum is fixed in the file's header while it is still empty and
+        # still a rollback journal: set once the file is WAL, SQLite ignores it
+        # until a full VACUUM. Hence one plain connection for this pragma alone,
+        # before the journal is switched - a new timeline then gives pages back
+        # as prune frees them (incremental_vacuum), an existing one keeps its
+        # mode and loses nothing.
+        fresh = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
+        try:
+            fresh.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        finally:
+            fresh.close()
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
 
