@@ -3,6 +3,7 @@
 A user, in their own space (web_chat.server's dependencies):
 
     POST /api/chat/conversations/{context_id}/reviews   {message_id, note} -> the review
+    POST /api/reviews                                   {note, context_id?, message_id?, page?, client_errors?}
     GET  /api/reviews                                   their reviews, newest first
 
 Admins:
@@ -12,6 +13,7 @@ Admins:
     PATCH /api/admin/reviews/{id}                       {status}
     GET   /api/admin/reviews/{id}/analysis              the review agents' conversation and proposals
     POST  /api/admin/reviews/{id}/analysis              {message?}: start a turn of the analysis
+    GET   /api/admin/reviews/{id}/report.md             the whole report as a downloadable Markdown file
     POST  /api/admin/reviews/{id}/proposals/{p}/check   does the proposal's patch apply to this code
     POST  /api/admin/reviews/{id}/proposals/{p}/evolve  send it to the evolution loop as a task
     GET   /api/admin/reviews/{id}/proposals/{p}/task    what became of that task
@@ -28,13 +30,14 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from web_chat.identity import User
 from web_chat.review.agents import AnalysisBusy
 from web_chat.review.desk import ReviewDesk, ReviewRefused, audit
 from web_chat.review.evolution import EvolutionError, check_patch
+from web_chat.review.evidence import conversation_exists
 from web_chat.review.store import Status
 
 #: What a user sees of their review: origin says whether they filed it or an
@@ -47,6 +50,24 @@ class ReviewRequest(BaseModel):
 
     message_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     note: str = Field(default="", max_length=20000)
+
+
+class ReportRequest(BaseModel):
+    """A report filed from any page of the site: a bug, an idea, a confusion.
+
+    *context_id* names a conversation when the report is about an answer in it;
+    without one the report is about the site itself, and *page* and
+    *client_errors* say where it came from and what the browser recorded.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    note: str = Field(min_length=1, max_length=20000)
+    context_id: str = Field(default="", max_length=128)
+    message_id: str = Field(default="", max_length=64, pattern=r"^[A-Za-z0-9_-]*$")
+    page: str = Field(default="", max_length=500)
+    page_title: str = Field(default="", max_length=200)
+    client_errors: list[str] = Field(default_factory=list, max_length=50)
 
 
 def register_review_routes(
@@ -71,6 +92,29 @@ def register_review_routes(
     @api.get("/api/reviews")
     async def my_reviews(user: User = Depends(current_user)) -> list[dict[str, Any]]:
         return [_public(review.to_dict()) for review in desk.of_user(user)]
+
+    @api.post("/api/reviews", status_code=201)
+    async def report(
+        body: ReportRequest,
+        user: User = Depends(current_user),
+        space: Any = Depends(current_space),
+    ) -> dict[str, Any]:
+        """File a report from anywhere on the site: on an answer when
+        *context_id* names one of the user's conversations, else on the site."""
+        try:
+            if body.context_id and conversation_exists(space, body.context_id):
+                review = await desk.file(
+                    space, user, body.context_id, body.message_id, body.note,
+                    page=body.page, client_errors=body.client_errors, page_title=body.page_title,
+                )
+            else:
+                review = await desk.file_general(
+                    user, body.note, page=body.page,
+                    client_errors=body.client_errors, page_title=body.page_title,
+                )
+        except ReviewRefused as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        return _public(review.to_dict())
 
 
 class AnalysisRequest(BaseModel):
@@ -110,7 +154,7 @@ def register_admin_review_routes(
     @api.get("/api/admin/reviews")
     async def all_reviews(status: Optional[Status] = None, _: User = Depends(admin)) -> dict[str, Any]:
         return {
-            "reviews": [review.to_dict() for review in desk.all(status)],
+            "reviews": [{**review.to_dict(), "triage": _triage(desk, review.id)} for review in desk.all(status)],
             "admin_any_chat": desk.admin_any_chat,
             "evolution": desk.evolution is not None,
         }
@@ -121,7 +165,30 @@ def register_admin_review_routes(
         if found is None:
             raise HTTPException(status_code=404, detail="Review not found")
         review, evidence = found
-        return {"review": review.to_dict(), "evidence": evidence}
+        return {
+            "review": review.to_dict(),
+            "evidence": evidence,
+            # What the triage agents concluded, once they have: kind, severity,
+            # title, cause, recommendation, the draft patch and its Markdown.
+            "report": _report(desk, review_id),
+        }
+
+    @api.get("/api/admin/reviews/{review_id}/report.md")
+    async def report_markdown(review_id: str, _: User = Depends(admin)) -> Response:
+        """The whole review as one self-contained Markdown file, to download."""
+        found = desk.case(review_id) if review_id.isalnum() else None
+        if found is None:
+            raise HTTPException(status_code=404, detail="Review not found")
+        if desk.agents is None:
+            raise HTTPException(status_code=404, detail="Review agents are not set up on this server")
+        review, evidence = found
+        workbench = desk.agents.workbench(review_id)
+        markdown = await asyncio.to_thread(workbench.export_markdown, review.to_dict(), evidence)
+        return Response(
+            content=markdown,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="bug-report-{review_id}.md"'},
+        )
 
     @api.patch("/api/admin/reviews/{review_id}")
     async def change_status(review_id: str, body: StatusChange, _: User = Depends(admin)) -> dict[str, Any]:
@@ -243,3 +310,21 @@ def register_admin_review_routes(
 
 def _public(row: dict[str, Any]) -> dict[str, Any]:
     return {name: row[name] for name in _PUBLIC_FIELDS}
+
+
+def _report(desk: ReviewDesk, review_id: str) -> Optional[dict[str, Any]]:
+    """The triage agents' report of a review, or None while they have none."""
+    if desk.agents is None:
+        return None
+    try:
+        return desk.agents.workbench(review_id).report()
+    except ValueError:
+        return None
+
+
+def _triage(desk: ReviewDesk, review_id: str) -> Optional[dict[str, Any]]:
+    """The badges an admin sees in the list before opening a review."""
+    report = _report(desk, review_id)
+    if report is None:
+        return None
+    return {key: report.get(key) for key in ("kind", "severity", "title")}

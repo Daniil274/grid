@@ -8,6 +8,15 @@ a user may file per UTC day and how long a note may be.
 Filing freezes the evidence (web_chat.review.evidence) in a worker thread -
 it reads files and a database - and stores it with the review.
 
+A review of an answer is one case; a report filed from anywhere on the site -
+the systems page, a file, an empty chat - is another: it has no conversation,
+only the page it came from and what the browser recorded. Both go through the
+same policy and land in the same list of reviews.
+
+When the policy turns ``auto_analyze`` on, filing hands the review to the
+triage agents (web_chat.review.agents) at once, in the background; an admin
+then reads a preliminary report rather than starting the analysis by hand.
+
 Admins read every review and move it through its statuses. With the policy's
 ``admin_any_chat`` an admin may also look through a user's conversations and
 open a review on an answer the user did not report; each look and each such
@@ -27,7 +36,7 @@ from typing import Any, Callable, Optional
 from core.context import is_tool_result
 from schemas.schemas import ReviewPolicy
 from web_chat.identity import User
-from web_chat.review.evidence import EvidenceError, collect
+from web_chat.review.evidence import EvidenceError, collect, collect_general
 from web_chat.review.store import Review, ReviewStore, Status
 
 DAY_SECONDS = 24 * 60 * 60
@@ -72,31 +81,69 @@ class ReviewDesk:
     def enabled(self) -> bool:
         return self._policy().enabled
 
-    async def file(self, space: Any, user: User, context_id: str, message_id: str, note: str) -> Review:
+    async def file(
+        self, space: Any, user: User, context_id: str, message_id: str, note: str,
+        *, page: Optional[str] = None, client_errors: Any = None, page_title: Optional[str] = None,
+    ) -> Review:
         """Freeze answer *message_id* of the user's conversation as a new review."""
         async with self._filing[user.id]:
-            return await self._file(space, user, context_id, message_id, note)
+            return await self._file(
+                space, user, context_id, message_id, note,
+                page=page, client_errors=client_errors, page_title=page_title,
+            )
 
-    async def _file(self, space: Any, user: User, context_id: str, message_id: str, note: str) -> Review:
+    async def _file(
+        self, space: Any, user: User, context_id: str, message_id: str, note: str,
+        *, page: Optional[str] = None, client_errors: Any = None, page_title: Optional[str] = None,
+    ) -> Review:
         policy = self._policy()
+        self._allowed(policy, user)
+        return await self._freeze(
+            space, user, context_id, message_id, note, origin="user",
+            page=page, client_errors=client_errors, page_title=page_title,
+        )
+
+    async def file_general(
+        self, user: User, note: str, *, page: str = "", client_errors: Any = None,
+        page_title: str = "",
+    ) -> Review:
+        """File a report from anywhere on the site: the page, what the browser
+        recorded, the commit the server runs. No conversation is involved."""
+        async with self._filing[user.id]:
+            policy = self._policy()
+            self._allowed(policy, user)
+            return await self._freeze_general(
+                user, note, page=page, client_errors=client_errors, page_title=page_title
+            )
+
+    def _allowed(self, policy: ReviewPolicy, user: User) -> None:
+        """Refuse unless the policy lets *user* file a review right now."""
         if not policy.enabled:
             raise ReviewRefused(403, "Reviews are turned off on this server.")
         now = self._clock()
         if self.store.count_filed_since(user.id, now - DAY_SECONDS) >= policy.reviews_per_day:
             raise ReviewRefused(429, f"At most {policy.reviews_per_day} reviews a day; try again later.")
-        return await self._freeze(space, user, context_id, message_id, note, origin="user")
+
+    @staticmethod
+    def _note(note: str, policy: ReviewPolicy) -> str:
+        note = (note or "").strip()
+        if len(note) > policy.max_note_chars:
+            raise ReviewRefused(400, f"The note must be at most {policy.max_note_chars} characters long.")
+        return note
 
     async def _freeze(
         self, space: Any, owner: User, context_id: str, message_id: str, note: str, *, origin: str,
-        opened_by: Optional[str] = None,
+        opened_by: Optional[str] = None, page: Optional[str] = None, client_errors: Any = None,
+        page_title: Optional[str] = None,
     ) -> Review:
         """Collect the evidence of *owner*'s answer and store it as a new review."""
         policy = self._policy()
-        note = note.strip()
-        if len(note) > policy.max_note_chars:
-            raise ReviewRefused(400, f"The note must be at most {policy.max_note_chars} characters long.")
+        note = self._note(note, policy)
         try:
-            evidence = await asyncio.to_thread(collect, space, context_id, message_id)
+            evidence = await asyncio.to_thread(
+                collect, space, context_id, message_id,
+                page=page, client_errors=client_errors, page_title=page_title,
+            )
         except EvidenceError as exc:
             raise ReviewRefused(404, str(exc)) from None
         target = evidence["target"]
@@ -106,7 +153,7 @@ class ReviewDesk:
             user_id=owner.id,
             username=owner.username,
             context_id=context_id,
-            message_id=message_id,
+            message_id=target.get("message_id") or message_id,
             system=target.get("system"),
             agent=target.get("agent"),
             note=note,
@@ -115,7 +162,49 @@ class ReviewDesk:
             opened_by=opened_by,
         )
         await asyncio.to_thread(self.store.add, review, evidence)
+        self._autostart(review)
         return review
+
+    async def _freeze_general(
+        self, owner: User, note: str, *, page: Optional[str] = None, client_errors: Any = None,
+        page_title: Optional[str] = None,
+    ) -> Review:
+        """Freeze a report filed outside a chat and store it as a new review."""
+        policy = self._policy()
+        note = self._note(note, policy)
+        page = (page or "").strip()[:500]
+        evidence = await asyncio.to_thread(
+            collect_general, note=note, page=page or None,
+            client_errors=client_errors, page_title=page_title,
+        )
+        review = Review(
+            id=uuid.uuid4().hex,
+            created_at=self._clock(),
+            user_id=owner.id,
+            username=owner.username,
+            context_id="",
+            message_id="",
+            system=page or "web_chat",
+            agent="",
+            note=note,
+            status="new",
+            origin="user",
+        )
+        await asyncio.to_thread(self.store.add, review, evidence)
+        self._autostart(review)
+        return review
+
+    def _autostart(self, review: Review) -> None:
+        """Hand a new review to the triage agents in the background, when the
+        policy asks for it. A server without agents, or outside a loop, files
+        the review anyway: the analysis can still be started by an admin."""
+        if self.agents is None or not self._policy().auto_analyze:
+            return
+        try:
+            review_id = review.id
+            self.agents.autostart(review_id)
+        except Exception:  # noqa: BLE001 - filing must not fail because analysis could not start
+            audit.exception("Review %s: the analysis could not be started", review.id)
 
     def of_user(self, user: User) -> list[Review]:
         return self.store.of_user(user.id)
@@ -143,7 +232,7 @@ class ReviewDesk:
         """*owner*'s conversations, for an admin choosing an answer to review."""
         self.require_any_chat()
         audit.warning("Admin %s (%s) listed the conversations of %s (%s)", admin.username, admin.id, owner.username, owner.id)
-        views = space.context_manager().conversation_views()
+        views = space.context_manager().conversation_rows()
         return sorted(
             (
                 {"id": view["id"], "title": (view.get("metadata") or {}).get("title") or "", "updated_at": view.get("updated_at")}

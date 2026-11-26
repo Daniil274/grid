@@ -45,6 +45,15 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX reviews_by_user ON reviews (user_id, created_at);
     CREATE INDEX reviews_by_status ON reviews (status, created_at);
     """,
+    # 2: small server-side settings that live beside the reviews. The
+    # one-time early-version notice is kept here when the server runs for a
+    # single user (a server with accounts keeps it on the user's row).
+    """
+    CREATE TABLE meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    """,
 )
 
 
@@ -155,6 +164,21 @@ class ReviewStore:
                 "SELECT COUNT(*) FROM reviews WHERE user_id = ? AND origin = 'user' AND created_at >= ?",
                 (user_id, since),
             ).fetchone()[0]
+
+    # -- meta --------------------------------------------------------------------
+    def meta(self, key: str) -> Optional[str]:
+        """A small server-side setting kept beside the reviews, or None."""
+        with self._lock:
+            row = self._db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row[0] if row is not None else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
 
     # -- plumbing ----------------------------------------------------------------
     def _case(self, review_id: str) -> Path:

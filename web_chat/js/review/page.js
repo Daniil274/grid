@@ -23,6 +23,24 @@ const STATUS_LABEL = Object.fromEntries(STATUSES);
 const when = (seconds) => new Date(seconds * 1000).toLocaleString();
 const json = (value) => JSON.stringify(value, null, 2);
 
+/* The triage agents' own classification of a report: what it is and how bad.
+   Nothing here is chosen by the user - the agents decide it (review.config). */
+const KIND_LABEL = { bug: "Bug", idea: "Idea", ux: "UX", question: "Question" };
+const SEVERITY_LABEL = { critical: "critical", high: "high", medium: "medium", low: "low", info: "info" };
+
+/** The badges for a report's kind and severity, from `{kind, severity}`. */
+function triageBadges(source) {
+  if (!source) return [];
+  const badges = [];
+  const kind = KIND_LABEL[source.kind] ?? source.kind;
+  if (kind) badges.push(h("span.reviewTag.reviewTag--kind", { text: kind }));
+  const severity = SEVERITY_LABEL[source.severity] ?? null;
+  if (severity) {
+    badges.push(h("span.reviewTag.reviewTag--severity", { text: severity, dataset: { severity } }));
+  }
+  return badges;
+}
+
 const nodes = {
   filters: document.getElementById("filters"),
   list: document.getElementById("review-list"),
@@ -69,6 +87,9 @@ async function loadList() {
               on: { click: () => void openCase(review.id) },
             },
             h("span.reviewItem__head", {}, h("strong", { text: review.username }), h("span", { text: when(review.created_at) })),
+            // What the triage agents already made of it: kind, severity, title.
+            review.triage?.title ? h("span.reviewItem__title", { text: review.triage.title }) : null,
+            review.triage ? h("span.reviewItem__triage", {}, ...triageBadges(review.triage)) : null,
             h("span.reviewItem__route", { text: [review.system, review.agent].filter(Boolean).join(" · ") }),
             h("span.reviewItem__note", { text: review.note || "No note" }),
             h(
@@ -86,8 +107,8 @@ async function loadList() {
 // -- one review ---------------------------------------------------------------------
 async function openCase(id) {
   state.selected = id;
-  const { review, evidence } = await api.adminReport(id);
-  const tabs = [{ title: "Analysis", render: () => analysisView(review.id) }, ...evidenceTabs(evidence)];
+  const { review, evidence, report } = await api.adminReport(id);
+  const tabs = [{ title: "Analysis", render: () => analysisView(review.id, report) }, ...evidenceTabs(evidence)];
   const panel = h("div.reviewCase__panel");
   const tabBar = h("div.reviewCase__tabs", { role: "tablist" });
   const show = (index) => {
@@ -104,14 +125,35 @@ async function openCase(id) {
     STATUSES.map(([value, label]) => h("option", { value, text: label, selected: value === review.status })),
   );
 
+  const badges = triageBadges(report);
+  const route = [review.system, review.agent].filter(Boolean).join(" / ");
+  // A report filed from anywhere on the site has no conversation; say which page it came from.
+  const where = review.context_id
+    ? `conversation ${review.context_id}`
+    : `filed from ${evidence?.client?.page || review.system || "the site"}`;
+
   replace(
     nodes.caseView,
     h(
       "header.reviewCase__head",
       {},
-      h("div", {}, h("h2", { text: `${review.username} · ${[review.system, review.agent].filter(Boolean).join(" / ")}` }),
-        h("p.reviewCase__meta", { text: `${when(review.created_at)} · conversation ${review.context_id}` })),
-      status,
+      h(
+        "div.reviewCase__heading",
+        {},
+        badges.length ? h("div.reviewCase__triage", {}, ...badges) : null,
+        h("h2", { text: report?.title || `${review.username} · ${route}` }),
+        h("p.reviewCase__meta", { text: [review.username, when(review.created_at), route, where].filter(Boolean).join(" · ") }),
+      ),
+      h(
+        "div.reviewCase__actions",
+        {},
+        h("a.btn.btn--ghost.reviewCase__download", {
+          href: api.reportMarkdownUrl(review.id),
+          download: `bug-report-${review.id}.md`,
+          text: "Download report (.md)",
+        }),
+        status,
+      ),
     ),
     h("blockquote.reviewCase__note", { text: review.note || "The user left no note." }),
     review.origin === "admin" ? h("p.reviewCase__origin", { text: "Opened by an admin on a chat the user did not report." }) : null,
@@ -229,9 +271,10 @@ const codeBlock = (text) => h("pre.evidence__code", {}, h("code", { text }));
  * The conversation with the review agents and the proposals they recorded.
  * While a turn runs the view polls; it stops once another review is opened.
  */
-function analysisView(reviewId) {
+function analysisView(reviewId, initialReport = null) {
   const log = h("div.analysis__log");
   const proposals = h("div.analysis__proposals");
+  const preliminary = h("div.preliminary__slot");
   const status = h("p.analysis__status", { role: "status" });
   const input = h("textarea.analysis__input", {
     rows: 3,
@@ -242,6 +285,7 @@ function analysisView(reviewId) {
 
   let previousMessages = null;
   let previousProposals = null;
+  let previousReport = null;
   const render = (analysis) => {
     const messagesKey = JSON.stringify(analysis.messages);
     if (messagesKey !== previousMessages) {
@@ -264,6 +308,12 @@ function analysisView(reviewId) {
     if (proposalsKey !== previousProposals) {
       previousProposals = proposalsKey;
       replace(proposals, analysis.proposals.map((proposal) => proposalCard(reviewId, proposal)));
+    }
+    // The triage agents' preliminary report, and whether they are still writing it.
+    const reportKey = JSON.stringify([analysis.report, analysis.running]);
+    if (reportKey !== previousReport) {
+      previousReport = reportKey;
+      replace(preliminary, preliminaryReportView(analysis.report, analysis.running));
     }
     status.dataset.tone = analysis.error ? "error" : "";
     status.textContent = analysis.running
@@ -294,14 +344,69 @@ function analysisView(reviewId) {
   });
 
   queueMicrotask(poll);
+  replace(preliminary, preliminaryReportView(initialReport, false));
   return h(
     "div.analysis",
     {},
+    preliminary,
+    h("h3.analysis__title", { text: "Analysis" }),
     log,
     status,
     h("div.analysis__ask", {}, input, send),
     h("h3.analysis__title", { text: "Proposals" }),
     proposals,
+  );
+}
+
+/**
+ * The triage agents' preliminary report: their own classification of the
+ * report and what they make of it. While a turn runs and none is written yet,
+ * a live chip says they are still at it.
+ */
+function preliminaryReportView(report, running) {
+  const head = h(
+    "header.preliminary__head",
+    {},
+    h("h3.preliminary__title", { text: "Preliminary Report" }),
+    ...(report ? triageBadges(report) : []),
+    running ? h("span.preliminary__live", {}, h("span.preliminary__dot"), h("span", { text: "The triage agents are analyzing…" })) : null,
+  );
+  if (!report) {
+    return h(
+      "section.preliminary",
+      {},
+      head,
+      h("p.evidence__note", {
+        text: running
+          ? "The triage agents are reading the report and the source."
+          : "The triage agents have not written a preliminary report yet.",
+      }),
+    );
+  }
+  const files = Array.isArray(report.affected_files) ? report.affected_files : [];
+  return h(
+    "section.preliminary",
+    { dataset: { kind: report.kind ?? "", severity: report.severity ?? "" } },
+    head,
+    report.title ? h("h4.preliminary__heading", { text: report.title }) : null,
+    report.summary ? h("p.preliminary__text", { text: report.summary }) : null,
+    report.root_cause
+      ? h("div.preliminary__section", {}, h("span.preliminary__label", { text: "Root cause" }), h("p.preliminary__text", { text: report.root_cause }))
+      : null,
+    files.length
+      ? h(
+          "div.preliminary__section",
+          {},
+          h("span.preliminary__label", { text: "Affected files" }),
+          h("ul.preliminary__files", {}, files.map((file) => h("li", {}, h("code", { text: file })))),
+        )
+      : null,
+    report.recommendation
+      ? h("div.preliminary__section", {}, h("span.preliminary__label", { text: "Recommendation" }), h("p.preliminary__text", { text: report.recommendation }))
+      : null,
+    report.draft_patch
+      ? h("details.evidenceItem", { open: true }, h("summary", { text: "Draft patch" }), codeBlock(report.draft_patch))
+      : null,
   );
 }
 

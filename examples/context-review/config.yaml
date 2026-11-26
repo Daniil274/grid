@@ -45,12 +45,6 @@ compact:
       - file_search
       - file_content_search
 
-providers_file: ../../catalog/providers.yaml
-models_file: ../../catalog/models.yaml
-
-providers:
-  use: [openrouter]
-
 models:
   use: [glm-latest, grok-4.7]
   refine:
@@ -80,6 +74,12 @@ tools:
   propose_change:
     type: function
     description: Record one proposal for the admins - a cause, its evidence and, when you have one, a change as a unified diff against source/.
+  save_triage_report:
+    type: function
+    description: Record the preliminary report an admin reads first - what kind of report it is, how severe, the cause and what to do.
+  read_recent_logs:
+    type: function
+    description: Read the tail of the server's logs, secrets scrubbed, when the case alone does not show what failed.
   call_proposer:
     type: agent
     name: call_proposer
@@ -100,6 +100,8 @@ agents:
       - file_list
       - file_search
       - file_content_search
+      - read_recent_logs
+      - save_triage_report
       - propose_change
       - call_proposer
     system_skills:
@@ -123,6 +125,18 @@ agents:
       4. Почему: причина из классификатора в скилле diagnosis, подтверждённая
          ссылками на конкретные места case/ и source/.
 
+      Сначала определи, с чем пришёл пользователь, — это `bug` (что-то
+      сломано или ответ неверен), `idea` (не хватает возможности), `ux`
+      (работает, но непонятно или неудобно) или `question` (вопрос, а не
+      дефект) — и насколько это серьёзно: critical, high, medium, low или
+      info. Затем обязательно вызови save_triage_report: это предварительный
+      отчёт, который администратор увидит первым. В нём — тип, серьёзность,
+      короткое название, что случилось, установленная причина, затронутые
+      файлы, рекомендация и, если он уже есть, черновик патча.
+
+      Когда case/ не показывает, что именно упало, посмотри хвост логов через
+      read_recent_logs (секреты из него вычищены).
+
       Каждую причину, которую ты доказал, запиши через propose_change. Если
       исправление требует конкретной правки конфига или кода, поручи её
       call_proposer: бриф самодостаточен — причина, доказательства, какие
@@ -131,7 +145,9 @@ agents:
       выдавай за причину.
 
       В конце кратко ответь администратору: причина, уверенность, что
-      предложено и что стоит проверить руками.
+      предложено и что стоит проверить руками. Отчёт сохраняется один раз:
+      если ты уточнил причину позже, вызови save_triage_report снова, и он
+      заменит прежний.
 
   proposer:
     name: Change Proposer

@@ -57,6 +57,19 @@ body:not([data-reviews="on"]) .msgAction--report {
   line-height: 1.45;
 }
 
+.reportDialog__hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.reportDialog__actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
 .reportDialog__status {
   min-height: 1em;
   margin: 0;
@@ -558,4 +571,183 @@ body:not([data-reviews="on"]) .msgAction--report {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* -- What the triage agents concluded ---------------------------------------- */
+/* Kind and severity are the agents' own classification: they appear in the
+   list before an admin opens a review, and again in its head. */
+.reviewTag--kind {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+  text-transform: capitalize;
+}
+
+.reviewTag--severity[data-severity="critical"] { background: var(--danger); color: var(--bg-1); }
+.reviewTag--severity[data-severity="high"] { color: var(--danger); }
+.reviewTag--severity[data-severity="medium"] { color: var(--warn); }
+.reviewTag--severity[data-severity="low"] { color: var(--text-2); }
+.reviewTag--severity[data-severity="info"] { color: var(--text-3); }
+
+.reviewItem__triage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+}
+
+.reviewItem__title {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reviewCase__triage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.reviewCase__triageTitle {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.reviewCase__download {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* The preliminary report: the triage agents' answer to "what is this and where
+   does it come from", above their conversation. */
+.preliminary {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+}
+
+.preliminary__head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.preliminary__title {
+  margin: 0;
+  font-size: 14px;
+}
+
+.preliminary__empty {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+.preliminary__section {
+  display: grid;
+  gap: 2px;
+}
+
+.preliminary__label {
+  color: var(--text-3);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.preliminary__text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.preliminary__files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.preliminary__files li {
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.preliminary__patch {
+  max-height: 320px;
+  overflow: auto;
+}
+
+.preliminary__actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.reviewCase__heading {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.reviewCase__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.preliminary__heading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* A live chip while the triage agents are still reading the report. */
+.preliminary__live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.preliminary__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: preliminary-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes preliminary-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.8);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
 }

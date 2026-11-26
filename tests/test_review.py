@@ -13,9 +13,10 @@ from schemas.schemas import AgentConfig, ModelConfig, ReviewPolicy, ToolConfig
 from web_chat.identity import User
 from web_chat.review import evidence as evidence_module
 from web_chat.review.desk import ReviewDesk, ReviewRefused
-from web_chat.review.evidence import EvidenceError, collect
+from web_chat.review.evidence import EvidenceError, collect, collect_general, conversation_exists
 from web_chat.review.redact import Redactor, environment_secrets
 from web_chat.review.store import Review, ReviewStore
+from web_chat.review.workbench import Workbench
 from web_chat.server import WebChatServer
 from web_chat.spaces import SpacePool
 from web_chat.turns import TurnBoard
@@ -192,6 +193,66 @@ def test_grid_version_names_the_running_commit():
     version = evidence_module.grid_version()
 
     assert version["commit"] is None or len(version["commit"]) == 40
+
+
+
+# -- a report filed outside a chat -----------------------------------------------------
+def test_a_report_from_a_page_has_the_page_and_the_browser_errors():
+    found = collect_general(
+        note="  the systems page is blank  ", page="/systems",
+        client_errors=["TypeError: x is not a function", "  "], redactor=Redactor({}),
+    )
+
+    assert found["kind"] == "general" and found["note"] == "the systems page is blank"
+    assert found["client"] == {"page": "/systems", "errors": ["TypeError: x is not a function"]}
+    assert found["target"]["context_id"] == "" and found["target"]["message_id"] == ""
+    assert found["conversation"]["messages"] == []
+    assert found["grid"]["commit"] is None or len(found["grid"]["commit"]) == 40
+
+
+def test_a_page_report_keeps_the_page_title():
+    """The address may carry a proxy prefix; the title names the screen."""
+    found = collect_general(
+        note="slow", page="/grid/?project=1", page_title="  Grid Chat  ", redactor=Redactor({}),
+    )
+
+    assert found["client"] == {"page": "/grid/?project=1", "title": "Grid Chat"}
+
+
+def test_the_client_part_is_scrubbed_and_bounded():
+    found = collect_general(
+        note="x", page="/p?" + "a" * 900, client_errors="sk-abcdefghijklmnopqrstuv",
+        redactor=Redactor({"OPENROUTER_API_KEY": "or-key-1234567890"}),
+    )
+
+    assert len(found["client"]["page"]) <= 500
+    assert "sk-abc" not in json.dumps(found["client"])
+
+
+def test_a_conversation_is_frozen_whole_while_it_has_no_answer(space):
+    space.say("user", "hi there")
+
+    found = collect(space, space.context_id, redactor=Redactor({}))
+
+    assert found["target"]["context_id"] == space.context_id and found["target"]["message_id"] == ""
+    assert [message["content"] for message in found["conversation"]["messages"]] == ["hi there"]
+
+
+def test_an_answer_can_be_collected_by_its_conversation_alone(space):
+    space.say("user", "list the files")
+    answer = space.say("assistant", "done: a.txt", agent="coder")
+    space.say("user", "thanks")
+
+    found = collect(space, space.context_id, page="/", client_errors=["boom"], redactor=Redactor({}))
+
+    assert found["target"]["message_id"] == answer
+    assert found["client"] == {"page": "/", "errors": ["boom"]}
+
+
+def test_a_conversation_is_known_only_when_it_exists(space):
+    assert conversation_exists(space, space.context_id) is True
+    assert conversation_exists(space, "nope") is False
+    assert conversation_exists(space, "") is False
 
 
 # -- store ----------------------------------------------------------------------------
@@ -391,3 +452,259 @@ def test_the_review_page_is_there_only_with_reviews(tmp_path, space):
 
     assert shown.status_code == 200 and "Grid Reviews" in shown.text
     assert page(None).status_code == 404
+
+
+# -- a report from any page, and the triage agents --------------------------------------
+def test_the_store_keeps_small_settings_beside_the_reviews(tmp_path):
+    store = ReviewStore(tmp_path)
+
+    assert store.meta("early_notice_seen:u") is None
+    store.set_meta("early_notice_seen:u", "1.0")
+    store.set_meta("early_notice_seen:u", "2.0")
+
+    assert store.meta("early_notice_seen:u") == "2.0"
+    store.close()
+
+
+class RecordingAgents:
+    """Stands in for ReviewAgents: records who was handed to the triage agents."""
+
+    def __init__(self) -> None:
+        self.started: list[str] = []
+
+    def autostart(self, review_id: str) -> None:
+        self.started.append(review_id)
+
+
+async def test_a_report_from_a_page_is_frozen_without_a_conversation(tmp_path):
+    desk = _desk(tmp_path)
+
+    review = await desk.file_general(ALICE, "  the systems page is blank  ", page="  /systems  ",
+                                     page_title="Grid Systems",
+                                     client_errors=["TypeError: x is not a function"])
+
+    evidence = desk.store.evidence(review.id)
+    assert review.context_id == "" and review.message_id == "" and review.system == "/systems"
+    assert review.note == "the systems page is blank" and review.origin == "user"
+    assert evidence["kind"] == "general"
+    assert evidence["client"]["page"] == "/systems"
+    assert evidence["client"]["title"] == "Grid Systems"
+    assert evidence["client"]["errors"] == ["TypeError: x is not a function"]
+
+
+@pytest.mark.parametrize("policy,status", [({"enabled": False}, 403), ({"max_note_chars": 3}, 400)])
+async def test_the_policy_decides_what_may_be_reported_from_a_page(tmp_path, policy, status):
+    with pytest.raises(ReviewRefused) as refused:
+        await _desk(tmp_path, **policy).file_general(ALICE, "too long a note")
+
+    assert refused.value.status == status
+
+
+async def test_filing_hands_the_review_to_the_triage_agents_at_once(tmp_path, space):
+    space.say("user", "hi")
+    answer = space.say("assistant", "hello", agent="coder")
+    desk = _desk(tmp_path)
+    agents = RecordingAgents()
+    desk.agents = agents
+
+    review = await desk.file(space, ALICE, space.context_id, answer, "wrong")
+
+    assert agents.started == [review.id]
+
+
+async def test_with_auto_analyze_off_nothing_starts_by_itself(tmp_path, space):
+    space.say("user", "hi")
+    answer = space.say("assistant", "hello", agent="coder")
+    desk = _desk(tmp_path, auto_analyze=False)
+    agents = RecordingAgents()
+    desk.agents = agents
+
+    await desk.file(space, ALICE, space.context_id, answer, "wrong")
+
+    assert agents.started == []
+
+
+async def test_a_triage_that_cannot_start_does_not_cost_the_review(tmp_path, space):
+    space.say("user", "hi")
+    answer = space.say("assistant", "hello", agent="coder")
+    desk = _desk(tmp_path)
+
+    class Broken:
+        def autostart(self, review_id: str) -> None:
+            raise RuntimeError("the loop is gone")
+
+    desk.agents = Broken()
+
+    review = await desk.file(space, ALICE, space.context_id, answer, "wrong")
+
+    assert desk.store.get(review.id) is not None
+
+
+# -- routes: POST /api/reviews -----------------------------------------------------------
+def test_a_report_can_be_filed_from_any_page(tmp_path, space):
+    desk = _desk(tmp_path)
+    server = WebChatServer(
+        SimpleNamespace(voice_enabled=lambda: False), SpacePool(lambda user_id: space), identify=_alice,
+        warm_user=None, reviews=desk, trusted_hosts=("testserver",),
+    )
+    client = TestClient(server.app, headers=SAME_SITE)
+
+    filed = client.post("/api/reviews", json={
+        "note": "the systems page is blank", "page": "/systems",
+        "client_errors": ["TypeError: x is not a function"],
+    })
+    blank = client.post("/api/reviews", json={"note": ""})
+
+    assert filed.status_code == 201
+    assert filed.json()["context_id"] == "" and filed.json()["note"] == "the systems page is blank"
+    evidence = desk.store.evidence(filed.json()["id"])
+    assert evidence["client"] == {"page": "/systems", "errors": ["TypeError: x is not a function"]}
+    assert blank.status_code == 422
+
+
+def test_a_report_from_a_chat_names_the_answer_it_is_about(tmp_path, space):
+    space.say("user", "list the files")
+    answer = space.say("assistant", "done: a.txt", agent="coder")
+    desk = _desk(tmp_path)
+    server = WebChatServer(
+        SimpleNamespace(voice_enabled=lambda: False), SpacePool(lambda user_id: space), identify=_alice,
+        warm_user=None, reviews=desk, trusted_hosts=("testserver",),
+    )
+    client = TestClient(server.app, headers=SAME_SITE)
+
+    filed = client.post("/api/reviews", json={
+        "note": "it listed the wrong files", "context_id": space.context_id, "message_id": answer, "page": "/",
+    })
+
+    assert filed.status_code == 201 and filed.json()["context_id"] == space.context_id
+    evidence = desk.store.evidence(filed.json()["id"])
+    assert evidence["target"]["message_id"] == answer and evidence["client"]["page"] == "/"
+
+
+def test_an_unknown_conversation_files_a_report_about_the_site(tmp_path, space):
+    desk = _desk(tmp_path)
+    server = WebChatServer(
+        SimpleNamespace(voice_enabled=lambda: False), SpacePool(lambda user_id: space), identify=_alice,
+        warm_user=None, reviews=desk, trusted_hosts=("testserver",),
+    )
+    client = TestClient(server.app, headers=SAME_SITE)
+
+    filed = client.post("/api/reviews", json={"note": "still broken", "context_id": "no-such-conversation"})
+
+    assert filed.status_code == 201 and filed.json()["context_id"] == ""
+    assert desk.store.evidence(filed.json()["id"])["kind"] == "general"
+
+
+# -- routes: the triage report and its download -----------------------------------------
+class WorkbenchAgents:
+    """Stands in for ReviewAgents: a workbench directory per review, nothing running."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def workbench(self, review_id: str) -> Workbench:
+        return Workbench(self.root / review_id)
+
+    def autostart(self, review_id: str) -> None:
+        """Nothing runs here: the tests write the report the agents would have."""
+
+
+REPORT = {
+    "kind": "bug", "severity": "high", "title": "The systems page renders nothing",
+    "summary": "The page is blank after the last change.", "root_cause": "A missing import in systems.js.",
+    "affected_files": ["web_chat/js/systems/page.js"], "recommendation": "Import the icon.",
+    "draft_patch": "",
+}
+
+
+def _triage_clients(tmp_path, space, agents):
+    users = {ALICE.id: ALICE, BOSS.id: BOSS}
+
+    async def identify(connection):
+        return users[connection.headers["X-User"]]
+
+    desk = ReviewDesk(ReviewStore(tmp_path / "reviews"), ReviewPolicy, agents=agents)
+    server = WebChatServer(
+        SimpleNamespace(voice_enabled=lambda: False), SpacePool(lambda user_id: space), identify=identify,
+        warm_user=None, reviews=desk, trusted_hosts=("testserver",),
+    )
+    return desk, (
+        TestClient(server.app, headers={**SAME_SITE, "X-User": ALICE.id}),
+        TestClient(server.app, headers={**SAME_SITE, "X-User": BOSS.id}),
+    )
+
+
+def test_admins_see_the_triage_badges_the_report_and_download_it(tmp_path, space):
+    space.say("user", "hi")
+    space.say("assistant", "hello", agent="coder")
+    desk, (as_alice, as_boss) = _triage_clients(tmp_path, space, WorkbenchAgents(tmp_path / "work"))
+    filed = as_alice.post("/api/reviews", json={"note": "the page is blank", "page": "/systems"}).json()
+
+    # Before the triage agents have written anything there is no report, and no badges.
+    listed = as_boss.get("/api/admin/reviews").json()["reviews"]
+    assert listed[0]["triage"] is None
+    assert as_boss.get(f"/api/admin/reviews/{filed['id']}").json()["report"] is None
+
+    bench = Workbench(tmp_path / "work" / filed["id"])
+    bench.root.mkdir(parents=True)
+    (bench.root / "report.json").write_text(json.dumps(REPORT), encoding="utf-8")
+    (bench.root / "report.md").write_text(
+        "# The systems page renders nothing\n\n## Root cause\n\nA missing import in systems.js.\n", encoding="utf-8"
+    )
+
+    listed = as_boss.get("/api/admin/reviews").json()["reviews"]
+    case = as_boss.get(f"/api/admin/reviews/{filed['id']}").json()
+    download = as_boss.get(f"/api/admin/reviews/{filed['id']}/report.md")
+
+    assert listed[0]["triage"] == {"kind": "bug", "severity": "high", "title": "The systems page renders nothing"}
+    assert case["report"]["root_cause"] == "A missing import in systems.js."
+    assert case["report"]["markdown"].startswith("# The systems page renders nothing")
+    assert download.status_code == 200
+    assert download.headers["content-disposition"] == f'attachment; filename="bug-report-{filed["id"]}.md"'
+    text = download.text
+    assert "# The systems page renders nothing" in text and "the page is blank" in text
+    assert "A missing import in systems.js." in text
+    # The user's own page never reads the report.
+    assert as_alice.get(f"/api/admin/reviews/{filed['id']}/report.md").status_code == 403
+
+
+def test_a_download_of_an_unknown_review_is_404(tmp_path, space):
+    _, (_, as_boss) = _triage_clients(tmp_path, space, WorkbenchAgents(tmp_path / "work"))
+
+    assert as_boss.get("/api/admin/reviews/nope/report.md").status_code == 404
+    assert as_boss.get("/api/admin/reviews/../report.md").status_code in (403, 404)
+
+
+def test_without_agents_the_download_says_so(tmp_path, space):
+    desk, (_, as_boss) = _triage_clients(tmp_path, space, None)
+    desk.store.add(_review("r1"), {})
+
+    response = as_boss.get("/api/admin/reviews/r1/report.md")
+
+    assert response.status_code == 404 and "agents" in response.json()["detail"]
+
+
+# -- the one-time early-version notice on a single-user server ---------------------------
+def test_the_early_notice_is_shown_once_on_a_single_user_server(tmp_path):
+    from tests.test_web_ui_routes import _DummyDeployment, _DummySpace
+
+    class Space(_DummySpace):
+        """The dummy space, with what a real one has for a plain user's page."""
+        user_systems = None
+
+    desk = _desk(tmp_path)
+    server = WebChatServer(
+        _DummyDeployment(), SpacePool(lambda user_id: Space()), identify=_alice,
+        warm_user=None, reviews=desk, trusted_hosts=("testserver",),
+    )
+    client = TestClient(server.app, headers=SAME_SITE)
+
+    first = client.get("/api/chat/bootstrap").json()
+    marked = client.post("/api/auth/early-notice-seen")
+    second = client.get("/api/chat/bootstrap").json()
+
+    assert first["user"]["show_early_notice"] is True and first["showEarlyNotice"] is True
+    assert marked.status_code == 200 and marked.json() == {"ok": True, "show_early_notice": False}
+    assert second["user"]["show_early_notice"] is False and second["showEarlyNotice"] is False
+    # Kept in the reviews database, so it survives a restart of the same server.
+    assert desk.store.meta(f"early_notice_seen:{ALICE.id}") is not None

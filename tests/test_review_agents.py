@@ -10,8 +10,9 @@ from types import SimpleNamespace
 import pytest
 
 from core.managers.project_tools_loader import ProjectToolsLoader
+from schemas.schemas import ReviewPolicy
 from utils.path_utils import factory_path_context
-from web_chat.review.agents import CONVERSATION, FIRST_REQUEST, AnalysisBusy, ReviewAgents
+from web_chat.review.agents import CONVERSATION, DEFAULT_FIRST_REQUEST as FIRST_REQUEST, AnalysisBusy, ReviewAgents
 from web_chat.review.store import Review, ReviewStore
 from web_chat.review.workbench import Workbench
 
@@ -99,6 +100,27 @@ def test_a_malformed_proposal_file_is_skipped(tmp_path):
     assert bench.proposals() == [{"id": "1", "title": "fix it", "task": None}]
 
 
+def test_a_page_report_workbench_names_the_page_not_an_answer(tmp_path):
+    general = {
+        **EVIDENCE,
+        "kind": "general",
+        "target": {"context_id": "", "message_id": "", "system": None, "agent": None, "turn_id": None},
+        "client": {"page": "/grid/?project=1", "title": "Grid Chat"},
+    }
+    review = Review(
+        id="r1", created_at=1.0, user_id="u" * 32, username="alice", context_id="", message_id="",
+        system="/grid/?project=1", agent="", note="the site is slow", status="new", origin="user",
+    )
+    bench = Workbench(tmp_path / "work" / "r1")
+
+    bench.prepare(review.to_dict(), general)
+
+    readme = (bench.root / "README.md").read_text(encoding="utf-8")
+    assert "report filed from /grid/?project=1" in readme and "None's answer" not in readme
+    case = (bench.root / "case" / "README.md").read_text(encoding="utf-8")
+    assert "page title: Grid Chat" in case and "proxy" in case
+
+
 # -- turns ------------------------------------------------------------------------------
 class FakeFactory:
     """Answers like the reviewer would: a message, and a proposal in the workbench."""
@@ -136,6 +158,28 @@ def _agents(tmp_path, factories, release=None):
 
 async def _finish(agents, review_id="r1"):
     await asyncio.gather(agents._turns[review_id])
+
+
+async def test_the_policy_names_the_opening_message_of_a_filed_review(tmp_path):
+    factories = []
+    store = ReviewStore(tmp_path / "reviews")
+    store.add(_review(), EVIDENCE)
+
+    def build(bench, manager):
+        factory = FakeFactory(bench, manager)
+        factories.append(factory)
+        return factory
+
+    agents = ReviewAgents(
+        store, tmp_path / "reviews",
+        policy=lambda: ReviewPolicy(first_request="Разбери жалобу со страницы."),
+        build_factory=build,
+    )
+
+    await agents.ask("r1")
+    await _finish(agents)
+
+    assert factories[0].asked[0][1] == "Разбери жалобу со страницы."
 
 
 async def test_the_first_turn_reviews_the_case_and_records_proposals(tmp_path):
@@ -272,9 +316,14 @@ async def test_the_context_review_system_builds_its_agents(tmp_path, monkeypatch
             tool = config.get_tool(name)
             if tool.type == "function":
                 assert resolve_tool(name, config.project_tools_loader) is not None, name
-    # Read-only by construction: no tool that writes, runs or fetches.
+    # Nothing that runs code, fetches or reaches outside the workbench: the two
+    # tools that write (a proposal, the preliminary report) write inside it, and
+    # read_recent_logs only reads the server's log tail, secrets scrubbed.
     granted = {name for agent in config.config.agents.values() for name in agent.tools}
-    assert granted == {"file_read", "file_list", "file_search", "file_content_search", "propose_change", "call_proposer"}
+    assert granted == {
+        "file_read", "file_list", "file_search", "file_content_search",
+        "propose_change", "save_triage_report", "read_recent_logs", "call_proposer",
+    }
 
     factory = AgentFactory(
         config=config, working_directory=str(tmp_path),
@@ -325,3 +374,266 @@ def test_admins_start_an_analysis_and_follow_it(tmp_path):
             time.sleep(0.05)
         assert state["proposals"][0]["title"] == "Say which directory"
     assert client(None).get("/api/admin/reviews/r1/analysis").status_code == 404
+
+
+# -- the triage report and the logs ------------------------------------------------------
+def _tools():
+    loader = ProjectToolsLoader(str(ROOT / "examples" / "context-review"), "tools")
+    return loader, loader.load_project_tools()
+
+
+REPORT_ARGS = dict(
+    kind="bug", severity="high", title="The systems page renders nothing",
+    summary="The page is blank after the last change.", root_cause="A missing import.",
+    affected_files=["web_chat/js/systems/page.js"], recommendation="Import the icon.",
+)
+
+
+def test_the_triage_tools_are_plain_strict_json_schemas():
+    """``List[str]`` and not ``Union[List[str], str]``: a provider's strict
+    schema has no anyOf, so the agent could not call the tool at all."""
+    _, tools = _tools()
+
+    schema = tools["save_triage_report"].params_json_schema
+    assert schema["properties"]["affected_files"]["type"] == "array"
+    assert "anyOf" not in json.dumps(schema)
+    assert tools["read_recent_logs"].params_json_schema["properties"]["lines"]["type"] == "integer"
+
+
+def test_the_triage_tools_declare_what_they_do():
+    from utils import tool_effects
+
+    loader, _ = _tools()
+
+    assert loader.effects["read_recent_logs"].kind == tool_effects.READ
+    assert loader.effects["save_triage_report"].kind == tool_effects.WRITE
+
+
+async def test_the_triage_report_is_written_into_the_workbench(tmp_path):
+    _, tools = _tools()
+
+    answer = await _propose(tools["save_triage_report"], tmp_path, **REPORT_ARGS)
+
+    assert answer.startswith("✅")
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert report["kind"] == "bug" and report["severity"] == "high"
+    assert report["affected_files"] == ["web_chat/js/systems/page.js"]
+    markdown = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert markdown.startswith("# The systems page renders nothing")
+    assert "## Root cause" in markdown and "A missing import." in markdown
+    assert "Import the icon." in markdown
+
+
+async def test_a_kind_the_agent_reaches_for_is_mapped_to_a_known_one(tmp_path):
+    _, tools = _tools()
+
+    await _propose(tools["save_triage_report"], tmp_path, **{**REPORT_ARGS, "kind": "defect", "severity": "awful"})
+
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert report["kind"] == "bug" and report["severity"] == "medium"
+
+
+async def test_affected_files_are_kept_as_the_agent_named_them(tmp_path):
+    _, tools = _tools()
+
+    await _propose(tools["save_triage_report"], tmp_path,
+                   **{**REPORT_ARGS, "affected_files": ["a.py", " b.py ", ""]})
+
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert report["affected_files"] == ["a.py", "b.py"]
+
+
+@pytest.mark.parametrize("changes,problem", [({"title": "  "}, "title is empty"), ({"summary": ""}, "summary is empty")])
+async def test_a_report_without_a_title_or_a_summary_is_refused(tmp_path, changes, problem):
+    _, tools = _tools()
+
+    answer = await _propose(tools["save_triage_report"], tmp_path, **{**REPORT_ARGS, **changes})
+
+    assert answer.startswith("❌") and problem in answer
+    assert not (tmp_path / "report.json").exists()
+
+
+async def test_the_log_tail_is_read_with_secrets_scrubbed(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key-1234567890")
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "server.log").write_text(
+        "starting\nkey or-key-1234567890 leaked\nchat failed: boom\n", encoding="utf-8"
+    )
+    _, tools = _tools()
+
+    answer = await _propose(tools["read_recent_logs"], tmp_path, lines=10)
+
+    assert "chat failed: boom" in answer and "or-key-1234567890" not in answer
+    assert "[redacted: OPENROUTER_API_KEY]" in answer
+
+
+async def test_the_log_tail_can_be_narrowed_by_a_query(tmp_path):
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "server.log").write_text("a: fine\nb: boom\nc: fine\n", encoding="utf-8")
+    _, tools = _tools()
+
+    answer = await _propose(tools["read_recent_logs"], tmp_path, query="boom")
+
+    assert "b: boom" in answer and "a: fine" not in answer
+
+
+async def test_without_a_log_the_browser_report_is_shown(tmp_path):
+    (tmp_path / "case").mkdir()
+    (tmp_path / "case" / "client.json").write_text('{"page": "/systems", "errors": ["boom"]}', encoding="utf-8")
+    _, tools = _tools()
+
+    answer = await _propose(tools["read_recent_logs"], tmp_path)
+
+    assert "client.json" in answer and '"/systems"' in answer
+
+
+async def test_without_a_log_or_a_browser_report_the_agent_is_told_so(tmp_path):
+    _, tools = _tools()
+
+    answer = await _propose(tools["read_recent_logs"], tmp_path)
+
+    assert "No server log" in answer and "case/" in answer
+
+
+# -- the preliminary report in the workbench ---------------------------------------------
+def test_the_workbench_reads_the_report_the_agents_wrote(tmp_path):
+    bench = Workbench(tmp_path / "w")
+    bench.root.mkdir(parents=True)
+    assert bench.report() is None
+
+    (bench.root / "report.json").write_text(json.dumps({"kind": "idea", "title": "t"}), encoding="utf-8")
+    (bench.root / "report.md").write_text("# t\n", encoding="utf-8")
+
+    report = bench.report()
+    assert report["kind"] == "idea" and report["markdown"] == "# t\n"
+
+
+def test_the_export_is_one_self_contained_markdown(tmp_path):
+    bench = Workbench(tmp_path / "w")
+    bench.root.mkdir(parents=True)
+    (bench.root / "report.json").write_text(json.dumps({"kind": "bug", "severity": "high", "title": "Blank page",
+                                                        "root_cause": "A missing import.",
+                                                        "affected_files": ["a.js"], "recommendation": "Import it."}),
+                                             encoding="utf-8")
+    review = _review().to_dict()
+    review["note"] = "the page is blank"
+    evidence = {
+        "target": {"context_id": "", "message_id": "", "system": "/systems", "agent": ""},
+        "grid": {"commit": "abc", "changed": False},
+        "client": {"page": "/systems", "errors": ["TypeError: x"]},
+    }
+
+    text = bench.export_markdown(review, evidence)
+
+    assert text.startswith("# Blank page")
+    assert "- Kind: bug" in text and "- Severity: high" in text
+    assert "the page is blank" in text and "TypeError: x" in text
+    assert "A missing import." in text and "Import it." in text
+    assert "No conversation" in text and "/systems" in text
+
+
+def test_a_review_the_agents_have_not_looked_at_exports_a_placeholder(tmp_path):
+    bench = Workbench(tmp_path / "w")
+    bench.root.mkdir(parents=True)
+
+    text = bench.export_markdown(_review().to_dict(), EVIDENCE)
+
+    assert "No analysis was written for this review yet." in text
+    assert "it listed the wrong files" in text and "Reported by: alice" in text
+
+
+# -- what a turn leaves behind ------------------------------------------------------------
+async def test_a_turn_that_writes_only_a_report_is_ready_for_admins(tmp_path):
+    store, agents = _agents(tmp_path, [])
+
+    class Reporting(FakeFactory):
+        async def run_agent(self, agent, message, context_id, **kwargs):
+            self.manager.activate_context(context_id)
+            self.manager.add_message("assistant", "It is a bug.")
+            (self.bench.root / "report.json").write_text(json.dumps({"kind": "bug", "title": "t"}), encoding="utf-8")
+            return "done"
+
+    agents._build_factory = lambda bench, manager: Reporting(bench, manager)
+    await agents.ask("r1")
+    await _finish(agents)
+
+    assert store.get("r1").status == "proposed"
+    assert agents.state("r1")["report"]["kind"] == "bug"
+
+
+async def test_an_autostarted_review_is_analysed_without_an_admin(tmp_path):
+    store, agents = _agents(tmp_path, [])
+
+    agents.autostart("r1")
+    for _ in range(100):
+        if "r1" in agents._turns:
+            break
+        await asyncio.sleep(0.01)
+    await _finish(agents)
+
+    assert store.get("r1").status == "proposed"
+    assert agents.state("r1")["proposals"]
+
+
+def test_autostart_outside_a_loop_leaves_the_review_to_an_admin(tmp_path):
+    store, agents = _agents(tmp_path, [])
+
+    agents.autostart("r1")
+
+    assert agents._turns == {} and store.get("r1").status == "new"
+
+
+# -- what the agents run on ----------------------------------------------------------------
+def test_the_triage_agent_borrows_the_main_systems_model_when_its_own_does_not_resolve(tmp_path):
+    class Definition:
+        def __init__(self, model):
+            self.model = model
+
+        def model_keys(self):
+            return [self.model] if isinstance(self.model, str) else list(self.model)
+
+    triage = SimpleNamespace(agents={"reviewer": Definition("gone")}, models={}, providers={})
+    base = SimpleNamespace(
+        agents={"coder": Definition("fast")},
+        models={"fast": SimpleNamespace(provider="openrouter", model_copy=lambda deep: "copied-model")},
+        providers={"openrouter": SimpleNamespace(model_copy=lambda deep: "copied-provider")},
+        settings=SimpleNamespace(default_agent="coder"),
+    )
+    store = ReviewStore(tmp_path / "reviews")
+    agents = ReviewAgents(
+        store, tmp_path / "reviews", agent="reviewer",
+        default_config_getter=lambda: SimpleNamespace(config=base),
+    )
+
+    agents._adopt_operator_models(SimpleNamespace(config=triage))
+
+    assert triage.agents["reviewer"].model == "fast"
+    assert "fast" in triage.models and "openrouter" in triage.providers
+    store.close()
+
+
+def test_a_model_the_review_config_resolves_is_kept(tmp_path):
+    class Definition:
+        def __init__(self, model):
+            self.model = model
+
+        def model_keys(self):
+            return [self.model] if isinstance(self.model, str) else list(self.model)
+
+    triage = SimpleNamespace(
+        agents={"reviewer": Definition("review-model")},
+        models={"review-model": SimpleNamespace(provider="openrouter")},
+        providers={"openrouter": SimpleNamespace()},
+    )
+    base = SimpleNamespace(
+        agents={"coder": Definition("fast")}, models={"fast": SimpleNamespace(provider="openrouter")},
+        providers={"openrouter": SimpleNamespace()}, settings=SimpleNamespace(default_agent="coder"),
+    )
+    store = ReviewStore(tmp_path / "reviews")
+    agents = ReviewAgents(store, tmp_path / "reviews", agent="reviewer",
+                          default_config_getter=lambda: SimpleNamespace(config=base))
+
+    agents._adopt_operator_models(SimpleNamespace(config=triage))
+
+    assert triage.agents["reviewer"].model == "review-model"
+    store.close()

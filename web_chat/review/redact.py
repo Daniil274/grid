@@ -79,3 +79,9 @@ def bounded(items: Iterable[Any], limit: int) -> tuple[list[Any], int]:
     """The last *limit* of *items*, and how many earlier ones were left out."""
     items = list(items)
     return items[-limit:] if limit else [], max(0, len(items) - limit)
+
+
+def redact_text(text: str, *, max_text: int = MAX_TEXT) -> str:
+    """*text* with this process's secrets and common credential shapes scrubbed,
+    and long text bounded. For what a tool shows a review agent (a log tail)."""
+    return Redactor(environment_secrets(), max_text=max_text).text(text)

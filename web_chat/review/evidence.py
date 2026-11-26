@@ -18,6 +18,10 @@ plain JSON:
   providers' addresses and keys;
 - ``grid``: the commit the server runs.
 
+An answer reported is one case; a report filed from anywhere on the site
+(``collect_general``) is another: no conversation, but the page it came from
+and what the browser recorded, which land in ``client``.
+
 Every string is scrubbed and bounded (web_chat.review.redact).
 """
 
@@ -50,24 +54,46 @@ class EvidenceError(LookupError):
     """The answer to review is not there, or is not an agent's answer."""
 
 
-def collect(space: Any, context_id: str, message_id: str, *, redactor: Optional[Redactor] = None) -> dict[str, Any]:
-    """The evidence behind answer *message_id* of conversation *context_id*."""
+def conversation_exists(space: Any, context_id: str) -> bool:
+    """Whether *context_id* names one of the space's conversations."""
+    if not context_id:
+        return False
+    try:
+        return space.context_manager().conversation_view(context_id) is not None
+    except Exception:  # noqa: BLE001 - a report must not fail on a broken store
+        return False
+
+
+def collect(
+    space: Any,
+    context_id: str,
+    message_id: str = "",
+    *,
+    redactor: Optional[Redactor] = None,
+    page: Optional[str] = None,
+    client_errors: Any = None,
+    page_title: Optional[str] = None,
+) -> dict[str, Any]:
+    """The evidence behind answer *message_id* of conversation *context_id*.
+
+    An empty *message_id* takes the conversation's latest agent answer; a
+    conversation that has none yet (the chat itself was reported) is frozen
+    whole instead of refused. *page* and *client_errors* say where the report
+    was filed from and what the browser recorded; both are scrubbed below.
+    """
     manager = space.context_manager()
     view = manager.conversation_view(context_id)
     if view is None:
         raise EvidenceError("Conversation not found")
     messages = view["messages"]
-    index = _index_of(messages, message_id)
-    answer = messages[index]
-    if getattr(answer, "role", None) != "assistant" or is_tool_result(answer):
-        raise EvidenceError("Only an agent's answer can be reviewed")
-
+    index = _answer_index(messages, message_id)
+    answer = messages[index] if index is not None else None
     answer_meta = dict(getattr(answer, "metadata", None) or {})
     conversation_meta = view.get("metadata") or {}
     agent = answer_meta.get("agent") or conversation_meta.get("routed_agent")
     system = answer_meta.get("system") or conversation_meta.get("routed_system")
-    shown, earlier = bounded(messages[: index + 1], MAX_MESSAGES)
-    latest = not any(
+    shown, earlier = bounded(messages[: index + 1] if index is not None else messages, MAX_MESSAGES)
+    latest = index is None or not any(
         getattr(message, "role", None) == "assistant" and not is_tool_result(message)
         for message in messages[index + 1 :]
     )
@@ -78,7 +104,7 @@ def collect(space: Any, context_id: str, message_id: str, *, redactor: Optional[
         "grid": grid_version(),
         "target": {
             "context_id": context_id,
-            "message_id": message_id,
+            "message_id": message_id or (answer_meta.get("message_id") or ""),
             "system": system,
             "agent": agent,
             "turn_id": answer_meta.get("turn_id"),
@@ -89,13 +115,48 @@ def collect(space: Any, context_id: str, message_id: str, *, redactor: Optional[
             "earlier_messages_left_out": earlier,
         },
         "turn": {
-            "steps": answer_meta.get("trace") or [],
-            "executions": _executions(manager, context_id, _turn_start(messages, index), getattr(answer, "timestamp", None)),
+            "steps": _steps(space, context_id, answer_meta),
+            "executions": (
+                _executions(manager, context_id, _turn_start(messages, index), getattr(answer, "timestamp", None))
+                if index is not None else []
+            ),
         },
         "model_context": _model_context(conversation_meta, latest),
         "agent_session": _agent_session(space, agent, context_id, system),
         "config": _config(space, system, agent),
     }
+    client = _client(page, client_errors, page_title)
+    if client:
+        evidence["client"] = client
+    return (redactor or Redactor(environment_secrets())).value(evidence)
+
+
+def collect_general(
+    *,
+    note: str = "",
+    page: Optional[str] = None,
+    client_errors: Any = None,
+    page_title: Optional[str] = None,
+    redactor: Optional[Redactor] = None,
+) -> dict[str, Any]:
+    """The evidence of a report filed from anywhere on the site: the page, what
+    the browser recorded, the commit the server runs. No user's space is read."""
+    evidence: dict[str, Any] = {
+        "format": FORMAT,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "grid": grid_version(),
+        "kind": "general",
+        "target": {"context_id": "", "message_id": "", "system": None, "agent": None, "turn_id": None},
+        "conversation": {"title": None, "messages": [], "earlier_messages_left_out": 0},
+        "turn": {"steps": [], "executions": []},
+        "model_context": {"assembly": None, "instructions": None, "note": "No conversation was reported."},
+        "agent_session": {"session_id": None, "items": [], "earlier_items_left_out": 0},
+        "config": {},
+        "note": note.strip(),
+    }
+    client = _client(page, client_errors, page_title)
+    if client:
+        evidence["client"] = client
     return (redactor or Redactor(environment_secrets())).value(evidence)
 
 
@@ -120,11 +181,72 @@ def grid_version() -> dict[str, Any]:
 
 
 # -- parts ---------------------------------------------------------------------
+def _client(page: Optional[str], client_errors: Any, page_title: Any = None) -> dict[str, Any]:
+    """Where a report was filed from and what the browser recorded, bounded.
+
+    ``title`` is the page's own title (``document.title``): it names the screen
+    the report was filed from, which a browser address behind a proxy prefix
+    (``/grid/...``) does not."""
+    client: dict[str, Any] = {}
+    if page:
+        client["page"] = str(page)[:500]
+    if page_title:
+        title = str(page_title).strip()[:200]
+        if title:
+            client["title"] = title
+    if client_errors:
+        items = [client_errors] if isinstance(client_errors, str) else list(client_errors)
+        errors = [str(item)[:4000] for item in items if str(item).strip()][:50]
+        if errors:
+            client["errors"] = errors
+    return client
+
+
+def _answer_index(messages: list[Any], message_id: str) -> Optional[int]:
+    """The index of the reported answer; the latest one when *message_id* is empty."""
+    if message_id:
+        index = _index_of(messages, message_id)
+        answer = messages[index]
+        if getattr(answer, "role", None) != "assistant" or is_tool_result(answer):
+            raise EvidenceError("Only an agent's answer can be reviewed")
+        return index
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if getattr(message, "role", None) == "assistant" and not is_tool_result(message):
+            return index
+    return None
+
+
 def _index_of(messages: list[Any], message_id: str) -> int:
     for index, message in enumerate(messages):
         if (getattr(message, "metadata", None) or {}).get("message_id") == message_id:
             return index
     raise EvidenceError("Message not found in this conversation")
+
+
+def _steps(space: Any, context_id: str, answer_meta: dict[str, Any]) -> list[Any]:
+    """The turn's steps, with everything they hold.
+
+    The message carries the steps a chat renders; the payloads of a tool call
+    are kept beside the conversation (web_chat.trace_store) and are read back
+    here, so a review freezes the whole call - what it was given and what it
+    returned - and not the summary the timeline shows.
+    """
+    steps = answer_meta.get("trace") or []
+    store = getattr(space, "trace_store", None)
+    message_id = answer_meta.get("message_id")
+    if store is None or not steps or not isinstance(message_id, str) or not message_id:
+        return steps
+    try:
+        full = store.get_message_steps(context_id, message_id)
+    except Exception:  # noqa: BLE001 - a report must not fail on a broken store
+        return steps
+    if not full:
+        return steps
+    return [
+        full.get(step.get("id"), step) if isinstance(step, dict) else step
+        for step in steps
+    ]
 
 
 def _message(message: Any) -> dict[str, Any]:
