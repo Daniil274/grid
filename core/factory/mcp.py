@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.interruption import cancelled_from_outside
 from core.managers.mcp_manager import ResilientMCPServerStdio
+from utils.exceptions import ConfigError
 from utils.path_utils import server_roots
 
 logger = logging.getLogger("grid.agent_factory")
@@ -52,6 +53,31 @@ def _source_root() -> str:
     return str(Path(__file__).resolve().parents[2])
 
 
+def _run_target(factory: Any) -> Tuple[str, str]:
+    """(target, working folder) of the conversation these servers serve.
+
+    ``cloud`` when the chat works here; ``device:<id>`` when it works on a
+    device (core.devices.execution), whose files are not the server's.
+    """
+    reader = getattr(factory, "execution_target_of", None)
+    if callable(reader):
+        try:
+            target, workdir = reader()
+        except Exception:  # noqa: BLE001 - a factory without a context manager
+            return "cloud", ""
+    else:
+        target, workdir = getattr(factory, "execution_target", "cloud"), getattr(factory, "execution_workdir", "")
+    return (
+        target if isinstance(target, str) and target else "cloud",
+        workdir if isinstance(workdir, str) else "",
+    )
+
+
+def _tool_of(cache_key: str) -> str:
+    """The tool a cache key belongs to (``tool::cwd[::container][::target]``)."""
+    return cache_key.split("::", 1)[0]
+
+
 class MCPStartError(RuntimeError):
     """An MCP server did not start.
 
@@ -74,6 +100,8 @@ class McpServers:
         # servers as GRID_RUN_ROOTS below (utils.path_utils.server_roots).
         self.roots_factory: Any = None
         self._servers: Dict[str, Any] = {}
+        # The filesystem each server was started for: "cloud" or "device:<id>".
+        self._targets: Dict[str, str] = {}
         # The task that owns each server, and the event that tells it to close.
         self._owners: Dict[str, Tuple["asyncio.Task[None]", asyncio.Event]] = {}
         # One start per server: the agents of one parallel batch ask for the same
@@ -84,12 +112,38 @@ class McpServers:
     def __len__(self) -> int:
         return len(self._servers)
 
+    def _served_in_process(self, tool_name: str, tool_config: Any = None) -> bool:
+        """Whether *tool_name* is answered by tools of this process, not a server.
+
+        An old config declares the built-in code index as an MCP server
+        (``codegraph``, ``server_command: [... core.codeindex.mcp ...]``). Its
+        tools are function tools of this process (tools.codegraph_tools), and
+        starting the command would only fail: inside the agent's container there
+        is no ``core`` module to run, and on the host it would ask the same
+        questions in a second process.
+        """
+        from core.codeindex import native
+
+        if tool_config is None:
+            try:
+                tool_config = self.config.get_tool(tool_name)
+            except ConfigError:
+                return False
+        return native.serves_codeindex(tool_config)
+
     async def for_tools(self, mcp_tool_names: List[str]) -> List[Any]:
-        """Create and connect MCP servers using the Agents SDK."""
+        """Create and connect MCP servers using the Agents SDK.
+
+        A name served in this process (``_served_in_process``) is not a server
+        and is passed over: its tools arrive as function tools of the agent.
+        """
         logger.info(f"Creating MCP servers for tools: {mcp_tool_names}")
         servers: list[Any] = []
         unavailable: list[str] = []
         for name in mcp_tool_names:
+            if self._served_in_process(name):
+                logger.info("'%s' is served in this process; no server is started for it", name)
+                continue
             try:
                 logger.debug(f"Attempting to create MCP server: {name}")
                 server = await self.get(name)
@@ -127,6 +181,11 @@ class McpServers:
                 f"Tool '{tool_name}' is not of type 'mcp' (type={tool_config.type})"
             )
             return None
+        if self._served_in_process(tool_name, tool_config):
+            logger.info(
+                "Tool '%s' is the built-in code index, served in this process: "
+                "no MCP server is started for it", tool_name)
+            return None
 
         cwd = self.config.get_working_directory()
 
@@ -142,11 +201,49 @@ class McpServers:
         )
         if self.container_id:
             cache_key += f"::{self.container_id}"
+        # A server serves one filesystem: one started for the server's spaces must
+        # never answer a chat that works on a device, nor the other way round.
+        target, _workdir = _run_target(self.roots_factory)
+        if target != "cloud":
+            cache_key += f"::{target}"
 
         # One caller starts it; the others wait and take the same server.
         lock = self._locks.setdefault(cache_key, asyncio.Lock())
         async with lock:
-            return await self._started(cache_key, tool_name, tool_config, cwd)
+            server = await self._started(cache_key, tool_name, tool_config, cwd)
+            if server is not None:
+                self._targets[cache_key] = target
+                # The servers of the target this chat left behind reach a
+                # filesystem nobody will ask about again.
+                await self._retire(tool_name, target)
+            return server
+
+    async def _retire(self, tool_name: str, target: str) -> None:
+        """Close the servers of *tool_name* started for another target."""
+        for key in list(self._servers):
+            if _tool_of(key) != tool_name or self._targets.get(key, "cloud") == target:
+                continue
+            logger.info("MCP server %s served another target; closing it", key)
+            await self._close_key(key)
+
+    async def _close_key(self, cache_key: str) -> None:
+        """Close the server of one cache key, whichever task is running it."""
+        server = self._servers.pop(cache_key, None)
+        self._targets.pop(cache_key, None)
+        owner = self._owners.pop(cache_key, None)
+        if owner is not None:
+            owner[1].set()
+            try:
+                await owner[0]
+            except asyncio.CancelledError:
+                logger.debug("MCP cleanup cancelled", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - closing is best effort
+                logger.warning("Failed to clean up MCP server %s: %s", cache_key, exc)
+        elif server is not None:
+            try:
+                await server.cleanup()
+            except Exception as exc:  # noqa: BLE001 - closing is best effort
+                logger.warning("Failed to clean up MCP server %s: %s", cache_key, exc)
 
     async def _started(
         self, cache_key: str, tool_name: str, tool_config: Any, cwd: str
@@ -196,12 +293,22 @@ class McpServers:
                 [part for part in (_source_root(), inherited) if part]
             )
 
-        # Tell the server every space its run reaches - the workspace and the
-        # spaces beside it - in this server's own coordinates: container paths
-        # in a container, host paths without one. The code index answers over
-        # all of them (core.codeindex.mcp); a server that does not read the
-        # variable is unaffected by it.
-        env.setdefault("GRID_RUN_ROOTS", os.pathsep.join(server_roots(self.roots_factory)))
+        # Tell the server which filesystem it serves, in its own coordinates
+        # (container paths in a container, host paths without one): every space
+        # its run reaches - the workspace and the spaces beside it. A server that
+        # does not read the variable is unaffected by it.
+        #
+        # A chat that works on a device reaches none of those spaces: the files
+        # are the device's, and a server started here never sees them. The code
+        # graph does answer for a device, but it is no server of this kind - the
+        # nine tools are asked in this process, over the device's folder as
+        # ``init_codegraph`` mirrored it (tools.codegraph_tools), and a config
+        # that still declares ``codegraph`` as MCP starts nothing at all.
+        target, _workdir = _run_target(self.roots_factory)
+        if target != "cloud":
+            env.pop("GRID_RUN_ROOTS", None)
+        else:
+            env.setdefault("GRID_RUN_ROOTS", os.pathsep.join(server_roots(self.roots_factory)))
 
         # Add working directory to args if configured (CRITICAL FIX for filesystem MCP)
         if getattr(tool_config, "add_working_directory", False):
@@ -389,3 +496,4 @@ class McpServers:
                     "Failed to clean up MCP server %s: %s", getattr(server, "name", "unknown"), exc, exc_info=exc
                 )
         self._servers.clear()
+        self._targets.clear()

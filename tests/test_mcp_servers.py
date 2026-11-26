@@ -50,18 +50,18 @@ def test_a_bare_python_in_a_config_means_grids_own_interpreter():
 
 
 @pytest.mark.asyncio
-async def test_the_code_graph_server_runs_on_grids_own_interpreter(tmp_path, monkeypatch):
-    """`python -m core...` must not end in the system interpreter: it cannot import us."""
+async def test_the_code_graph_declared_as_mcp_is_no_server_to_start(tmp_path, monkeypatch):
+    """An old config asks for the graph as ``python -m core.codeindex.mcp``. A child
+    started in the agent's container has no ``core`` module (``No module named
+    'core'``), and on the host it would only re-ask what this process answers: no
+    server is started for it, its nine tools are the run's own function tools
+    (tests/test_codegraph_native.py, tools/codegraph_tools.py)."""
     from core.factory import mcp as mcp_module
 
-    server = _FakeServer()
-    seen = {}
-
-    def capture(**kwargs):
-        seen.update(kwargs["params"])
-        return server
-
-    monkeypatch.setattr(mcp_module, "ResilientMCPServerStdio", capture)
+    spawned = []
+    monkeypatch.setattr(
+        mcp_module, "ResilientMCPServerStdio", lambda **kwargs: spawned.append(kwargs["params"])
+    )
     tool = SimpleNamespace(
         type="mcp",
         server_command=["python", "-m", "core.codeindex.mcp", "--path", "."],
@@ -74,14 +74,10 @@ async def test_the_code_graph_server_runs_on_grids_own_interpreter(tmp_path, mon
         config=SimpleNamespace(settings=SimpleNamespace(max_tool_output_tokens=None)),
     )
     servers = McpServers(config, context_manager=None, container_id=None, container_workdir="/workspace")
-    try:
-        await servers.get("codegraph")
-        assert seen["command"] == sys.executable
-        assert seen["args"] == ["-m", "core.codeindex.mcp", "--path", "."]
-        root = str(__import__("pathlib").Path(mcp_module.__file__).resolve().parents[2])
-        assert seen["env"]["PYTHONPATH"].split(__import__("os").pathsep)[0] == root
-    finally:
-        await servers.close()
+
+    assert await servers.for_tools(["codegraph"]) == []
+    assert await servers.get("codegraph") is None
+    assert spawned == [] and len(servers) == 0
 
 
 @pytest.mark.asyncio

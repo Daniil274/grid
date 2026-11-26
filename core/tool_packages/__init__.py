@@ -61,6 +61,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from core.credentials import scrubbed_environment
 from utils.process_limits import sandbox_run_args
 
 logger = logging.getLogger("grid.tool_packages")
@@ -722,9 +723,18 @@ def build_package_function_tool(
         else:
             config = getattr(factory, "config", None)
             cwd = (config.get_working_directory() if config is not None else host_workdir) or os.getcwd()
+            # A managed (non-admin) run must not read the server's keys: the
+            # host inherited the operator's environment, the container never
+            # did (core.credentials.scrubbed_environment).
+            managed = bool(getattr(getattr(factory, "model_access", None), "managed", False))
+            inherited = (
+                scrubbed_environment(os.environ, config if config is not None else None)
+                if managed
+                else dict(os.environ)
+            )
             code, out, err = await _run_host(
                 deployment.call_command(target_name), stdin=stdin_bytes, cwd=cwd,
-                env={**os.environ, **env}, timeout=CALL_TIMEOUT,
+                env={**inherited, **env}, timeout=CALL_TIMEOUT,
             )
         lines = [line for line in out.splitlines() if line.strip()]
         try:

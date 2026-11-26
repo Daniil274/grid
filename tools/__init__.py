@@ -15,8 +15,10 @@ from .function_tools import (  # noqa: E402 - after install()
     AVAILABLE_TOOLS,
     get_all_tools,
     get_tools_by_names,
+    group_of_tool,
     resolve_tool,
     tool_effect,
+    tool_group,
     tool_isolation,
 )
 
@@ -24,7 +26,9 @@ __all__ = [
     "get_tools_by_names",
     "resolve_tool",
     "tool_effect",
+    "tool_group",
     "tool_isolation",
+    "group_of_tool",
     "get_all_tools",
     "AVAILABLE_TOOLS",
 ]

@@ -35,9 +35,19 @@ core/codeindex/
   languages.py парсер Python + сканер с грамматикой на язык + реестр READERS
   indexer.py   обход дерева, инкрементальная сборка (mtime → digest), разрешение имён
   query.py     search / node / callers / callees / impact / context / files / status
+  answers.py   один слой ответов: его спрашивают и инструменты, и MCP-сервер
+  native.py    что значит ключ `codegraph` в конфиге (группа из девяти тулов)
   __main__.py  build | sync | status | search | node | callers | impact | context
-  mcp.py       MCP-сервер с теми же именами инструментов codegraph_*
+  mcp.py       MCP-сервер для внешних клиентов (не для агентов Grid)
 ```
+
+Инструменты графа — `tools/codegraph_tools.py`: `init_codegraph` и девять
+вопросов `codegraph_search`, `codegraph_context`, `codegraph_callers`,
+`codegraph_callees`, `codegraph_impact`, `codegraph_node`, `codegraph_files`,
+`codegraph_status`, `codegraph_reindex`. Это обычные `@function_tool` этой же
+сессии: они читают `core/codeindex/answers.py` в процессе сервера, без
+subprocess, без `docker exec` и без сети. Индекс общий с MCP-сервером, поэтому
+ответы не могут разойтись.
 
 Индекс лежит в `.grid/codeindex.db` внутри проекта: WAL, одна транзакция на
 сборку, чтение без сервера. Повторный вызов `init_codegraph` читает только то,
@@ -69,7 +79,20 @@ core/codeindex/
 Ничего не нужно: `init_codegraph` всегда строит встроенный индекс. Ни выбора
 исполнителя, ни переменной окружения для него нет.
 
-MCP-сервер для агентов с инструментами `codegraph_*`:
+Ключ в конфиге называет граф как то, чем он стал — функцию, которая стоит за
+девятью инструментами:
+
+```yaml
+tools:
+  codegraph:
+    type: "function"
+```
+
+Фабрика разворачивает ключ группы в девять инструментов
+(`tools.function_tools.TOOL_GROUPS`, `core.codeindex.native`), и агенту
+достаётся ровно то, что он видит в промпте: `codegraph_search` и остальные.
+
+Старый конфиг продолжает работать:
 
 ```yaml
 tools:
@@ -78,16 +101,18 @@ tools:
     server_command: ["python", "-m", "core.codeindex.mcp", "--path", "."]
 ```
 
-Имена инструментов те же (`search`, `node`, `callers`, `callees`, `impact`,
-`context`, `files`, `status`, плюс `reindex`), поэтому промпты и скиллы не
-меняются: модель видит `codegraph_search` и остальные.
+Он загружается, но сервер по нему **не поднимается**: тот же ключ отвечается
+теми же девятью in-process инструментами (`McpServers.for_tools` пропускает его,
+`core.factory.tools` считает ключ группой). Причина прямая: в контейнере агента
+нет модуля `core`, и `python -m core.codeindex.mcp` там падает с
+`No module named 'core'` до первого ответа. `core/codeindex/mcp.py` остаётся
+рабочим для внешних клиентов — CLI, другого процесса, `mcp_probe.py`.
 
-Фабрика передаёт серверу корни запуска в `GRID_RUN_ROOTS`
-(`core.factory.mcp`, `utils.path_utils.server_roots`): workspace и пространства
-рядом, в координатах самого сервера. Ответы покрывают их все сразу: пути
-относительны для workspace и полные (`/project/...`, `/user/...`) для
-остальных, `status` и `reindex` отвечают по пространствам (`spaces`). Сервер,
-запущенный руками без переменной, видит только свой `--path`.
+Ответы покрывают все пространства запуска сразу: workspace и пространства рядом.
+Пути относительны для workspace и полны (`/project/...`, `/user/...`) для
+остальных, `status` и `reindex` отвечают по пространствам (`spaces`). Запуск на
+устройстве (`execution_target`) спрашивает только рабочую папку устройства — ту,
+что `init_codegraph` зеркалирует в `~/.grid`, — и никогда пространства сервера.
 
 Из командной строки:
 
