@@ -51,6 +51,33 @@
 
 .referenceBanner__link:hover { color: var(--accent-2); }
 
+/* -- the one-time notice of the early version (ui/early-banner.js) --------- */
+.earlyBanner {
+  align-items: center;
+  gap: 16px;
+}
+
+.earlyBanner .referenceBanner__body { flex: 1 1 auto; }
+
+.earlyBanner__actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.earlyBanner__action {
+  gap: 6px;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .earlyBanner { flex-wrap: wrap; }
+  .earlyBanner__actions { width: 100%; }
+}
+
 /* -- the owner's dry-run report ------------------------------------------- */
 .migrationDialog {
   width: min(620px, calc(100vw - 32px));

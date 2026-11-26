@@ -184,7 +184,7 @@ async def _target(space: UserSpace, context_id: str | None) -> _Target:
     metadata: dict[str, Any] = {}
     if context_id:
         manager = space.context_manager()
-        if manager.conversation_view(context_id) is None:
+        if not manager.has_context(context_id):
             raise HTTPException(status_code=404, detail="Conversation not found")
         metadata = manager.get_context_metadata(context_id)
     # A chat with a space of its own remembers in its user's space: no runtime of its own is built for this.

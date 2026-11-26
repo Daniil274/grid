@@ -105,3 +105,46 @@ def test_stored_images_are_served_with_the_message():
     assert served["content"] == "look"
     assert served["images"] == ["data:image/jpeg;base64,AAAA"]
     assert serialize_message(image_only)["content"] == ""
+
+
+# -- the stored conversation never carries a file part ---------------------------
+
+
+def test_an_audio_message_is_stored_as_text_not_as_an_invalid_part():
+    """The bug: ``input_file`` reached ``ContextMessage.content`` and failed 7 times.
+
+    A voice message is one SDK ``input_file`` part; the conversation history
+    keeps it as a placeholder, so ``ContextManager.add_message`` validates.
+    """
+    from core.agent_input import context_content
+
+    message = json.loads(agent_message("", [], "data:audio/wav;base64,AAAA"))
+    content = context_content(message)
+
+    assert [part.type for part in content] == ["text"]
+    assert content[0].text == "[Audio message]"
+    stored = ContextMessage(role="user", content=content, timestamp="2026-09-26T12:00:00")
+    assert stored.get_text_content() == "[Audio message]"
+
+
+def test_a_caption_and_an_image_survive_and_the_audio_part_is_dropped():
+    from core.agent_input import context_content
+
+    message = json.loads(agent_message("what is this?", ["data:image/jpeg;base64,AAAA"], "data:audio/wav;base64,AAAA"))
+    content = context_content(message)
+
+    assert [part.type for part in content] == ["text", "image_url"]
+    ContextMessage(role="user", content=content, timestamp="2026-09-26T12:00:00")
+    assert content[0].text == "what is this?"
+
+
+def test_a_named_file_part_keeps_its_name_as_text():
+    from core.agent_input import context_content
+
+    content = context_content(
+        {"role": "user", "content": [{"type": "input_file", "file_data": "data:application/pdf;base64,AAAA", "filename": "doc.pdf"}]}
+    )
+
+    assert [part.type for part in content] == ["text"]
+    assert content[0].text == "doc.pdf"
+    ContextMessage(role="user", content=content, timestamp="2026-09-26T12:00:00")

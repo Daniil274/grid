@@ -96,7 +96,7 @@ def register_export_routes(
         context_id: str, user: Any = Depends(current_user), space: Any = Depends(current_space)
     ) -> JSONResponse:
         store = _require_share_store(shares)
-        if space.context_manager().conversation_view(context_id) is None:
+        if not space.context_manager().has_context(context_id):
             raise HTTPException(status_code=404, detail="Conversation not found")
         return JSONResponse(store.state(user.id, context_id), headers={"Cache-Control": "no-store"})
 

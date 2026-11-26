@@ -307,9 +307,13 @@ def normalize_payload(value: Any, *, role: str = "result", tool: str = "",
                "is_error": (isinstance(value, dict) and value.get("isError") is True)
                or (role != "input" and (_soft_error(tool, value)
                                         or _beads_error(tool, value)))}
-    # A one-text-part payload whose raw text is that very text carries the same
-    # bytes twice; the client joins the parts when ``raw_text`` is absent.
-    if (not truncated and len(parts) == 1
-            and parts[0].get("kind") == "text" and parts[0].get("data") == source):
+    # Text the parts already carry must not be kept a second time as
+    # ``raw_text``: the client joins text parts with a blank line when it is
+    # absent (``source()`` in js/ui/tool-payload.js), which is exactly what it
+    # holds. Structured, image or resource parts are not their source - the
+    # exact bytes of a JSON answer come from ``raw_text`` alone.
+    if (not truncated and parts
+            and all(part.get("kind") == "text" and isinstance(part.get("data"), str) for part in parts)
+            and "\n\n".join(part["data"] for part in parts) == source):
         del payload["raw_text"]
     return payload

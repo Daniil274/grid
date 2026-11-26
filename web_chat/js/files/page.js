@@ -22,6 +22,7 @@ import { $, $$, h, icon, replace, debounce } from "../lib/dom.js";
 import { ICONS } from "../ui/icons.js";
 import { toast, copyText } from "../ui/toast.js";
 import { createThemeToggle } from "../ui/theme.js";
+import { bindBugReportTriggers } from "../ui/report-dialog.js";
 import { highlight } from "../lib/highlight.js";
 import { languageFor } from "../lib/languages.js";
 import { renderMarkdown } from "../lib/markdown.js";
@@ -1309,7 +1310,7 @@ function decorate(button, path, size = 16) {
 
 function boot() {
   createThemeToggle($("#theme-toggle"));
-  decorate($("#theme-toggle"), ICONS.theme);
+  bindBugReportTriggers();
   decorate($("#go-up"), RAISE.up);
   decorate($("#refresh"), RAISE.refresh);
   decorate($("#tree-toggle"), RAISE.tree);

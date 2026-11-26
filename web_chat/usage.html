@@ -11,12 +11,13 @@
   <link rel="stylesheet" href="/static/styles/tokens.css">
   <link rel="stylesheet" href="/static/styles/base.css">
   <link rel="stylesheet" href="/static/styles/usage.css">
+  <link rel="stylesheet" href="/static/styles/review.css">
 </head>
 <body class="usagePage">
   <main class="usageShell">
     <header class="usageHeader">
       <div><a href="/" class="usageBrand">GRID / ANALYTICS</a><h1>Usage</h1><p>Token activity across your models.</p></div>
-      <div class="usageActions"><label><input id="auto-refresh" type="checkbox" checked> Live · 30s</label><button id="refresh" class="btn btn--ghost">Refresh</button><button id="theme" class="btn btn--ghost">Theme</button></div>
+      <div class="usageActions"><label><input id="auto-refresh" type="checkbox" checked> Live · 30s</label><button id="refresh" class="btn btn--ghost">Refresh</button><button id="theme" class="btn btn--ghost">Theme</button><button class="iconBtn iconBtn--sm" id="bug-report-btn" type="button" title="Сообщить о баге или идее" aria-label="Сообщить о баге или идее" data-icon="bug" data-icon-size="15"></button></div>
     </header>
     <form id="filters" class="usageFilters">
       <label>Period<select id="period"><option value="today">Today</option><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option><option value="all">All time</option><option value="custom">Custom range</option></select></label>

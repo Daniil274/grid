@@ -88,12 +88,6 @@
   color: var(--accent);
 }
 
-.iconBtn--sm {
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-xs);
-}
-
 .rail__new {
   justify-content: flex-start;
   width: 100%;

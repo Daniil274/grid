@@ -79,6 +79,20 @@ export const api = {
   adminServer: () => request("/api/admin/server", { cache: "no-store", signal: AbortSignal.timeout(5000) }),
   restartServer: () => request("/api/admin/server/restart", { method: "POST" }),
   bootstrap: () => request("/api/chat/bootstrap"),
+  /**
+   * Speech to text (web_chat/voice.py): raw WAV bytes in, `{ text, elapsed_ms }`
+   * out. Nothing is sent to the chat - the caller puts the text in the
+   * composer for the user to confirm.
+   * @param {ArrayBuffer} wavBuffer mono PCM16 WAV, 16 kHz
+   * @returns {Promise<{text?: string, elapsed_ms?: number}>}
+   */
+  transcribeAudio: (wavBuffer, { signal } = {}) =>
+    request("/api/voice/transcribe", {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav" },
+      body: wavBuffer,
+      signal,
+    }),
   /** Into the workspace of chat `contextId` (a chat may work in a directory of its own). */
   uploadFiles: (files, contextId) => {
     const body = new FormData();
@@ -217,11 +231,34 @@ export const api = {
   /** A config file: `target` is the catalog's or a system's key (web_chat/deployment.py); none is the default system's. */
   getSettings: (target) => request(`/api/settings${target ? `?target=${encodeURIComponent(target)}` : ""}`),
   saveSettings: (config, target, revision) => request("/api/settings/structured", json("PUT", { config, target, revision })),
+  resetSettings: (target) => request(`/api/settings/reset?target=${encodeURIComponent(target ?? "")}`, json("POST", {})),
   saveYaml: (yamlContent, target, revision) =>
     request("/api/settings/yaml", json("PUT", { yaml_content: yamlContent, target, revision })),
   /** Report a problem with an answer: freezes it for the admins (web_chat/review). */
   reportAnswer: (contextId, messageId, note) =>
     request(`/api/chat/conversations/${encodeURIComponent(contextId)}/reviews`, json("POST", { message_id: messageId, note })),
+  /**
+   * A bug, an idea or a confusion, filed from anywhere on the site
+   * (web_chat/review/http.py): on an answer when `contextId` (and optionally
+   * `messageId`) names one, else on the site itself. `page` and `clientErrors`
+   * tell the triage agents where it came from and what the browser recorded.
+   */
+  submitReport: ({ note, contextId = "", messageId = "", page = "", pageTitle = "", clientErrors = [] }) =>
+    request(
+      "/api/reviews",
+      json("POST", {
+        note,
+        context_id: contextId,
+        message_id: messageId,
+        page,
+        page_title: pageTitle,
+        client_errors: [...(clientErrors ?? [])],
+      }),
+    ),
+  /** Record that this user saw the one-time early-version notice. */
+  markEarlyNoticeSeen: () => request("/api/auth/early-notice-seen", { method: "POST" }),
+  /** The admins' report of a review as a self-contained Markdown file to download. */
+  reportMarkdownUrl: (id) => `/api/admin/reviews/${encodeURIComponent(id)}/report.md`,
   myReports: () => request("/api/reviews"),
   /** Admins: every report, one with its evidence, its status. */
   adminReports: (status) => request(`/api/admin/reviews${status ? `?status=${encodeURIComponent(status)}` : ""}`),
@@ -262,6 +299,8 @@ export const api = {
     request(`/api/action-policy/reviews/${encodeURIComponent(id)}`, json("POST", { decision })),
   updateUser: (id, patch) => request(`/api/admin/users/${encodeURIComponent(id)}`, json("PATCH", patch)),
   adminTiers: () => request("/api/admin/tiers"),
+  /** The providers an invite's key may be for: kind -> the name a person sees. */
+  adminCredentialKinds: () => request("/api/admin/credential-kinds"),
   adminInvites: () => request("/api/admin/invites"),
   createInvite: (invite) => request("/api/admin/invites", json("POST", invite)),
   revokeInvite: (id) => request(`/api/admin/invites/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -284,6 +323,11 @@ export const api = {
   system: (kind, key) => request(`/api/systems/${encodeURIComponent(kind)}/${encodeURIComponent(key)}`),
   saveSystemAcceptance: (kind, key, yaml) => request(`/api/systems/${encodeURIComponent(kind)}/${encodeURIComponent(key)}/acceptance`, json("PUT", { yaml })),
   probeSystem: (kind, key, messages) => request("/api/systems/probe", json("POST", { kind, key, messages })),
+  /** Make a preset (catalog or library system) this account's own, active for it. */
+  customizeSystem: (kind, key, name = null) =>
+    request(`/api/systems/${encodeURIComponent(kind)}/${encodeURIComponent(key)}/customize`, json("POST", { name })),
+  /** Throw the account's own version of a preset away: the preset applies again. */
+  resetBuiltSystem: (key) => request(`/api/systems/built/${encodeURIComponent(key)}/reset`, json("POST", {})),
   createSystem: (body) => request("/api/systems/created", json("POST", body)),
   describeSystem: (key, patch) => request(`/api/systems/created/${encodeURIComponent(key)}`, json("PATCH", patch)),
   saveSystemConfig: (key, yaml) => request(`/api/systems/created/${encodeURIComponent(key)}/config`, json("PUT", { yaml })),

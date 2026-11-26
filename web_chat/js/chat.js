@@ -769,6 +769,8 @@ export class ChatController {
       timestamp: Date.now(),
     });
     message.setWaiting(true);
+    // The answer is still growing: its read-aloud button unlocks on settle.
+    message.setStreaming(true);
     message.reasoning.start();
     message.reasoning.setStepSource(this._liveStepSource(contextId, message));
     this._transcript.follow();
@@ -844,6 +846,7 @@ export class ChatController {
       timestamp: Date.now(),
     });
     message.setWaiting(true);
+    message.setStreaming(true);
     message.reasoning.start();
     message.reasoning.setStepSource(this._liveStepSource(contextId, message));
     this._transcript.follow();
@@ -1226,6 +1229,7 @@ export class ChatController {
     const message = rebuild
       ?? this._transcript.add({ role: "assistant", author: "Grid", timestamp: Date.now() - elapsedMs }, { reveal });
     message.setWaiting(true);
+    message.setStreaming(true);
     message.reasoning.start(elapsedMs);
     message.reasoning.setStepSource(this._liveStepSource(contextId, message));
     if (reveal) this._transcript.scrollToBottom(true);
@@ -1491,6 +1495,8 @@ export class ChatController {
     if (!this.isStreaming || turn !== this._activeTurn) return;
     this._store.set({ streaming: false, stopping: false });
     turn.message.setWaiting(false);
+    // The turn is over: the final answer can now be read aloud.
+    turn.message.setStreaming(false);
     // No `done` and the socket closed anyway: the turn may still be running
     // on the server, so its trace stays live until the page attaches again
     // (resumeLive) and either finds it running or finds it stored.

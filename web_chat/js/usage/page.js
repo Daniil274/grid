@@ -1,12 +1,14 @@
 import { api } from "../net/api.js";
 import { h } from "../lib/dom.js";
 import { createThemeToggle } from "../ui/theme.js";
+import { bindBugReportTriggers } from "../ui/report-dialog.js";
 import { number, dateRange, modelKey, csv } from "./data.js";
 import { timeline, distribution } from "./charts.js";
 import { renderQuotas } from "./quotas.js";
 
 const $ = (id) => document.getElementById(id);
 createThemeToggle($("theme"));
+bindBugReportTriggers();
 let report = null;
 let controller = null;
 let earliest = null;

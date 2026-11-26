@@ -40,6 +40,7 @@
       <div class="rail__head">
         <div class="rail__brand">
           <a class="rail__logo" href="/" aria-label="Grid home">GRID</a>
+          <button class="iconBtn iconBtn--sm" id="bug-report-btn" type="button" title="Сообщить о баге или идее" aria-label="Сообщить о баге или идее" data-icon="bug" data-icon-size="15"></button>
           <button class="iconBtn iconBtn--sm" id="theme-toggle" type="button" data-icon="theme" data-icon-size="15"></button>
           <button class="iconBtn iconBtn--sm rail__fold" id="rail-collapse" type="button" title="Hide the sidebar" aria-label="Hide the sidebar" data-icon="panel" data-icon-size="15"></button>
         </div>
@@ -88,6 +89,7 @@
           </button>
           <div class="railPopover railPopover--account" id="account-menu" role="menu" aria-label="Account" hidden>
             <button class="railPopover__item" id="open-admin" type="button" data-icon="users" data-icon-size="15" hidden>Accounts</button>
+            <button class="railPopover__item" id="open-bug-report" type="button" role="menuitem"><span data-icon="bug" data-icon-size="15"></span><span>Сообщить о баге / идее</span></button>
             <button class="railPopover__item" id="open-password" type="button" data-icon="key" data-icon-size="15">Change password</button>
             <button class="railPopover__item" id="sign-out" type="button" data-icon="logout" data-icon-size="15">Sign out</button>
           </div>
@@ -214,6 +216,7 @@
       </header>
 
       <div class="referenceBanner" id="reference-banner" role="note" hidden></div>
+      <div class="referenceBanner earlyBanner" id="early-banner" role="note" hidden></div>
 
       <section class="chatScroll" id="chat-scroll">
         <div class="welcome" id="welcome">
@@ -338,6 +341,17 @@
               <label class="field inviteForm__note">
                 <span class="field__label">Note</span>
                 <input class="control" name="note" maxlength="200" placeholder="Who it is for">
+              </label>
+              <label class="field">
+                <span class="field__label">Provider key</span>
+                <select class="control" name="credential_kind">
+                  <option value="" selected>No key</option>
+                </select>
+              </label>
+              <label class="field" id="admin-invite-key-field" hidden>
+                <span class="field__label">API key</span>
+                <input class="control" name="credential_secret" type="password" autocomplete="new-password"
+                       maxlength="400" placeholder="Handed to the new user's vault">
               </label>
               <button class="btn btn--primary" type="submit" data-icon="plus">Create invite</button>
             </form>
@@ -510,6 +524,7 @@
         <span class="drawer__status" id="settings-status"></span>
         <div class="drawer__actions">
           <button class="btn btn--ghost" id="settings-reload" type="button">Reload</button>
+          <button class="btn btn--ghost" id="settings-reset" type="button" hidden>Reset to default</button>
           <button class="btn btn--primary" id="settings-save" type="button">Save changes</button>
         </div>
       </footer>

@@ -827,3 +827,153 @@ async def test_configured_provider_usage_reports_metered_totals_windows_and_serv
     with pytest.raises(SnapshotError, match="No source"):
         await snapshot.refresh(user(), "server:openrouter")
     usage.close()
+
+
+# -- one subscription, several keys and windows ----------------------------------------
+OPENCODE = GridConfig(
+    providers={
+        "opencode": {
+            "name": "opencode",
+            "base_url": "https://opencode.ai/zen/go/v1",
+            "api_keys": [
+                {"name": "main", "api_key_env": "OPENCODE_API_KEY"},
+                {"name": "reserve", "api_key_env": "OPENCODE_RESERVE_API_KEY"},
+            ],
+            "usage": {"mode": "metered"},
+        },
+    },
+    models={"flash": {"name": "flash", "provider": "opencode"}},
+    default_tier="byok",
+)
+OPENCODE_ENV = {"OPENCODE_API_KEY": "oc_sk_main", "OPENCODE_RESERVE_API_KEY": "oc_sk_reserve"}
+
+
+def opencode_snapshot(vault=None, config=None) -> UsageSnapshot:
+    config = config or OPENCODE
+    return UsageSnapshot(
+        lambda: Plans(lambda: config), lambda: config, vault=vault or Vault(),
+        environ=OPENCODE_ENV, clock=lambda: NOW,
+    )
+
+
+def quota(used: dict, *, at=NOW, status="allowed"):
+    from core.quota_telemetry import QuotaReading, WindowReading
+
+    return QuotaReading(
+        "server:opencode", {name: WindowReading(name, points, NOW + HOUR) for name, points in used.items()},
+        observed_at=at, status=status,
+    )
+
+
+def test_every_key_of_a_subscription_is_a_source_of_its_own():
+    snapshot = opencode_snapshot()
+    # A subscription reports its windows per key, and each key has its own
+    # remaining allowance: every key is a source the pool is planned on.
+    assert snapshot.sources_for("subscription:opencode", "u1") == [
+        "server:opencode:main", "server:opencode:reserve"]
+    # The bare server source is a key's balance, never a quota window: planned
+    # on it, one exhausted key would have answered for the whole subscription.
+    assert "server:opencode" not in snapshot.sources_for("subscription:opencode", "u1")
+    # A plan login is one source, and an account nothing configures keeps one.
+    assert snapshot.sources_for("claude-code") == ["claude-code"]
+    assert snapshot.sources_for("subscription:nowhere", "u1") == ["server:nowhere"]
+
+
+def test_the_users_own_key_replaces_the_servers_only_while_it_works():
+    own = Vault(stored=("opencode-go",))
+    snapshot = opencode_snapshot(vault=own)
+    assert snapshot.sources_for("subscription:opencode", "u1") == ["key:opencode-go"]
+    # A key that is revoked or spent is not a key: the server's own keys pay.
+    own.stored["opencode-go"]["status"] = "spent"
+    assert snapshot.sources_for("subscription:opencode", "u1") == [
+        "server:opencode:main", "server:opencode:reserve"]
+    # With no user to ask, no key is anybody's own.
+    assert opencode_snapshot(vault=own).sources_for("subscription:opencode") == [
+        "server:opencode:main", "server:opencode:reserve"]
+
+
+def test_a_subscription_is_found_by_its_providers_name_when_the_config_key_differs():
+    config = GridConfig(
+        providers={
+            "opencode-go-main": {
+                "name": "opencode",  # the account is named after the provider, not its config key
+                "base_url": "https://opencode.ai/zen/go/v1",
+                "api_keys": [
+                    {"name": "main", "api_key_env": "OPENCODE_API_KEY"},
+                    {"name": "reserve", "api_key_env": "OPENCODE_RESERVE_API_KEY"},
+                ],
+                "usage": {"mode": "metered"},
+            },
+        },
+        models={"flash": {"name": "flash", "provider": "opencode-go-main"}},
+        default_tier="byok",
+    )
+    # The account is named after the provider, so its sources are too - and the
+    # provider is still found by that name when the config key is another.
+    snapshot = opencode_snapshot(config=config)
+    assert snapshot.sources_for("subscription:opencode", "u1") == [
+        "server:opencode:main", "server:opencode:reserve"]
+    snapshot._quotas[("*", "server:opencode:main")] = quota({"rolling": 15.0})
+    assert snapshot.reading_for_account("u1", "subscription:opencode").windows["rolling"].used == 15.0
+
+
+def test_a_spent_key_does_not_block_the_pool_while_another_one_still_has_room():
+    snapshot = opencode_snapshot()
+    # The first key's rolling window is full; the second one still answers.
+    snapshot._quotas[("*", "server:opencode:main")] = quota(
+        {"rolling": 100.0, "weekly": 30.0, "monthly": 20.0}, at=NOW - 120)
+    snapshot._quotas[("*", "server:opencode:reserve")] = quota(
+        {"rolling": 40.0, "weekly": 70.0, "monthly": 55.0}, at=NOW - 60)
+    reading = snapshot.reading_for_account("u1", "subscription:opencode")
+    # The freest key that can still answer, not the worst window of them all.
+    assert reading.account == "subscription:opencode:u1"  # one pool, however many keys
+    assert reading.status == "allowed"
+    assert reading.windows["rolling"].used == 40.0
+    # Its windows arrive as the subscription names them, never as a fixed pair.
+    assert set(reading.windows) == {"rolling", "weekly", "monthly"}
+    # The outlook is as old as its oldest key.
+    assert reading.observed_at == NOW - 120
+
+
+def test_a_rejected_key_is_passed_over_for_a_healthy_one_even_if_it_is_less_used():
+    snapshot = opencode_snapshot()
+    snapshot._quotas[("*", "server:opencode:main")] = quota({"rolling": 5.0}, status="rejected")
+    snapshot._quotas[("*", "server:opencode:reserve")] = quota({"rolling": 60.0})
+    reading = snapshot.reading_for_account("u1", "subscription:opencode")
+    assert reading.status == "allowed" and reading.windows["rolling"].used == 60.0
+
+
+def test_when_no_key_has_room_the_pool_is_planned_on_its_freest_key_and_says_so():
+    snapshot = opencode_snapshot()
+    snapshot._quotas[("*", "server:opencode:main")] = quota({"rolling": 10.0}, status="rejected")
+    snapshot._quotas[("*", "server:opencode:reserve")] = quota({"rolling": 100.0})
+    reading = snapshot.reading_for_account("u1", "subscription:opencode")
+    # Nothing can answer: the pool is spent, and the window it shows is the one
+    # closest to freeing - not the full key, which frees last.
+    assert reading.status == "rejected"
+    assert reading.windows["rolling"].used == 10.0
+
+
+def test_a_subscription_that_declares_its_windows_reads_its_single_key_by_label():
+    config = GridConfig(
+        providers={
+            "zen": {
+                "name": "zen",
+                "base_url": "https://api.zen.example/v1",
+                "api_keys": [{"name": "primary", "api_key_env": "ZEN_API_KEY"}],
+                "subscription": {"label": "Zen Pro", "windows": {"rolling": {"hours": 5, "anchored": True}}},
+                "usage": {"mode": "metered"},
+            },
+        },
+        models={"zen-model": {"name": "zen-model", "provider": "zen"}},
+        default_tier="byok",
+    )
+    snapshot = UsageSnapshot(
+        lambda: Plans(lambda: config), lambda: config, vault=Vault(), environ={"ZEN_API_KEY": "zen_sk"}, clock=lambda: NOW,
+    )
+    # A provider that declares its own windows reports them per key, so even a
+    # single key is read by its label.
+    assert snapshot.sources_for("subscription:zen", "u1") == ["server:zen:primary"]
+    snapshot._quotas[("*", "server:zen:primary")] = quota({"rolling": 25.0})
+    reading = snapshot.reading_for_account("u1", "subscription:zen")
+    assert reading.account == "subscription:zen:u1" and reading.windows["rolling"].used == 25.0

@@ -12,9 +12,8 @@
  * 404 and the page says so instead of showing a stale copy.
  */
 
-import { $, icon } from "./lib/dom.js";
+import { $ } from "./lib/dom.js";
 import { createTranscript } from "./ui/transcript.js";
-import { ICONS } from "./ui/icons.js";
 import { applyStoredTheme, createThemeToggle } from "./ui/theme.js";
 
 const WORK_MODE_KEY = "grid.chat.work-mode";
@@ -59,7 +58,6 @@ function mountTheme() {
   applyStoredTheme();
   const button = $("#theme-toggle");
   if (!button) return;
-  button.append(icon(ICONS.theme, { size: 15 }));
   createThemeToggle(button);
 }
 

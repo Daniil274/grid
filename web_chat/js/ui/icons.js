@@ -1,4 +1,10 @@
 /** 24x24 stroke icon paths, drawn by `icon()` in lib/dom.js. */
+
+// The theme button wears a different face for each of its three choices:
+// a sun cut in half between rays (system), a full sun (light) and a crescent
+// (dark). `theme` is the name the markup and the older callers use.
+const THEME_SYSTEM = "M12 5.8a6.2 6.2 0 1 0 0 12.4 6.2 6.2 0 0 0 0-12.4zM12 5.8v12.4M12 3.2V1.6M12 22.4v-1.6M5.8 12H3.2M20.8 12h-2.6M7.6 7.6L6.5 6.5M16.4 16.4l1.1 1.1M16.4 7.6l1.1-1.1M7.6 16.4l-1.1 1.1";
+
 export const ICONS = {
   chevron: "M9 6l6 6-6 6",
   plus: "M12 5v14M5 12h14",
@@ -33,8 +39,14 @@ export const ICONS = {
   search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4",
   // A magnifier over a bug: report a problem with an answer for review.
   inspect: "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15zM21 21l-5.2-5.2M10.5 7.5a2 2.6 0 1 0 0 5.2 2 2.6 0 0 0 0-5.2zM7.2 9.2h1.3M12.5 9.2h1.3M7.2 11.8h1.3M12.5 11.8h1.3M9.6 6.6l-.6-.9M11.4 6.6l.6-.9",
+  // A classic bug: head with antennae, wings split down the middle, three legs
+  // a side. The one glyph for "report a bug or an idea" anywhere on the site.
+  bug: "M12 4a1.6 1.6 0 1 0 0 3.2A1.6 1.6 0 0 0 12 4zM10.6 4.9L9.3 3.1M13.4 4.9l1.3-1.8M12 8c2.2 0 3.6 2 3.6 4.7S14.2 17.4 12 17.4s-3.6-2.3-3.6-4.7S9.8 8 12 8zM12 8.4v9M8.4 10.6H5.3M8.4 12.9H4.6M8.8 15.4l-2.6 2.5M15.6 10.6h3.1M15.6 12.9h3.8M15.2 15.4l2.6 2.5",
   arrowDown: "M12 5v14M6 13l6 6 6-6",
-  theme: "M12 3a9 9 0 0 0 0 18 7 7 0 0 1 0-18z",
+  theme: THEME_SYSTEM,
+  themeSystem: THEME_SYSTEM,
+  themeLight: "M12 7.6a4.4 4.4 0 1 0 0 8.8 4.4 4.4 0 0 0 0-8.8zM12 2.6v2.2M12 19.2v2.2M4.4 12H2.2M21.8 12h-2.2M6.6 6.6L5.1 5.1M18.9 18.9l-1.5-1.5M17.4 6.6l1.5-1.5M5.1 18.9l1.5-1.5",
+  themeDark: "M20.4 15.4A8.6 8.6 0 1 1 12.9 3.1a7 7 0 0 0 7.5 12.3z",
   timeline: "M6 4v16M6 8h12M6 16h8",
   volume: "M11 5L6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13",
   volumeOff: "M11 5L6 9H3v6h3l5 4zM16 9l5 6M21 9l-5 6",

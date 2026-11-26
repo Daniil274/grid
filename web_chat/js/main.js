@@ -36,10 +36,11 @@ import { copyText, toast } from "./ui/toast.js";
 // Loaded for its side effect: turns #runtime-status into a polite live region.
 import "./ui/overlay.js";
 import { createTranscript } from "./ui/transcript.js";
-import { openReportDialog } from "./ui/report-dialog.js";
+import { bindBugReportTriggers, openBugReport } from "./ui/report-dialog.js";
 import { openMigrationDialog, sourceConversationId } from "./ui/migration-dialog.js";
 import { openShareDialog } from "./ui/share-dialog.js";
 import { renderReferenceBanner } from "./ui/reference-banner.js";
+import { renderEarlyBanner } from "./ui/early-banner.js";
 import { openWorkspaceDialog } from "./ui/workspace-dialog.js";
 import { setWorkspaceChat } from "./lib/workspace-links.js";
 import { createWelcomeSystems } from "./ui/welcome.js";
@@ -81,6 +82,8 @@ const store = createStore({
   isolated: false,
   // The signed-in user ({id, username, role}); `accounts` is false on a one-user server.
   user: null,
+  // The one-time notice of the site's early version (ui/early-banner.js).
+  showEarlyNotice: false,
   accounts: false,
   // The server lets this user build agents of their own.
   personalAgents: false,
@@ -175,6 +178,9 @@ function bindShortcuts({ composer, search }) {
 
 async function boot() {
   paintIcons();
+  // The bug button in the rail's head, the account menu's item and anything
+  // else marked `data-bug-report` open the one report dialog (ui/report-dialog.js).
+  bindBugReportTriggers();
 
   const speech = new SpeechPlayer({
     synthesize: synthesizeSentence,
@@ -206,13 +212,7 @@ async function boot() {
     onRestoreCheckpoint: (checkpoint) => void chat.restoreCheckpoint(checkpoint),
     onSpeakMessage: (id) => chat.toggleSpeech(id),
     onReportMessage: ({ id }) => {
-      const contextId = store.get().contextId;
-      openReportDialog({
-        send: async (note) => {
-          await api.reportAnswer(contextId, id, note);
-          toast("Report sent. Thank you!", { tone: "success" });
-        },
-      });
+      openBugReport({ contextId: store.get().contextId, messageId: id });
     },
     onContinue: () => chat.continueTurn(),
     onContinueInNewChat: () => void chat.continueInNewChat(),
@@ -246,6 +246,13 @@ async function boot() {
     renderReferenceBanner({ container: $("#reference-banner"), migration: reference, conversations });
   });
 
+  // The early-version notice: shown once per user, recorded by the server the
+  // moment it is on screen (ui/early-banner.js).
+  const earlyBanner = () =>
+    renderEarlyBanner({ container: $("#early-banner"), shown: store.get().showEarlyNotice, store });
+  earlyBanner();
+  store.watch(["showEarlyNotice"], earlyBanner);
+
   const composer = createComposer({
     input: $("#composer-input"),
     sendButton: $("#send"),
@@ -263,34 +270,97 @@ async function boot() {
     onContinue: () => chat.continueTurn(),
   });
 
-  // One-shot audio messages use the normal turn orchestration; VoiceUI retains
-  // its independent continuous command microphone.
+  // One-shot voice input is *transcribed into the composer*, never sent as raw
+  // audio: the reader sees the words, can fix them, and sends the message
+  // themselves with Send / Enter. VoiceUI retains its independent continuous
+  // command microphone.
   const audioButton = $("#audio-message");
   const recordingBar = $("#audio-recording");
+  const recordingLabel = recordingBar?.querySelector(".composerRecording__label") ?? null;
+  const recordingTime = $("#audio-recording-time");
+  const audioCancel = $("#audio-cancel");
   const composerRoot = $(".composer");
   let recordingTimer = null;
-  const audioRecorder = createAudioRecorder({
-    onSend: (audio) => chat.send("", { audio }),
+  let transcribing = false;
+  let audioRecorder = null;
+
+  /** The composer bar: recording, or waiting for the speech recognizer. */
+  const paintRecordingBar = (recording) => {
+    const busy = Boolean(recording) || transcribing;
+    composerRoot.classList.toggle("is-recording", busy);
+    recordingBar.hidden = !busy;
+    // Mid-transcription there is nothing to cancel: the request is already out.
+    if (audioCancel) audioCancel.hidden = !recording;
+    if (recordingLabel) {
+      recordingLabel.textContent = recording ? "Recording voice message" : "Transcribing voice message…";
+    }
+    if (recordingTime) recordingTime.hidden = !recording;
+  };
+
+  // Leave the busy state and put the input back on screen. Called before the
+  // words are written into it: while the recording bar replaces the field the
+  // field has no layout, and a textarea filled off screen cannot size itself.
+  const endTranscription = () => {
+    if (!transcribing) return;
+    transcribing = false;
+    store.set({ transcribing });
+    paintRecordingBar(audioRecorder?.recording);
+  };
+
+  /**
+   * Recognize one recording and put the words in the composer. Nothing reaches
+   * the agent until the user presses Send.
+   * @param {ArrayBuffer} wavBuffer mono PCM16 WAV from the recorder
+   */
+  const transcribeRecording = async (wavBuffer) => {
+    if (!wavBuffer) return;
+    transcribing = true;
+    store.set({ transcribing });
+    paintRecordingBar(false);
+    composer.refresh();
+    try {
+      const result = await api.transcribeAudio(wavBuffer);
+      const text = String(result?.text ?? "").trim();
+      if (!text) {
+        toast("No speech was recognized in the recording.", { tone: "error" });
+        return;
+      }
+      endTranscription();
+      // Append to whatever the reader had typed: dictation adds to a draft.
+      const draft = composer.value.trimEnd();
+      composer.setValue(draft ? `${draft} ${text}` : text);
+      composer.focus();
+    } catch (error) {
+      toast(error?.message ?? "Speech recognition failed", { tone: "error" });
+    } finally {
+      endTranscription();
+      composer.refresh();
+    }
+  };
+
+  audioRecorder = createAudioRecorder({
+    onSend: (_url, wavBuffer) => transcribeRecording(wavBuffer),
     onState: (recording) => {
       clearInterval(recordingTimer);
       recordingTimer = null;
-      composerRoot.classList.toggle("is-recording", recording);
-      recordingBar.hidden = !recording;
       if (recording) {
         $("#composer-tools").open = false;
         const started = Date.now();
         const updateTime = () => {
           const seconds = Math.floor((Date.now() - started) / 1000);
-          $("#audio-recording-time").textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+          if (recordingTime) {
+            recordingTime.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+          }
         };
         updateTime();
         recordingTimer = setInterval(updateTime, 1000);
       }
+      paintRecordingBar(recording);
       if (audioButton) {
         audioButton.setAttribute("aria-pressed", String(recording));
-        audioButton.title = recording ? "Stop and send voice message" : "Record voice message";
+        audioButton.title = recording ? "Stop and transcribe voice message" : "Record voice message";
         audioButton.setAttribute("aria-label", audioButton.title);
-        audioButton.replaceChildren(icon(recording ? ICONS.send : ICONS.mic));
+        audioButton.replaceChildren(icon(recording ? ICONS.check : ICONS.mic));
       }
       composer.refresh();
     },
@@ -536,6 +606,7 @@ async function boot() {
       closeButton: $("#settings-close"),
       saveButton: $("#settings-save"),
       reloadButton: $("#settings-reload"),
+      resetButton: $("#settings-reset"),
       status: $("#settings-status"),
       title: $("#settings-title"),
       subtitle: $("#settings-subtitle"),
@@ -726,6 +797,9 @@ async function boot() {
       isolated: Boolean(bootstrap.isolation_enabled),
       contextId: store.get().contextId ?? bootstrap.current_context_id ?? null,
       user: bootstrap.user ?? null,
+      // The server keeps the flag in its database, so the notice shows once
+      // and never again - not on another browser either.
+      showEarlyNotice: Boolean(bootstrap.showEarlyNotice ?? bootstrap.user?.show_early_notice),
       accounts: Boolean(bootstrap.accounts),
       personalAgents: Boolean(bootstrap.personal_agents),
       systemsPage: Boolean(bootstrap.systems_page),
@@ -738,14 +812,15 @@ async function boot() {
     await refreshProjects();
   }
 
-  // Who is signed in, on a server with accounts; the system configs are
-  // shared by all users, so only admins get to open them.
+  // Who is signed in, on a server with accounts. Configuration is open to
+  // everyone: an admin edits the server's files where they live, everyone else
+  // edits their own version of a preset (web_chat.user_settings).
   store.subscribe(({ user, accounts, personalAgents: ownAgents, reviews, systemsPage }) => {
     $("#account").hidden = !accounts;
     $("#account-name").textContent = user?.username ?? "";
     // The change-password form names its account, so no other field is taken for the username.
     $("#password-username").value = user?.username ?? "";
-    $("#open-settings").hidden = user?.role !== "admin";
+    $("#open-settings").hidden = false;
     $("#open-admin").hidden = !accounts || user?.role !== "admin";
     $("#open-agents").hidden = !ownAgents;
     $("#open-reviews").hidden = !reviews || user?.role !== "admin";
@@ -811,6 +886,8 @@ async function boot() {
   }));
   // "Open in chat" on the systems page: a new chat with that system pinned.
   const params = new URLSearchParams(location.search);
+  // "Edit in Settings" on the systems page: the drawer opens on that system.
+  const settingsParam = params.get("settings");
   const pinned = params.get("system");
   const conversationParam = params.get("conversation");
   const taskParam = params.get("task");
@@ -824,6 +901,10 @@ async function boot() {
     }
   }
   const [latest] = store.get().conversations;
+  if (settingsParam) {
+    history.replaceState(null, "", "/");
+    void settings.open(settingsParam);
+  }
   if (pinned && store.get().systems.some((system) => system.key === pinned)) {
     history.replaceState(null, "", "/");
     store.set({ systemKey: pinned, agentKey: null });
@@ -883,28 +964,42 @@ async function boot() {
 
   // The report button under answers shows only when the server takes reports.
   document.body.dataset.reviews = store.get().reviews ? "on" : "off";
-  // Voice controls and read-aloud buttons exist only when the server offers voice.
-  document.body.dataset.voice = store.get().voice ? "on" : "off";
-  if (store.get().voice) globalThis.VoiceUI?.setup({
-    getContextId: () => store.get().contextId,
-    getDraft: () => composer.value,
-    setDraft: (value) => composer.setValue(value),
-    isStreaming: () => store.get().streaming,
-    ensureConversation: () => chat.startConversation(),
-    // Dictated turns - and only these - read their answer back automatically.
-    sendVoiceMessage: (text) => chat.send(text, { spoken: true }),
-    // A spoken "stop" means now, not after the current step.
-    interruptAgent: () => chat.stop({ now: true }),
-    // Voice control of the whole chat (web_chat/voice_turns.py).
-    getVoiceState: () => chat.voiceState(),
-    command: (action, argument) => chat.voiceCommand(action, argument, { chooseAgent: selectRoute }),
-    confirmationQuestion: (action) =>
-      action === "delete_chat"
-        ? `Удалить чат «${chat.voiceState().chat_title || "без названия"}»? Скажите «да» или «нет».`
-        : "Подтвердите: да или нет?",
-    getAssistantText: () => chat.currentAnswer,
-    sendMessage: (text) => chat.send(text),
-  });
+  // The voice *controls* (the continuous command microphone) follow the
+  // server's `voice` flag - and follow it live, so turning voice on in the
+  // settings works without reloading the page. The read-aloud buttons in the
+  // transcript do not depend on it: they are always there and say why they
+  // cannot sound when the server has no speech engine.
+  let voiceControlsReady = false;
+  const setupVoiceControls = () => {
+    if (voiceControlsReady) return;
+    voiceControlsReady = true;
+    globalThis.VoiceUI?.setup({
+      getContextId: () => store.get().contextId,
+      getDraft: () => composer.value,
+      setDraft: (value) => composer.setValue(value),
+      isStreaming: () => store.get().streaming,
+      ensureConversation: () => chat.startConversation(),
+      // Dictated turns - and only these - read their answer back automatically.
+      sendVoiceMessage: (text) => chat.send(text, { spoken: true }),
+      // A spoken "stop" means now, not after the current step.
+      interruptAgent: () => chat.stop({ now: true }),
+      // Voice control of the whole chat (web_chat/voice_turns.py).
+      getVoiceState: () => chat.voiceState(),
+      command: (action, argument) => chat.voiceCommand(action, argument, { chooseAgent: selectRoute }),
+      confirmationQuestion: (action) =>
+        action === "delete_chat"
+          ? `Удалить чат «${chat.voiceState().chat_title || "без названия"}»? Скажите «да» или «нет».`
+          : "Подтвердите: да или нет?",
+      getAssistantText: () => chat.currentAnswer,
+      sendMessage: (text) => chat.send(text),
+    });
+  };
+  const syncVoice = ({ voice } = store.get()) => {
+    document.body.dataset.voice = voice ? "on" : "off";
+    if (voice) setupVoiceControls();
+  };
+  syncVoice();
+  store.watch(["voice"], syncVoice);
 
   await selectRoute({ systemKey: store.get().systemKey, agentKey: store.get().agentKey });
   // Not on a touch screen: the keyboard would cover half of it before anyone asked to type.

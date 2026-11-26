@@ -6,9 +6,14 @@
  * `data-theme` and wins in both directions.
  */
 
+import { icon } from "../lib/dom.js";
+import { ICONS } from "./icons.js";
+
 const STORAGE_KEY = "grid.theme";
 const CYCLE = ["system", "light", "dark"];
 const LABEL = { system: "Theme: system", light: "Theme: light", dark: "Theme: dark" };
+/* The button's face says which theme is on: a divided sun, a sun, a crescent. */
+const ICON_BY_THEME = { system: ICONS.themeSystem, light: ICONS.themeLight, dark: ICONS.themeDark };
 
 /* The browser's own chrome (address/status bar) follows the palette too: the
  * `theme-color` meta is the top of the page in each theme. */
@@ -69,6 +74,11 @@ export function createThemeToggle(button) {
     button.title = LABEL[theme];
     button.setAttribute("aria-label", LABEL[theme]);
     button.dataset.theme = theme;
+    // The glyph follows the choice, so the button reads at a glance; the size
+    // the markup asked for (`data-icon-size`) is kept.
+    const size = Number(button.dataset.iconSize) || 16;
+    button.replaceChildren(icon(ICON_BY_THEME[theme] ?? ICONS.themeSystem, { size }));
+    delete button.dataset.icon;
   };
 
   button.addEventListener("click", () => {

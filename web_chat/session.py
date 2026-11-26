@@ -1416,6 +1416,26 @@ class AgentTurn:
         # What the model saw in its last call of the turn - the context the
         # answer was written at; history shows it beside the message.
         context_tokens = self._recorder.last_input_tokens
+        # The turn's own record, its intervals settled: what the chat shows and
+        # what the step store is filled from.
+        trace = self._recorder.snapshot(final=True)
+
+        def turn_answer(message: Any) -> bool:
+            """The message this turn's record belongs on - an answer, not a report."""
+            return message.role == "assistant" and not is_tool_result(message)
+
+        store = getattr(self._session.space, "trace_store", None)
+        if store is not None:
+            # The heavy half of the trace goes to the space's step store, keyed by
+            # the message that will hold it, and the message keeps the slim copy -
+            # in RAM and in the conversation's file. The chat fetches a payload
+            # when a reader opens the step (web_chat.trace_store), so a hundred
+            # turns of tool output no longer sit in memory beside their steps.
+            message_id = self._session.manager.turn_message_id(
+                self._session.context_id, self.run_id, when=turn_answer
+            )
+            if message_id:
+                trace = store.put_steps(self._session.context_id, message_id, trace)
         kept = self._session.manager.update_turn_message_metadata(
             self._session.context_id,
             self.run_id,
@@ -1424,7 +1444,7 @@ class AgentTurn:
                 # frozen here (web_chat.trace.TraceRecorder.snapshot), and the
                 # turn's own duration is stored beside it: history must show the
                 # same numbers the live "done" frame showed, not re-derive them.
-                "trace": self._recorder.snapshot(final=True),
+                "trace": trace,
                 "duration_ms": self._recorder.elapsed_ms,
                 # The turn's public communication, durable with the message: a
                 # reconnect (or a reload) replays the sentences and statuses
@@ -1437,7 +1457,7 @@ class AgentTurn:
                 **({"ui": ui_blocks} if ui_blocks else {}),
                 **({"context_tokens": context_tokens} if context_tokens > 0 else {}),
             },
-            when=lambda last: last.role == "assistant" and not is_tool_result(last),
+            when=turn_answer,
         )
         if not kept:
             # Loud, not silent: a turn with no message to keep its trace on is a

@@ -390,7 +390,6 @@ def single_user_options(deployment, args: argparse.Namespace) -> dict:
 
 
 def multi_user_options(deployment, args: argparse.Namespace) -> dict:
-    from web_chat.accounts import open_accounts
     from web_chat.accounts.http import SessionAuth
     from web_chat.space import SpaceLayout, UserSpace
     from web_chat.spaces import SpacePool
@@ -412,21 +411,27 @@ def multi_user_options(deployment, args: argparse.Namespace) -> dict:
     from web_chat.usage import UsageStore
 
     data_dir = args.data_dir.expanduser().resolve()
-    accounts = open_accounts(data_dir)
-    usage = UsageStore(data_dir / "usage.db")
-    usage.import_legacy(accounts.usage_history())
-    users_dir = data_dir / "users"
-    activity = SystemActivity(data_dir / "systems" / "activity.json")
-
+    from web_chat.accounts import DATABASE
+    from web_chat.accounts.service import Accounts
+    from web_chat.accounts.store import AccountStore
     from web_chat.chatgpt import ChatGPTLogin, persistent_host_id
     from web_chat.vault import Cipher, Vault
+
+    # The vault comes before the accounts: an invite may carry a provider key,
+    # and the accounts service seals it as the invite is made (web_chat.vault).
+    store = AccountStore(data_dir / DATABASE)
 
     # Signing in with ChatGPT needs a loopback callback: only a user who opened this
     # server at 127.0.0.1 on its own machine can (web_chat.chatgpt_api).
     chatgpt = ChatGPTLogin(persistent_host_id(data_dir / "chatgpt_host_id"))
-    vault = Vault(accounts.store, Cipher.from_environment(), oauth={"chatgpt": chatgpt})
+    vault = Vault(store, Cipher.from_environment(), oauth={"chatgpt": chatgpt})
     if not vault.enabled:
         print("GRID_SECRETS_KEY is not set: users cannot store their own keys. Make one: python -m web_chat.vault new-key")
+    accounts = Accounts(store, vault=vault)
+    usage = UsageStore(data_dir / "usage.db")
+    usage.import_legacy(accounts.usage_history())
+    users_dir = data_dir / "users"
+    activity = SystemActivity(data_dir / "systems" / "activity.json")
 
     def entitlement_of(user_id: str):
         """What the user's plan allows, read from their account at every use."""
@@ -471,10 +476,17 @@ def multi_user_options(deployment, args: argparse.Namespace) -> dict:
         except Exception as exc:  # pruning is upkeep: the server starts anyway
             print(f"Could not prune chat containers: {exc}")
     pool = SpacePool(build, idle_seconds=IDLE_SPACE_SECONDS)
+
+    from web_chat.credentials_api import verify_key as check_provider_key
+
     return {
         "spaces": pool,
         "auth": SessionAuth(
-            accounts, secure_cookies=args.secure_cookies, tiers=lambda: deployment.plans.tier_names()
+            accounts,
+            secure_cookies=args.secure_cookies,
+            tiers=lambda: deployment.plans.tier_names(),
+            # An invite may hand over a provider key: ask the provider before sealing it.
+            verify_key=check_provider_key,
         ),
         "allowed_origins": tuple(args.allowed_origin),
         "trusted_hosts": trusted_hosts_for(args),
@@ -504,11 +516,23 @@ def open_reviews(deployment, root: Path):
     from web_chat.review.evolution import EvolutionOutbox
     from web_chat.review.store import ReviewStore
 
+    policy = deployment.review_policy
     store = ReviewStore(root)
     return ReviewDesk(
         store,
         lambda: deployment.review_policy,
-        agents=ReviewAgents(store, root),
+        # Nothing about the triage system is hardcoded: the policy names its
+        # config and agent, and the agents run on the operator's own key and,
+        # where the review config's models do not resolve, the main system's model.
+        agents=ReviewAgents(
+            store,
+            root,
+            agent=policy.agent,
+            max_running=policy.max_running,
+            policy=lambda: deployment.review_policy,
+            credentials_factory=deployment.operator_credentials,
+            default_config_getter=lambda: deployment.config,
+        ),
         evolution=EvolutionOutbox.from_env(),
     )
 

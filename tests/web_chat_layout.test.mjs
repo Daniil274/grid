@@ -108,8 +108,15 @@ test("the phone composer stays compact and above the fold", async () => {
   const css = await read("chat.css");
   const query = "(max-width: 720px)";
   assert.ok(has(mediaRule(css, query, ".composer__input"), "max-height: 28dvh"));
-  assert.ok(has(mediaRule(css, query, ".composerWrap"), "padding: 4px 12px 8px"));
-  assert.ok(has(mediaRule(css, query, ".composer"), "padding: 8px 10px 6px"));
+  // The bottom edge never falls below 8px, so the composer clears a home
+  // indicator without floating up on phones that have none.
+  assert.ok(
+    has(
+      mediaRule(css, query, ".composerWrap"),
+      "padding: 4px 10px max(8px, env(safe-area-inset-bottom))",
+    ),
+  );
+  assert.ok(has(mediaRule(css, query, ".composer"), "padding: 8px"));
 });
 
 test("the lazy page scrolls its own document, not a locked chat shell", async () => {

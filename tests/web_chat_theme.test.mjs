@@ -34,6 +34,14 @@ async function setup({ stored = null, system = "dark", storageThrows = false } =
   globalThis.document = {
     documentElement: root,
     querySelector: (selector) => (selector === 'meta[name="theme-color"]' ? meta : null),
+    // The toggle paints its own face with an inline SVG; a bare node stub with
+    // the two methods `icon()` touches is enough for the cycle test.
+    createElementNS: () => ({
+      attrs: {},
+      children: [],
+      setAttribute(name, value) { this.attrs[name] = value; },
+      append(child) { this.children.push(child); },
+    }),
   };
   globalThis.matchMedia = () => query;
 
@@ -92,27 +100,35 @@ test("the toggle cycles system, light, dark and remembers the choice", async () 
   const button = {
     dataset: {},
     title: "",
+    children: [],
     addEventListener(type, handler) { handlers[type] = handler; },
     setAttribute(_name, value) { this["aria"] = value; },
+    replaceChildren(...children) { this.children = children; },
   };
 
   page.createThemeToggle(button);
   assert.equal(page.root.dataset.theme, undefined);
   assert.equal(button.dataset.theme, "system");
+  // The face follows the choice: each theme paints its own glyph.
+  const glyphs = [button.children.at(-1).children[0].attrs.d];
 
   handlers.click();
   assert.equal(page.root.dataset.theme, "light");
   assert.equal(page.values.get("grid.theme"), "light");
   assert.equal(page.meta.content, "#f5f6fb");
+  glyphs.push(button.children.at(-1).children[0].attrs.d);
 
   handlers.click();
   assert.equal(page.root.dataset.theme, "dark");
   assert.equal(page.meta.content, "#041020");
+  glyphs.push(button.children.at(-1).children[0].attrs.d);
 
   handlers.click();
   assert.equal(page.root.dataset.theme, undefined);
   assert.equal(page.values.get("grid.theme"), "system");
   assert.equal(page.meta.content, "#041020");
+
+  assert.equal(new Set(glyphs).size, 3);
 });
 
 test("blocked storage still applies the system palette", async () => {

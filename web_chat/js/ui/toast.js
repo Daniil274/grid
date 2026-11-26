@@ -7,6 +7,20 @@ const TONE_ICON = { info: ICONS.check, success: ICONS.check, error: ICONS.error,
 
 let host = null;
 
+/**
+ * The page's bug-report dialog, registered once (ui/report-dialog.js): an
+ * error toast then carries a small bug button that files the error itself.
+ */
+let errorReport = null;
+
+/** @param {((text: string) => void) | null} handler */
+export function onErrorReport(handler) {
+  errorReport = handler ?? null;
+  return () => {
+    if (errorReport === handler) errorReport = null;
+  };
+}
+
 function ensureHost() {
   if (!host) {
     host = h("div.toasts", { role: "status", "aria-live": "polite" });
@@ -37,11 +51,27 @@ export function toast(message, { tone = "info", timeout = tone === "error" ? 600
       text: label,
       on: { click: (event) => { event?.stopPropagation?.(); dismiss(); run(); } },
     }));
+  // An error the page cannot fix for the reader can be filed in one click.
+  const bug = tone === "error" && errorReport
+    ? h("button.iconBtn.iconBtn--sm.toast__bug", {
+        type: "button",
+        title: "Сообщить о баге или идее",
+        "aria-label": "Сообщить о баге или идее",
+        on: {
+          click: (event) => {
+            event?.stopPropagation?.();
+            dismiss();
+            errorReport(message);
+          },
+        },
+      }, icon(ICONS.bug, { size: 14 }))
+    : null;
   const node = h(
     "div.toast",
     { dataset: { tone } },
     icon(TONE_ICON[tone] ?? ICONS.check, { size: 15 }),
     h("span.toast__text", { text: message }),
+    bug,
     buttons.length ? h("span.toast__actions", {}, ...buttons) : null,
   );
   ensureHost().append(node);

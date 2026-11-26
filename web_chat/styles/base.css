@@ -198,6 +198,13 @@ kbd {
   border-radius: var(--radius-xs);
 }
 
+/* The compact face of a header button: the rail's head, page bars, toasts. */
+.iconBtn--sm {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-xs);
+}
+
 .pill {
   max-width: 320px;
   padding: 4px 10px;

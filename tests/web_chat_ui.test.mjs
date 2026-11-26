@@ -1,13 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+import { installFakeDom } from "./fake_dom.mjs";
 
 import { renderMarkdown, escapeHtml } from "../web_chat/js/lib/markdown.js";
 import { duration, dayBucket, plural } from "../web_chat/js/lib/format.js";
 import { createStore } from "../web_chat/js/lib/store.js";
-import { SpeechPlayer, takeSentences } from "../web_chat/js/ui/speech.js";
-import { humanizePath, speakableText } from "../web_chat/js/lib/speakable.js";
+import { SpeechPlayer, takeSentences, MAX_SENTENCE_LENGTH } from "../web_chat/js/ui/speech.js";
+import { humanizePath, humanizeToken, speakableText } from "../web_chat/js/lib/speakable.js";
 import { createScrollFollower } from "../web_chat/js/ui/transcript.js";
 import { fitWithin, rejectReason, sniffImageType, MAX_IMAGES } from "../web_chat/js/lib/images.js";
+import { createMessage } from "../web_chat/js/ui/message.js";
 
 test("live trace follows growth until the reader scrolls away", () => {
   let top = 0;
@@ -267,6 +271,79 @@ test("decoration and repeated punctuation are cleaned up", () => {
   assert.equal(speakableText("Read https://www.example.com/a/b now"), "Read example.com now");
 });
 
+test("a bare slash pair is read whole, never cut to its second half", () => {
+  // `humanizePath` reads a path by its file name. `STT/TTS` is not a file:
+  // both halves carry the meaning, and "TTS" alone says the opposite thing.
+  assert.equal(humanizePath("STT/TTS"), "STT TTS");
+  assert.equal(speakableText("STT/TTS"), "STT TTS");
+  assert.equal(speakableText("switch yes/no"), "switch yes no");
+  assert.equal(speakableText("input/output"), "input output");
+  assert.equal(speakableText("on/off and true/false"), "on off and true false");
+  assert.equal(speakableText("GET /api/voice/status"), "GET api voice status");
+  // A file name still wins when there is one, and a branch keeps its name.
+  assert.equal(humanizePath("core/agent_factory.py"), "agent factory");
+  assert.equal(humanizePath("feature/Reasoning-view"), "Reasoning view");
+});
+
+test("workspace, home, relative and Windows paths are read by name", () => {
+  assert.equal(humanizePath("/api/workspace/files/report.pdf"), "report");
+  assert.equal(humanizePath("/api/workspace/files/project/docs/spec.pdf"), "spec");
+  assert.equal(humanizePath("./config.yaml"), "config");
+  assert.equal(humanizePath("~/notes.md"), "notes");
+  assert.equal(humanizePath("C:\\Users\\dan\\file.txt"), "file");
+  assert.equal(speakableText("see /api/workspace/files/report.pdf"), "see report");
+  assert.equal(speakableText("open ./config.yaml now"), "open config now");
+  assert.equal(speakableText("saved to ~/notes.md"), "saved to notes");
+  assert.equal(speakableText("read C:\\Users\\dan\\file.txt"), "read file");
+});
+
+test("inline code keeps flags, env vars and paths readable", () => {
+  assert.equal(humanizeToken("--no-verify"), "no verify");
+  assert.equal(humanizeToken("user_config"), "user config");
+  assert.equal(speakableText("set `OPENROUTER_API_KEY` first"), "set OPENROUTER API KEY first");
+  assert.equal(speakableText("run `python -m pytest --no-verify`"), "run python m pytest no verify");
+  assert.equal(speakableText("open `src/app.py` now"), "open app now");
+  assert.equal(speakableText("uses `STT/TTS` here"), "uses STT TTS here");
+});
+
+test("tag markup is stripped but its words, and important data, survive", () => {
+  assert.equal(speakableText("a <b>Bold</b> word"), "a Bold word");
+  assert.equal(speakableText("<details><summary>More</summary>text</details>"), "More text");
+  assert.equal(speakableText("x <script>alert(1)</script> y"), "x y");
+  assert.equal(speakableText("x <style>.a{}</style> y"), "x y");
+  assert.equal(speakableText("warn <!-- hidden note --> now"), "warn now");
+  // Data urls, long hashes and table furniture are noise out loud.
+  assert.equal(speakableText("![shot](data:image/png;base64,AAAA)"), "");
+  assert.equal(speakableText("a data:audio/wav;base64,UklGRg== b"), "a b");
+  assert.equal(speakableText("commit 4f3a9b2c1d5e6f7a8b9c0d1e2f3a4b5c is here"), "commit is here");
+  assert.equal(speakableText("|---|---|\n| a | b |"), "");
+  // Versions, ids and arrows keep their meaning.
+  assert.equal(speakableText("upgrade to v2.11.0 for prj-fd2a1edf-2c"), "upgrade to v2.11.0 for prj-fd2a1edf-2c");
+  assert.equal(speakableText("input -> output => done"), "input output done");
+});
+
+test("a stretch without punctuation is cut below the synthesis limit", () => {
+  // The synthesize endpoint refuses texts above 4000 characters (HTTP 422).
+  const words = "word ".repeat(1200); // 6000 characters, no full stop
+  const flushed = takeSentences(words, { flush: true });
+  assert.equal(flushed.rest, "");
+  assert.ok(flushed.chunks.length > 1);
+  for (const chunk of flushed.chunks) assert.ok(chunk.length <= MAX_SENTENCE_LENGTH, chunk.length);
+  assert.equal(flushed.chunks.join(" "), words.trim());
+
+  // Without flush the buffer stays bounded and the rest is kept for later.
+  const streamed = takeSentences("x".repeat(5000));
+  assert.ok(streamed.chunks.length >= 1);
+  for (const chunk of streamed.chunks) assert.ok(chunk.length <= MAX_SENTENCE_LENGTH);
+  assert.ok(streamed.rest.length <= MAX_SENTENCE_LENGTH);
+  assert.equal(streamed.chunks.join("") + streamed.rest, "x".repeat(5000));
+
+  // A single over-long "sentence" is broken too, full stop or not.
+  const sentence = `${"y".repeat(MAX_SENTENCE_LENGTH)}.`;
+  const broken = takeSentences(sentence, { flush: true });
+  for (const chunk of broken.chunks) assert.ok(chunk.length <= MAX_SENTENCE_LENGTH);
+});
+
 test("a streamed answer is synthesized sentence by sentence, in order", async () => {
   stubAudio();
   const synthesized = [];
@@ -346,6 +423,24 @@ test("a long answer is spoken past its first sentence", async () => {
     "There are 27 changed files.",
     "Also 3 deleted.",
   ]);
+});
+
+test("a long unpunctuated answer never sends an oversized synthesis request", async () => {
+  stubAudio();
+  const sizes = [];
+  const player = new SpeechPlayer({
+    synthesize: async (text) => {
+      sizes.push(text.length);
+      return {};
+    },
+  });
+
+  await player.speak("msg-long", "z".repeat(9000));
+
+  assert.ok(sizes.length >= 3, sizes.join(","));
+  // The endpoint answers 422 above 4000 characters; every request stays under.
+  assert.ok(MAX_SENTENCE_LENGTH < 4000);
+  for (const size of sizes) assert.ok(size <= MAX_SENTENCE_LENGTH, String(size));
 });
 
 test("attached images are scaled to fit, keeping their shape", () => {
@@ -531,4 +626,35 @@ test("a missing library degrades to escaped text", () => {
   } finally {
     globalThis.hljs = hljs;
   }
+});
+
+test("the read-aloud button is under every message, whatever the voice flag says", () => {
+  installFakeDom();
+  globalThis.requestAnimationFrame ??= (fn) => { fn(); return 0; };
+  // The state the complaint came from: the page booted with voice off (or the
+  // user turned it on in the settings without a reload).
+  document.body.dataset.voice = "off";
+  for (const role of ["user", "assistant"]) {
+    const message = createMessage({ role, content: "Read this back to me", onSpeak: () => {} });
+    const button = message.el.querySelector(".msgAction--speak");
+    assert.ok(button, `${role} message has a read-aloud button`);
+    assert.equal(button.hidden, false, `${role} message keeps it on screen with voice off`);
+    assert.equal(button.disabled, false);
+  }
+});
+
+test("the voice flag no longer hides read-aloud buttons in the stylesheet", () => {
+  const css = readFileSync("web_chat/styles/voice.css", "utf8");
+  assert.doesNotMatch(css, /body:not\(\[data-voice="on"\]\)\s*\.msgAction--speak/,
+    "voice off must not remove the speak button from every message");
+  assert.doesNotMatch(css, /\.msgAction--speak\s*\{[^}]*display:\s*none/);
+});
+
+test("voice settings apply without a page reload", () => {
+  const source = readFileSync("web_chat/js/main.js", "utf8");
+  assert.match(source, /store\.watch\(\["voice"\],\s*syncVoice\)/,
+    "turning voice on in the settings reaches the page at once");
+  assert.match(source, /document\.body\.dataset\.voice = voice \? "on" : "off"/);
+  assert.doesNotMatch(source, /if \(store\.get\(\)\.voice\) globalThis\.VoiceUI\?\.setup\(/,
+    "the command microphone is wired up on the live flag, not once at boot");
 });

@@ -20,13 +20,15 @@ configs once nothing uses it.
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import os
 import logging
+import time
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterable, Literal, Optional
 from urllib.parse import urlsplit
@@ -54,6 +56,7 @@ from web_chat.schemas import (
     PushUnsubscribeRequest,
     SettingsStructuredUpdateRequest,
     SettingsYamlUpdateRequest,
+    config_schema,
     UiStateRequest,
 )
 from web_chat.security import OriginGuard, TrustedHostMiddleware, refusal
@@ -98,6 +101,11 @@ MANIFEST = ROOT / "manifest.webmanifest"
 #: How often idle and stale spaces are looked for and retired.
 SWEEP_INTERVAL_SECONDS = 60.0
 
+#: The message id the chat reserves for a step of the turn still running: its
+#: steps have no stored message to be asked about until the turn ends
+#: (``_liveStepSource`` in web_chat/js/chat.js).
+LIVE_MESSAGE_ID = "live"
+
 #: The only parts of the package a browser may fetch: the client's code and its
 #: styles, with the two voice scripts and the favicon assets beside them.
 #: Everything else in ``web_chat`` - the server's own modules, its records -
@@ -140,6 +148,178 @@ def is_public_static(path: str) -> bool:
     return parts[0] in PUBLIC_STATIC_DIRS
 
 
+# ─── Runtime telemetry (/api/admin/server) ──────────────────────────────────
+# A server that serves many spaces grows in ways only the kernel knows: a chat
+# held in RAM, a heap that grew and never shrank, a write-ahead log nobody
+# checkpointed. The admin page asks what the process holds *now*, and the
+# answer is read on demand - a /proc file, the allocator's own counters, the
+# size of a few files - never through a library that would measure more than
+# was asked (psutil is not used).
+
+#: What one mebibyte is, for the round numbers a page shows.
+_MIB = 1024.0 * 1024.0
+#: A SQLite database on disk is its file, its write-ahead log and their index.
+_SQLITE_SUFFIXES = ("", "-wal", "-shm")
+#: ``struct mallinfo2`` of glibc, field by field (``mallinfo`` has the same
+#: order with narrower fields).
+_MALLINFO_FIELDS = (
+    "arena", "ordblks", "smblks", "hblkhd", "usmblks",
+    "fsmblks", "uordblks", "fordblks", "keepcost",
+)
+
+
+class _Mallinfo2(ctypes.Structure):
+    """``struct mallinfo2``: the size_t counters of the allocator."""
+
+    _fields_ = [(name, ctypes.c_size_t) for name in _MALLINFO_FIELDS]
+
+
+class _Mallinfo(ctypes.Structure):
+    """``struct mallinfo``: the older, int-wide counters of the allocator."""
+
+    _fields_ = [(name, ctypes.c_int) for name in _MALLINFO_FIELDS]
+
+
+def _read_proc(path: str) -> str:
+    """*path* read as text; "" when it is not there (another OS, another kernel)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def _parse_proc(text: str) -> dict[str, int]:
+    """The numeric fields of a /proc status file: bytes for ``kB`` lines, else counts."""
+    fields: dict[str, int] = {}
+    for line in text.splitlines():
+        key, separator, value = line.partition(":")
+        if not separator:
+            continue
+        value = value.strip()
+        try:
+            if value.endswith("kB"):
+                fields[key.strip()] = int(value[:-2].strip()) * 1024
+            else:
+                fields[key.strip()] = int(value)
+        except ValueError:
+            continue  # Name, State and the like are text: they are not numbers
+    return fields
+
+
+def _sum_or_none(*values: Optional[int]) -> Optional[int]:
+    """The sum of what is measured; None when none of it is."""
+    known = [value for value in values if value is not None]
+    return sum(known) if known else None
+
+
+def heap_info() -> Optional[dict[str, int]]:
+    """glibc's malloc accounting in bytes: arena, hblkhd, uordblks, fordblks...
+
+    ``mallinfo2`` (glibc 2.33+, size_t-wide) is asked for first, ``mallinfo``
+    (int-wide, deprecated but still there) on an older glibc. None where there
+    is no libc to ask; the rest of :func:`process_memory` is /proc's.
+    """
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or None)
+    except (OSError, TypeError):
+        return None
+    for name, structure in (("mallinfo2", _Mallinfo2), ("mallinfo", _Mallinfo)):
+        function = getattr(libc, name, None)
+        if function is None:
+            continue
+        try:
+            function.restype = structure
+            function.argtypes = []
+            info = function()
+        except (OSError, ValueError, AttributeError):
+            continue
+        return {field: max(0, int(getattr(info, field))) for field in _MALLINFO_FIELDS}
+    return None
+
+
+def process_memory() -> dict[str, Any]:
+    """The process's memory as the kernel and the allocator report it, in bytes.
+
+    ``rss`` is what the process really occupies and ``peak`` the most it ever
+    did; ``pss`` counts shared pages proportionally, so a page cache shared
+    with everything else is not read as this process's own. ``heap`` is
+    glibc's accounting: ``arena`` what it took from the kernel, ``uordblks``
+    what the program uses of it, ``hblkhd`` what went to mmap.
+    """
+    status = _parse_proc(_read_proc("/proc/self/status"))
+    rollup = _parse_proc(_read_proc("/proc/self/smaps_rollup"))
+    return {
+        "rss": status.get("VmRSS"),
+        "peak": status.get("VmHWM"),
+        "size": status.get("VmSize"),
+        "swap": status.get("VmSwap"),
+        "pss": rollup.get("Pss"),
+        "private": _sum_or_none(
+            rollup.get("Private_Clean"),
+            rollup.get("Private_Dirty"),
+            rollup.get("Private_Hugetlb"),
+        ),
+        "shared": _sum_or_none(rollup.get("Shared_Clean"), rollup.get("Shared_Dirty")),
+        "heap": heap_info(),
+    }
+
+
+def _process_age() -> Optional[float]:
+    """Seconds since this process started, from /proc; None where there is none."""
+    try:
+        # The 22nd field of /proc/self/stat is the start time in clock ticks;
+        # the command name before it may hold spaces, so the split is on ")".
+        fields = _read_proc("/proc/self/stat").rsplit(")", 1)[1].split()
+        start_ticks = float(fields[19])
+        uptime = float(_read_proc("/proc/uptime").split()[0])
+        return round(max(0.0, uptime - start_ticks / os.sysconf("SC_CLK_TCK")), 3)
+    except (IndexError, ValueError, OSError, AttributeError):
+        return None
+
+
+def process_counters() -> dict[str, Any]:
+    """The process's identity and how long it has been up; no memory measured."""
+    try:
+        open_fds = len(os.listdir("/proc/self/fd"))
+    except OSError:
+        open_fds = None
+    return {
+        "pid": os.getpid(),
+        "threads": _parse_proc(_read_proc("/proc/self/status")).get("Threads"),
+        "open_fds": open_fds,
+        "started_age_seconds": _process_age(),
+    }
+
+
+def database_sizes(paths: dict[str, Optional[str]]) -> dict[str, Optional[int]]:
+    """The bytes each named SQLite file costs: its file, ``-wal`` and ``-shm``.
+
+    A file that is not there yet (a space nobody wrote in) is None rather than
+    0: the page says which databases exist, not only how big they are.
+    """
+    sizes: dict[str, Optional[int]] = {}
+    for name, path in paths.items():
+        total, found = 0, False
+        for suffix in _SQLITE_SUFFIXES if path else ():
+            try:
+                total += os.path.getsize(str(path) + suffix)
+                found = True
+            except OSError:
+                continue
+        sizes[str(name)] = total if found else None
+    return sizes
+
+
+def _timeline_db_path() -> Optional[str]:
+    """The database the execution timeline is written to (core.tracing.tracer)."""
+    try:
+        from core.tracing.tracer import _DEFAULT_DB
+    except Exception:  # noqa: BLE001 - a page without that number still answers
+        return None
+    return str(_DEFAULT_DB)
+
+
 class RevalidatedStaticFiles(StaticFiles):
     """Static files the browser must revalidate before reuse.
 
@@ -171,14 +351,6 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
 }
-
-
-@lru_cache(maxsize=1)
-def config_schema() -> dict[str, Any]:
-    """The JSON schema of a config file (schemas.GridConfig)."""
-    from schemas import GridConfig
-
-    return GridConfig.model_json_schema()
 
 
 def _revision_view(manager: Any, context_id: str) -> dict[str, Any]:
@@ -546,17 +718,22 @@ class WebChatServer:
         register_telegram_page(self.app, self.current_user, self.telegram)
         if auth is not None:
             auth.register_routes(self.app, guard=self._guard, current_user=self.current_user)
-        else:
-            self._register_voice(api, identified)
+        # Speech is offered on every server, with or without accounts: a user
+        # who turned voice on (and configured STT/TTS) gets transcription,
+        # synthesis and spoken chat commands in their own space. The routes
+        # identify the caller first, so a server with accounts is not opened up
+        # by them; when ``voice.enabled`` is false they answer 403 for an
+        # identified user and the page hides the controls.
+        self._register_voice(api, identified)
         self.app.include_router(api)
 
     def _register_voice(self, api: APIRouter, identified: list) -> None:
-        """Speech, for a server without accounts only.
+        """Register the speech routes, behind the caller's identification.
 
-        It runs on models loaded once for the whole server and no user limit
-        counts it, so a server with accounts does not offer it at all: its
-        routes are not there. A single-user server offers it when the config
-        turns it on (``voice.enabled``).
+        The routes exist on every server: the service runs on models loaded
+        once for the whole server, and the config decides whether it works
+        (``voice.enabled``). A disabled service answers 403, not 404, so the
+        page can tell "off here" from "not built in".
         """
         from web_chat.voice import register_voice_routes
         from web_chat.voice_turns import register_turn_routes
@@ -684,6 +861,85 @@ class WebChatServer:
             return {}
         return {account.user.id: account.user.username for account in self.auth.accounts.accounts()}
 
+    # -- runtime telemetry ------------------------------------------------------
+    def _runtime_status(self) -> dict[str, Any]:
+        """What this process holds right now, for ``/api/admin/server``.
+
+        Read on demand: the memory the kernel sees (:func:`process_memory`), the
+        process's own counters, every live space's chats and open agent
+        sessions (:meth:`UserSpace.runtime_stats`), and the sizes of the SQLite
+        files they write. A space whose chats are all cold is a row each, so an
+        idle server answers with a handful of numbers instead of a corpus.
+
+        Runs in a thread (the endpoint does the ``to_thread``): measuring a file
+        that a turn is writing must not hold the loop, and nothing here waits
+        for a chat's lock.
+        """
+        spaces: list[dict[str, Any]] = []
+        databases: dict[str, Optional[str]] = {}
+        for space in self.spaces.live():
+            stats_of = getattr(space, "runtime_stats", None)
+            if not callable(stats_of):
+                continue
+            try:
+                stats = stats_of()
+            except Exception:  # noqa: BLE001 - one broken space must not fail the page
+                logger.debug("Could not read the runtime stats of a space", exc_info=True)
+                continue
+            user_id = stats.get("user")
+            for name, path in (stats.get("databases") or {}).items():
+                databases[f"{name}:{user_id}"] = path
+            spaces.append({key: value for key, value in stats.items() if key != "databases"})
+        timeline = _timeline_db_path()
+        if timeline:
+            databases["timeline"] = timeline
+        if self.auth is not None:
+            accounts = str(getattr(getattr(self.auth, "accounts", None), "path", "") or "")
+            if accounts:
+                databases["accounts"] = accounts
+        memory = process_memory()
+        return {
+            "memory": {
+                **memory,
+                "rss_mib": None if memory.get("rss") is None else round(memory["rss"] / _MIB, 1),
+                "peak_mib": None if memory.get("peak") is None else round(memory["peak"] / _MIB, 1),
+            },
+            "process": {
+                **process_counters(),
+                "spaces": len(spaces),
+                "chats_open": sum(
+                    int((space.get("chats") or {}).get("chats_loaded") or 0) for space in spaces
+                ),
+                "sessions_open": sum(
+                    int((space.get("sessions") or {}).get("open") or 0) for space in spaces
+                ),
+            },
+            "databases": database_sizes(databases),
+            "spaces": spaces,
+            "measured_at": time.time(),
+        }
+
+    # -- the one-time early-version notice ---------------------------------------
+    def _early_notice_seen(self, user: User) -> bool:
+        """Whether this user has already seen the one-time early-version notice.
+
+        A server with accounts keeps the flag on the user's row; the local
+        single-user server keeps it in the reviews database, so the notice is
+        shown exactly once in both - including to users who existed before it.
+        """
+        if self.auth is not None:
+            return self.auth.accounts.early_notice_seen(user.id)
+        if self.reviews is not None:
+            return self.reviews.store.meta(f"early_notice_seen:{user.id}") is not None
+        return False
+
+    def _mark_early_notice_seen(self, user: User) -> None:
+        """Record that *user* saw the notice; a second call changes nothing."""
+        if self.auth is not None:
+            self.auth.accounts.mark_early_notice_seen(user.id)
+        elif self.reviews is not None:
+            self.reviews.store.set_meta(f"early_notice_seen:{user.id}", str(time.time()))
+
     def _settings_payload(self, space: UserSpace, target: Optional[str] = None) -> dict[str, Any]:
         """One config file as the configuration page edits it, and the others it may open."""
         file = self.deployment.config_file(target)
@@ -695,6 +951,7 @@ class WebChatServer:
         return {
             "target": file.key,
             "kind": file.kind,
+            "is_admin": True,
             "files": [
                 {"key": item.key, "name": item.name, "kind": item.kind, "path": str(item.path)}
                 for item in self.deployment.config_files()
@@ -906,7 +1163,18 @@ class WebChatServer:
 
         @api.get("/api/admin/server", dependencies=[Depends(admin)])
         async def admin_server_status() -> dict:
-            return {**self.restart.status(), "build": self.build_info}
+            """The server's state: its build and restart, and what it holds now.
+
+            ``runtime`` answers where the memory went - the process's own
+            figures, every live space's chats and open sessions, and the files
+            they write - measured in a thread, so a page asking does not wait
+            behind a turn that is saving one of those files.
+            """
+            return {
+                **self.restart.status(),
+                "build": self.build_info,
+                "runtime": await asyncio.to_thread(self._runtime_status),
+            }
 
         @api.post("/api/admin/server/restart", dependencies=[Depends(admin)])
         async def restart_server() -> JSONResponse:
@@ -924,16 +1192,26 @@ class WebChatServer:
         ) -> JSONResponse:
             registry = space.registry
             personal = space.personal_agents
+            show_early_notice = not self._early_notice_seen(user)
             return JSONResponse(
                 {
-                    "user": {"id": user.id, "username": user.username, "role": user.role},
+                    "user": {
+                        "id": user.id,
+                        "username": user.username,
+                        "role": user.role,
+                        # Shown once per user, then recorded by POST /api/auth/early-notice-seen.
+                        "show_early_notice": show_early_notice,
+                    },
+                    "showEarlyNotice": show_early_notice,
                     "accounts": self.auth is not None,
                     "personal_agents": personal is not None and personal.enabled,
                     # The systems page: admins run it, users build systems of their own there.
                     "systems_page": user.is_admin
                     or (space.user_systems is not None and space.user_systems.enabled)
                     or getattr(space, "built_systems", None) is not None,
-                    "voice": self.voice is not None and self.deployment.voice_enabled(),
+                    # The service reads its own config: the page then shows the
+                    # speech controls exactly when the routes honestly work.
+                    "voice": self.voice is not None and self.voice.enabled(),
                     "uploads": {
                         "enabled": self.deployment.uploads_policy.enabled,
                         "max_file_mb": self.deployment.uploads_policy.max_file_mb,
@@ -958,6 +1236,17 @@ class WebChatServer:
                     "policy": space.policy_filters(),
                 }
             )
+
+        @api.post("/api/auth/early-notice-seen")
+        async def early_notice_seen(user: User = Depends(current_user)) -> JSONResponse:
+            """Record that the user saw the one-time early-version notice.
+
+            Works with accounts (the flag is the user's row) and on the local
+            single-user server (the reviews database keeps it), so the notice is
+            shown exactly once either way.
+            """
+            self._mark_early_notice_seen(user)
+            return JSONResponse({"ok": True, "show_early_notice": False})
 
         @api.post("/api/chat/prepare-agent")
         async def prepare_agent(body: PrepareAgentRequest, space: UserSpace = Depends(current_space)) -> JSONResponse:
@@ -989,29 +1278,41 @@ class WebChatServer:
             return JSONResponse({"ok": True, "approval_id": approval_id, "decision": body.decision})
 
         @api.get("/api/chat/conversations")
-        async def list_conversations(space: UserSpace = Depends(current_space)) -> JSONResponse:
+        async def list_conversations(
+            q: Optional[str] = None, space: UserSpace = Depends(current_space)
+        ) -> JSONResponse:
+            """The rail: one row per conversation, read from the chat catalog.
+
+            The catalog holds each chat's metadata, its counts and its first
+            words (core.conversation_catalog), so listing a space reads no
+            conversation file: a cold chat stays a row, not a parse.
+            """
             manager = space.context_manager()
-            views = {view["id"]: view for view in manager.conversation_views()}
+            query = (q or "").strip()
+            rows = {
+                row["id"]: row
+                for row in (manager.search_conversations(query) if query else manager.conversation_rows())
+            }
             of_approvals = getattr(space, "awaiting_approval", None)
             awaiting = of_approvals() if of_approvals is not None else {}
             items: list[dict[str, Any]] = []
-            for view in views.values():
-                metadata = view["metadata"]
-                if metadata.get("branch_root") in views:
+            for row in rows.values():
+                metadata = row["metadata"]
+                if metadata.get("branch_root") in rows:
                     continue  # a branch shows under its conversation's row
-                if not view["messages"] and not metadata.get("created_by_web"):
+                if not row["message_count"] and not metadata.get("created_by_web"):
                     continue
                 # One row per conversation; it opens the branch last worked on.
-                family = [views[key] for key in manager.family(view["id"]) if key in views]
-                shown = views.get(manager.open_branch(view["id"]), view)
+                family = [rows[key] for key in manager.family(row["id"]) if key in rows]
+                shown = rows.get(manager.open_branch(row["id"]), row)
                 # The pinned selection is what the user chose; the routed pair
                 # is who actually answered last - the rail shows the latter.
                 items.append(
                     {
-                        "id": view["id"],
+                        "id": row["id"],
                         "open_id": shown["id"],
                         "branches": len(family),
-                        "title": conversation_title(view),
+                        "title": conversation_title(row),
                         "updated_at": max((member["updated_at"] or "") for member in family),
                         "system_key": metadata.get("system_key"),
                         "agent_key": metadata.get("agent_key"),
@@ -1019,9 +1320,8 @@ class WebChatServer:
                         "routed_agent": metadata.get("routed_agent"),
                         "workspace": metadata.get("workspace"),
                         "project": metadata.get("project_id"),
-                        "message_count": sum(
-                            1 for msg in shown["messages"] if not is_tool_result(msg)
-                        ),
+                        # The catalog counts what the chat shows: no tool reports.
+                        "message_count": shown["visible_count"],
                         "active": any(space.turns.is_running(member["id"]) for member in family),
                         # Calls of its running turn that wait for the user's Allow/Decline.
                         "awaiting_approval": [
@@ -1111,7 +1411,7 @@ class WebChatServer:
 
         def known_conversation(space: UserSpace, context_id: str) -> None:
             """404 for a chat that is not there: metadata would be made up for it."""
-            if space.context_manager().conversation_view(context_id) is None:
+            if not space.context_manager().has_context(context_id):
                 raise HTTPException(status_code=404, detail="Conversation not found")
 
         @api.get("/api/chat/conversations/{context_id}/execution")
@@ -1174,6 +1474,11 @@ class WebChatServer:
             deleted = manager.delete_family(context_id)
             if not deleted:
                 raise HTTPException(status_code=404, detail="Conversation not found")
+            # The steps of the chats that are gone go with them: their messages
+            # are deleted, so nothing could ever ask for a payload again.
+            forget = getattr(space, "forget_trace_steps", None)
+            if forget is not None:
+                await asyncio.to_thread(forget, deleted)
             release = getattr(space, "release_chats", None)
             if release is not None:
                 await release(deleted, spaces)
@@ -1193,7 +1498,7 @@ class WebChatServer:
             A turn running in the conversation must be stopped first.
             """
             manager = space.context_manager()
-            if manager.conversation_view(context_id) is None:
+            if not manager.has_context(context_id):
                 raise HTTPException(status_code=404, detail="Conversation not found")
             if space.turns.is_busy(context_id):
                 raise HTTPException(status_code=409, detail="Wait for the current operation before editing a message")
@@ -1208,13 +1513,19 @@ class WebChatServer:
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
             slot = manager.get_context_metadata(branch_id).get("branch_slot")
+            # The branch inherited its messages from this chat, so it inherits
+            # their heavier steps too: a payload of a step it shows must open
+            # there exactly as it does here (web_chat.trace_store).
+            carry = getattr(space, "copy_trace_steps", None)
+            if carry is not None:
+                await asyncio.to_thread(carry, context_id, branch_id)
             return JSONResponse({"id": branch_id, "edit_of": slot, "root": manager.branch_root(branch_id)})
 
         async def holding_factory(space: UserSpace, context_id: str, action: str, work: Callable[[Any], Any]) -> Any:
             """Run *work* on the factory whose agents worked in the conversation,
             holding the conversation the while, so no turn starts mid-change."""
             manager = space.context_manager()
-            if manager.conversation_view(context_id) is None:
+            if not manager.has_context(context_id):
                 raise HTTPException(status_code=404, detail="Conversation not found")
             if space.turns.is_running(context_id) or not space.turns.claim(context_id):
                 raise HTTPException(status_code=409, detail=f"Wait for the current operation before {action}")
@@ -1236,6 +1547,11 @@ class WebChatServer:
             fork_id = await holding_factory(
                 space, context_id, "forking", lambda factory: factory.fork_to_new(context_id, body.message_id)
             )
+            # A fork is this chat's own history: the heavier steps of the messages
+            # it holds come with it, so its timeline opens like the original's.
+            carry = getattr(space, "copy_trace_steps", None)
+            if carry is not None:
+                await asyncio.to_thread(carry, context_id, fork_id)
             return JSONResponse({"id": fork_id, "root": fork_id})
 
         # -- reference-only bootstrap (core.migration) ----------------------
@@ -1269,7 +1585,7 @@ class WebChatServer:
         ) -> JSONResponse:
             """Dry run: the reference-only bootstrap report and its confirmation token."""
             manager = space.context_manager()
-            if manager.conversation_view(context_id) is None:
+            if not manager.has_context(context_id):
                 raise HTTPException(status_code=404, detail="Conversation not found")
             config, selection = migration_target(space, context_id)
             report = await asyncio.to_thread(
@@ -1283,7 +1599,7 @@ class WebChatServer:
         ) -> JSONResponse:
             """Bootstrap the reference-only conversation under a confirmed, bound request."""
             manager = space.context_manager()
-            if manager.conversation_view(context_id) is None:
+            if not manager.has_context(context_id):
                 raise HTTPException(status_code=404, detail="Conversation not found")
             if not body.confirm:
                 raise HTTPException(status_code=400, detail="Explicit confirmation is required")
@@ -1406,7 +1722,7 @@ class WebChatServer:
             read shows the same marker from the thread itself.
             """
             manager = space.context_manager()
-            if manager.conversation_view(context_id) is None:
+            if not manager.has_context(context_id):
                 raise HTTPException(status_code=404, detail="Conversation not found")
             metadata = manager.get_context_metadata(context_id)
             agent = metadata.get("routed_agent") or None
@@ -1449,7 +1765,7 @@ class WebChatServer:
         async def activate_branch(context_id: str, space: UserSpace = Depends(current_space)) -> JSONResponse:
             """Make this branch the one its conversation opens with."""
             manager = space.context_manager()
-            if manager.conversation_view(context_id) is None:
+            if not manager.has_context(context_id):
                 raise HTTPException(status_code=404, detail="Conversation not found")
             manager.set_active_branch(context_id)
             return JSONResponse({"id": context_id, "root": manager.branch_root(context_id)})
@@ -1462,6 +1778,13 @@ class WebChatServer:
             such step is ``lazy``, its record at .../steps/{id}). The ETag lets
             an unchanged chat answer 304 with no body."""
             manager = space.context_manager()
+            # A chat written before the step store existed still holds whole tool
+            # payloads in its messages' traces: opening it moves them out once
+            # (web_chat.space.UserSpace.lighten_traces), so this answer and the
+            # ones after it are built from slim steps.
+            lighten = getattr(space, "lighten_traces", None)
+            if lighten is not None:
+                await lighten(context_id)
             active = space.turns.running(context_id)
             if active is None:
                 # A turn the record says is running died with an earlier
@@ -1529,8 +1852,35 @@ class WebChatServer:
         async def conversation_step(
             context_id: str, message_id: str, step_id: str, space: UserSpace = Depends(current_space)
         ) -> JSONResponse:
-            """One trace step with everything it holds: what a lazy step left out."""
-            view = space.context_manager().conversation_view(context_id)
+            """One trace step with everything it holds: what a lazy step left out.
+
+            Three sources, in this order: the turn still running (its recorder is
+            the only place its steps exist), the space's step store (where the
+            payloads of a finished turn wait, web_chat.trace_store), and the
+            message's own trace - a step small enough to keep, and every chat
+            written before the store existed.
+            """
+            manager = space.context_manager()
+            # The 404 is answered by the catalog, not by opening the chat: a
+            # step lives in the store, and the conversation's messages are only
+            # needed for the oldest chats, whose steps stayed inline.
+            if not manager.has_context(context_id):
+                raise HTTPException(status_code=404, detail="Conversation not found")
+            # A live step is opened while its turn runs: the recorder holds it and
+            # no message does yet. "live" is the id the chat reserves for that case.
+            turns = getattr(space, "turns", None)
+            active = turns.get(context_id) if turns is not None else None
+            step = active[0].step_record(step_id) if active is not None else None
+            if step is not None:
+                return JSONResponse(step)
+            if message_id == LIVE_MESSAGE_ID:
+                raise HTTPException(status_code=404, detail="Step not found")
+            store = getattr(space, "trace_store", None)
+            if store is not None:
+                step = await asyncio.to_thread(store.get_step, context_id, message_id, step_id)
+                if step is not None:
+                    return JSONResponse(step)
+            view = manager.conversation_view(context_id)
             if view is None:
                 raise HTTPException(status_code=404, detail="Conversation not found")
             for msg in view["messages"]:
@@ -1540,30 +1890,52 @@ class WebChatServer:
                 for step in serialize_message(msg)["trace"] or []:
                     if isinstance(step, dict) and step.get("id") == step_id:
                         return JSONResponse(step)
-            # A turn still running has not stored its trace yet: its recorder is
-            # the source, so a live lazy step opens exactly like a stored one.
-            turns = getattr(space, "turns", None)
-            active = turns.get(context_id) if turns is not None else None
-            if active is not None:
-                step = active[0].step_record(step_id)
-                if step is not None:
-                    return JSONResponse(step)
             raise HTTPException(status_code=404, detail="Step not found")
 
-        # The system configs are shared by every user: only admins see or edit them.
-        @api.get("/api/settings", dependencies=[Depends(admin)])
-        async def get_settings(target: Optional[str] = None, space: UserSpace = Depends(current_space)) -> JSONResponse:
+        # The server's config files are the operator's: an admin edits them
+        # where they live. An account edits its own version of a preset, which
+        # its space runs in place of the preset (web_chat.user_settings).
+        @api.get("/api/settings")
+        async def get_settings(
+            target: Optional[str] = None,
+            user: User = Depends(current_user),
+            space: UserSpace = Depends(current_space),
+        ) -> JSONResponse:
+            from web_chat import user_settings
+
             try:
+                if not user.is_admin:
+                    return JSONResponse(user_settings.payload(self.deployment, space, target))
                 return JSONResponse(self._settings_payload(space, target))
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except user_settings.UserSettingsError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        # Saving takes no lease on the user's space: the edit retires spaces,
-        # and one held by the request itself could not be rebuilt.
+        # An admin's save takes no lease on the user's space: the edit retires
+        # every space, and one held by the request itself could not be rebuilt.
         @api.put("/api/settings/structured")
         async def save_structured_settings(
-            body: SettingsStructuredUpdateRequest, user: User = Depends(admin)
+            body: SettingsStructuredUpdateRequest,
+            user: User = Depends(current_user),
+            space: UserSpace = Depends(current_space),
         ) -> JSONResponse:
+            from web_chat import user_settings
+
+            if not user.is_admin:
+                # An account's edit touches only its own space: the space is at
+                # hand, so it picks the change up without retiring the others.
+                try:
+                    return JSONResponse(
+                        user_settings.save(
+                            self.deployment, space, body.target,
+                            config=body.config, revision=body.revision,
+                        )
+                    )
+                except KeyError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except (user_settings.UserSettingsError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
             try:
                 expected = getattr(body, "revision", None)
                 if expected and self.deployment.config_revision(body.target) != expected:
@@ -1575,8 +1947,24 @@ class WebChatServer:
 
         @api.put("/api/settings/yaml")
         async def save_yaml_settings(
-            body: SettingsYamlUpdateRequest, user: User = Depends(admin)
+            body: SettingsYamlUpdateRequest,
+            user: User = Depends(current_user),
+            space: UserSpace = Depends(current_space),
         ) -> JSONResponse:
+            from web_chat import user_settings
+
+            if not user.is_admin:
+                try:
+                    return JSONResponse(
+                        user_settings.save(
+                            self.deployment, space, body.target,
+                            yaml_content=body.yaml_content, revision=body.revision,
+                        )
+                    )
+                except KeyError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except (user_settings.UserSettingsError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
             try:
                 if body.revision and self.deployment.config_revision(body.target) != body.revision:
                     raise RuntimeError("Configuration changed since it was loaded; reload before saving.")
@@ -1584,6 +1972,24 @@ class WebChatServer:
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             return JSONResponse(await self._configs_changed(user, body.target))
+
+        @api.post("/api/settings/reset")
+        async def reset_settings(
+            target: str,
+            user: User = Depends(current_user),
+            space: UserSpace = Depends(current_space),
+        ) -> JSONResponse:
+            """Throw this account's version of a preset away; the preset applies again."""
+            from web_chat import user_settings
+
+            if user.is_admin:
+                raise HTTPException(status_code=400, detail="Admins change a preset where it lives.")
+            try:
+                return JSONResponse(user_settings.reset(self.deployment, space, target))
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except (user_settings.UserSettingsError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         @api.websocket("/api/chat/ws/{context_id}")
         async def chat_ws(websocket: WebSocket, context_id: str, space: UserSpace = Depends(current_space)) -> None:

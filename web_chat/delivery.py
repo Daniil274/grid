@@ -53,6 +53,20 @@ _INSTRUCTIONS = (
 _MAX_QUEUE = 20
 
 
+def _operator_key(deployment: Any) -> Dict[str, Any]:
+    """The server's own key for its own calls, as DecisionsModel.from_config takes it.
+
+    ``web_chat.deployment`` hands out OperatorCredentials, and the key is then
+    read per request and never kept in the model object. A deployment that
+    describes only the voice settings (tests, a host that wires its own) keeps
+    the legacy path: the key comes from the config's environment as before.
+    """
+    source = getattr(deployment, "operator_credentials", None)
+    if not callable(source):
+        return {}
+    return {"credentials": source()}
+
+
 async def decide_delivery(
     deployment: Any, *, message: str, task: str, steps: List[str], agent_text: str
 ) -> tuple[str, str]:
@@ -66,7 +80,7 @@ async def decide_delivery(
         if not key:
             return SAFE_DELIVERY, "no decision model configured"
         _, source = deployment.voice_source()
-        model = DecisionsModel.from_config(source, key)
+        model = DecisionsModel.from_config(source, key, **_operator_key(deployment))
         state = {
             "new_user_message": message[:4000],
             "request_being_worked_on": task[:4000],

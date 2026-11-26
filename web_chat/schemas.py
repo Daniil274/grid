@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any, Dict, Literal, Optional
 
 from pydantic import BaseModel, Field
+
+
+@lru_cache(maxsize=1)
+def config_schema() -> Dict[str, Any]:
+    """The JSON schema of a config file (schemas.GridConfig)."""
+    from schemas import GridConfig
+
+    return GridConfig.model_json_schema()
 
 
 class PrepareAgentRequest(BaseModel):

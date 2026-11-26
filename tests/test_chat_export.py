@@ -243,6 +243,9 @@ def _app(tmp_path, view):
         def conversation_view(self, context_id):
             return view if context_id == view["id"] else None
 
+        def has_context(self, context_id):
+            return context_id is not None and context_id == view["id"]
+
     class Space:
         def context_manager(self):
             return Manager()

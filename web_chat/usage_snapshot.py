@@ -60,7 +60,7 @@ from core.quota_telemetry import CLAUDE_CODE, QuotaReading, QuotaTelemetry, Wind
 from schemas.schemas import ProviderUsageConfig
 from web_chat.chatgpt_quota import QuotaUnavailable, fetch_usage as fetch_chatgpt_usage
 from web_chat.credentials_api import LABELS as KEY_LABELS
-from web_chat.lazy.accounts import CHATGPT, estimated_reading
+from web_chat.lazy.accounts import CHATGPT, estimated_reading, pool_key
 from web_chat.limits import utc_day_start, utc_month_start
 from web_chat.opencode_quota import (
     WINDOW_ORDER as OPENCODE_WINDOW_ORDER,
@@ -333,12 +333,17 @@ class UsageSnapshot:
         return estimated_reading(usage, user_id, settings, now), True
 
     # -- any subscription's reading, for lazy agents -------------------------------
-    def sources_for(self, account: str) -> List[str]:
+    def sources_for(self, account: str, user_id: Optional[str] = None) -> List[str]:
         """The source ids that carry *account*'s windows.
 
-        A plan login has one source; a provider that declares its own
-        subscription may be reported per key - the user's own key, or the
-        server's keys, one source each - so all of them belong to the pool.
+        A plan login has one source. A provider that reports its quota per key
+        - the user's own key, or the server's keys, one source each - carries
+        its windows per key, so every key belongs to the pool as its own
+        allowance (``server:<provider>:<label>``, never the bare
+        ``server:<provider>``, which is a key balance and not a quota).
+
+        The user's own key pays for itself: when it is connected, its windows
+        are the ones read, and the server's keys are not billed on their behalf.
         """
         if account == CLAUDE_CODE:
             return ["claude-code"]
@@ -348,15 +353,51 @@ class UsageSnapshot:
         if not account.startswith(prefix):
             return []
         name = account[len(prefix):]
-        provider = getattr(self._config(), "providers", {}).get(name)
-        sources: List[str] = []
-        preset = preset_for(getattr(provider, "base_url", "") or "") if provider is not None else None
-        if preset in PROVIDER_PRESETS:
-            sources.append(f"key:{preset}")
-        sources.append(f"server:{name}")
-        for key in self._env_credentials.keys(provider) if provider is not None else ():
-            sources.append(f"server:{name}:{key.label}")
-        return sources
+        provider = self._provider(name)
+        if provider is None:
+            return [f"server:{name}"]
+        preset = preset_for(getattr(provider, "base_url", "") or "")
+        if preset in PROVIDER_PRESETS and self._own_key(user_id, preset):
+            # The user pays with their own key: its windows are the pool's.
+            return [f"key:{preset}"]
+        keys = self._env_credentials.keys(provider)
+        # One key may still be read by label: a provider that reports its own
+        # windows does so per key, and a single key read with its label is the
+        # same read as without it (``_read`` resolves either).
+        per_key = bool(keys) and (
+            len(keys) > 1
+            or preset == "opencode-go"
+            or getattr(provider, "subscription", None) is not None
+        )
+        if per_key:
+            return [f"server:{name}:{key.label}" for key in keys]
+        return [f"server:{name}"]
+
+    def _provider(self, name: str) -> Optional[Any]:
+        """A configured provider by its config key, or by the name it goes by.
+
+        A subscription's account is named after the provider's own name
+        (``core.lazy.accounts.declared_protocol``), which a config need not
+        make equal to its key - both find the same provider here.
+        """
+        providers = getattr(self._config(), "providers", {}) or {}
+        found = providers.get(name)
+        if found is not None:
+            return found
+        return next((provider for provider in providers.values() if getattr(provider, "name", None) == name), None)
+
+    def _own_key(self, user_id: Optional[str], preset: str) -> bool:
+        """Whether *user_id* has their own connected key of *preset* (one that works now)."""
+        if not user_id or self._vault is None or not getattr(self._vault, "enabled", False):
+            return False
+        try:
+            listing = self._vault.listing(user_id)
+        except Exception:  # noqa: BLE001 - an unreadable vault is no own key
+            return False
+        return any(
+            isinstance(row, Mapping) and row.get("kind") == preset and row.get("status") == "ok"
+            for row in listing or ()
+        )
 
     def _reading_of(self, user_id: str, source: str) -> Optional[QuotaReading]:
         if source == "claude-code":
@@ -370,29 +411,36 @@ class UsageSnapshot:
         return None
 
     def reading_for_account(self, user_id: str, account: str) -> Optional[QuotaReading]:
-        """The tightest reading of *account*'s sources: the one that decides what fits.
+        """*account*'s windows as the pool really has them, across its keys.
 
-        With several keys behind one subscription, the pool is planned on the
-        worst window among them - that is the allowance a step can really use.
+        Several keys (or several instances of one provider) are one pool: a
+        request goes to the first healthy key and moves to the next healthy one
+        when that key is spent (``core.key_health.healthy_first``). So a spent
+        key does not block the pool while another still has room, and the
+        allowance a step can use is the room of the *freest healthy* key - not
+        the worst window among all of them, which would stall the pool on the
+        key that is already resting.
         """
         readings = [reading for reading in
-                    (self._reading_of(user_id, source) for source in self.sources_for(account))
+                    (self._reading_of(user_id, source) for source in self.sources_for(account, user_id))
                     if reading is not None]
         if not readings:
             return None
-        if len(readings) == 1:
-            return readings[0]
-        windows: Dict[str, WindowReading] = {}
-        for reading in readings:
-            for name, window in reading.windows.items():
-                current = windows.get(name)
-                if current is None or window.used > current.used:
-                    windows[name] = window
+
+        def load(reading: QuotaReading) -> float:
+            return max((window.used for window in reading.windows.values()), default=0.0)
+
+        healthy = [
+            reading for reading in readings
+            if reading.status != "rejected" and all(window.used < 100.0 for window in reading.windows.values())
+        ]
+        chosen = min(healthy, key=load) if healthy else min(readings, key=load)
         return QuotaReading(
-            account=account,
-            windows=windows,
+            # The pool's own ledger name: the readings of every key count as one account.
+            account=pool_key(account, user_id),
+            windows=dict(chosen.windows),
             observed_at=min(reading.observed_at for reading in readings),
-            status="rejected" if any(reading.status == "rejected" for reading in readings) else "allowed",
+            status="allowed" if healthy else "rejected",
             overage_allowed=next((reading.overage_allowed for reading in readings if reading.overage_allowed), None),
         )
 
@@ -402,7 +450,7 @@ class UsageSnapshot:
         Every source here reads for free; the Claude Code probe spends a little
         quota, so it is never fetched behind the user's back.
         """
-        due = [source for source in self.sources_for(account) if source != "claude-code"]
+        due = [source for source in self.sources_for(account, user_id) if source != "claude-code"]
         if due:
             await self._read_due(user_id, due)
 
@@ -1038,7 +1086,7 @@ class UsageSnapshot:
             # One key of a subscription that reports its own windows: read that
             # key alone, and rest it in the key order until the window it named.
             name, label = source.split(":", 2)[1:]
-            provider = getattr(self._config(), "providers", {}).get(name)
+            provider = self._provider(name)
             key = next(
                 (item for item in self._env_credentials.keys(provider) if item.label == label),
                 None,
@@ -1064,7 +1112,7 @@ class UsageSnapshot:
                 self._errors[("*", source)] = str(exc)
         elif source.startswith("server:"):
             name = source.split(":", 1)[1]
-            provider = getattr(self._config(), "providers", {}).get(name)
+            provider = self._provider(name)
             secret = self._server_secret(provider)
             try:
                 if not secret:

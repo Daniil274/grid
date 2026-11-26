@@ -187,7 +187,7 @@ def register_project_routes(api: APIRouter, current_space: Any) -> None:
     async def conversation_plan(context_id: str, space: Any = Depends(current_space)) -> JSONResponse:
         """The newest plan snapshot this chat's turns left, or an empty one."""
         manager = space.context_manager()
-        if manager.conversation_view(context_id) is None:
+        if not manager.has_context(context_id):
             raise HTTPException(status_code=404, detail="Conversation not found") from None
         plan = latest_plan(_plan_messages(manager, context_id))
         return JSONResponse(plan or {"tasks": [], "counts": {state: 0 for state in STATES}, "total": 0})

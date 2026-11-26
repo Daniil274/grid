@@ -29,6 +29,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -56,6 +57,16 @@ def preview(text: Any, limit: int = PREVIEW_CHARS) -> str:
 # -- keys -------------------------------------------------------------------
 
 
+class VapidKeyError(RuntimeError):
+    """The keys at ``vapid.json`` are there but cannot be used as they are.
+
+    Making a new pair instead would be the quiet disaster: every browser
+    subscribed with the old public half, so losing it makes every device go
+    silent until it subscribes again - and nothing says why. The file is left
+    exactly as it is, to be looked at.
+    """
+
+
 @dataclass(frozen=True)
 class VapidKeys:
     """The deployment's signing key: the private half stays on the server."""
@@ -67,23 +78,96 @@ class VapidKeys:
 
 
 def load_vapid_keys(path: Path) -> VapidKeys:
-    """The keys kept at *path*, made and written once when there are none."""
+    """The keys kept at *path*, made and written once when there are none.
+
+    A missing file is a deployment nobody has subscribed on yet: a pair is made
+    and written, once. A file that exists but cannot be read, is not the record
+    of a pair, holds a private key that does not parse, or whose public half
+    does not belong to that private key raises :class:`VapidKeyError` - never
+    overwriting it. Replacing it silently would strand every existing
+    subscription (the browser bound its endpoint to the old public key), which
+    is worse than a loud error.
+    """
     path = Path(path)
     try:
-        stored = json.loads(path.read_text(encoding="utf-8"))
-        if stored.get("public_key") and stored.get("private_key"):
-            return VapidKeys(public=stored["public_key"], private=stored["private_key"])
-    except (OSError, ValueError):
-        pass
+        stored = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return _make_and_keep_vapid_keys(path)
+    except OSError as error:
+        raise VapidKeyError(
+            f"The VAPID keys at {path} cannot be read ({error}); left untouched."
+        ) from error
+
+    try:
+        record = json.loads(stored)
+    except ValueError as error:
+        raise VapidKeyError(
+            f"The VAPID keys at {path} are not valid JSON ({error}); left untouched."
+        ) from error
+    public = record.get("public_key") if isinstance(record, dict) else None
+    private = record.get("private_key") if isinstance(record, dict) else None
+    if (
+        not isinstance(public, str)
+        or not public
+        or not isinstance(private, str)
+        or not private
+    ):
+        raise VapidKeyError(
+            f"The VAPID keys at {path} carry no 'public_key'/'private_key' pair; "
+            "left untouched."
+        )
+    keys = VapidKeys(public=public, private=private)
+    _check_vapid_pair(keys, path)
+    return keys
+
+
+def _check_vapid_pair(keys: VapidKeys, path: Path) -> None:
+    """Whether the PEM parses and *keys.public* really is its public half."""
+    from cryptography.hazmat.primitives import serialization
+
+    try:
+        signer = vapid(keys)
+    except Exception as error:  # not a P-256 private key, or not a PEM at all
+        raise VapidKeyError(
+            f"The private key in {path} cannot be read as a P-256 key ({error}); "
+            "left untouched."
+        ) from error
+    point = signer.public_key.public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    if _b64url(point) != keys.public:
+        raise VapidKeyError(
+            f"The public_key in {path} is not the public half of its private_key; "
+            "a browser subscribing with it could never decrypt a push. Left untouched."
+        )
+
+
+def _make_and_keep_vapid_keys(path: Path) -> VapidKeys:
+    """Write the deployment's first pair at *path*; one made meanwhile wins."""
     keys = _new_vapid_keys()
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
     temporary.write_text(
         json.dumps({"public_key": keys.public, "private_key": keys.private}, indent=2),
         encoding="utf-8",
     )
     os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+    try:
+        # Not os.replace: two servers starting at once must not overwrite each
+        # other's pair - their browsers subscribed with the loser's public key.
+        os.link(temporary, path)
+    except FileExistsError:
+        return load_vapid_keys(path)
+    except OSError:
+        os.replace(temporary, path)  # a filesystem without hard links
+    finally:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
     logger.info("Made the deployment's VAPID keys: %s", path)
     return keys
 
@@ -103,6 +187,29 @@ def _new_vapid_keys() -> VapidKeys:
         serialization.PublicFormat.UncompressedPoint,
     )
     return VapidKeys(public=_b64url(point), private=pem)
+
+
+@lru_cache(maxsize=16)
+def _vapid_for_pem(private_pem: str) -> Any:
+    """One parsed signer per private key: PEM parsing is not free."""
+    from py_vapid import Vapid
+
+    return Vapid.from_pem(private_pem.encode("ascii"))
+
+
+def vapid(keys: VapidKeys) -> Any:
+    """The ``Vapid`` that signs with *keys*, parsed once and shared.
+
+    pywebpush takes either a PEM *string* or a ``Vapid``; a string goes through
+    ``Vapid.from_string``, which reads it as base64url DER and dies on a PEM
+    with an ASN.1 error ("invalid length"). A parsed instance is the path that
+    works.
+
+    One instance is safe to share between threads: ``Vapid.sign`` copies the
+    claims and only reads the key. What must stay per call is the *claims*
+    dict - pywebpush writes ``aud`` and ``exp`` into it.
+    """
+    return _vapid_for_pem(keys.private)
 
 
 # -- subscriptions ----------------------------------------------------------
@@ -219,13 +326,20 @@ def approval_message(*, context_id: str, title: str, tool: str, approval_id: str
 
 
 def _webpush(subscription: dict[str, Any], data: str, keys: VapidKeys) -> None:
-    """Hand one message to the browser's push service (pywebpush)."""
+    """Hand one message to the browser's push service (pywebpush).
+
+    The key goes over as a parsed ``Vapid``, not as the PEM string: pywebpush
+    reads a bare string as base64url DER (``Vapid.from_string``) and fails with
+    an ASN.1 error, so every notification was lost with only a warning in the
+    log. The claims are a fresh dict each call - pywebpush writes ``aud`` and
+    ``exp`` into the one it is given.
+    """
     from pywebpush import webpush
 
     webpush(
         subscription_info=subscription,
         data=data,
-        vapid_private_key=keys.private,
+        vapid_private_key=vapid(keys),
         vapid_claims={"sub": VAPID_SUBJECT},
         timeout=10,
     )
