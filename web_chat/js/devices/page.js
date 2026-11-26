@@ -12,6 +12,7 @@ import { h, replace } from "../lib/dom.js";
 import { api } from "../net/api.js";
 import { applyStoredTheme } from "../ui/theme.js";
 import { copyText, toast } from "../ui/toast.js";
+import { bindBugReportTriggers } from "../ui/report-dialog.js";
 
 applyStoredTheme();
 
@@ -272,5 +273,6 @@ $("copy-command-linux").addEventListener("click", () => copyText($("pair-command
 $("copy-command-windows").addEventListener("click", () => copyText($("pair-command-windows").textContent, "Command copied"));
 $("copy-command-windows-cmd").addEventListener("click", () => copyText($("pair-command-windows-cmd").textContent, "Command copied"));
 wireViewer();
+bindBugReportTriggers();
 refresh();
 setInterval(refresh, REFRESH_MS);

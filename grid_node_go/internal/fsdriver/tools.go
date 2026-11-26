@@ -112,11 +112,15 @@ func (d *Driver) Tools() []*protocol.Tool {
 		{
 			Name: "fs_list_dirs",
 			Description: "List the folders of the device for a folder picker: the current folder, its parent, " +
-				"bookmarks, drives or root folders, and its subfolders. mkdir creates a subfolder first.",
+				"bookmarks, drives or root folders, and its subfolders. mkdir creates a subfolder first. " +
+				"entries adds every item of the folder (files and service folders included) with its size " +
+				"in bytes and, for a folder, the number of items it holds.",
 			InputSchema: protocol.Object(map[string]any{
-				"path":    protocol.PString("The folder to list; defaults to the working folder."),
-				"mkdir":   protocol.PString("Create this subfolder of path, then list it."),
-				"workdir": common["workdir"],
+				"path":        protocol.PString("The folder to list; defaults to the working folder."),
+				"mkdir":       protocol.PString("Create this subfolder of path, then list it."),
+				"entries":     protocol.PBool("Also describe every item of the folder, hidden and service folders included (default true).", true),
+				"max_entries": protocol.PInt("Describe at most this many items (default 1000).", 1000),
+				"workdir":     common["workdir"],
 			}),
 			Annotations: protocol.Look,
 			Handler: func(ctx protocol.Context, args map[string]any) ([]protocol.Content, error) {

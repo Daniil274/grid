@@ -399,7 +399,8 @@ def test_the_single_user_server_starts_devices_and_browser_machines(tmp_path):
         get_absolute_path=lambda key: str(tmp_path / key),
     )
     deployment = SimpleNamespace(config=config, plans=SimpleNamespace(resolve=lambda **kw: None),
-                                 review_policy=SimpleNamespace())
+                                 review_policy=SimpleNamespace(agent="reviewer", max_running=2),
+                                 operator_credentials=lambda: None)
     args = SimpleNamespace(
         user_id="default_user", browser_machines=2,
         host="127.0.0.1", port=8000, trusted_host=[], allowed_origin=[],

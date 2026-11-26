@@ -12,7 +12,8 @@ import (
 	"gridnode/internal/protocol"
 )
 
-// Listing is what fs_list_dirs answers: enough for a folder picker in chat.
+// Listing is what fs_list_dirs answers: enough for a folder picker in chat, and
+// for an overview of the folder itself (Entries).
 type Listing struct {
 	Current        string        `json:"current"`
 	Parent         string        `json:"parent"`
@@ -21,6 +22,11 @@ type Listing struct {
 	Roots          []string      `json:"roots"`
 	Bookmarks      []Bookmark    `json:"bookmarks"`
 	Dirs           []ListingItem `json:"dirs"`
+	// Entries is every item of the folder, hidden and service ones (.git,
+	// .grid, node_modules, .venv, .gitignore) included; EntriesTruncated says
+	// the folder held more than max_entries of them.
+	Entries          []Entry `json:"entries,omitempty"`
+	EntriesTruncated bool    `json:"entries_truncated,omitempty"`
 }
 
 // Bookmark is a named place a person jumps to.
@@ -33,6 +39,61 @@ type Bookmark struct {
 type ListingItem struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
+}
+
+// Entry is one item of a folder: a file with its size in bytes, or a folder
+// with the number of items it holds (-1 when it cannot be read).
+type Entry struct {
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	Kind       string `json:"kind"` // "dir" or "file"
+	Size       int64  `json:"size,omitempty"`
+	Children   int    `json:"children,omitempty"`
+	Unreadable bool   `json:"unreadable,omitempty"`
+}
+
+// entriesOf describes every item of target in read (its os.ReadDir output),
+// at most limit of them; limit <= 0 means 1000. It reports whether the folder
+// held more items than the limit.
+func entriesOf(target string, read []os.DirEntry, limit int) ([]Entry, bool) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	items := []Entry{}
+	for index, entry := range read {
+		if index >= limit {
+			break
+		}
+		item := Entry{
+			Name:     entry.Name(),
+			Path:     filepath.Join(target, entry.Name()),
+			Kind:     "file",
+			Children: -1,
+		}
+		if entry.IsDir() {
+			item.Kind = "dir"
+			children, err := os.ReadDir(item.Path)
+			if err != nil {
+				item.Unreadable = true
+			} else {
+				item.Children = len(children)
+			}
+		} else if info, err := entry.Info(); err == nil {
+			item.Size = info.Size()
+		} else {
+			item.Unreadable = true
+		}
+		items = append(items, item)
+	}
+	// Folders first, then files, each by name: an agent and a person read the
+	// same order as the server's own overview.
+	sort.SliceStable(items, func(first, second int) bool {
+		if items[first].Kind != items[second].Kind {
+			return items[first].Kind == "dir"
+		}
+		return strings.ToLower(items[first].Name) < strings.ToLower(items[second].Name)
+	})
+	return items, len(read) > limit
 }
 
 // ListDirs implements fs_list_dirs; mkdir creates a folder inside path first.
@@ -60,12 +121,12 @@ func (d *Driver) ListDirs(args map[string]any) ([]protocol.Content, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("%s is not a directory", target)
 	}
-	entries, err := os.ReadDir(target)
+	read, err := os.ReadDir(target)
 	if err != nil {
 		return nil, err
 	}
 	dirs := []ListingItem{}
-	for _, entry := range entries {
+	for _, entry := range read {
 		if !entry.IsDir() {
 			continue
 		}
@@ -89,6 +150,12 @@ func (d *Driver) ListDirs(args map[string]any) ([]protocol.Content, error) {
 		Roots:          roots(),
 		Bookmarks:      bookmarks(d.Workdir(args)),
 		Dirs:           dirs,
+	}
+	// The picker's Dirs stay visible folders only; Entries is the whole folder.
+	if protocol.Bool(args, "entries", true) {
+		items, truncated := entriesOf(target, read, protocol.Int(args, "max_entries", 1000))
+		listing.Entries = items
+		listing.EntriesTruncated = truncated
 	}
 	payload, err := json.Marshal(listing)
 	if err != nil {

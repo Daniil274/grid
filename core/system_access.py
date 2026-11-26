@@ -19,6 +19,7 @@ from agents import RunContextWrapper, function_tool
 
 from core.action_policy import delegated_state
 from core.deadlines import Deadline, waiting_for_delegate
+from core.devices.execution import device_id_of
 from core.devices.hub import holding
 from core.factory.run_context import GridRunContext, get_runner, runner_max_turns
 from core.run_stream import run_output_text
@@ -199,6 +200,42 @@ class SystemAccessBroker:
     def _blocked(reason: str) -> str:
         return json.dumps({"status": "blocked", "reason": reason})
 
+    @staticmethod
+    def _inherit_execution_target(parent: GridRunContext, factory: Any, child: GridRunContext) -> None:
+        """Point the target factory and *child*'s conversation at the caller's place.
+
+        Where a conversation works is kept in that conversation's metadata
+        (``core.factory.execution``), and the child run has a context of its
+        own: without this it reads no metadata and works in the cloud, so a
+        delegated step of a chat on the user's PC would touch the server's
+        disk. The caller's choice is copied as it is - the same device, the
+        same folder - and a choice that names a device nobody serves now is
+        reported instead of being silently replaced.
+        """
+        reader = getattr(parent.factory, "execution_target_of", None)
+        writer = getattr(factory, "set_execution_target", None)
+        if not callable(reader) or not callable(writer):
+            return
+        try:
+            target, workdir = reader(parent.context_id)
+        except Exception:  # noqa: BLE001 - the caller's place is a convenience, never a requirement
+            logger.debug("No execution target for %s", parent.context_id, exc_info=True)
+            return
+        if device_id_of(target) is None:
+            # The server is where a run whose conversation says nothing already
+            # works: nothing to keep, and no context entry of the call is made.
+            return
+        try:
+            kept = writer(target, workdir, context_id=child.context_id, user_id=parent.user_id)
+        except Exception:  # noqa: BLE001 - a broken choice must not break the call
+            logger.warning("Could not pass the execution target to %s", child.context_id, exc_info=True)
+            return
+        if not kept:
+            logger.warning(
+                "Delegated run %s keeps the server: %r is not a device this user has",
+                child.context_id, target,
+            )
+
     async def delegate(
         self, source: str, target_system: str, task: str,
         parent: GridRunContext,
@@ -247,6 +284,10 @@ class SystemAccessBroker:
         if observer is not None and hasattr(observer, "nested"):
             observer = observer.nested(f"{target_system}/{target}")
         child.stream_observer = observer
+        # The target system's tools act where the caller's do: a delegated step
+        # of a chat that works on the user's device works on that device, in
+        # the same folder, instead of silently moving the work to the server.
+        self._inherit_execution_target(parent, factory, child)
         logger.info("system_call source=%s/%s target=%s/%s context=%s user=%r status=started",
                     source, parent.agent_id, target_system, target, child.context_id, child.user_id)
         result = None

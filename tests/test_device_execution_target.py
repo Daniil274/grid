@@ -17,11 +17,14 @@ from unittest.mock import Mock
 
 import pytest
 
+from agents import function_tool
+
 from core.action_policy import ActionGate
 from core.action_routing import route_call
 from core.devices import execution
 from core.devices import hub as hub_module
 from core.devices.hub import DeviceError, DeviceHub
+from core.factory.auto_run import AutoRunTools
 from core.factory.execution import EXECUTION_TARGET_KEY, EXECUTION_WORKDIR_KEY, ExecutionTargets
 from core.managers.instructions_builder import InstructionsBuilder
 from core.tool_threads import install as install_tool_threads
@@ -55,6 +58,7 @@ install_tool_threads()
 file_tools = _load("file_tools")
 search_tools = _load("search_tools")
 bash_tool_module = _load("bash_tool")
+workspace_tools = _load("workspace_tools")
 
 
 # -- the device ---------------------------------------------------------------------------
@@ -131,6 +135,59 @@ class DeviceFiles(Driver):
             ToolSpec("fs_grep", "Search files", schema, fs_grep, LOOK),
             ToolSpec("shell_exec", "Run a command", schema, shell_exec, RUN),
             ToolSpec("tool_exec", "Run a package function", schema, tool_exec, DO),
+        ]
+
+
+class DeviceDirs(DeviceFiles):
+    """A node whose ``fs_list_dirs`` describes the whole folder, as grid-node does.
+
+    ``tree`` is what the folder holds: ``{name: {"kind": "dir"|"file", "size":
+    bytes, "children": n, "unreadable": True}}``. Sizes and counts are real, the
+    picker's ``dirs`` keeps visible folders only, and ``entries`` carries every
+    item - hidden service folders and files included.
+    """
+
+    def __init__(self, tree=None) -> None:
+        super().__init__()
+        self.tree = dict(tree or {})
+        self.entries_truncated = False
+
+    def tools(self):
+        async def fs_list_dirs(arguments):
+            self.calls.append(("fs_list_dirs", dict(arguments)))
+            entries = []
+            for name, item in self.tree.items():
+                kind = item.get("kind", "dir" if "children" in item else "file")
+                entry = {"name": name, "path": name, "kind": kind}
+                if kind == "dir":
+                    entry["children"] = item.get("children", 0)
+                else:
+                    entry["size"] = item.get("size", 0)
+                if item.get("unreadable"):
+                    entry["unreadable"] = True
+                entries.append(entry)
+            payload = {
+                "current": arguments.get("path", "."),
+                "parent": "",
+                "default_workdir": "",
+                "platform": "linux",
+                "roots": [],
+                "bookmarks": [],
+                "dirs": [
+                    {"name": name, "path": name}
+                    for name, item in self.tree.items()
+                    if item.get("kind", "dir" if "children" in item else "file") == "dir"
+                    and not name.startswith(".")
+                ],
+                "entries": entries,
+            }
+            if self.entries_truncated:
+                payload["entries_truncated"] = True
+            return [text(json.dumps(payload))]
+
+        schema = {"type": "object", "properties": {}}
+        return super().tools() + [
+            ToolSpec("fs_list_dirs", "List the folders of the device", schema, fs_list_dirs, LOOK)
         ]
 
 
@@ -705,3 +762,202 @@ async def test_the_socket_reports_where_the_chat_works():
     await session._dispatch(json.dumps({"action": "execution_target"}))
     space.set_execution_target.assert_not_called()
     assert socket.sent == [{"type": "execution_target", "ok": True, **state}]
+
+
+# -- the overview of a device folder, as complete as the server's ------------------------
+def _overview_context(factory) -> SimpleNamespace:
+    """A tool call as the SDK makes it, with the run's factory beside it."""
+    return SimpleNamespace(
+        context=SimpleNamespace(factory=factory, container_id=None),
+        tool_name="workspace_overview",
+        tool_call_id="t",
+    )
+
+
+async def overview(factory, **arguments) -> str:
+    return await workspace_tools.workspace_overview.on_invoke_tool(
+        _overview_context(factory), json.dumps(arguments)
+    )
+
+
+async def test_a_device_folder_is_overviewed_with_sizes_and_item_counts(fresh_hub):
+    driver = DeviceDirs({
+        "src": {"kind": "dir", "children": 3},
+        ".git": {"kind": "dir", "children": 42},
+        ".venv": {"kind": "dir", "children": 0},
+        "locked": {"kind": "dir", "children": -1, "unreadable": True},
+        "notes.txt": {"kind": "file", "size": 1234},
+        ".gitignore": {"kind": "file", "size": 12},
+    })
+    driver, tasks, end = await on_device(fresh_hub, driver=driver)
+    try:
+        factory = Chat("device:dev-1")
+        with working(factory):
+            answer = await overview(factory)
+    finally:
+        await stop(tasks, end)
+
+    lines = answer.splitlines()
+    assert lines[0] == "🖥 test machine (Linux/macOS), working folder /home/user/proj"
+    assert lines[1] == "/home/user/proj: 6 entries, 3 of them not service entries"
+    # Folders first, then files, each by name - the server's own order - with a
+    # size for a file, an item count for a folder and service entries marked.
+    assert [line.strip() for line in lines[2:]] == [
+        ".git/  (42 items)  [service]",
+        ".venv/  (0 items)  [service]",
+        "locked/  (unreadable)",
+        "src/  (3 items)",
+        ".gitignore  (12 B)  [service]",
+        "notes.txt  (1.2 KB)",
+    ]
+    # One call described the folder; a scan for names was not needed.
+    assert [arguments["path"] for arguments in driver.arguments("fs_list_dirs")] == ["."]
+    assert "fs_glob" not in driver.methods()
+
+
+async def test_a_device_folder_reads_exactly_as_the_same_server_folder(fresh_hub, tmp_path):
+    driver = DeviceDirs({
+        "src": {"kind": "dir", "children": 2},
+        ".git": {"kind": "dir", "children": 1},
+        "notes.txt": {"kind": "file", "size": 2048},
+    })
+    driver, tasks, end = await on_device(fresh_hub, driver=driver)
+    try:
+        factory = Chat("device:dev-1")
+        with working(factory):
+            device_answer = await overview(factory)
+    finally:
+        await stop(tasks, end)
+
+    # The same folder here, with the same names, the same counts and the same size.
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("")
+    (tmp_path / "src" / "b.py").write_text("")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text("")
+    (tmp_path / "notes.txt").write_bytes(b"x" * 2048)
+    here = Chat(workspace=tmp_path)
+    with working(here):
+        server_answer = await overview(here)
+
+    device_rows, server_rows = device_answer.splitlines(), server_answer.splitlines()
+    assert device_rows[1].split(": ", 1)[1] == server_rows[0].split(": ", 1)[1]
+    assert device_rows[2:] == server_rows[1:]
+    assert "  notes.txt  (2.0 KB)" in server_answer
+
+
+async def test_a_node_that_lists_only_some_entries_says_so(fresh_hub):
+    driver = DeviceDirs({f"f{index}.txt": {"kind": "file", "size": 1} for index in range(3)})
+    driver.entries_truncated = True
+    driver, tasks, end = await on_device(fresh_hub, driver=driver)
+    try:
+        factory = Chat("device:dev-1")
+        with working(factory):
+            answer = await overview(factory)
+    finally:
+        await stop(tasks, end)
+
+    assert "3 entries, 3 of them not service entries" in answer
+    assert "(the node listed the first entries only)" in answer
+
+
+# -- auto_run: a tool declares where it works, no list of names --------------------------
+class Declared:
+    """A project tool loader that declares which of its tools work on a device."""
+
+    def __init__(self, device) -> None:
+        self.device = dict(device)
+
+    def has_tool(self, name: str) -> bool:
+        return name in self.device
+
+
+class Runner(Chat, AutoRunTools):
+    """A factory with its auto-run side: the tools' own declarations decide."""
+
+    def __init__(self, *args, declares=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._stream_observer = None
+        self.config = SimpleNamespace(
+            project_tools_loader=Declared(declares or {}),
+            get_working_directory=lambda: "/workspace",
+        )
+
+
+def test_a_tool_that_declares_the_device_works_in_the_devices_folder():
+    runner = Runner("device:dev-1", "/home/user/proj", declares={"probe_tool": True})
+    assert runner._auto_run_working_dir("probe_tool", "/workspace", "ctx-1") == "."
+    # A tool that declares nothing keeps the server's folder: its files are here.
+    assert runner._auto_run_working_dir("beads_init", "/workspace", "ctx-1") == "/workspace"
+    # In the cloud nothing moves, whichever tool runs.
+    here = Runner(declares={"probe_tool": True})
+    assert here._auto_run_working_dir("probe_tool", "/workspace", "ctx-1") == "/workspace"
+    assert here._auto_run_working_dir("beads_init", "/workspace", "ctx-1") == "/workspace"
+
+
+def test_a_tool_object_may_declare_itself():
+    runner = Runner("device:dev-1", "/home/user/proj")
+    on_device_tool = SimpleNamespace(name="scratch_tool", executes_on_device=True)
+    server_tool = SimpleNamespace(name="scratch_tool", executes_on_device=False)
+    assert runner._auto_run_working_dir(
+        "scratch_tool", "/workspace", "ctx-1", tool=on_device_tool
+    ) == "."
+    assert runner._auto_run_working_dir(
+        "scratch_tool", "/workspace", "ctx-1", tool=server_tool
+    ) == "/workspace"
+
+
+def test_a_project_module_declares_the_device_for_its_tools(tmp_path):
+    from core.managers.project_tools_loader import ProjectToolsLoader
+    from tools.function_tools import tool_executes_on_device
+
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "sample_tools.py").write_text(
+        "from agents import function_tool\n"
+        "\n"
+        "@function_tool\n"
+        "def scribble(note: str = '') -> str:\n"
+        "    \"\"\"Write a note.\"\"\"\n"
+        "    return note\n"
+        "\n"
+        "TOOL_EXECUTES_ON_DEVICE = {'scribble': True}\n"
+    )
+    loader = ProjectToolsLoader(str(tmp_path), "tools")
+    loader.load_project_tools()
+    assert loader.load_errors == {}
+    assert loader.device == {"scribble": True}
+    assert tool_executes_on_device("scribble", loader) is True
+    # A tool of the same loader that declares nothing stays on the server.
+    assert tool_executes_on_device("beads_init", loader) is False
+
+
+@function_tool
+def probe_tool(directory: str = ".") -> str:
+    """Report the folder it was told to work in."""
+    return f"dir={directory}"
+
+
+async def test_both_kinds_of_preparation_hand_the_same_tool_the_same_folder(fresh_hub):
+    spec = {"name": "probe_tool", "parameters": {"directory": "${working_directory}"}}
+    run_context = SimpleNamespace(context_id="ctx-1", metadata={}, stream_observer=None)
+    driver, tasks, end = await on_device(fresh_hub)
+    try:
+        on_a_device = Runner("device:dev-1", "/home/user/proj", declares={"probe_tool": True})
+        init = await on_a_device._execute_init_tools([dict(spec)], [probe_tool], run_context)
+        auto, complete = await on_a_device._execute_auto_run_tools(
+            "agent", SimpleNamespace(auto_run_tools=[dict(spec)]), [probe_tool],
+            "/workspace", run_context,
+        )
+    finally:
+        await stop(tasks, end)
+
+    assert "dir=." in init and "dir=." in auto and complete
+    # The same tool here: init_tools and auto_run_tools both keep the server's folder.
+    here = Runner(declares={"probe_tool": True})
+    here_init = await here._execute_init_tools([dict(spec)], [probe_tool], run_context)
+    here_auto, _ = await here._execute_auto_run_tools(
+        "agent", SimpleNamespace(auto_run_tools=[dict(spec)]), [probe_tool],
+        "/workspace", run_context,
+    )
+    assert "dir=/workspace" in here_init and "dir=/workspace" in here_auto

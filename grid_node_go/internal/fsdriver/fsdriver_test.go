@@ -294,6 +294,95 @@ func TestListDirsCreatesAndLists(t *testing.T) {
 	}
 }
 
+func TestListDirsEntriesDescribeTheWholeFolder(t *testing.T) {
+	driver, workdir := newDriver(t)
+	writeFile(t, filepath.Join(workdir, "notes.txt"), "hello")
+	writeFile(t, filepath.Join(workdir, ".gitignore"), "*.pyc\n")
+	writeFile(t, filepath.Join(workdir, ".git", "HEAD"), "ref: main\n")
+	writeFile(t, filepath.Join(workdir, ".grid", "memory.sqlite"), "sqlite")
+	writeFile(t, filepath.Join(workdir, "src", "a.go"), "package a\n")
+	writeFile(t, filepath.Join(workdir, "src", "b.go"), "package a\n")
+	if err := os.MkdirAll(filepath.Join(workdir, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	list := func(args map[string]any) Listing {
+		t.Helper()
+		content, err := driver.ListDirs(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var listing Listing
+		if err := json.Unmarshal([]byte(textOf(t, content)), &listing); err != nil {
+			t.Fatal(err)
+		}
+		return listing
+	}
+	entryOf := func(listing Listing, name string) Entry {
+		t.Helper()
+		for _, entry := range listing.Entries {
+			if entry.Name == name {
+				return entry
+			}
+		}
+		t.Fatalf("no entry %q in %+v", name, listing.Entries)
+		return Entry{}
+	}
+
+	listing := list(map[string]any{})
+
+	// The whole folder, service and hidden entries included.
+	for _, name := range []string{"notes.txt", ".gitignore", ".git", ".grid", "src", "empty"} {
+		entryOf(listing, name)
+	}
+	// Folders first, by name: what a person reads in the server's own overview.
+	if first, second := listing.Entries[0], listing.Entries[1]; first.Kind != "dir" || second.Kind != "dir" {
+		t.Fatalf("folders are not listed first: %+v", listing.Entries)
+	}
+
+	if entry := entryOf(listing, "notes.txt"); entry.Kind != "file" || entry.Size != 5 {
+		t.Fatalf("a file has no exact size: %+v", entry)
+	}
+	if entry := entryOf(listing, ".gitignore"); entry.Kind != "file" || entry.Size != int64(len("*.pyc\n")) {
+		t.Fatalf("a hidden file is not described: %+v", entry)
+	}
+	if entry := entryOf(listing, "src"); entry.Kind != "dir" || entry.Children != 2 {
+		t.Fatalf("a folder does not count its items: %+v", entry)
+	}
+	if entry := entryOf(listing, ".git"); entry.Kind != "dir" || entry.Children != 1 {
+		t.Fatalf("a service folder does not count its items: %+v", entry)
+	}
+	if entry := entryOf(listing, "empty"); entry.Kind != "dir" || entry.Children != 0 || entry.Unreadable {
+		t.Fatalf("an empty folder is not described: %+v", entry)
+	}
+	if entry := entryOf(listing, "src"); entry.Path != filepath.Join(workdir, "src") {
+		t.Fatalf("an entry names another path: %+v", entry)
+	}
+
+	// The picker's Dirs are still visible folders only: the web chat keeps working.
+	dirs := map[string]bool{}
+	for _, item := range listing.Dirs {
+		dirs[item.Name] = true
+	}
+	if !dirs["src"] || !dirs["empty"] || dirs[".git"] || dirs[".grid"] {
+		t.Fatalf("dirs changed for the picker: %+v", listing.Dirs)
+	}
+
+	// max_entries caps the overview and says the folder held more.
+	capped := list(map[string]any{"max_entries": 2})
+	if len(capped.Entries) != 2 || !capped.EntriesTruncated {
+		t.Fatalf("max_entries was ignored: %d entries, truncated=%v", len(capped.Entries), capped.EntriesTruncated)
+	}
+	// entries=false leaves the overview out, as a picker-only call wants.
+	without := list(map[string]any{"entries": false})
+	if without.Entries != nil || without.EntriesTruncated {
+		t.Fatalf("entries=false still described the folder: %+v", without.Entries)
+	}
+	if len(without.Dirs) == 0 {
+		t.Fatalf("entries=false lost the picker's folders: %+v", without)
+	}
+}
+
 func TestToolsListHasAnnotations(t *testing.T) {
 	driver, _ := newDriver(t)
 	names := map[string]bool{}
