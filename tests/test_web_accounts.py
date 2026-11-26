@@ -9,9 +9,11 @@ from web_chat.accounts import passwords
 from web_chat.accounts.http import COOKIE, PER_ACCOUNT_LIMIT, SessionAuth
 from web_chat.accounts.service import Accounts
 from web_chat.accounts.store import AccountStore
+from web_chat.credentials_api import KeyRejected
 from web_chat.security import OriginGuard
 from web_chat.server import WebChatServer
 from web_chat.spaces import SpacePool
+from web_chat.vault import Cipher, Vault
 
 PASSWORD = "correct horse battery"
 SAME_SITE = {"Origin": "http://testserver"}
@@ -127,13 +129,24 @@ def test_the_api_refuses_requests_without_a_session(client):
     assert client.post("/api/chat/conversations").status_code == 401
 
 
-def test_a_server_with_accounts_offers_no_voice(server, accounts):
+def test_a_server_with_accounts_offers_voice_only_to_its_users(server, accounts):
+    """The routes exist, behind the session; with voice off they refuse (403)."""
     accounts.create_user("alice", PASSWORD)
     alice = signed_in(server, "alice")
+    stranger = TestClient(server.app, headers=SAME_SITE)
 
-    assert server.voice is None
-    assert alice.get("/api/voice/status").status_code == 404
-    assert alice.post("/api/voice/decide", json={}).status_code == 404
+    assert server.voice is not None
+    # No session, no speech.
+    assert stranger.get("/api/voice/status").status_code == 401
+    assert stranger.post("/api/voice/decide", json={}).status_code == 401
+    # Signed in, the routes answer: the test deployment has no voice config, so
+    # speech is off rather than missing.
+    status = alice.get("/api/voice/status")
+    assert status.status_code == 200
+    assert status.json()["enabled"] is False
+    refused = alice.post("/api/voice/transcribe", content=b"RIFF", headers={"content-type": "audio/wav"})
+    assert refused.status_code == 403
+    assert "disabled" in refused.json()["detail"].lower()
 
 
 def test_each_user_sees_only_their_own_conversations(server, accounts):
@@ -170,8 +183,10 @@ def test_a_signed_in_user_is_not_an_admin(server, accounts):
 
     assert alice.get("/api/admin/users").status_code == 403
     assert alice.post("/api/admin/invites", json={}).status_code == 403
-    assert alice.get("/api/settings").status_code == 403
-    assert alice.put("/api/settings/yaml", json={"yaml_content": "x: 1"}).status_code == 403
+    # Configuration is open to accounts now (their own version of a system);
+    # this test server has no system to offer them, so there is nothing to open.
+    assert alice.get("/api/settings").status_code == 404
+    assert alice.put("/api/settings/yaml", json={"yaml_content": "x: 1"}).status_code == 404
 
 
 def test_an_admin_invites_and_disables_users(server, accounts):
@@ -357,3 +372,195 @@ def test_only_signed_in_admins_get_the_review_page(accounts, tmp_path):
     assert user.status_code == 303 and user.headers["location"] == "/"
     assert admin.status_code == 200
     assert signed_in(server, "alice").get("/api/admin/reviews").status_code == 403
+
+
+# -- invites that carry a provider key -------------------------------------------
+
+KEY = "sk-or-v1-abcdefghijklmnop"
+
+
+@pytest.fixture
+def keyed(tmp_path):
+    """Accounts with a vault, and a server over them that may check keys online."""
+    from types import SimpleNamespace
+
+    store = AccountStore(tmp_path / "keyed.db")
+    vault = Vault(store, Cipher([Cipher.new_key()]))
+    accounts = Accounts(store, vault=vault)
+    accounts.create_user("root", PASSWORD, role="admin")
+    accounts.create_user("alice", PASSWORD)
+
+    def server_with(verify_key=None):
+        return WebChatServer(Deployment(), SpacePool(FakeSpace), auth=SessionAuth(accounts, verify_key=verify_key),
+                             warm_user=None, trusted_hosts=("testserver",))
+
+    yield SimpleNamespace(accounts=accounts, vault=vault, server_with=server_with)
+    store.close()
+
+
+def test_the_providers_a_key_may_be_for_are_listed_for_admins_only(keyed):
+    server = keyed.server_with()
+
+    kinds = signed_in(server, "root").get("/api/admin/credential-kinds").json()["kinds"]
+
+    assert kinds["openrouter"] == "OpenRouter" and kinds["openai"] == "OpenAI API"
+    assert "chatgpt" not in kinds  # a subscription is signed in to, not pasted as a key
+    assert signed_in(server, "alice").get("/api/admin/credential-kinds").status_code == 403
+
+
+def test_an_invite_with_a_key_is_created_offline_and_fills_the_new_users_vault(keyed):
+    server = keyed.server_with()  # no verifier: the key is sealed unchecked
+    root = signed_in(server, "root")
+
+    created = root.post("/api/admin/invites", json={
+        "role": "user", "days": 1, "credential_kind": "openrouter", "credential_secret": KEY,
+    })
+
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert (body["credential_kind"], body["credential_hint"]) == ("openrouter", "OpenRouter · …mnop")
+    assert body["credential_note"] == ""
+    assert KEY not in created.text
+    listed = root.get("/api/admin/invites").json()[0]
+    assert (listed["credential_kind"], listed["credential_hint"]) == ("openrouter", "OpenRouter · …mnop")
+    assert "code" not in listed and "credential_secret" not in listed
+
+    newcomer = TestClient(server.app, headers=SAME_SITE)
+    joined = newcomer.post("/api/auth/register",
+                           json={"invite": body["code"], "username": "carol", "password": PASSWORD})
+
+    assert joined.status_code == 201
+    carol = keyed.accounts.find_user("carol")
+    assert keyed.vault.has(carol.id, "openrouter")
+    assert keyed.accounts.invites()[0].credential_hint == "OpenRouter · …mnop"  # still no secret to read
+
+
+def test_a_key_the_provider_accepts_is_reported_as_checked(keyed):
+    seen = []
+
+    async def accepts(kind, secret):
+        seen.append((kind, secret))
+
+    root = signed_in(keyed.server_with(verify_key=accepts), "root")
+    created = root.post("/api/admin/invites", json={"credential_kind": "openrouter", "credential_secret": KEY})
+
+    assert created.status_code == 201
+    assert created.json()["credential_note"] == "the key works"
+    assert seen == [("openrouter", KEY)]
+
+
+def test_a_key_the_provider_refuses_creates_no_invite(keyed):
+    async def rejects(kind, secret):
+        raise KeyRejected("OpenRouter did not accept this key.")
+
+    root = signed_in(keyed.server_with(verify_key=rejects), "root")
+    refused = root.post("/api/admin/invites", json={"credential_kind": "openrouter", "credential_secret": KEY})
+
+    assert refused.status_code == 400 and "did not accept" in refused.json()["detail"]
+    assert root.get("/api/admin/invites").json() == []
+
+
+def test_a_provider_that_cannot_be_reached_still_leaves_a_working_invite(keyed):
+    async def unreachable(kind, secret):
+        raise ConnectionError("no route to host")
+
+    root = signed_in(keyed.server_with(verify_key=unreachable), "root")
+    created = root.post("/api/admin/invites", json={"credential_kind": "openrouter", "credential_secret": KEY})
+
+    assert created.status_code == 201
+    assert created.json()["credential_note"].startswith("the key was not checked")
+
+
+@pytest.mark.parametrize(
+    "payload, said",
+    [
+        ({"credential_kind": "openrouter"}, "both"),
+        ({"credential_secret": KEY}, "both"),
+        ({"credential_kind": "no-such-provider", "credential_secret": KEY}, "Unknown provider"),
+    ],
+)
+def test_an_invite_key_needs_a_known_provider_and_the_key_itself(keyed, payload, said):
+    root = signed_in(keyed.server_with(), "root")
+
+    refused = root.post("/api/admin/invites", json=payload)
+
+    assert refused.status_code == 400 and said in refused.json()["detail"]
+    assert root.get("/api/admin/invites").json() == []
+
+
+# -- the one-time early-version notice ------------------------------------------------
+def _bootstrap_server(accounts):
+    """A server with *accounts* and a space a plain user's page can boot from."""
+    from tests.test_web_ui_routes import _DummyDeployment, _DummySpace
+
+    class Space(_DummySpace):
+        """The dummy space, with what a real one has for a plain user's page."""
+        user_systems = None
+
+    return WebChatServer(
+        _DummyDeployment(), SpacePool(lambda user_id: Space()), auth=SessionAuth(accounts),
+        warm_user=None, trusted_hosts=("testserver",),
+    )
+
+
+def test_the_early_notice_is_shown_once_per_user(accounts):
+    accounts.create_user("alice", PASSWORD)
+    server = _bootstrap_server(accounts)
+    client = signed_in(server, "alice")
+    user = accounts.find_user("alice")
+
+    first = client.get("/api/chat/bootstrap").json()
+    marked = client.post("/api/auth/early-notice-seen")
+    again = client.post("/api/auth/early-notice-seen")
+    second = client.get("/api/chat/bootstrap").json()
+
+    assert first["user"]["show_early_notice"] is True and first["showEarlyNotice"] is True
+    assert marked.status_code == 200 and marked.json() == {"ok": True, "show_early_notice": False}
+    assert again.status_code == 200
+    assert second["user"]["show_early_notice"] is False and second["showEarlyNotice"] is False
+    assert accounts.store.early_notice_seen(user.id) is True
+
+
+def test_each_user_has_their_own_notice(accounts):
+    accounts.create_user("alice", PASSWORD)
+    accounts.create_user("bob", PASSWORD)
+    server = _bootstrap_server(accounts)
+    alice = signed_in(server, "alice")
+    bob = signed_in(server, "bob")
+
+    alice.post("/api/auth/early-notice-seen")
+
+    assert alice.get("/api/chat/bootstrap").json()["user"]["show_early_notice"] is False
+    assert bob.get("/api/chat/bootstrap").json()["user"]["show_early_notice"] is True
+
+
+def test_a_stranger_cannot_record_the_notice(client):
+    assert client.post("/api/auth/early-notice-seen").status_code == 401
+
+
+def test_an_account_from_before_the_notice_sees_it_once(tmp_path):
+    """The migration leaves every existing user's column null: they see it too."""
+    import sqlite3
+
+    from web_chat.accounts.store import MIGRATIONS
+
+    path = tmp_path / "accounts.db"
+    old = sqlite3.connect(path)
+    for script in MIGRATIONS[:6]:
+        for statement in filter(str.strip, script.split(";")):
+            old.execute(statement)
+    old.execute("PRAGMA user_version = 6")
+    old.execute("INSERT INTO users VALUES ('u1', 'olduser', 'h', 'user', 0, 1.0, '')")
+    old.commit()
+    old.close()
+
+    store = AccountStore(path)
+    service = Accounts(store)
+
+    assert service.user("u1") is not None
+    assert service.early_notice_seen("u1") is False
+    assert store.mark_early_notice_seen("u1", 10.0) is True
+    assert service.early_notice_seen("u1") is True
+    # Recorded once: a second call changes nothing and says so.
+    assert store.mark_early_notice_seen("u1", 20.0) is False
+    store.close()

@@ -4,7 +4,14 @@ import pytest
 
 from core.credentials import Credential, CredentialError
 from schemas.schemas import GridConfig
-from web_chat.entitlements import ADMIN_TIER, IMPLICIT_TIER, Plans, UserCredentials
+from web_chat.entitlements import (
+    ADMIN_TIER,
+    ALL_OWN_CREDENTIALS,
+    DEFAULT_POOL,
+    IMPLICIT_TIER,
+    Plans,
+    UserCredentials,
+)
 from web_chat.limits import TurnLimits
 
 PROVIDER = SimpleNamespace(name="or", base_url="https://openrouter.ai/api/v1", api_key=None, api_key_env="OPENROUTER_API_KEY")
@@ -51,11 +58,105 @@ def credentials(plan, tier, *, admin=False, own=None):
     return UserCredentials("u1", lambda: plan.resolve(admin=admin, tier=tier), plan, own, environ=ENV)
 
 
-def test_a_server_without_tiers_has_one_plan_for_everybody():
+def test_a_server_without_tiers_leaves_the_operator_keys_to_the_admin():
+    """No tiers: an ordinary user brings their own; the pool is the admin's alone."""
     config = GridConfig(user_limits={"turns_per_day": 7})
-    entitlement = Plans(lambda: config).resolve(admin=False, tier="whatever")
-    assert (entitlement.tier, entitlement.pool, entitlement.limits.turns_per_day) == (IMPLICIT_TIER, "default", 7)
-    assert entitlement.permits_model("any", "thing")
+    plan = Plans(lambda: config)
+    user = plan.resolve(admin=False, tier="whatever")
+    assert (user.tier, user.pool, user.limits.turns_per_day) == (IMPLICIT_TIER, None, 7)
+    assert user.own_credentials == ALL_OWN_CREDENTIALS
+    assert user.permits_model("any", "thing")
+    admin = plan.resolve(admin=True)
+    assert (admin.pool, admin.own_credentials) == (DEFAULT_POOL, ALL_OWN_CREDENTIALS)
+
+
+@pytest.mark.asyncio
+async def test_without_tiers_a_users_own_key_serves_and_the_env_key_never_does():
+    config = GridConfig()  # no tiers at all
+    plan = Plans(lambda: config)
+    env = {"OPENROUTER_API_KEY": "admin-key"}
+    user = UserCredentials("u1", lambda: plan.resolve(admin=False), plan, Vault(openrouter="user-key"), environ=env)
+    assert (await user.credential(PROVIDER)).secret == "user-key"
+    # No own key stored: refused, never the operator's environment.
+    bare = UserCredentials("u1", lambda: plan.resolve(admin=False), plan, Vault(), environ=env)
+    assert bare.problem(PROVIDER) and not bare.available(PROVIDER)
+    with pytest.raises(CredentialError, match="No credential"):
+        await bare.credential(PROVIDER)
+    admin = UserCredentials("u1", lambda: plan.resolve(admin=True), plan, Vault(), environ=env)
+    assert (await admin.credential(PROVIDER)).secret == "admin-key"
+
+
+@pytest.mark.asyncio
+async def test_an_operator_only_provider_is_never_a_users_to_spend():
+    """The server's own provider (the policy validator's) is refused to every
+    user's agent - own key, pool or plan - while an operator source still has it."""
+    from core.credentials import OperatorCredentials
+
+    config = GridConfig(
+        providers={"policy": {"name": "policy", "base_url": "https://policy.test/v1", "api_key_env": "POLICY_KEY",
+                              "operator_only": True}},
+        tiers={"byok": {"own_credentials": ["openrouter"]}},
+        default_tier="byok",
+    )
+    plan = Plans(lambda: config)
+    provider = config.providers["policy"]
+    env = {"POLICY_KEY": "operator-key", "OPENROUTER_API_KEY": "admin-key"}
+
+    admin = UserCredentials("u1", lambda: plan.resolve(admin=True), plan, Vault(), environ=env)
+    assert not admin.available(provider) and admin.key_labels(provider) == [""]
+    assert admin.problem(provider) and "server's own calls" in admin.problem(provider)
+    with pytest.raises(CredentialError):
+        await admin.credential(provider)
+
+    own = UserCredentials("u1", lambda: plan.resolve(admin=False, tier="byok"), plan,
+                          Vault(policy="a-user-key"), environ=env)
+    assert not own.available(provider)
+
+    # The operator's own source does serve it: that is the policy validator's key.
+    source = OperatorCredentials(config, environ=env)
+    assert source.available(provider)
+    assert (await source.credential(provider)).secret == "operator-key"
+
+
+@pytest.mark.asyncio
+async def test_operator_credentials_serve_only_the_operators_own_providers():
+    from core.credentials import CredentialError, OperatorCredentials
+
+    config = GridConfig(providers={"policy": {"name": "policy", "base_url": "https://policy.test/v1",
+                                              "api_key_env": "POLICY_KEY"}})
+    source = OperatorCredentials(config, environ={"POLICY_KEY": "operator-key", "OTHER_KEY": "other-key"})
+    declared = config.providers["policy"]
+    stranger = SimpleNamespace(name="elsewhere", base_url="https://elsewhere.test/v1",
+                               api_key_env="OTHER_KEY", operator_only=False)
+    assert source.available(declared)
+    assert (await source.credential(declared)).secret == "operator-key"
+    assert not source.available(stranger)
+    with pytest.raises(CredentialError, match="not one the operator's config declares"):
+        await source.credential(stranger)
+
+
+def test_scrubbed_environment_keeps_the_servers_keys_out_of_a_users_process():
+    from core.credentials import scrubbed_environment
+
+    config = GridConfig(providers={
+        "policy": {"name": "policy", "base_url": "https://policy.test/v1", "api_key_env": "POLICY_KEY"},
+        "two": {"name": "two", "base_url": "https://two.test/v1", "api_keys": ["SECOND_KEY"]},
+    })
+    environ = {
+        "POLICY_KEY": "operator-key",
+        "SECOND_KEY": "second-key",
+        "GRID_SECRETS_KEY": "vault-key",
+        "GRID_CONTROL_TOKEN": "control",
+        "PATH": "/usr/bin",
+        "HOME": "/home/agent",
+    }
+    scrubbed = scrubbed_environment(environ, config)
+    assert not {"POLICY_KEY", "SECOND_KEY", "GRID_SECRETS_KEY", "GRID_CONTROL_TOKEN"} & set(scrubbed)
+    assert scrubbed["PATH"] == "/usr/bin" and scrubbed["HOME"] == "/home/agent"
+    # With no operator config in hand the server's own secrets still go.
+    bare = scrubbed_environment(environ, None)
+    assert "GRID_SECRETS_KEY" not in bare and "GRID_CONTROL_TOKEN" not in bare
+    assert "POLICY_KEY" in bare  # no config names it, so nothing marks it secret
 
 
 def test_plans_resolve_by_tier_with_the_default_for_unassigned_and_unknown_tiers():

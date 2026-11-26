@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 from web_chat.accounts.service import Accounts
 from web_chat.accounts.store import AccountStore
@@ -19,6 +20,10 @@ from web_chat.accounts.store import AccountStore
 DATABASE = "accounts.db"
 
 
-def open_accounts(data_dir: Path) -> Accounts:
-    """The accounts of the server whose data lives in *data_dir*."""
-    return Accounts(AccountStore(data_dir / DATABASE))
+def open_accounts(data_dir: Path, *, vault: Optional[object] = None) -> Accounts:
+    """The accounts of the server whose data lives in *data_dir*.
+
+    ``vault`` (web_chat.vault.Vault) receives the keys invites hand over; without
+    it an invite may carry none.
+    """
+    return Accounts(AccountStore(data_dir / DATABASE), vault=vault)

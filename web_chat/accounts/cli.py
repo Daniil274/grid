@@ -1,7 +1,8 @@
 """The operator's account commands: ``grid-web-chat accounts <command>``.
 
     create-admin --username NAME   the first admin (or another one); asks for the password
-    invite [--role user] [--days 7] [--note TEXT]   prints a sign-up link's code
+    invite [--role user] [--days 7] [--note TEXT] [--credential-kind K [--credential-stdin]]
+                                   prints a sign-up link's code, optionally with a provider key
     list                           the users and the open invites
     import-chats --username NAME [--config C | --routing R] [--path P]
                                    copy a one-user server's chats into NAME's space
@@ -49,6 +50,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     invite.add_argument("--tier", default="", help="The plan the new user is on (a tier of the config; default tier if empty)")
     invite.add_argument("--days", type=float, default=7.0, help="How long the invite stays valid")
     invite.add_argument("--note", default="", help="Who the invite is for, for the list")
+    invite.add_argument(
+        "--credential-kind",
+        default="",
+        help="A provider preset (kimi, openrouter, ...) whose key this invite hands to the new user",
+    )
+    invite.add_argument(
+        "--credential-stdin",
+        action="store_true",
+        help="Read the provider key from standard input instead of the prompt",
+    )
 
     settier = commands.add_parser("set-tier", help="Move a user to another plan")
     settier.add_argument("--username", required=True)
@@ -65,7 +76,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     adopt.add_argument("--path", default=None, help="The --path it ran with, if any")
 
     args = parser.parse_args(argv)
-    accounts = open_accounts(args.data_dir)
+    accounts = _open_accounts(args.data_dir)
     try:
         if args.command == "create-admin":
             return _create_admin(accounts, args.username)
@@ -79,11 +90,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "import-chats":
             return _import_chats(accounts, args)
         if args.command == "invite":
+            secret = _invite_secret(args)
             code, created = accounts.create_invite(
-                None, role=args.role, tier=args.tier, ttl=args.days * 86400, note=args.note
+                None,
+                role=args.role,
+                tier=args.tier,
+                ttl=args.days * 86400,
+                note=args.note,
+                credential_kind=args.credential_kind,
+                credential_secret=secret,
             )
             plan = f" on tier {created.tier}" if created.tier else ""
             print(f"Invite for a new {created.role}{plan}, valid until {_when(created.expires_at)}:")
+            if created.credential_kind:
+                print(f"  with the key {created.credential_hint}")
             print(f"  /login#invite={code}")
             print("Open it on the server's address, e.g. https://chat.example.com/login#invite=...")
             return 0
@@ -102,6 +122,40 @@ def _create_admin(accounts: Accounts, username: str) -> int:
     user = accounts.create_user(username, password, role="admin")
     print(f"Admin {user.username} created.")
     return 0
+
+
+def _open_accounts(data_dir: Path) -> Accounts:
+    """The accounts of *data_dir*, with the vault an invite's key would be sealed in.
+
+    Without ``GRID_SECRETS_KEY`` there is no vault: everything but an invite
+    that carries a key works as before.
+    """
+    from web_chat.vault import Cipher, Vault, VaultUnavailable
+
+    accounts = open_accounts(data_dir)
+    try:
+        cipher = Cipher.from_environment()
+    except VaultUnavailable as exc:
+        print(f"warning: {exc}", file=sys.stderr)
+        cipher = None
+    if cipher is None:
+        return accounts
+    return Accounts(accounts.store, vault=Vault(accounts.store, cipher))
+
+
+def _invite_secret(args: argparse.Namespace) -> str:
+    """The key an invite hands over: typed at the prompt or piped in, never an argument."""
+    if not args.credential_kind:
+        if args.credential_stdin:
+            raise AccountError("--credential-stdin needs --credential-kind.")
+        return ""
+    if args.credential_stdin:
+        secret = sys.stdin.readline().strip()
+    else:
+        secret = getpass.getpass(f"API key for {args.credential_kind} (not echoed): ").strip()
+    if not secret:
+        raise AccountError("No key was given.")
+    return secret
 
 
 def _import_chats(accounts: Accounts, args: argparse.Namespace) -> int:

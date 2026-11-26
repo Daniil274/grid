@@ -91,12 +91,6 @@ compact:
       - beads_log_read
       - todo_list
 
-providers_file: ../../catalog/providers.yaml
-models_file: ../../catalog/models.yaml
-
-providers:
-  use: [kimi-code, opencode, openrouter, chatgpt]
-
 models:
   # response_timeout: seconds one answer of a model may take, first byte to
   # last event. A model that keeps generating never trips the provider's
@@ -218,7 +212,7 @@ tools:
       `arguments` — JSON-объект аргументов строкой, как для прямого вызова; `write_paths` — файлы и папки, которые вызов может менять, `[]` если не меняет файлов.
       Одновременно выполняется до 4 вызовов, остальные ждут свободного места. Результаты приходят в порядке вызовов; `wall_seconds` — сколько заняла пачка, `sum_seconds` — сколько заняли бы вызовы подряд.
       Вызовы, которые читают, идут одновременно. Вызовы, которые что-то меняют (файлы, трекер, shell-команды), выполняются по очереди. Агент из вызова может менять файлы только внутри `write_paths` этого вызова, и у вызовов одной пачки пути не должны пересекаться.
-      MCP-инструменты (`codegraph`) через `parallel` не вызываются.
+      Инструменты `codegraph_*` — обычные функции, их можно вызывать через `parallel`.
 
   # ── Devices: browser machines on the server, the user's computers ──
   devices:
@@ -390,14 +384,13 @@ tools:
   system_delegate:
     type: "function"
     description: "Delegate one autonomous task to the key agent of another of this user's systems."
-  # ── CodeGraph (MCP) ─────────────────────────────────────────────
+  # ── CodeGraph (in process) ──────────────────────────────────────
   init_codegraph:
     type: "function"
     description: "Builds the CodeGraph index of the workspace, or updates it. Idempotent."
   codegraph:
-    type: "mcp"
-    server_command: ["python", "-m", "core.codeindex.mcp", "--path", "."]
-    description: "Локальный семантический граф кода: поиск символов, контекст, callers/callees, impact analysis."
+    type: "function"
+    description: "Семантический граф кода: девять инструментов codegraph_* (search, context, callers, callees, impact, node, files, status, reindex), работают в процессе сервера."
     prompt_addition: |
       CodeGraph работает в процессе, ставить ничего не нужно; индекс лежит в `.grid/codeindex.db` проекта.
       Python читается точно, остальные языки — сканером, и такой ответ помечен `approximate: true`.
@@ -506,7 +499,7 @@ agents:
       Ты обязан передавать доступные тебе инструменты (в том числе для работы с трекером) и скиллы агентам вместе с указанием идентефикатора задачи и их предварительные вызовы инструментов, включая чтение самой задачи и одновления статуса задачи.
 
       ## Инструменты агентов
-      - В `executor_tools` передавай только ключи из своего списка инструментов. MCP-сервер передаётся ключом сервера (`codegraph`), а не именем его отдельного инструмента.
+      - В `executor_tools` передавай только ключи из своего списка инструментов. `codegraph` — ключ группы из девяти нативных инструментов `codegraph_*`; можно передать и один инструмент по имени (`codegraph_search`).
       - В результате `orchestrate` поле `executor_tools` — инструменты, которые агент действительно получил; `missing_tools` — те, которых у него не было. Не поручай агентам пользоваться инструментами из `missing_tools`.
       - `beads_sync` агентам не передавай: синхронизация трекера с удалённым репозиторием выполняется только по прямой просьбе пользователя.
       - Если `beads_plan` или `beads_create` вернул ошибку, этих задач нет: исправь план по тексту ошибки и создай заново, не передавай агентам несуществующие id.

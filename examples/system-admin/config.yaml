@@ -60,12 +60,6 @@ compact:
       - grid_systems_catalog
       - grid_check_system
 
-providers_file: ../../catalog/providers.yaml
-models_file: ../../catalog/models.yaml
-
-providers:
-  use: [openrouter]
-
 models:
   use: [glm-latest, gpt-6-sol]
   refine:

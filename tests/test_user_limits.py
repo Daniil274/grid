@@ -171,6 +171,12 @@ def test_a_version_1_database_gains_the_usage_table(tmp_path):
         db.execute("DROP TABLE usage")
         db.execute("ALTER TABLE users DROP COLUMN tier")
         db.execute("ALTER TABLE invites DROP COLUMN tier")
+        # v6 put the invite's own key beside the invite.
+        db.execute("ALTER TABLE invites DROP COLUMN credential_kind")
+        db.execute("ALTER TABLE invites DROP COLUMN credential_hint")
+        db.execute("ALTER TABLE invites DROP COLUMN credential_sealed")
+        # v7 noted when the user saw the one-time early-version notice.
+        db.execute("ALTER TABLE users DROP COLUMN early_notice_seen_at")
         db.execute("DROP TABLE credentials")
         db.execute("PRAGMA user_version = 1")
 

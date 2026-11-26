@@ -69,12 +69,6 @@ compact:
       - video_build_cutlist
       - video_export_review_report
 
-providers_file: ../../catalog/providers.yaml
-models_file: ../../catalog/models.yaml
-
-providers:
-  use: [opencode, openrouter]
-
 models:
   use: [video-pro, video-fast]
 

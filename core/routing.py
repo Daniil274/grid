@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Optional
 import httpx
 
 from core.config.config import Config
+from core.credentials import ManagedAuth, OperatorCredentials
 from core.managers.model_manager import ModelManager
 from core.managers.project_tools_loader import get_project_loader, set_project_loader
 from core.tool_check import CONFIG, ToolIssue, diagnose
@@ -114,11 +115,16 @@ class DecisionsRouter(Router):
     ``choice`` question whose ``criteria`` map each option to its description.
     """
 
-    def __init__(self, http: httpx.AsyncClient, url: str, api_key: str, model_name: str) -> None:
+    def __init__(self, http: httpx.AsyncClient, url: str, api_key: str = "", model_name: str = "") -> None:
         super().__init__(None, model_name)
         self.http = http
         self.url = url
+        # Empty when the client signs each request (ManagedAuth): the router
+        # never keeps the operator's key in an object of its own.
         self.api_key = api_key
+
+    def _headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
     async def _pick(self, task: str, candidates: Dict[str, str], previous: Optional[str]) -> Optional[str]:
         state = f"User message:\n{task}"
@@ -126,7 +132,7 @@ class DecisionsRouter(Router):
             state += PREVIOUS_HINT.format(previous=previous)
         response = await self.http.post(
             self.url,
-            headers={"Authorization": f"Bearer {self.api_key}"},
+            headers=self._headers(),
             json={
                 "model": self.model_name,
                 "state": state,
@@ -217,6 +223,9 @@ class AutoRouter:
         model_key = root_config.config.routing.model
         if not model_key:
             return None
+        # The router is the server's own call: it spends the operator's key for
+        # the provider its config names, never a user's (core.credentials).
+        credentials = OperatorCredentials(root_config)
         if root_config.config.routing.api == "decisions":
             model = root_config.get_model(model_key)
             provider = root_config.get_provider(model.provider)
@@ -225,12 +234,21 @@ class AutoRouter:
                 timeout=float(provider.timeout),
                 proxy=root_config.get_proxy_for_provider(model.provider),
                 trust_env=False,
+                auth=ManagedAuth(credentials, provider),
             )
             router: Router = DecisionsRouter(
-                http, f"{base_url}/alpha/decisions", root_config.get_api_key(model.provider) or "", model.name
+                http,
+                f"{base_url}/alpha/decisions",
+                # A client that signs every request keeps no key of its own.
+                "",
+                model.name,
             )
         else:
-            client, model_name = ModelManager(root_config).get_openai_client_for_model(model_key)
+            from core.model_access import ModelAccess
+
+            client, model_name = ModelManager(
+                root_config, access=ModelAccess(credentials)
+            ).get_openai_client_for_model(model_key)
             router = Router(client, model_name)
         return cls(
             root_config,

@@ -40,6 +40,16 @@ def _is_claude(provider: object) -> bool:
     return getattr(provider, "auth", "api_key") == CLAUDE
 
 
+def _is_operator_only(provider: object) -> bool:
+    """Whether *provider* serves the server's own calls only (``operator_only``).
+
+    Its key is the operator's, read from the operator's own config
+    (core.credentials.OperatorCredentials) for the policy validator and the
+    router. No user's plan and no user's own key reaches it.
+    """
+    return bool(getattr(provider, "operator_only", False))
+
+
 @dataclass(frozen=True)
 class Entitlement:
     """What one user may use now."""
@@ -79,10 +89,13 @@ class Plans:
     def resolve(self, *, admin: bool, tier: str = "") -> Entitlement:
         config = self._config()
         if not config.tiers:
-            # The one local user (admin) may bring any credential; other users of a
-            # server that defines no tiers keep the operator's keys only.
-            own = ALL_OWN_CREDENTIALS if admin else frozenset()
-            return Entitlement(IMPLICIT_TIER, "", DEFAULT_POOL, own, ("*",), config.user_limits)
+            # An admin (and the one local user) may spend the operator's keys and
+            # bring any credential. Everybody else on a server that defines no
+            # tiers brings their own: the pool is None, so the keys in .env and
+            # ~/.grid/.env stay the admin's alone, while a key the user stored -
+            # their own, or one an invite gave them - still works.
+            pool = DEFAULT_POOL if admin else None
+            return Entitlement(IMPLICIT_TIER, "", pool, ALL_OWN_CREDENTIALS, ("*",), config.user_limits)
         if admin:
             name = ADMIN_TIER
             policy = config.tiers.get(ADMIN_TIER)
@@ -148,7 +161,7 @@ class UserCredentials:
     # -- own ---------------------------------------------------------------------
     def _own_kind(self, provider: object, entitlement: Entitlement) -> Optional[str]:
         """The kind of own credential that would serve *provider*, if the plan allows one."""
-        if self._own is None:
+        if self._own is None or _is_operator_only(provider):
             return None
         if _is_claude(provider):
             return None  # the CLI holds the Claude login; there is nothing for a user to store
@@ -165,7 +178,7 @@ class UserCredentials:
         self, provider: object, entitlement: Entitlement, label: Optional[str] = None
     ) -> Optional[Credential]:
         pool = entitlement.pool
-        if pool is None or getattr(provider, "auth", "api_key") in (CHATGPT, CLAUDE):
+        if pool is None or _is_operator_only(provider) or getattr(provider, "auth", "api_key") in (CHATGPT, CLAUDE):
             return None  # a plan login is the user's alone: no pool serves it
         if pool == DEFAULT_POOL:
             keys = self._env.keys(provider)
@@ -184,6 +197,12 @@ class UserCredentials:
         entitlement = self._entitlement()
         if self.available(provider):
             return None
+        if _is_operator_only(provider):
+            return (
+                f"Provider '{getattr(provider, 'name', '')}' serves this server's own calls (the "
+                "action policy's judgment and routing) and is not available to agents. "
+                "Choose a model on your plan, or add your own key in the settings."
+            )
         if _is_claude(provider):
             if not self._local_cli_login:
                 return (
@@ -212,6 +231,10 @@ class UserCredentials:
     def available(self, provider: object) -> bool:
         """Whether this user has a credential for *provider* now."""
         entitlement = self._entitlement()
+        if _is_operator_only(provider):
+            # The server's own provider: its key is the operator's, for the
+            # policy validator and the router, never a user's agent.
+            return False
         if _is_claude(provider):
             # The CLI's login is the operator's own, on the operator's machine.
             # Only the explicit local, single-user server may spend it: on a
@@ -241,7 +264,11 @@ class UserCredentials:
         one key per provider.
         """
         entitlement = self._entitlement()
-        if _is_claude(provider) or getattr(provider, "auth", "api_key") in (CHATGPT, CLAUDE):
+        if (
+            _is_operator_only(provider)
+            or _is_claude(provider)
+            or getattr(provider, "auth", "api_key") in (CHATGPT, CLAUDE)
+        ):
             return [""]
         if self._own_kind(provider, entitlement) is not None:
             return [""]
@@ -260,6 +287,12 @@ class UserCredentials:
 
     async def credential(self, provider: object) -> Credential:
         entitlement = self._entitlement()
+        if _is_operator_only(provider):
+            raise CredentialError(
+                f"Provider '{getattr(provider, 'name', '')}' serves this server's own calls only "
+                "(the action policy's judgment and routing); no agent of yours may spend it.",
+                details={"provider": getattr(provider, "name", "")},
+            )
         if _is_claude(provider):
             if not self._local_cli_login:
                 raise CredentialError(

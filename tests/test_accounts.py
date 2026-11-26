@@ -15,6 +15,7 @@ from web_chat.accounts.service import (
     SignInFailed,
 )
 from web_chat.accounts.store import AccountStore
+from web_chat.vault import Cipher, Vault
 
 PASSWORD = "correct horse battery"
 
@@ -371,3 +372,136 @@ def test_a_database_from_before_tiers_gets_the_columns_and_empty_tiers(tmp_path)
     old.close()
     store = AccountStore(path)
     assert store.user_by_id("u1").user.tier == ""
+
+
+# -- invites that carry a provider key -------------------------------------------
+
+KEY = "sk-or-v1-abcdefghijklmnop"
+
+
+@pytest.fixture
+def keyed(db_path, clock):
+    """An accounts service whose vault keeps an invite's key, the store, and a way
+    to build the same service over the same rows with another vault."""
+    from types import SimpleNamespace
+
+    store = AccountStore(db_path)
+
+    def service(vault):
+        return Accounts(store, vault=vault, clock=clock)
+
+    def another_vault():
+        return Vault(store, Cipher([Cipher.new_key()]), clock=clock)
+
+    vault = another_vault()
+    yield SimpleNamespace(accounts=service(vault), store=store, vault=vault, service=service, another_vault=another_vault)
+    store.close()
+
+
+def test_an_invite_with_a_key_shows_its_provider_and_a_hint_never_the_secret(keyed):
+    import json
+
+    code, invite = keyed.accounts.create_invite(None, credential_kind="openrouter", credential_secret=KEY)
+
+    listed = keyed.accounts.invites()[0].to_dict()
+    assert listed["credential_kind"] == "openrouter"
+    assert listed["credential_hint"] == "OpenRouter · …mnop"
+    assert KEY not in json.dumps({"invite": listed, "code": code})
+    assert invite.credential_hint == listed["credential_hint"]
+    sealed = keyed.store.invites()[0].credential_sealed
+    assert sealed and b"abcdefgh" not in sealed  # sealed, not merely stored beside the invite
+
+
+def test_a_short_key_is_shown_by_its_provider_alone(keyed):
+    _, invite = keyed.accounts.create_invite(None, credential_kind="openai", credential_secret="sk-12345678")
+
+    assert invite.credential_hint == "OpenAI API"
+
+
+def test_registering_with_an_invite_puts_its_key_in_the_new_users_vault(keyed):
+    import asyncio
+
+    code, _ = keyed.accounts.create_invite(None, credential_kind="openrouter", credential_secret=KEY)
+
+    user = keyed.accounts.register(code, "carol", PASSWORD)
+
+    assert keyed.vault.has(user.id, "openrouter")
+    assert [row["hint"] for row in keyed.vault.listing(user.id)] == ["…mnop"]
+    credential = asyncio.run(keyed.vault.credential(user.id, "openrouter"))
+    assert (credential.secret, credential.source) == (KEY, "own")
+    # The invite keeps no copy of the key once it is the user's.
+    spent = keyed.store.invites()[0]
+    assert (spent.used_by, spent.used_at is not None, spent.credential_sealed) == (user.id, True, None)
+
+
+def test_an_invite_without_a_key_hands_over_nothing(keyed):
+    code, invite = keyed.accounts.create_invite(None)
+
+    user = keyed.accounts.register(code, "carol", PASSWORD)
+
+    assert (invite.credential_kind, invite.credential_hint) == ("", "")
+    assert keyed.vault.listing(user.id) == []
+
+
+def test_a_key_that_does_not_open_leaves_no_user_and_the_invite_unspent(keyed):
+    code, _ = keyed.accounts.create_invite(None, credential_kind="openai", credential_secret=KEY)
+    other_key = keyed.service(keyed.another_vault())  # the operator changed GRID_SECRETS_KEY
+
+    with pytest.raises(AccountError, match="cannot be opened"):
+        other_key.register(code, "carol", PASSWORD)
+
+    assert not other_key.has_users()
+    assert other_key.invites()[0].used_at is None
+    assert keyed.accounts.register(code, "carol", PASSWORD).username == "carol"
+
+
+def test_a_vault_that_refuses_the_key_leaves_no_user_and_the_invite_unspent(keyed, monkeypatch):
+    code, _ = keyed.accounts.create_invite(None, credential_kind="openai", credential_secret=KEY)
+
+    def refuse(user_id, kind, secret):
+        raise ValueError("the credential store is full")
+
+    monkeypatch.setattr(keyed.vault, "put_api_key", refuse)
+
+    with pytest.raises(AccountError, match="cannot be stored"):
+        keyed.accounts.register(code, "carol", PASSWORD)
+
+    assert not keyed.accounts.has_users()
+    assert keyed.accounts.invites()[0].used_at is None
+    monkeypatch.undo()
+    assert keyed.accounts.register(code, "carol", PASSWORD).username == "carol"
+
+
+@pytest.mark.parametrize(
+    "kind, secret, said",
+    [
+        ("openrouter", "", "both"),
+        ("", KEY, "both"),
+        ("no-such-provider", KEY, "Unknown provider"),
+        ("openrouter", "short", "8-400"),
+        ("openrouter", "sk-or v1 abcdefgh", "no spaces"),
+    ],
+)
+def test_a_key_needs_a_known_provider_and_a_plausible_secret(keyed, kind, secret, said):
+    with pytest.raises(AccountError, match=said):
+        keyed.accounts.create_invite(None, credential_kind=kind, credential_secret=secret)
+
+    assert keyed.accounts.invites() == []
+
+
+def test_a_server_without_a_vault_cannot_take_a_key(accounts):
+    with pytest.raises(AccountError, match="GRID_SECRETS_KEY"):
+        accounts.create_invite(None, credential_kind="openrouter", credential_secret=KEY)
+
+    assert accounts.invites() == []
+    assert accounts.create_invite(None)[1].credential_kind == ""
+
+
+def test_revoking_an_invite_takes_its_key_with_it(keyed):
+    code, invite = keyed.accounts.create_invite(None, credential_kind="openrouter", credential_secret=KEY)
+
+    assert keyed.accounts.revoke_invite(invite.id)
+
+    assert keyed.store.invites() == []  # the row, and the sealed key in it, is gone
+    with pytest.raises(AccountError, match="not valid"):
+        keyed.accounts.register(code, "carol", PASSWORD)

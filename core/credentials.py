@@ -187,6 +187,80 @@ class EnvCredentials:
         return await self.credential(provider)
 
 
+def _providers_of(config: Any) -> Dict[str, Any]:
+    """The providers a Config (or the GridConfig it wraps) declares, by key."""
+    inner = getattr(config, "config", None)
+    providers = getattr(inner, "providers", None)
+    if providers is None:
+        providers = getattr(config, "providers", None)
+    return providers or {}
+
+
+def _provider_signature(provider: Any) -> tuple:
+    """What makes two copies of the same provider config the same provider.
+
+    A config may copy its providers (``BuilderAccess.load`` does), so identity is
+    not enough; the name, the address it calls and the variable of its key are.
+    """
+    return (
+        getattr(provider, "name", "") or "",
+        str(getattr(provider, "base_url", "") or "").rstrip("/"),
+        getattr(provider, "api_key_env", None) or "",
+    )
+
+
+class OperatorCredentials:
+    """The operator's own keys, for the server's own calls (the policy, the router).
+
+    The source is the operator's environment (:class:`EnvCredentials`), but only
+    for a provider the operator's config declares: asked for any other provider,
+    it refuses. This is what separates the two classes of callers - a policy
+    validator or auto-router built from the operator's config spends the
+    operator's key, while a user's agent is given ``UserCredentials`` and can
+    never reach this source, whatever provider its system names.
+    """
+
+    #: Read by core.model_access.ModelAccess: an access built on this source may
+    #: use an ``operator_only`` provider; a user's may not.
+    operator_scoped = True
+
+    def __init__(self, config: Any, environ: Optional[Mapping[str, str]] = None) -> None:
+        # A core.config.Config, or the bare schemas.GridConfig it wraps.
+        self._config = config
+        self._env = EnvCredentials(environ)
+        self._declared = {_provider_signature(provider) for provider in _providers_of(config).values()}
+
+    def declares(self, provider: Any) -> bool:
+        """Whether the operator's config declares *provider*."""
+        return _provider_signature(provider) in self._declared
+
+    def _refuse(self, provider: Any) -> CredentialError:
+        return CredentialError(
+            f"Provider '{getattr(provider, 'name', '')}' is not one the operator's config declares; "
+            "the server uses only its own providers for its own calls.",
+            details={"provider": getattr(provider, "name", "")},
+        )
+
+    def keys(self, provider: Any) -> tuple:
+        return self._env.keys(provider) if self.declares(provider) else ()
+
+    def key_labels(self, provider: Any) -> list:
+        return [key.label for key in self.keys(provider)]
+
+    def available(self, provider: Any) -> bool:
+        return self.declares(provider) and self._env.available(provider)
+
+    async def credential(self, provider: Any) -> Credential:
+        if not self.declares(provider):
+            raise self._refuse(provider)
+        return await self._env.credential(provider)
+
+    async def credential_for(self, provider: Any, label: Optional[str] = None) -> Credential:
+        if not self.declares(provider):
+            raise self._refuse(provider)
+        return await self._env.credential_for(provider, label)
+
+
 class ManagedAuth(httpx.Auth):
     """Signs each request with the credential the source gives for *provider*.
 
@@ -228,6 +302,38 @@ def pool_environment(pool: Mapping[str, str], environ: Optional[Mapping[str, str
     return {name: (environ.get(replacement) or None) for name, replacement in pool.items()}
 
 
+#: The server's own secrets, never a user's to read: the vault's key and the
+#: control token authorize the server, not a run.
+SERVER_SECRET_VARIABLES = ("GRID_SECRETS_KEY", "GRID_CONTROL_TOKEN")
+
+
+def _key_variables(config: Any) -> set:
+    """Every environment variable an operator's provider declares and reads its key from."""
+    providers = _providers_of(config)
+    names = set()
+    for provider in providers.values():
+        for entry in _declared_keys(provider):
+            env_var = _field(entry, "api_key_env")
+            if env_var:
+                names.add(env_var)
+    return names
+
+
+def scrubbed_environment(
+    environ: Optional[Mapping[str, str]] = None, config: Any = None
+) -> Dict[str, str]:
+    """*environ* without the server's keys: what a user's own process may inherit.
+
+    A host subprocess - a tool package, a shell - inherits the environment it is
+    started with, and the server's environment holds the operator's keys (loaded
+    from ``.env`` and ``~/.grid/.env``). A managed (non-admin) run must not be
+    able to read them, so every variable an operator provider takes its key
+    from, and the vault's key and control token, are dropped here. The
+    container path never had them; this is the host one.
+    """
+    environ = os.environ if environ is None else environ
+    secrets = set(SERVER_SECRET_VARIABLES) | _key_variables(config)
+    return {name: value for name, value in environ.items() if name not in secrets}
 #: Providers a user may bring a key for, by where their API is: a key stored for
 #: one is only ever sent to that address, whatever a system's config calls the
 #: provider or points it at.

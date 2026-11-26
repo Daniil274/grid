@@ -99,6 +99,8 @@ personal_agents:
   templates:
     engineering: [engineer, general_purpose, web_spider]
   max_agents: 20
+  # Systems of the user's own. A user's own version of a catalog preset
+  # (Copy-on-Write: a built system with override_of) does not count against it.
   max_systems: 5
   max_system_members: 6
 

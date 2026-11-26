@@ -126,6 +126,15 @@ def _discover_default_file(kind: str, base_dir: Optional[Path]) -> Optional[Path
         # may be gone: what counts is that the document can be read at all.
         if user_config.readable(candidate):
             return candidate.resolve(strict=False)
+    # A document far from any catalog - a built system under
+    # ~/.grid/web/users/<id>/built_systems/<name>, a config under /tmp - walks up
+    # a tree that holds no catalog/ at all. The machine still has one: the layer
+    # in force, then the checkout. A system's config carries no providers of its
+    # own, so without this fallback it would not resolve at all.
+    for root in (user_config.user_config_dir(), user_config.PROJECT_ROOT):
+        candidate = root / rel
+        if user_config.readable(candidate):
+            return candidate.resolve(strict=False)
     return None
 
 
@@ -447,7 +456,10 @@ def resolve_document(
     # If models were pulled from a registry and reference providers from the
     # provider registry that the config did not repeat explicitly, attach those
     # providers automatically when a provider registry is active.
-    if (need_models or need_providers) and isinstance(resolved.get("models"), dict):
+    # The providers a model names are never a system's own setting: they come
+    # from the catalog in force, whether the models were selected (use/refine)
+    # or written inline in a built system's config.
+    if isinstance(resolved.get("models"), dict):
         if not provider_entries:
             if fallback_registry is not None and fallback_registry.providers:
                 provider_entries = copy.deepcopy(fallback_registry.providers)

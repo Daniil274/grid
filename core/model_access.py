@@ -119,9 +119,38 @@ class ModelAccess:
     def credentials(self) -> CredentialSource:
         return self._credentials or EnvCredentials()
 
+    @property
+    def operator_scoped(self) -> bool:
+        """Whether this access spends the operator's own keys (the server's calls).
+
+        A policy validator or the auto-router is given
+        ``core.credentials.OperatorCredentials`` and may use an ``operator_only``
+        provider; every other managed access belongs to a user and may not.
+        """
+        return bool(getattr(self._credentials, "operator_scoped", False))
+
+    def _refuse_operator_only(self, config: Any, provider_key: str) -> None:
+        """Raise when *provider_key* is the server's own and this is a user's access."""
+        if not self.managed or self.operator_scoped:
+            return
+        providers = getattr(getattr(config, "config", None), "providers", None) or {}
+        provider = providers.get(provider_key) if hasattr(providers, "get") else None
+        if provider is not None and getattr(provider, "operator_only", False):
+            raise ModelNotInPlan(
+                f"The provider '{provider_key}' serves the server's own calls only; "
+                "no plan includes it.",
+                details={"provider": provider_key},
+            )
+
     # -- models -----------------------------------------------------------------
     def check_model(self, config: Any, model_key: str) -> None:
         """Raise ModelNotInPlan unless the user's plan includes *model_key*."""
+        # An operator-only provider is nobody's plan: a user's model naming it is
+        # refused even when the plan's list would match (defense in depth - the
+        # builder refuses such a model too, core.system_store.BuilderAccess).
+        provider_key = getattr(config.get_model(model_key), "provider", "")
+        if provider_key:
+            self._refuse_operator_only(config, provider_key)
         if self._permits is None:
             return
         name = config.get_model(model_key).name
@@ -166,6 +195,7 @@ class ModelAccess:
         A managed client holds only a placeholder: the real credential is chosen
         per request.
         """
+        self._refuse_operator_only(config, provider_key)
         provider = config.get_provider(provider_key)
         if getattr(provider, "auth", "api_key") == "claude":
             raise CredentialError(
@@ -210,6 +240,7 @@ class ModelAccess:
         pinned by label (``ManagedAuth``), so the reserve key is a real
         fallback on a server with accounts too.
         """
+        self._refuse_operator_only(config, provider_key)
         provider = config.get_provider(provider_key)
         if self.managed:
             source = self.credentials

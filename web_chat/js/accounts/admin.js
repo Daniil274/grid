@@ -27,6 +27,8 @@ export class AccountsDrawer {
     this.nodes = nodes;
     this.currentUser = currentUser;
     this.tiers = [];
+    //: Provider presets an invite's key may be for: kind -> the name a person sees.
+    this.kinds = {};
     this._bind();
     document.addEventListener("grid:server-status", (event) => this._renderServer(event.detail));
   }
@@ -53,6 +55,7 @@ export class AccountsDrawer {
       event.preventDefault();
       this._createInvite(new FormData(inviteForm));
     });
+    inviteForm.elements.credential_kind?.addEventListener("change", () => this._showInviteKeyField());
     this.nodes.restartButton.addEventListener("click", () => this._restart());
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && drawer.classList.contains("is-open")) this.close();
@@ -76,12 +79,15 @@ export class AccountsDrawer {
   }
 
   async _load() {
-    const [reviews, users, invites, server, plans] = await Promise.all([
+    const [reviews, users, invites, server, plans, credentialKinds] = await Promise.all([
       api.reviews(), api.adminUsers(), api.adminInvites(), api.adminServer(), api.adminTiers(),
+      api.adminCredentialKinds(),
     ]);
     const names = new Map(users.map((user) => [user.id, user.username]));
     this.tiers = plans.tiers;
+    this.kinds = credentialKinds.kinds ?? {};
     this._renderInviteTiers();
+    this._renderInviteCredentialKinds();
     this._renderReviews(reviews);
     this._renderUsers(users);
     this._renderInvites(invites, names);
@@ -161,6 +167,33 @@ export class AccountsDrawer {
     replace(select, h("option", { value: "", text: "default" }), this.tiers.map((tier) => h("option", { value: tier, text: tier })));
   }
 
+  /** The key an invite may hand over: a provider's name, then its key. */
+  _renderInviteCredentialKinds() {
+    const select = this.nodes.inviteForm.elements.credential_kind;
+    if (!select) return;
+    const chosen = select.value;
+    const kinds = Object.entries(this.kinds);
+    select.closest(".field").hidden = !kinds.length;
+    replace(
+      select,
+      h("option", { value: "", text: "No key" }),
+      kinds.map(([kind, label]) => h("option", { value: kind, text: label, selected: kind === chosen })),
+    );
+    this._showInviteKeyField();
+  }
+
+  /** The key field appears only with a provider chosen: a key without one means nothing. */
+  _showInviteKeyField() {
+    const form = this.nodes.inviteForm;
+    const field = form.querySelector("#admin-invite-key-field");
+    const secret = form.elements.credential_secret;
+    if (!field || !secret) return;
+    const wanted = Boolean(form.elements.credential_kind?.value);
+    field.hidden = !wanted;
+    secret.disabled = !wanted;
+    if (!wanted) secret.value = "";
+  }
+
   _tierSelect(user) {
     return h(
       "select.control.control--sm",
@@ -228,13 +261,18 @@ export class AccountsDrawer {
     const now = Date.now() / 1000;
     const state = (invite) =>
       invite.used_at ? `used by ${names.get(invite.used_by) ?? "a removed user"}` : invite.expires_at <= now ? "expired" : "open";
+    // What may be said about the key an invite hands over: its provider and the hint, never the key.
+    const keyBadge = (invite) =>
+      invite.credential_hint
+        ? h("span.statusChip", { dataset: { status: "active" }, title: `provider ${invite.credential_kind}`, text: invite.credential_hint })
+        : h("span", { text: "—" });
     replace(
       this.nodes.invites,
       invites.length
         ? h(
             "table.adminTable",
             {},
-            h("thead", {}, h("tr", {}, ["Note", "Role", ...(this.tiers.length ? ["Plan"] : []), "Valid until", "State", ""].map((title) => h("th", { text: title })))),
+            h("thead", {}, h("tr", {}, ["Note", "Role", ...(this.tiers.length ? ["Plan"] : []), "Key", "Valid until", "State", ""].map((title) => h("th", { text: title })))),
             h(
               "tbody",
               {},
@@ -245,6 +283,7 @@ export class AccountsDrawer {
                   h("td", { text: invite.note || "-" }),
                   h("td", { text: invite.role }),
                   this.tiers.length ? h("td", { text: invite.tier || "default" }) : null,
+                  h("td", {}, keyBadge(invite)),
                   h("td", { text: when(invite.expires_at) }),
                   h("td", { text: state(invite) }),
                   h(
@@ -268,12 +307,17 @@ export class AccountsDrawer {
 
   async _createInvite(data) {
     let invite = null;
+    // The key never comes back: it is sealed for the invited person's vault alone.
+    const credentialKind = String(data.get("credential_kind") ?? "");
+    const credentialSecret = credentialKind ? String(data.get("credential_secret") ?? "").trim() : "";
     await this._act(async () => {
       invite = await api.createInvite({
         role: data.get("role"),
         tier: String(data.get("tier") ?? ""),
         days: Number(data.get("days")),
         note: String(data.get("note") ?? "").trim(),
+        credential_kind: credentialKind,
+        credential_secret: credentialSecret,
       });
     });
     if (!invite) return;
@@ -281,6 +325,12 @@ export class AccountsDrawer {
     replace(
       this.nodes.created,
       h("p.field__hint", { text: "Send this link to the person you invite. It is shown only now." }),
+      invite.credential_hint
+        ? h("p.field__hint", {
+            text: `It also hands over the key ${invite.credential_hint}`
+              + (invite.credential_note ? ` (${invite.credential_note})` : "") + ".",
+          })
+        : null,
       h(
         "div.inviteLink",
         {},
@@ -290,5 +340,6 @@ export class AccountsDrawer {
     );
     this.nodes.created.hidden = false;
     this.nodes.inviteForm.reset();
+    this._showInviteKeyField();
   }
 }

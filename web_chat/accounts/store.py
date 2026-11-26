@@ -89,6 +89,19 @@ MIGRATIONS: tuple[str, ...] = (
         PRIMARY KEY (user_id, kind)
     );
     """,
+    # 6: a provider key an admin hands out with an invite (web_chat.vault). The
+    # secret is sealed under the invite, not the user: the user it is meant for
+    # does not exist yet. The hint is what the admin's list may say about it.
+    """
+    ALTER TABLE invites ADD COLUMN credential_kind TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invites ADD COLUMN credential_hint TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invites ADD COLUMN credential_sealed BLOB;
+    """,
+    # 7: when a user saw the one-time early-version notice. Null means "not
+    # yet" - including every user that existed before the notice did.
+    """
+    ALTER TABLE users ADD COLUMN early_notice_seen_at REAL;
+    """,
 )
 
 
@@ -121,6 +134,12 @@ class InviteRecord:
     expires_at: float
     used_by: Optional[str]
     used_at: Optional[float]
+    #: The provider preset of the key the invite carries ("" when it carries none).
+    credential_kind: str = ""
+    #: What may be said about that key: the kind and the last characters, never the secret.
+    credential_hint: str = ""
+    #: The sealed key, until the invite is spent; never leaves the service.
+    credential_sealed: Optional[bytes] = None
 
 
 @dataclass(frozen=True)
@@ -227,6 +246,20 @@ class AccountStore:
 
     def set_tier(self, user_id: str, tier: str) -> bool:
         return self._write("UPDATE users SET tier = ? WHERE id = ?", tier, user_id) == 1
+
+    # -- the one-time early-version notice ---------------------------------------
+    def early_notice_seen(self, user_id: str) -> bool:
+        """Whether the user has already seen (and dismissed) the early-version notice."""
+        row = self._one("SELECT early_notice_seen_at FROM users WHERE id = ?", user_id)
+        return bool(row is not None and row[0] is not None)
+
+    def mark_early_notice_seen(self, user_id: str, now: float) -> bool:
+        """Record that the user saw the notice now; False when there is no such
+        user, or it was recorded before (the notice is shown once)."""
+        return self._write(
+            "UPDATE users SET early_notice_seen_at = ? WHERE id = ? AND early_notice_seen_at IS NULL",
+            now, user_id,
+        ) == 1
 
     # -- credentials -------------------------------------------------------------
     def put_credential(self, user_id: str, kind: str, ciphertext: bytes, hint: str, now: float) -> None:
@@ -353,10 +386,12 @@ class AccountStore:
     # -- invites -----------------------------------------------------------------
     def add_invite(self, invite: InviteRecord, code_hash: str) -> None:
         self._write(
-            "INSERT INTO invites (id, code_hash, role, tier, note, created_by, created_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO invites (id, code_hash, role, tier, note, created_by, created_at, expires_at, "
+            "credential_kind, credential_hint, credential_sealed) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             invite.id, code_hash, invite.role, invite.tier, invite.note, invite.created_by,
-            invite.created_at, invite.expires_at,
+            invite.created_at, invite.expires_at, invite.credential_kind, invite.credential_hint,
+            invite.credential_sealed,
         )
 
     def invite_by_code(self, code_hash: str) -> Optional[InviteRecord]:
@@ -368,7 +403,8 @@ class AccountStore:
     def mark_invite_used(self, invite_id: str, user_id: str, now: float) -> bool:
         """Spend the invite; False when it was spent already (a concurrent use)."""
         return self._write(
-            "UPDATE invites SET used_by = ?, used_at = ? WHERE id = ? AND used_at IS NULL",
+            "UPDATE invites SET used_by = ?, used_at = ?, credential_sealed = NULL "
+            "WHERE id = ? AND used_at IS NULL",
             user_id, now, invite_id,
         ) == 1
 
@@ -409,4 +445,7 @@ def _invite(row: Optional[sqlite3.Row]) -> Optional[InviteRecord]:
         expires_at=row["expires_at"],
         used_by=row["used_by"],
         used_at=row["used_at"],
+        credential_kind=row["credential_kind"],
+        credential_hint=row["credential_hint"],
+        credential_sealed=bytes(row["credential_sealed"]) if row["credential_sealed"] is not None else None,
     )

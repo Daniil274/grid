@@ -16,8 +16,9 @@ Routes::
 
     GET    /api/admin/users              (admins)
     PATCH  /api/admin/users/{id}         {disabled?, role?}
+    GET    /api/admin/credential-kinds
     GET    /api/admin/invites
-    POST   /api/admin/invites            {role, days, note}  -> the code, once
+    POST   /api/admin/invites            {role, days, note, credential_kind?, credential_secret?}  -> the code, once
     DELETE /api/admin/invites/{id}
 
 Sign-in and sign-up are rate limited (web_chat.accounts.limits). Hashing a
@@ -36,7 +37,14 @@ from starlette.requests import HTTPConnection
 
 from web_chat.accounts.limits import AttemptLimiter
 from web_chat.accounts.passwords import MAX_LENGTH, WeakPassword
-from web_chat.accounts.service import SESSION_MAX_AGE, AccountError, Accounts, SessionRevoked, SignInFailed
+from web_chat.accounts.service import (
+    SESSION_MAX_AGE,
+    AccountError,
+    Accounts,
+    SessionRevoked,
+    SignInFailed,
+    provider_kinds,
+)
 from web_chat.identity import Role, User, admins_only
 from web_chat.security import OriginGuard, refusal
 
@@ -74,6 +82,10 @@ class InviteRequest(BaseModel):
     tier: str = Field(default="", max_length=32)
     days: float = Field(default=7, gt=0, le=90)
     note: str = Field(default="", max_length=200)
+    #: A provider key handed to the invited person, sealed at once and put into
+    #: their vault when they join (web_chat.vault); both fields or neither.
+    credential_kind: str = Field(default="", max_length=32)
+    credential_secret: str = Field(default="", max_length=400)
 
 
 def user_payload(user: User) -> dict[str, Any]:
@@ -98,12 +110,17 @@ class SessionAuth:
         secure_cookies: Optional[bool] = None,
         limiter_factory: Callable[..., AttemptLimiter] = AttemptLimiter,
         tiers: Optional[Callable[[], Collection[str]]] = None,
+        verify_key: Optional[Callable[[str, str], Awaitable[None]]] = None,
     ) -> None:
         """``secure_cookies`` None marks the cookie Secure exactly when the
         request came over HTTPS. ``tiers`` lists the tier names the server's
-        config defines; admins may assign only those."""
+        config defines; admins may assign only those. ``verify_key(kind, secret)``
+        asks the provider whether a key an invite hands over works
+        (web_chat.credentials_api.verify_key); without it the key is sealed
+        unverified - a server that cannot reach the internet keeps working."""
         self.accounts = accounts
         self._tiers = tiers
+        self._verify_key = verify_key
         self._secure_cookies = secure_cookies
         self._per_account = limiter_factory(limit=PER_ACCOUNT_LIMIT, window=LIMIT_WINDOW)
         self._per_address = limiter_factory(limit=PER_ADDRESS_LIMIT, window=LIMIT_WINDOW)
@@ -115,6 +132,33 @@ class SessionAuth:
         if tier and self._tiers is not None and tier not in self._tiers():
             raise AccountError(f"Unknown tier {tier!r}. Defined: {', '.join(self.tier_names()) or 'none'}.")
 
+    async def _check_invite_key(self, kind: str, secret: str) -> str:
+        """Check a key an invite hands over; the note the admin's answer carries.
+
+        A provider that says no is a refusal. A provider that cannot be reached
+        or answers oddly is not: the invite is still made, and the answer says
+        the key was not checked - an operator without internet is not stuck.
+        """
+        from core.credentials import PROVIDER_PRESETS
+
+        if not kind and not secret:
+            return ""
+        if not kind or not secret:
+            raise AccountError("An invite's key needs both its provider and the key itself.")
+        if kind not in PROVIDER_PRESETS:
+            raise AccountError(f"Unknown provider {kind!r}.")
+        if self._verify_key is None:
+            return ""
+        try:
+            await self._verify_key(kind, secret)
+        except AccountError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - KeyRejected, KeyUnusable, httpx errors alike
+            name = type(exc).__name__
+            if name in {"KeyRejected", "KeyUnusable"}:
+                raise AccountError(str(exc) or "The provider does not accept this key.") from None
+            return "the key was not checked: the provider could not be reached"
+        return "the key works"
     # -- identification --------------------------------------------------------------
     def user_of(self, connection: HTTPConnection) -> Optional[User]:
         """The signed-in user of *connection*, or None."""
@@ -277,17 +321,33 @@ class SessionAuth:
         async def list_invites() -> JSONResponse:
             return JSONResponse([invite.to_dict() for invite in self.accounts.invites()])
 
+        @admins.get("/credential-kinds")
+        async def credential_kinds() -> JSONResponse:
+            """The providers an invite's key may be for: kind -> the name a person sees."""
+            return JSONResponse({"kinds": provider_kinds()})
+
         @admins.post("/invites")
         async def create_invite(body: InviteRequest, actor: User = Depends(admin)) -> JSONResponse:
             role: Role = body.role
+            note = ""
             try:
                 self._check_tier(body.tier)
+                note = await self._check_invite_key(body.credential_kind, body.credential_secret)
                 code, invite = self.accounts.create_invite(
-                    actor, role=role, tier=body.tier, ttl=body.days * 86400, note=body.note
+                    actor,
+                    role=role,
+                    tier=body.tier,
+                    ttl=body.days * 86400,
+                    note=body.note,
+                    credential_kind=body.credential_kind,
+                    credential_secret=body.credential_secret,
                 )
             except AccountError as exc:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
-            return JSONResponse({**invite.to_dict(), "code": code}, status_code=status.HTTP_201_CREATED)
+            return JSONResponse(
+                {**invite.to_dict(), "code": code, "credential_note": note},
+                status_code=status.HTTP_201_CREATED,
+            )
 
         @admins.delete("/invites/{invite_id}")
         async def revoke_invite(invite_id: str) -> JSONResponse:

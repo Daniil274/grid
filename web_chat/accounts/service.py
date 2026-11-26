@@ -41,6 +41,10 @@ SESSION_MAX_AGE = 90 * 24 * 3600
 SESSION_TOUCH_INTERVAL = 3600
 INVITE_TTL = 7 * 24 * 3600
 MAX_INVITE_TTL = 90 * 24 * 3600
+#: A key handed over with an invite is sealed under this name and nothing else.
+INVITE_BINDING = "invite"
+#: A key shorter than this says nothing of itself in a hint.
+MIN_SECRET_FOR_HINT = 12
 
 USERNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{2,31}")
 #: A tier is named in the server's config; here only its spelling is checked.
@@ -79,6 +83,10 @@ class Invite:
     expires_at: float
     used_by: Optional[str]
     used_at: Optional[float]
+    #: The provider preset of the key the invite hands over; "" for none.
+    credential_kind: str = ""
+    #: What may be said about that key: its kind and last characters, never the secret.
+    credential_hint: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -90,6 +98,8 @@ class Invite:
             "expires_at": self.expires_at,
             "used_by": self.used_by,
             "used_at": self.used_at,
+            "credential_kind": self.credential_kind,
+            "credential_hint": self.credential_hint,
         }
 
 
@@ -132,17 +142,71 @@ def check_username(username: str) -> str:
     return username
 
 
+def provider_kinds() -> dict:
+    """The provider presets a key may be for: kind -> the name a person sees."""
+    from core.credentials import PROVIDER_PRESETS
+    from web_chat.credentials_api import LABELS
+
+    return {kind: LABELS.get(kind, kind) for kind in PROVIDER_PRESETS}
+
+
+def credential_hint(kind: str, secret: str) -> str:
+    """What an admin's list says about a handed-over key: the preset and the last characters."""
+    from web_chat.credentials_api import LABELS
+
+    label = LABELS.get(kind, kind)
+    return f"{label} · …{secret[-4:]}" if len(secret) >= MIN_SECRET_FOR_HINT else label
+
+
+def _invite_binding(invite_id: str, kind: str) -> str:
+    """The vault binding of an invite's key: that invite, that kind, and no other."""
+    return f"{INVITE_BINDING}:{invite_id}|{kind}"
+
+
+def _check_invite_credential(kind: str, secret: str) -> tuple[str, str]:
+    """The (kind, secret) an invite may carry: both or neither, a known preset, a plausible key."""
+    kind, secret = (kind or "").strip(), secret or ""
+    if not kind and not secret:
+        return "", ""
+    if not kind or not secret:
+        raise AccountError("An invite's key needs both its provider and the key itself.")
+    from core.credentials import PROVIDER_PRESETS
+
+    if kind not in PROVIDER_PRESETS:
+        raise AccountError(f"Unknown provider {kind!r}: choose one of {', '.join(sorted(PROVIDER_PRESETS))}.")
+    if len(secret) < 8 or len(secret) > 400:
+        raise AccountError("A provider key is 8-400 characters.")
+    if any(char.isspace() for char in secret):
+        raise AccountError("A provider key holds no spaces.")
+    return kind, secret
+
+
 class Accounts:
     """The accounts service over an :class:`AccountStore`."""
 
-    def __init__(self, store: AccountStore, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        store: AccountStore,
+        *,
+        vault: Optional[object] = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        """``vault`` (web_chat.vault.Vault) keeps the keys an invite hands over and
+        receives them when the invited person joins; without it, an invite may
+        carry no key."""
         self._store = store
+        self._vault = vault
         self._clock = clock
 
     @property
     def store(self) -> AccountStore:
         """The accounts database, for what lives beside the accounts (web_chat.vault)."""
         return self._store
+
+    @property
+    def vault(self) -> Optional[object]:
+        """The vault keys are sealed in, if this server has one."""
+        return self._vault
 
     # -- users ---------------------------------------------------------------------
     def create_user(self, username: str, password: str, role: Role = "user", tier: str = "") -> User:
@@ -186,6 +250,15 @@ class Accounts:
 
     def has_users(self) -> bool:
         return self._store.count_users() > 0
+
+    # -- the one-time early-version notice -----------------------------------------
+    def early_notice_seen(self, user_id: str) -> bool:
+        """Whether the user has already seen the one-time early-version notice."""
+        return self._store.early_notice_seen(user_id)
+
+    def mark_early_notice_seen(self, user_id: str) -> None:
+        """Record that the user saw the notice; a second call changes nothing."""
+        self._store.mark_early_notice_seen(user_id, self._clock())
 
     def accounts(self) -> list[Account]:
         day = self._today()
@@ -279,15 +352,39 @@ class Accounts:
         tier: str = "",
         ttl: float = INVITE_TTL,
         note: str = "",
+        credential_kind: str = "",
+        credential_secret: str = "",
     ) -> tuple[str, Invite]:
-        """A new invite: (the code to hand over, the invite as listed)."""
+        """A new invite: (the code to hand over, the invite as listed).
+
+        ``credential_kind``/``credential_secret`` hand the invited person a
+        provider key: it is sealed now, under the invite, and put into the new
+        user's vault when they join. The secret is never stored in the clear and
+        never read back.
+        """
         if role not in ROLES:
             raise AccountError(f"Unknown role {role!r}.")
         if not 0 < ttl <= MAX_INVITE_TTL:
             raise AccountError(f"An invite lasts between a second and {MAX_INVITE_TTL // 86400} days.")
+        credential_kind, credential_secret = _check_invite_credential(credential_kind, credential_secret)
+        invite_id = uuid.uuid4().hex
+        sealed = None
+        hint = ""
+        if credential_kind:
+            vault = self._vault
+            if vault is None or not getattr(vault, "enabled", False):
+                raise AccountError(
+                    "This server cannot store credentials: the operator has not set GRID_SECRETS_KEY. "
+                    "Create the invite without a key."
+                )
+            sealed = vault.seal_for(_invite_binding(invite_id, credential_kind), {
+                "type": "api_key",
+                "secret": credential_secret,
+            })
+            hint = credential_hint(credential_kind, credential_secret)
         now = self._clock()
         record = InviteRecord(
-            id=uuid.uuid4().hex,
+            id=invite_id,
             role=role,
             tier=check_tier(tier),
             note=note.strip()[:200],
@@ -296,6 +393,9 @@ class Accounts:
             expires_at=now + ttl,
             used_by=None,
             used_at=None,
+            credential_kind=credential_kind,
+            credential_hint=hint,
+            credential_sealed=sealed,
         )
         code = tokens.new_secret()
         self._store.add_invite(record, tokens.digest(code))
@@ -309,16 +409,43 @@ class Accounts:
         return self._store.delete_invite(invite_id)
 
     def register(self, code: str, username: str, password: str) -> User:
-        """Join with an invite: the user is created and the invite spent together."""
+        """Join with an invite: the user is created and the invite spent together.
+
+        A key the invite carries goes into the new user's vault in the same
+        transaction: a vault that refuses it leaves no user behind and the invite
+        unspent.
+        """
         password_hash = self._new_password_hash(username, password)
         with self._store.transaction():
             invite = self._store.invite_by_code(tokens.digest(code))
             if invite is None or invite.used_at is not None or invite.expires_at <= self._clock():
                 raise AccountError("This invite is not valid. Ask for a new one.")
             user = self._add_user(username, password_hash, invite.role, invite.tier)
+            if invite.credential_kind:
+                self._hand_over_credential(invite, user)
             if not self._store.mark_invite_used(invite.id, user.id, self._clock()):
                 raise AccountError("This invite is not valid. Ask for a new one.")
             return user
+
+    def _hand_over_credential(self, invite: InviteRecord, user: User) -> None:
+        """Put the invite's sealed key into *user*'s vault; AccountError if it cannot open."""
+        vault = self._vault
+        if vault is None:
+            raise AccountError(
+                "This server cannot store credentials: the operator has not set GRID_SECRETS_KEY. "
+                "Ask for an invite without a key."
+            )
+        payload = vault.open_for(_invite_binding(invite.id, invite.credential_kind), invite.credential_sealed)
+        secret = (payload or {}).get("secret")
+        if not secret:
+            raise AccountError(
+                "The key this invite carries cannot be opened on this server "
+                "(GRID_SECRETS_KEY changed?). Ask the admin for a new invite."
+            )
+        try:
+            vault.put_api_key(user.id, invite.credential_kind, secret)
+        except ValueError as exc:  # unknown preset or store refusal
+            raise AccountError(f"The key this invite carries cannot be stored: {exc}") from None
 
     # -- sessions ------------------------------------------------------------------
     def sign_in(self, username: str, password: str) -> tuple[User, str]:
@@ -387,4 +514,6 @@ def _invite(record: InviteRecord) -> Invite:
         expires_at=record.expires_at,
         used_by=record.used_by,
         used_at=record.used_at,
+        credential_kind=record.credential_kind,
+        credential_hint=record.credential_hint,
     )
