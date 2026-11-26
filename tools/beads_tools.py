@@ -51,6 +51,24 @@ def _factory_of(context: Any) -> Any:
         factory = get_current_factory()
     return factory
 
+def _on_device(context: Any) -> bool:
+    """Whether this run's tools act on the user's device, not on this server.
+
+    The tracker never leaves the server - it is this process's own SQLite
+    files - so an agent working on a device must be told that plainly instead
+    of being shown a server path it cannot reach (``core.devices.execution``).
+    """
+    factory = _factory_of(context)
+    if factory is None:
+        return False
+    try:
+        from core.devices import execution
+
+        return execution.chosen(factory) is not None
+    except Exception:  # noqa: BLE001 - no devices here, or the device is gone
+        return False
+
+
 def _get_container_id(context: Any) -> Optional[str]:
     """The container the run works in: the run's own, else its factory's.
 
@@ -1014,6 +1032,19 @@ async def beads_log_read(
         return json.dumps({"success": False, "error": str(e)}, ensure_ascii=False)
 
 
+def _server_tracker_answer(output: str) -> str:
+    """The tracker's ready answer for an agent that works on a device.
+
+    The tracker is the server's own SQLite, reached by this process: its path
+    means nothing on the user's machine, so the agent is told where it lives
+    and what it holds instead - without the file path that would send it
+    looking for a server file on its own disk.
+    """
+    note = "✓ Tracker ready: server-hosted (grid tracker, native sqlite)"
+    counts = [line.strip() for line in (output or "").splitlines() if "tasks:" in line]
+    return "\n".join([note, *counts])
+
+
 def _init_args(directory: str) -> List[str]:
     """The arguments that start a project's tracker, and nothing else.
 
@@ -1049,6 +1080,10 @@ async def beads_init(context: RunContextWrapper, directory: str = ".") -> str:
         if "already" in (res.get("error") or "").lower() or "already" in (res.get("output") or "").lower():
             return "✅ Beads already initialized in this directory."
         return _error_text(res.get("code") or "tracker_failed", f"initializing the tracker: {_failure_text(res)}")
+    if _on_device(context):
+        # The tracker was made here, on the server, and the agent works on the
+        # user's machine: bd's answer names a path that does not exist there.
+        return _server_tracker_answer(res.get("output") or "")
     return res["output"] or "✅ Beads initialized."
 
 

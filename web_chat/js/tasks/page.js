@@ -21,6 +21,7 @@ import { toast } from "../ui/toast.js";
 import { createTrackerTheme } from "./theme.js";
 import { ICONS } from "../ui/icons.js";
 import { renderMarkdown } from "../lib/markdown.js";
+import { bindBugReportTriggers } from "../ui/report-dialog.js";
 
 /** How each state reads, in the order the board lists them. */
 export const STATES = {
@@ -1453,6 +1454,7 @@ const shell = typeof document !== "undefined" ? document.getElementById?.("tasks
 if (shell) {
   const $ = (id) => document.getElementById(id);
   createTrackerTheme($("theme"));
+  bindBugReportTriggers();
   const page = new TasksPage({
     status: $("status"),
     presets: $("presets"),

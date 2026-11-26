@@ -10,6 +10,8 @@ import importlib
 import pkgutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from . import file_tools as _file_tools
+from . import git_tools as _git_tools
 from .file_tools import FILE_TOOLS, TOOL_EFFECTS as _FILE_EFFECTS, TOOL_ISOLATION as _FILE_ISOLATION, get_file_tools
 from .git_tools import (
     GIT_TOOLS,
@@ -22,6 +24,17 @@ from .git_tools import (
 _eager_requirements: Dict[str, Any] = dict(_GIT_REQUIREMENTS)
 _eager_isolation: Dict[str, str] = {**_FILE_ISOLATION, **_GIT_ISOLATION}
 _eager_effects: Dict[str, Any] = {**_FILE_EFFECTS, **_GIT_EFFECTS}
+#: {group key: its tools} declared by a module that wants one key in a config
+#: to stand for several tools (``codegraph`` -> its nine questions).
+_eager_groups: Dict[str, Any] = {
+    **(getattr(_file_tools, "TOOL_GROUPS", None) or {}),
+    **(getattr(_git_tools, "TOOL_GROUPS", None) or {}),
+}
+#: {tool_name: works on the chat's device too (module TOOL_EXECUTES_ON_DEVICE)}
+_eager_device: Dict[str, bool] = {
+    **(getattr(_file_tools, "TOOL_EXECUTES_ON_DEVICE", None) or {}),
+    **(getattr(_git_tools, "TOOL_EXECUTES_ON_DEVICE", None) or {}),
+}
 
 # ============================================================================
 # AUTO-DISCOVERY: find all *_tools.py in this package (tools/)
@@ -55,6 +68,8 @@ _load_errors: Dict[str, str] = {}  # {mod_path: "ErrorType: message"}
 _requirements: Dict[str, Any] = {}  # {tool_name: Requires}
 _isolation: Dict[str, str] = {}  # {tool_name: where it acts (utils.tool_isolation)}
 _effects: Dict[str, Any] = {}  # {tool_name: what it does (utils.tool_effects)}
+_device: Dict[str, bool] = {}  # {tool_name: runs on the chat's device (TOOL_EXECUTES_ON_DEVICE)}
+_groups: Dict[str, Any] = {}  # {group key: the tools it stands for (TOOL_GROUPS)}
 _all_loaded = False
 
 
@@ -67,6 +82,8 @@ def _load_module(mod_path: str) -> Dict:
             _requirements.update(getattr(mod, "TOOL_REQUIREMENTS", None) or {})
             _isolation.update(getattr(mod, "TOOL_ISOLATION", None) or {})
             _effects.update(getattr(mod, "TOOL_EFFECTS", None) or {})
+            _device.update(getattr(mod, "TOOL_EXECUTES_ON_DEVICE", None) or {})
+            _groups.update(getattr(mod, "TOOL_GROUPS", None) or {})
         except Exception as exc:
             _loaded_modules[mod_path] = {}
             _load_errors[mod_path] = f"{type(exc).__name__}: {exc}"
@@ -112,6 +129,50 @@ def tool_effect(name: str, project_loader: Optional[Any] = None) -> Optional[Any
         return _eager_effects[lookup]
     _load_all_modules()
     return _effects.get(lookup)
+
+
+def tool_executes_on_device(name: str, project_loader: Optional[Any] = None) -> bool:
+    """Whether tool *name* works where the code is, i.e. on the chat's device
+    when the chat has one (a module declares ``TOOL_EXECUTES_ON_DEVICE``: True
+    for it). A project tool of *project_loader* first, then a shared tool;
+    False when the tool declares nothing, which keeps a server-hosted tool -
+    the tracker, memory - on the server's own folder."""
+    if project_loader is not None and project_loader.has_tool(name):
+        return bool((getattr(project_loader, "device", None) or {}).get(name))
+    lookup = TOOL_ALIASES.get(name, name)
+    if lookup in _eager_device:
+        return bool(_eager_device[lookup])
+    _load_all_modules()
+    return bool(_device.get(lookup))
+
+
+def tool_group(name: str) -> tuple:
+    """The tools a config key stands for when a module declares it as a group.
+
+    One key in ``tools:`` may mean several tools - the code graph is nine
+    questions behind one name (``codegraph``: ``tools.codegraph_tools``), and a
+    config should not have to list them one by one. A key that is not a group is
+    a single tool, and answers an empty tuple.
+    """
+    lookup = TOOL_ALIASES.get(name, name)
+    if lookup in _eager_groups:
+        return tuple(_eager_groups[lookup])
+    _load_all_modules()
+    return tuple(_groups.get(lookup, ()))
+
+
+def group_of_tool(name: str) -> Optional[str]:
+    """The group key whose tools include *name*, or None.
+
+    Models name the tools they see (``codegraph_search``) where a config key is
+    expected; the group it belongs to is what such a name means.
+    """
+    lookup = TOOL_ALIASES.get(name, name)
+    _load_all_modules()
+    for key, names in {**_eager_groups, **_groups}.items():
+        if lookup in names:
+            return key
+    return None
 
 
 def _load_all_modules() -> None:
