@@ -719,3 +719,102 @@
 /* Plan & keys */
 .planBudget { list-style: none; margin: 0 0 var(--space-2, 8px); padding: 0; display: grid; gap: 4px; }
 .control--sm { padding-block: 2px; font-size: 0.85em; }
+
+/* -- voice ---------------------------------------------------------------- */
+/* Two sources per half (a local engine, a provider) as one segmented switch:
+   the active one reads as pressed, the other stays a quiet outline. */
+.voiceDeck {
+  display: grid;
+  gap: 16px;
+}
+
+.voiceCard .switch {
+  font-size: 13px;
+}
+
+.voiceSegmented {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  margin-bottom: 16px;
+}
+
+.segment {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms var(--ease), background 120ms var(--ease), color 120ms var(--ease);
+}
+
+.segment:hover {
+  border-color: var(--line-strong);
+}
+
+.segment.is-active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.segment__title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.segment__hint {
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.voiceGrid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+
+.voiceGrid + .voiceGrid {
+  margin-top: 14px;
+}
+
+/* Presets are a browse-and-click row, not a second form: keep them quiet. */
+.voicePresets {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+}
+
+.voicePresets__label {
+  color: var(--text-3);
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.voiceChip {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.voiceChip.is-active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.voiceAdvanced {
+  margin-top: 16px;
+}
+
+@media (max-width: 600px) {
+  .voiceSegmented,
+  .voiceGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

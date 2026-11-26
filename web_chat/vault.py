@@ -222,6 +222,23 @@ class Vault:
             raise VaultUnavailable(f"This server cannot store credentials: {SECRETS_KEY} is not set.")
         return self._cipher
 
+    # -- sealed payloads outside a user's row ------------------------------------
+    def seal_for(self, binding: str, payload: Mapping[str, Any]) -> bytes:
+        """Seal *payload* under *binding*: a name that must match to open it again.
+
+        For the secrets the accounts service keeps outside a user's row - an
+        invite's provider key above all: the user it is meant for does not exist
+        yet, so there is no "user|kind" to bind it to.
+        """
+        return self._need().seal(payload, binding)
+
+    def open_for(self, binding: str, token: Optional[bytes]) -> Optional[Dict[str, Any]]:
+        """The payload of a :meth:`seal_for` token, or None when it does not open
+        (another ``GRID_SECRETS_KEY``, another binding, or no vault at all)."""
+        if token is None or self._cipher is None:
+            return None
+        return self._cipher.open(bytes(token), binding)
+
     # -- writing -----------------------------------------------------------------
     def put_api_key(self, user_id: str, kind: str, secret: str) -> str:
         """Store the user's key for provider preset *kind*; the hint shown for it."""

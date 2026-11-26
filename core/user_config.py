@@ -60,8 +60,16 @@ ENV_DIR = "GRID_CONFIG_DIR"
 #: The environment file (secrets) that belongs to the operator, beside the layer.
 ENV_FILE = ".env"
 
-#: Files an adoption takes over when no explicit list is given.
-GLOBAL_FILES = ("routing.yaml", "catalog/models.yaml", "catalog/providers.yaml")
+#: Files an adoption takes over when no explicit list is given. Both routing
+#: documents count: the server starts with ``--routing deploy/routing.yaml``,
+#: and that one names the systems directory, the voice endpoints and the limits
+#: of every account - a git operation must not reach it either.
+GLOBAL_FILES = (
+    "routing.yaml",
+    "deploy/routing.yaml",
+    "catalog/models.yaml",
+    "catalog/providers.yaml",
+)
 
 #: Keys inside a document that name another YAML file to read.
 FILE_KEYS = ("providers_file", "models_file", "policy_file", "system_file")
@@ -296,6 +304,11 @@ def discover(root: Optional[Path] = None) -> List[Path]:
     base = (root or PROJECT_ROOT).resolve()
     pending = [base / name for name in GLOBAL_FILES]
     pending.append(base / DEFAULT_POLICY)
+    # Every shipped example is a live config as well: an operator starts a
+    # system from one and the web chat edits it in the layer. routing.yaml names
+    # only some of them, so the directory is walked rather than the list trusted
+    # - otherwise an example nobody routes yet stays a file git may rewrite.
+    pending.extend(sorted((base / "examples").glob("*/config.yaml")))
     seen: List[Path] = []
     known: set = set()
     while pending:

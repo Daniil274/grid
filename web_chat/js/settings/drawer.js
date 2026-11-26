@@ -20,6 +20,7 @@ import { CollectionEditor } from "./collection.js";
 import { SchemaKit, blankOf, child, rootSlot } from "./schema-form.js";
 import { TelegramPanel } from "./telegram.js";
 import { selectedModelKeys, setModelSelected } from "./model-selection.js";
+import { renderVoiceSettings } from "./voice.js";
 
 /** Settings shown on the General tab; the rest of `settings` is on Advanced. */
 const GENERAL_SETTINGS = [
@@ -40,6 +41,19 @@ const GENERAL_SETTINGS = [
   "tools_common_rules",
 ];
 
+/** Settings an account may change on its own version of a system. */
+const USER_SETTINGS = [
+  "default_agent",
+  "max_history",
+  "max_turns",
+  "agent_timeout",
+  "max_tool_output_tokens",
+  "max_tool_output",
+  "mcp_enabled",
+  "debug",
+  "tools_common_rules",
+];
+
 export class SettingsDrawer {
   /** @param {Record<string, HTMLElement>} nodes ids resolved by the caller */
   constructor(nodes, { onSaved } = {}) {
@@ -53,8 +67,8 @@ export class SettingsDrawer {
     this._bindChrome();
   }
 
-  async open() {
-    await this.load(this.target);
+  async open(target) {
+    await this.load(target ?? this.target);
     this.nodes.drawer.classList.add("is-open");
     showOverlay(this.nodes.drawer);
     document.body.classList.add("has-overlay");
@@ -94,7 +108,7 @@ export class SettingsDrawer {
 
   // -- chrome ------------------------------------------------------------
   _bindChrome() {
-    const { drawer, backdrop, closeButton, saveButton, reloadButton } = this.nodes;
+    const { drawer, backdrop, closeButton, saveButton, reloadButton, resetButton } = this.nodes;
     backdrop.addEventListener("click", () => this.close());
     closeButton.addEventListener("click", () => this.close());
     saveButton.addEventListener("click", () => this._save());
@@ -103,6 +117,7 @@ export class SettingsDrawer {
       await this.load(this.target);
       this._status("Re-read from disk.");
     });
+    resetButton?.addEventListener("click", () => this._reset());
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && drawer.classList.contains("is-open")) this.close();
     });
@@ -114,7 +129,9 @@ export class SettingsDrawer {
     const current = files.find((file) => file.key === target);
     const global = ["catalog", "models", "providers"].includes(current?.kind);
     this.nodes.title.textContent = global ? (current?.kind === "models" ? "Global models" : current?.kind === "providers" ? "Global providers" : "Routing and shared settings") : `System · ${current?.name ?? ""}`;
-    this.nodes.subtitle.textContent = current?.path ?? "";
+    // A user's files carry no server path: only their own edited document's name.
+    this.nodes.subtitle.textContent = current?.path || this.payload.meta?.config_path || "";
+    if (this.nodes.resetButton) this.nodes.resetButton.hidden = !this.payload.reset;
     replace(
       this.nodes.files,
       files.map((file) =>
@@ -155,12 +172,16 @@ export class SettingsDrawer {
         ["models", "Models", () => this._modelSelectionPane()],
         ["policy", "Policy", () => this._sectionsPane([["settings", "Settings", { only: ["action_policy", "proxy", "debug"] }], ["compact", "Context compaction"]])],
         ["users", "Users", () => this._sectionsPane([["user_limits", "User limits"], ["personal_agents", "Personal agents"], ["review", "Answer reviews"]])],
-        ["voice", "Voice", () => this._sectionsPane([["voice", "Voice"]])],
+        ["voice", "Voice", () => this._voicePane()],
         ["telegram", "Telegram", () => this._telegramPane()],
         ["yaml", "YAML", () => this._yamlPane()],
       ];
     }
-    return [
+    // An account edits its own version of a system: the forms every system
+    // has, and none of the operator's tabs (Telegram, the raw YAML, the
+    // server's policy, limits and routing).
+    const admin = this.payload.is_admin !== false;
+    const tabs = [
       ["general", "General", () => this._generalPane()],
       ["agents", "Agents", () => this._collectionPane("agents", "AgentConfig", "agent")],
       ["tools", "Tools", () => this._collectionPane("tools", "ToolConfig", "tool")],
@@ -170,20 +191,26 @@ export class SettingsDrawer {
         "advanced",
         "Advanced",
         () =>
-          this._sectionsPane([
-            ["settings", "Action policy, logging, images, project tools", { skip: GENERAL_SETTINGS }],
-            ["compact", "Context compaction"],
-            ["routing", "Routing between this system's agents"],
-            ["user_limits", "User limits"],
-            ["personal_agents", "Personal agents"],
-            ["review", "Answer reviews"],
-            ["voice", "Voice"],
-            ["scenarios", "Scenarios"],
-          ]),
+          this._sectionsPane(
+            admin
+              ? [
+                  ["settings", "Action policy, logging, images, project tools", { skip: GENERAL_SETTINGS }],
+                  ["compact", "Context compaction"],
+                  ["routing", "Routing between this system's agents"],
+                  ["user_limits", "User limits"],
+                  ["personal_agents", "Personal agents"],
+                  ["review", "Answer reviews"],
+                  ["voice", "Voice", () => this._voicePane()],
+                  ["scenarios", "Scenarios"],
+                ]
+              : [["compact", "Context compaction"], ["scenarios", "Scenarios"]],
+          ),
       ],
-      ["telegram", "Telegram", () => this._telegramPane()],
-      ["yaml", "YAML", () => this._yamlPane()],
     ];
+    if (admin) {
+      tabs.push(["telegram", "Telegram", () => this._telegramPane()], ["yaml", "YAML", () => this._yamlPane()]);
+    }
+    return tabs;
   }
 
   _renderTabs() {
@@ -209,6 +236,21 @@ export class SettingsDrawer {
     this.nodes.status.dataset.tone = tone;
   }
 
+  async _reset() {
+    if (!this.payload.reset) return;
+    if (!window.confirm(`Throw your version of ${this.target} away? The system as the server ships it applies again.`)) return;
+    try {
+      this._status("Resetting…");
+      this._accept(await api.resetSettings(this.target));
+      this._status("Back to the server's version.", "ok");
+      toast("Reset to the default system", { tone: "success" });
+      await this.onSaved?.();
+    } catch (error) {
+      this._status(error.message, "error");
+      toast(error.message, { tone: "error" });
+    }
+  }
+
   async _save() {
     try {
       this._status("Saving…");
@@ -230,6 +272,7 @@ export class SettingsDrawer {
   _refs() {
     const keys = (section) => () => Object.keys(this.config?.[section] ?? {});
     const models = () => selectedModelKeys(this.config, this.payload?.model_catalog);
+    const providers = () => Object.keys(this.payload?.provider_catalog ?? this.config?.providers ?? {});
     return {
       "settings.default_agent": { kind: "select", options: keys("agents") },
       "settings.allowed_models": { kind: "multi", options: models },
@@ -238,12 +281,14 @@ export class SettingsDrawer {
       "agents.*.tools": { kind: "multi", options: keys("tools") },
       "agents.*.base_prompt": { kind: "select", options: () => [...new Set(["base", ...keys("prompt_templates")()])] },
       "tools.*.target_agent": { kind: "select", options: keys("agents") },
-      "models.*.provider": { kind: "select", options: () => Object.keys(this.payload?.provider_catalog ?? this.config?.providers ?? {}) },
+      "models.*.provider": { kind: "select", options: providers },
       "compact.summary_model": { kind: "select", options: models },
       "routing.model": { kind: "select", options: models },
       "routing.default_system": { kind: "select", options: () => Object.keys(this.config?.routing?.systems ?? {}) },
       "personal_agents.models": { kind: "multi", options: models },
       "voice.decision_model": { kind: "select", options: models },
+      "voice.stt.provider": { kind: "select", options: providers },
+      "voice.tts.provider": { kind: "select", options: providers },
     };
   }
 
@@ -260,6 +305,7 @@ export class SettingsDrawer {
     const kit = this.kit;
     const root = this._slot();
     const meta = this.payload.meta ?? {};
+    const admin = this.payload.is_admin !== false;
     const facts = [
       ["Config file", meta.config_path],
       ["Agents", Object.keys(this.config.agents ?? {}).length],
@@ -268,6 +314,16 @@ export class SettingsDrawer {
       ["Your workspace", meta.workspace_path],
       ["Isolation", meta.isolation_enabled ? `on (${meta.container_id || "docker"})` : "off"],
     ];
+    if (!admin) {
+      // The server's settings (paths, proxy, isolation) are not an account's
+      // to change; the rest of the system's settings still are.
+      return [
+        this._card("General", "", kit.objectForm(kit.section("settings"), child(root, "settings"), ["settings"], { only: USER_SETTINGS })),
+        this._card("Runtime", "", h("div.factGrid", {}, facts.slice(1).map(([label, value]) =>
+          h("div.fact", {}, h("span.fact__label", { text: label }), h("span.fact__value", { text: String(value ?? "—") })),
+        ))),
+      ];
+    }
     return [
       this._card("General", "", kit.objectForm(kit.section("settings"), child(root, "settings"), ["settings"], { only: GENERAL_SETTINGS })),
       this._card(
@@ -321,6 +377,9 @@ export class SettingsDrawer {
     const kit = this.kit;
     const root = this._slot();
     return sections.map(([key, title, options]) => {
+      // A section may bring its own, purpose-built editor (Voice does): it
+      // writes into this.config itself, so Save still sends the whole file.
+      if (typeof options === "function") return options();
       const schema = kit.section(key);
       const slot = child(root, key);
       const body = schema.properties
@@ -328,6 +387,11 @@ export class SettingsDrawer {
         : kit.field(key, schema, slot, [key]);
       return this._card(title, options ? "" : schema.description ?? "", body);
     });
+  }
+
+  /** The Voice tab: local engines and providers, one understandable editor. */
+  _voicePane() {
+    return renderVoiceSettings({ config: this.config, payload: this.payload });
   }
 
   _collectionPane(section, defName, noun) {

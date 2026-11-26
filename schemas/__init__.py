@@ -1,6 +1,6 @@
 """Configuration and runtime data schemas."""
 
-from .config import MemoryConfig
+from .config import MemoryConfig, VoiceConfig, VoiceSttConfig, VoiceTtsConfig
 
 from .schemas import (
     AgentConfig,
@@ -26,6 +26,9 @@ from .schemas import (
     TextContent,
     ToolConfig,
     ToolType,
+    VoiceConfig,
+    VoiceSttConfig,
+    VoiceTtsConfig,
 )
 
 __all__ = [
@@ -53,4 +56,7 @@ __all__ = [
     "TextContent",
     "ToolConfig",
     "ToolType",
+    "VoiceConfig",
+    "VoiceSttConfig",
+    "VoiceTtsConfig",
 ]

@@ -9,7 +9,7 @@ import re
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from enum import Enum
 from .action_policy import ActionPolicyConfig
-from .config import MemoryConfig
+from .config import MemoryConfig, VoiceConfig, VoiceSttConfig, VoiceTtsConfig
 
 
 class ToolType(str, Enum):
@@ -164,6 +164,15 @@ class ProviderConfig(BaseModel):
             "(Sign in with ChatGPT, web_chat.chatgpt), or with the official Claude Code CLI login "
             "(auth: claude, core.claude_cli). ChatGPT uses the Responses API; Claude runs the CLI. "
             "Neither plan provider takes an API key from the environment"
+        ),
+    )
+    operator_only: bool = Field(
+        default=False,
+        description=(
+            "This provider serves the server's own calls only - the action policy's validator and "
+            "the auto-router - and is never available to a user's agents, however their plan is "
+            "configured. Its key is read from the operator's environment (core.credentials "
+            "OperatorCredentials) and never reaches a user's own credentials or config"
         ),
     )
     claude_binary: Optional[str] = Field(
@@ -789,6 +798,33 @@ class ReviewPolicy(BaseModel):
             "each such review is marked as opened by that admin and shown to the user"
         ),
     )
+    auto_analyze: bool = Field(
+        default=True,
+        description=(
+            "Whether a filed review is handed to the triage agents at once, without an admin "
+            "asking for the analysis first"
+        ),
+    )
+    first_request: str = Field(
+        default=(
+            "Разбери этот случай по материалам case/ и source/ и запиши предварительный "
+            "отчёт через save_triage_report."
+        ),
+        max_length=20000,
+        description=(
+            "The first message the triage agents get with a filed review. It must fit both an "
+            "answer reported in a chat and a report filed from a page of the site, so it names "
+            "no particular kind of case"
+        ),
+    )
+    config: str = Field(
+        default="examples/context-review/config.yaml",
+        description="The system config the triage agents run (the context-review system)",
+    )
+    agent: str = Field(default="reviewer", description="The agent of that config that triages a review")
+    max_running: int = Field(
+        default=2, ge=1, le=64, description="How many reviews the triage agents analyse at once"
+    )
 
 
 class GridConfig(BaseModel):
@@ -811,7 +847,10 @@ class GridConfig(BaseModel):
     agents: Dict[str, AgentConfig] = Field(default_factory=dict)
     prompt_templates: Dict[str, str] = Field(default_factory=dict)
     scenarios: Optional[Dict[str, Any]] = None
-    voice: Dict[str, Any] = Field(default_factory=dict, description="Local web speech and voice routing settings")
+    voice: VoiceConfig = Field(
+        default_factory=VoiceConfig,
+        description="Web speech (STT/TTS providers and models) and voice routing settings",
+    )
     routing: RoutingConfig = Field(default_factory=RoutingConfig, description="Automatic system and agent routing")
     personal_agents: PersonalAgentsPolicy = Field(
         default_factory=PersonalAgentsPolicy,

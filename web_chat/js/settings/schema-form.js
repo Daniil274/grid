@@ -371,11 +371,17 @@ function textArea(slot, node, required, rows) {
 
 function enumSelect(slot, values, fallback, required) {
   const current = slot.get();
+  // A value the schema does not list stays selected instead of showing the
+  // first option (a browser's select with no matching option picks one) and
+  // being written back as if the reader had chosen it.
+  const known = current == null || values.includes(current) ? values : [...values, current];
   const node = h(
     "select.control",
     {},
     required ? null : h("option", { value: "", selected: current == null }, `Default${fallback != null ? ` (${fallback})` : ""}`),
-    values.map((value) => h("option", { value, selected: value === current }, value)),
+    known.map((value) =>
+      h("option", { value, selected: value === current }, values.includes(value) ? value : `${value} (not listed)`),
+    ),
   );
   node.addEventListener("change", () => slot.set(node.value === "" ? undefined : node.value));
   return node;
@@ -422,9 +428,14 @@ function orderedPicker(slot, options) {
   const root = h("div.ordered");
   const read = () => {
     const value = slot.get();
-    return Array.isArray(value) ? [...value] : value ? [value] : [];
+    // A chain names each key once: a repeat is not a fallback, it is the same
+    // model twice, which the config schema refuses.
+    return Array.isArray(value) ? [...new Set(value)] : value ? [value] : [];
   };
-  const write = (items) => slot.set(items.length > 1 ? items : items[0] ?? "");
+  const write = (items) => {
+    const unique = [...new Set(items)];
+    slot.set(unique.length > 1 ? unique : unique[0] ?? "");
+  };
   const render = () => {
     const items = read();
     const move = (from, to) => {
