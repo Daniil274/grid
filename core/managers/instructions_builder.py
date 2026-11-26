@@ -13,6 +13,20 @@ from utils.path_utils import CONTAINER_WORKDIR
 
 logger = logging.getLogger("grid.instructions_builder")
 
+#: Platform sections that teach the server's own spaces and its download links
+#: (``web_chat/space.py``): untrue for a run whose tools act on a device.
+_SERVER_SPACE_SECTION_KEYS = frozenset({"chat_spaces", "workspace_file_links"})
+#: What such a section says, for a deployment that keyed it otherwise.
+_SERVER_SPACE_MARKERS = ("## Where you work", "/api/workspace/files/")
+
+
+def _server_space_section(section: PromptSection) -> bool:
+    """Whether *section* describes spaces and links only the server has."""
+    if (getattr(section, "key", "") or "") in _SERVER_SPACE_SECTION_KEYS:
+        return True
+    content = getattr(section, "content", "") or ""
+    return any(marker in content for marker in _SERVER_SPACE_MARKERS)
+
 
 class InstructionsBuilder:
     """
@@ -70,7 +84,7 @@ class InstructionsBuilder:
                 )
 
         if self.platform_sections:
-            sections.extend(self.platform_sections)
+            sections.extend(self._platform_sections_for_this_run(self.platform_sections))
 
         try:
             settings = self.config.get_memory_config() if hasattr(self.config, "get_memory_config") else None
@@ -209,6 +223,19 @@ class InstructionsBuilder:
 
         return "\n".join(context_parts)
 
+    def _platform_sections_for_this_run(self, sections: List[PromptSection]) -> List[PromptSection]:
+        """The deployment's sections that are true for the run being assembled.
+
+        A chat whose tools act on the user's device cannot reach the server's
+        own spaces (``/workspace``, ``/project``, ``/user``) or its download
+        links: the sections that teach them name paths that do not exist
+        there, so they are left out and the device's path section says where
+        the work really is (``_device_path_context``).
+        """
+        if self._execution_device() is None:
+            return list(sections)
+        return [section for section in sections if not _server_space_section(section)]
+
     def _config_value(self, name: str) -> Optional[str]:
         """One path setting of the config, or what the process has when it is absent.
 
@@ -269,6 +296,16 @@ class InstructionsBuilder:
                 "The device is Linux or macOS: paths use forward slashes (src/app.py) "
                 "and commands run in the shell."
             )
+        parts.extend(
+            [
+                "The task tracker (beads_*), long-term memory (memory_*) and the registry "
+                "of systems (systems_list) work on the server, not on the device: they "
+                "take server paths, and what they hold is not on that machine.",
+                "The server's own spaces - the workspace, the project's space and the "
+                "user's space on this machine - are not reachable from the device: do "
+                "not use the server's paths, and do not look for this chat's files there.",
+            ]
+        )
         parts.append(
             "A path outside the working folder is an action outside it: the user is "
             "asked to confirm it before it runs."
