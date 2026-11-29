@@ -27,6 +27,9 @@ class FakeContexts:
         chat = self.chats.get(context_id)
         return None if chat is None else {"id": context_id, "messages": list(chat["messages"]), "metadata": chat["metadata"]}
 
+    def has_context(self, context_id):
+        return context_id in self.chats
+
     def get_context_metadata(self, context_id):
         chat = self.chats.get(context_id)
         return dict(chat["metadata"]) if chat else {}

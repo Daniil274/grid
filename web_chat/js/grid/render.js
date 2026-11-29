@@ -762,6 +762,7 @@ export function renderOverview(container, map, { projectId = "", inspector = nul
       overviewSection(
         "Files",
         h("p.gridOverview__note", { text: `${total} top-level ${total === 1 ? "entry" : "entries"} · ${dirs} ${dirs === 1 ? "folder" : "folders"} · files are not verified artifacts` }),
+        text(map?.files?.note) ? h("p.gridOverview__note.gridOverview__note--source", { text: text(map.files.note) }) : null,
         map?.files_url ? h("a.gridOverview__link.gridOverview__link--button", { href: text(map.files_url), text: "Open the files" }) : h("p.gridOverview__note", { text: "The files of this project are not open to you." }),
         truncatedNote(map.files),
       ),

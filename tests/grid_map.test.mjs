@@ -925,6 +925,31 @@ test("the overview names what is blocked and what is working", () => {
   assert.match(text, /Map slice/, "a sub-project is a way in");
 });
 
+test("the overview says where files were read when it was not the project's own space", () => {
+  const overview = el("div");
+  const map = sampleMap({
+    files: {
+      available: true,
+      source: "chat",
+      note: "These are the files of its chat's space.",
+      items: [{ name: "notes.md", path: "notes.md", kind: "file", size: 4, modified: null }],
+      total: 1,
+      truncated: false,
+    },
+  });
+  renderOverview(overview, map, { projectId: "p1" });
+  assert.match(textOf(overview), /files of its chat's space/);
+});
+
+test("an unreadable files section never shows a fallback note as if it were data", () => {
+  const overview = el("div");
+  const map = sampleMap({
+    files: { available: false, reason: "no folder", reason_code: "no_space", note: "IGNORED", items: [] },
+  });
+  renderOverview(overview, map, { projectId: "p1" });
+  assert.doesNotMatch(textOf(overview), /IGNORED/);
+});
+
 test("the breadcrumb links the path, the project last and unlinked", () => {
   const crumb = el("div");
   renderBreadcrumb(crumb, sampleMap(), { projectId: "p1" });

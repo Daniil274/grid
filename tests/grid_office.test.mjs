@@ -46,7 +46,8 @@ const build = (map = snapshot(), options = {}) => createOfficeModel(createScene(
 test("empty/unavailable offices still frame a finite recognisable cutaway", () => {
   for (const map of [{}, { project: { id: "empty" }, tasks: { available: false }, files: { available: false }, chats: { items: [] } }]) {
     const model = build(map);
-    assert.equal(model.zones.length, 4);
+    assert.equal(model.zones.length, 7);
+    assert.deepEqual(model.zones.filter((zone) => zone.id.startsWith("zone:task-")).map((zone) => zone.id).sort(), ["zone:task-done", "zone:task-progress", "zone:task-queue"]);
     assert.ok(model.parts.some((part) => part.role === "floor"));
     assert.ok(model.parts.some((part) => part.role === "back-wall"));
     assert.ok([...model.bounds.min, ...model.bounds.max].every(Number.isFinite));
@@ -78,7 +79,11 @@ test("layout is deterministic under source order, status and selected detail cha
   map.tasks.items[0].state = "closed";
   map.chats.items[0].active = false;
   const after = build(map, { chatDetails: { a: detail() }, selectedId: "chat:a", detailChatIds: ["a"] });
-  for (const [id, position] of Object.entries(places(first))) assert.deepEqual(places(after)[id], position, id);
+  // Desks and files keep their places; a task now moves to its board column.
+  for (const [id, position] of Object.entries(places(first)).filter(([id]) => !id.startsWith("task:"))) {
+    assert.deepEqual(places(after)[id], position, id);
+  }
+  assert.ok(places(after)["task:a"][0] > 8.5, "a closed task moves to the done column");
 });
 
 test("only the selected desk displays already-loaded real detail", () => {
@@ -162,7 +167,7 @@ test("large bounded snapshots stay finite, complete and explicit about truncatio
   assert.match(model.summary.snapshot, /tasks 300\/1200.*chats 50\/80.*files 100\/400/);
   assert.ok(model.parts.length < 5000);
   assert.ok(model.parts.every((part) => [...part.position, ...part.size].every(Number.isFinite)));
-  assert.equal(MAX_OFFICE_LABELS, 24);
+  assert.equal(MAX_OFFICE_LABELS, 36);
 });
 
 test("tool categories never infer an effect, and invalid containers fail readably", () => {
@@ -181,4 +186,71 @@ test("Office sources use no network, assets, innerHTML, continuous frame loop or
   assert.match(renderer, /scheduler.dispose\(\)/);
   assert.match(renderer, /transition.setReducedMotion/);
   assert.match(renderer, /gl.drawElementsInstanced/);
+});
+
+test("a monitor screen faces the seated worker and its metal back faces away", () => {
+  const model = build();
+  for (const chat of model.nodes.filter((node) => node.kind === "chat")) {
+    const own = model.parts.filter((part) => part.nodeId === chat.id);
+    const screen = own.find((part) => part.role === "monitor");
+    const back = own.find((part) => part.role === "monitor-back");
+    const status = own.find((part) => part.role === "monitor-status");
+    const head = own.find((part) => part.role === "worker-head");
+    assert.ok(screen && back && status && head, `${chat.id} has a full monitor and a worker`);
+    assert.ok(head.position[2] > screen.position[2], `${chat.id}: the screen is on the worker's side`);
+    assert.ok(screen.position[2] > back.position[2], `${chat.id}: the metal shell sits behind the screen`);
+    assert.ok(status.position[2] <= back.position[2] + 0.01, `${chat.id}: the status lamp reads from the back/top shell`);
+  }
+});
+
+test("subagents become helper desks around their chat with delegation routes", () => {
+  const map = snapshot();
+  map.chats.items[0].last_step = { title: "Reading the map", status: "running" };
+  map.chats.items[0].subagents = [
+    { context_id: "s1", label: "Scout", status: "running", task_id: "a" },
+    { context_id: "s2", label: "Writer", status: "completed" },
+  ];
+  map.chats.items[0].active_agents = 1;
+  const model = build(map);
+  assert.equal(model.parts.filter((part) => part.role === "sub-worker-head").length, 2);
+  assert.equal(model.parts.filter((part) => part.role === "subdesk-top").length, 2);
+  assert.equal(model.parts.filter((part) => part.role === "sub-monitor").length, 2);
+  assert.equal(model.parts.filter((part) => part.role === "sub-chair").length, 2);
+  const helpers = model.nodes.filter((node) => node.kind === "subagent");
+  assert.equal(helpers.length, 2);
+  assert.ok(helpers.every((node) => node.position.every(Number.isFinite)));
+  assert.ok(model.routes.some((route) => route.kind === "delegates" && /Scout/.test(route.relation)));
+  const chat = model.nodes.find((node) => node.id === "chat:a");
+  assert.match(officeObjectLabel(chat), /Reading the map/);
+  assert.match(officeObjectLabel(chat), /2 subagents/);
+  const scout = helpers.find((node) => /Scout/.test(node.title));
+  assert.equal(scout.status.tone, "active");
+  assert.match(officeObjectLabel(scout), /Scout/);
+});
+
+test("the task board has three kanban columns and highlights running work", () => {
+  const map = snapshot();
+  map.tasks.items.push({ id: "e", title: "Running now", state: "in_progress", status: "in_progress", priority: 2 });
+  map.tasks.total = 5;
+  const model = build(map);
+  const at = (id) => model.nodes.find((node) => node.id === id).position;
+  assert.ok(at("task:a")[0] < -8.5, "queue is left");
+  assert.ok(at("task:e")[0] > -8.5 && at("task:e")[0] < 8.5, "in progress is centre");
+  assert.ok(at("task:c")[0] > 8.5, "done is right");
+  assert.ok(at("task:e")[2] > at("task:a")[2], "the running column is pushed forward");
+  assert.equal(model.parts.filter((part) => part.role === "board-divider").length, 2);
+  assert.ok(model.parts.some((part) => part.role === "task-active-frame" && part.nodeId === "task:e"));
+  assert.match(model.zones.find((zone) => zone.id === "zone:task-queue").title, /OPEN \/ QUEUE · 3/);
+  assert.match(model.zones.find((zone) => zone.id === "zone:task-progress").title, /IN PROGRESS · 1/);
+  assert.match(model.zones.find((zone) => zone.id === "zone:task-done").title, /DONE \/ CLOSED · 1/);
+});
+
+test("an unreadable file slice never claims zero files", () => {
+  const map = snapshot();
+  map.files = { available: false, note: "workspace disk not mounted" };
+  const model = build(map);
+  const zone = model.zones.find((entry) => entry.id === "zone:files");
+  assert.match(zone.title, /unavailable/);
+  assert.doesNotMatch(zone.title, /· 0$/);
+  assert.match(zone.note, /files unavailable · workspace disk not mounted/);
 });

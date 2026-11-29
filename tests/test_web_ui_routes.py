@@ -401,3 +401,49 @@ def test_the_conversation_list_names_the_calls_waiting_for_approval():
 
     assert listed["ctx-a"]["awaiting_approval"] == [{"approval_id": "r1", "tool": "bash_tool", "created_at": 1.0}]
     assert listed["ctx-b"]["awaiting_approval"] == []
+
+
+def test_a_new_chat_can_be_created_where_the_user_works():
+    """The page creates the chat already on the node, in that node's folder.
+
+    "New chat" used to start on the server whatever the chat on screen was
+    doing, so its first turn could run here - and the chip said Cloud. The
+    choice now travels with the creation, and the answer says what the server
+    made of it (a device that went away leaves the chat on the server).
+    """
+    space, manager, client = _chat_server_with_contexts()
+    calls = []
+
+    def set_execution_target(context_id, target, workdir=None):
+        # An omitted folder is "the one this target was left in", never "".
+        calls.append((context_id, target, workdir))
+        manager.update_context_metadata(
+            context_id,
+            {"execution_target": target, "execution_workdir": workdir or ""},
+        )
+        return True
+
+    def execution_target(context_id):
+        metadata = manager.get_context_metadata(context_id) or {}
+        return {
+            "target": metadata.get("execution_target", "cloud"),
+            "workdir": metadata.get("execution_workdir", ""),
+            "workdirs": {},
+            "devices": [],
+        }
+
+    space.set_execution_target = set_execution_target
+    space.execution_target = execution_target
+
+    answer = client.post(
+        "/api/chat/conversations",
+        json={"execution_target": "device:dev-1", "execution_workdir": "/home/user/proj/src"},
+    ).json()
+    assert calls == [(answer["id"], "device:dev-1", "/home/user/proj/src")]
+    assert answer["execution"]["target"] == "device:dev-1"
+    assert answer["execution"]["workdir"] == "/home/user/proj/src"
+
+    # A chat created without a choice moves nothing and says so.
+    plain = client.post("/api/chat/conversations", json={}).json()
+    assert plain["execution"] is None
+    assert [call[0] for call in calls] == [answer["id"]]

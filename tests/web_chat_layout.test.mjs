@@ -157,3 +157,164 @@ test("a task card never lays its rows out wider than the card", async () => {
   // Rows that wrap keep their place instead of starting at the left edge.
   assert.ok(has(mediaRule(css, "(max-width: 640px)", ".taskCard__actions .lazyMenu"), "margin-left: auto"));
 });
+
+test("the chips in the topbar keep their glyphs inside the pill", async () => {
+  // The workdir chip was two bare glyphs, and on the phone they hung out of
+  // the pill: 14px glyphs drawn at stroke 0.99px with a folder whose box sat
+  // half a unit below centre, a chevron turned by `rotate(90deg)` (7x3.5px
+  // against the folder's 10.5x8.75) and 12/10px padding that leaned left.
+  const [layout, targets] = await Promise.all([read("layout.css"), read("targets.css")]);
+  const chip = rule(layout, ".routeChip");
+  assert.ok(has(chip, "overflow: hidden"), "a shrinking chip clips instead of spilling its glyphs");
+  assert.ok(has(chip, "padding: 5px 12px"), "the pill is even on both sides");
+  assert.ok(has(chip, "gap: 8px"), chip);
+  assert.ok(has(chip, "flex: 0 1 auto"), chip);
+
+  // Both glyphs sit in the same square box, whatever the path draws inside.
+  for (const [css, selector] of [[targets, ".routeChip__icon"], [layout, ".routeChip__chevron"]]) {
+    const box = rule(css, selector);
+    assert.ok(has(box, "display: inline-flex"), `${selector}: ${box}`);
+    assert.ok(has(box, "flex: 0 0 16px"), `${selector}: ${box}`);
+    assert.ok(has(box, "width: 16px"), `${selector}: ${box}`);
+    assert.ok(has(box, "height: 16px"), `${selector}: ${box}`);
+    assert.ok(has(box, "align-items: center"), `${selector}: ${box}`);
+    assert.ok(has(box, "justify-content: center"), `${selector}: ${box}`);
+  }
+  assert.doesNotMatch(rule(layout, ".routeChip__chevron"), /rotate/, "the chevron is drawn down, not turned");
+
+  // The compact chip - whose text is gone - keeps the same even padding.
+  assert.ok(has(rule(targets, ".routeChip.is-compact"), "padding: 5px 10px"));
+
+  // The folder glyph spans y 5..19 and x 3..21: centred on (12, 12), so it
+  // lines up with the chevron beside it, with a tab tall enough to read.
+  const icons = await readFile(new URL("../web_chat/js/ui/icons.js", import.meta.url), "utf8");
+  const glyph = (name) => icons.match(new RegExp(`\\b${name}:\\s*"([^"]+)"`))?.[1];
+  assert.equal(glyph("folder"), "M3 7a2 2 0 0 1 2-2h4.2l2 2.6H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z");
+  assert.equal(glyph("chevronDown"), "M6 9l6 6 6-6");
+});
+
+test("the folder popover shows the whole path instead of clipping it", async () => {
+  // The popover was one flex row - Up, the path, Refresh, "Use this folder" -
+  // and on a phone the path got ~100px of it, so the ellipsis cut the end:
+  // the bar said "/root/Gri…", the one part a person reads to know where they
+  // are. The path now owns a wrapping row of crumbs, the buttons a row of
+  // their own, and the two forms are folded away.
+  const css = await read("targets.css");
+
+  const bar = rule(css, ".workdirBar");
+  assert.ok(has(bar, "display: flex"), bar);
+  assert.doesNotMatch(bar, /nowrap/, bar);
+
+  const path = rule(css, ".workdirPath");
+  assert.ok(has(path, "flex-wrap: wrap"), path);
+  assert.ok(has(path, "min-width: 0"), path);
+  assert.ok(has(path, "overflow-wrap: anywhere"), path);
+  assert.doesNotMatch(path, /text-overflow:\s*ellipsis/, "the path is never cut: " + path);
+  assert.doesNotMatch(path, /white-space:\s*nowrap/, "the path wraps instead of running off: " + path);
+
+  // Each segment is whole and clickable; the folder shown is plain text.
+  assert.ok(has(rule(css, ".workdirPath__crumb"), "display: inline-flex"));
+  assert.ok(has(rule(css, ".workdirPath__sep"), "user-select: none"));
+  assert.ok(has(rule(css, ".workdirPath__seg.is-current"), "font-weight: 600"));
+  assert.ok(has(rule(css, "button.workdirPath__seg:hover,\nbutton.workdirPath__seg:focus-visible"), "background: var(--bg-3)"));
+
+  // The buttons never squeeze the path: hint on its own line, primary right.
+  const actions = rule(css, ".workdirActions");
+  assert.ok(has(actions, "flex-wrap: wrap"), actions);
+  assert.ok(has(rule(css, ".workdirHint"), "flex: 1 1 100%"));
+  assert.ok(has(rule(css, ".workdirActions__use"), "margin-left: auto"));
+
+  // The folder the chat works in is marked, and its button is not a question.
+  assert.ok(has(rule(css, ".workdirRow.is-current .workdirRow__open"), "background: var(--bg-3)"));
+
+  // The two forms are folded: the folder list is the reason for the popover.
+  assert.ok(has(rule(css, ".workdirMore"), "border-top: 1px solid var(--line)"));
+  assert.ok(has(rule(css, ".workdirMore__summary"), "cursor: pointer"));
+  assert.ok(has(rule(css, ".workdirForm .field"), "flex: 1 1 180px"));
+});
+
+/** Every body the selector has in the matching media blocks, in order. */
+function mediaRules(css, query, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(?:^|\\})\\s*${escaped}\\s*\\{([^}]*)\\}`, "gm");
+  return mediaBlocks(css, query).flatMap((block) => [...block.matchAll(pattern)].map((match) => match[1]));
+}
+
+test("the folder popover opens under the bar on a phone, never off the screen", async () => {
+  const css = await read("targets.css");
+  const query = "(max-width: 720px)";
+  // Declarations only: the comments below explain the two traps by name, and
+  // reading them as CSS would make the "not fixed, not at the bottom" checks
+  // pass for the wrong reason (and fail for the wrong one).
+  const plain = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "");
+  const block = plain(mediaBlocks(css, query).join("\n"));
+
+  // `.topbar` carries a `backdrop-filter` (styles/layout.css), and an element
+  // with one is the containing block of its `position: fixed` children: the
+  // bottom sheet measured `bottom: 0` against the bar's lower edge and hung
+  // above the top of the screen (y = -281..50 on a 390x844 phone), leaving one
+  // 50px strip of it visible. Both popovers hang from the bar and open down.
+  const shared = /\.popover--target,\s*\.popover--workdir\s*\{([^}]*)\}/.exec(block);
+  assert.ok(shared, "both popovers hang from the bar on a phone");
+  const body = shared[1];
+  assert.ok(has(body, "top: calc(100% + 6px)"), body);
+  assert.ok(has(body, "left: 12px"), body);
+  assert.ok(has(body, "right: 12px"), body);
+  assert.ok(has(body, "width: auto"), body);
+  assert.ok(has(body, "max-height: calc(100dvh - 80px)"), body);
+  assert.ok(!has(body, "position: fixed"), body);
+
+  // No popover of the bar is fixed or reaches for the bottom edge: that is
+  // what put it behind the top of the screen.
+  assert.ok(
+    !/\.popover[^{},]*\{[^}]*position:\s*fixed/.test(block),
+    "no popover is position: fixed inside a bar with a backdrop-filter",
+  );
+  for (const panel of [...mediaRules(plain(css), query, ".popover--workdir"), ...mediaRules(plain(css), query, ".popover--target")]) {
+    assert.ok(!has(panel, "position: fixed"), panel);
+    assert.ok(!has(panel, "bottom: 0"), panel);
+  }
+
+  // A column: the head, the path and the buttons stay where they are and one
+  // scroll - the list - is what moves.
+  const open = mediaRule(css, query, ".popover--workdir.is-open");
+  assert.ok(has(open, "display: flex"), open);
+  assert.ok(has(open, "flex-direction: column"), open);
+  assert.ok(has(open, "overflow: hidden"), open);
+
+  const list = mediaRule(css, query, ".popover--workdir .workdirList");
+  assert.ok(has(list, "overflow-y: auto"), list);
+  assert.ok(has(list, "min-height: 0"), list);
+
+  // Three lines of crumbs at most, and then the path scrolls inside its box.
+  assert.match(mediaRule(css, query, ".popover--workdir .workdirPath"), /max-height: calc\(3 \* 1\.5em \+ 12px\)/);
+  // The one thing to press takes its own line under the path.
+  assert.ok(has(mediaRule(css, query, ".popover--workdir .workdirActions__use"), "flex: 1 1 100%"));
+});
+
+test("the folder popover keeps every id the chat's code drives", async () => {
+  const html = await readFile(new URL("../web_chat/index.html", import.meta.url), "utf8");
+  const popover = html.slice(html.indexOf('id="workdir-popover"'), html.indexOf('id="workdir-status"'));
+  // The path, the actions and the forms are there under the ids js/main.js
+  // hands to the picker - the redesign is markup, not a new contract.
+  for (const id of [
+    "workdir-up",
+    "workdir-path",
+    "workdir-copy",
+    "workdir-hint",
+    "workdir-reload",
+    "workdir-use",
+    "workdir-bookmarks",
+    "workdir-list",
+    "workdir-more",
+    "workdir-new-form",
+    "workdir-new",
+    "workdir-path-form",
+    "workdir-input",
+  ]) {
+    assert.ok(popover.includes(`id="${id}"`), id);
+  }
+  // The rare way through is folded, and both forms live inside it.
+  assert.equal((popover.match(/<details/g) ?? []).length, 1);
+  assert.equal((popover.match(/class="workdirForm"/g) ?? []).length, 2);
+});

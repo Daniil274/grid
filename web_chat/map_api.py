@@ -64,6 +64,7 @@ from web_chat.plan_board import latest_plan
 from web_chat.session import (
     ACTIVITY_SUMMARY_LIMIT,
     ACTIVITY_TITLE_LIMIT,
+    CONTEXT_ROOT_ID,
     public_activity,
 )
 from web_chat.space import SPACE_ID
@@ -83,6 +84,32 @@ FILES_LIMIT = 100
 STEPS_LIMIT = 3
 STEP_TITLE_LIMIT = 120
 TASK_LINKS_LIMIT = 50
+
+#: Where ``orchestrate`` keeps the executors of one conversation, by their
+#: context id (``tools.orchestrator_tools.EXECUTORS_KEY``). The name is
+#: repeated rather than imported: a map is drawn without loading the agent
+#: runtime for one metadata key, and a test holds the two names equal.
+ORCHESTRATE_EXECUTORS_KEY = "orchestrate_executors"
+
+#: How many sub-agents one chat's summary names: the desks of its office.
+SUBAGENTS_LIMIT = 12
+
+#: How many of a project's chats the files section looks into when the
+#: project's own space holds nothing visible: with chat spaces, a chat's own
+#: space is where its work really is.
+FILES_CHATS_LOOKED_AT = 5
+
+#: Where the files and tasks of a project were read: its own space, the space
+#: of one of its chats, or the workspace a one-user server works in.
+SOURCE_PROJECT = "project"
+SOURCE_CHAT = "chat"
+SOURCE_WORKSPACE = "workspace"
+
+#: Why those other places were read: one sentence for a person, never a path.
+CHAT_FILES_NOTE = "This project's own space holds nothing yet: these are the files of its chat's space."
+WORKSPACE_FILES_NOTE = (
+    "This server works in one folder for its user: these are the files of that workspace."
+)
 
 #: A chat's detail is loaded lazily, apart from the lightweight map, and each
 #: of its sections is bounded on its own: the newest messages and runs, and
@@ -144,6 +171,121 @@ FILE_KINDS = ("dir", "file", "link", "other")
 #: (``turn``) or one its plan holds from earlier (``plan``).
 TURN_RELATION = "turn"
 PLAN_RELATION = "plan"
+
+
+def _subagent_entry(
+    context_id: Any, label: Any, status: Any, *, source: str, parent_id: Any = None,
+    task_id: Any = None,
+) -> Optional[dict[str, Any]]:
+    """One sub-agent as the office may draw it, or None when it cannot be named."""
+    name = _detail_id(context_id)
+    if name is None:
+        return None
+    return {
+        "context_id": name,
+        "label": _detail_text(label, STEP_TITLE_LIMIT) or name,
+        # A status is one of the trace's own words or nothing at all.
+        "status": _detail_text(status, 24) or None,
+        "parent_id": _detail_id(parent_id),
+        # The tracked task it works on, when anything said which one.
+        "task_id": _detail_text(task_id, 64) or None,
+        # Where the map learned about it: an executor of the conversation's
+        # orchestrate book, or an agent step of the turn's own trace.
+        "source": source,
+    }
+
+
+def _book_subagents(metadata: dict[str, Any]) -> List[dict[str, Any]]:
+    """The executors a chat started, as the office should see their desks.
+
+    ``orchestrate`` keeps them in the conversation's metadata
+    (:data:`ORCHESTRATE_EXECUTORS_KEY`): what each was made for, how its run
+    ended and the tasks it claimed. Only those facts leave here - never the
+    instructions, tools or init_tools the record also holds - and each entry
+    is bounded like any other name of the map. Newest first, like the book.
+    """
+    book = metadata.get(ORCHESTRATE_EXECUTORS_KEY)
+    if not isinstance(book, dict):
+        return []
+    shown: List[dict[str, Any]] = []
+    for handle, record in reversed(list(book.items())):
+        if not isinstance(record, dict):
+            continue
+        bindings = record.get("task_bindings")
+        task_id = None
+        if isinstance(bindings, list):
+            for binding in bindings:
+                if isinstance(binding, dict) and isinstance(binding.get("bead_id"), str):
+                    task_id = binding["bead_id"]
+                    break
+        entry = _subagent_entry(
+            record.get("context_id") or handle,
+            record.get("label") or record.get("task"),
+            record.get("status"),
+            source="executor",
+            task_id=record.get("bead_id") or task_id,
+        )
+        if entry is not None:
+            shown.append(entry)
+        if len(shown) >= SUBAGENTS_LIMIT:
+            break
+    return shown
+
+
+def _trace_subagents(activity: dict[str, Any]) -> List[dict[str, Any]]:
+    """The sub-agents the chat's own trace shows: one context per ``agent`` step.
+
+    :func:`web_chat.session.public_activity` already projects the hierarchy and
+    its labels; the root context is the turn's own agent, not a sub-agent, so
+    it is left out here.
+    """
+    shown: List[dict[str, Any]] = []
+    for context in activity.get("contexts") or []:
+        if not isinstance(context, dict) or context.get("id") == CONTEXT_ROOT_ID:
+            continue
+        entry = _subagent_entry(
+            context.get("id"),
+            context.get("label"),
+            context.get("status"),
+            source="trace",
+            parent_id=context.get("parent_id"),
+        )
+        if entry is not None:
+            shown.append(entry)
+        if len(shown) >= SUBAGENTS_LIMIT:
+            break
+    return shown
+
+
+def _last_step(activity: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The newest public step of the chat's work, or None when it did nothing yet.
+
+    Only where the step is and what it is doing leaves here: its id, kind,
+    status, title and timings. A message's narration (``summary``) and its
+    file chips belong to the chat's own detail, not to a summary a page shows
+    for every desk at once.
+    """
+    items = activity.get("items")
+    if not isinstance(items, list):
+        return None
+    for item in reversed(items):
+        if not isinstance(item, dict):
+            continue
+        context_id = _detail_id(item.get("context_id"))
+        return {
+            "id": _detail_id(item.get("id")),
+            "kind": _detail_text(item.get("kind"), 24) or None,
+            "title": _detail_text(item.get("title"), STEP_TITLE_LIMIT) or None,
+            "status": _detail_text(item.get("status"), 24) or None,
+            "at_ms": item.get("at_ms") if isinstance(item.get("at_ms"), (int, float)) else None,
+            "duration_ms": (
+                item.get("duration_ms")
+                if isinstance(item.get("duration_ms"), (int, float))
+                else None
+            ),
+            "context_id": context_id,
+        }
+    return None
 
 
 class ReasonCode(str, Enum):
@@ -291,6 +433,53 @@ def _project_space(space: Any, project_id: str) -> Optional[Path]:
     return Path(project_spaces) / project_id
 
 
+def _workspace(space: Any) -> Optional[Path]:
+    """The directory a one-user server works in, when that is where work is.
+
+    Only a space without per-project spaces has one workspace for everything:
+    there the project's work really is the workspace, and a map that answered
+    "no files" for it would be wrong. With chat spaces on, the workspace is
+    the user's own folder and not any one project's: it is not read here.
+    """
+    if getattr(space, "chat_spaces", False):
+        return None
+    path = getattr(space, "workspace_path", None)
+    return Path(path) if path else None
+
+
+def _chat_space(space: Any, project_id: str, chat_id: str) -> Optional[Path]:
+    """The directory of chat *chat_id*'s own space, when it has one of this project.
+
+    ``chat_roots`` is the space's own answer to "where does this chat work",
+    so the map never guesses a layout: no chat space, no chat spaces at all or
+    a chat of another project all answer None. Nothing is created - the map
+    only reads.
+    """
+    roots_of = getattr(space, "chat_roots", None)
+    if not callable(roots_of):
+        return None
+    try:
+        roots = roots_of(chat_id)
+    except Exception:  # noqa: BLE001 - an unreadable chat space is no file source
+        logger.debug("map: no chat space for a chat of %s", project_id, exc_info=True)
+        return None
+    if roots is None or getattr(roots, "project_id", None) != project_id:
+        return None
+    chat = getattr(roots, "chat", None)
+    return Path(chat) if chat else None
+
+
+def _readable_directory(directory: Optional[Path]) -> Optional[Path]:
+    """*directory* when it is a directory this server may read, else None."""
+    if directory is None:
+        return None
+    try:
+        info = os.lstat(directory)
+    except OSError:
+        return None
+    return directory if stat.S_ISDIR(info.st_mode) else None
+
+
 def _own_tracker(directory: Optional[Path]) -> Optional[Path]:
     """The database the project keeps for itself, or None when it keeps none.
 
@@ -356,16 +545,43 @@ def _no_tasks(code: ReasonCode, message: Optional[str] = None) -> dict[str, Any]
     """An empty tasks section: the map's own sentence, or the tracker's words."""
     return {"available": False, "reason": message or REASON_TEXT[code],
             "reason_code": code.value,
+            # Nothing was read, so nothing names a place it was read from.
+            "source": None,
             "items": [], "total": 0,
             "truncated": False, "counts": _counts([])}
 
 
+async def _tracker_source(space: Any, project_id: str) -> tuple[Optional[Path], Optional[str]]:
+    """Where this project's tracker is read from, and which space that is.
+
+    Its own space first, exactly: a project's space keeps its own database and
+    a neighbour's is never walked up to (:func:`_own_tracker`). Where the
+    server keeps no space per project - a one-user server, a device - the
+    workspace is where the work and its tracker are, and it is the only place
+    left to look. Ownership is still proven by the caller's prefix check: a
+    workspace tracker holding another project's tasks answers
+    ``foreign_tracker`` and shows none of them.
+    """
+    directory = _project_space(space, project_id)
+    if directory is not None and await asyncio.to_thread(_own_tracker, directory) is not None:
+        return directory, SOURCE_PROJECT
+    workspace = _workspace(space)
+    if workspace is not None and await asyncio.to_thread(_own_tracker, workspace) is not None:
+        return workspace, SOURCE_WORKSPACE
+    return None, None
+
+
 async def _tasks(space: Any, project_id: str) -> TasksSlice:
     """The project's own tracker as the map's task items, bounded and sorted by age."""
-    directory = _project_space(space, project_id)
+    directory, source = await _tracker_source(space, project_id)
     if directory is None:
-        return TasksSlice(_no_tasks(ReasonCode.NO_SPACE), ReasonCode.NO_SPACE)
-    if await asyncio.to_thread(_own_tracker, directory) is None:
+        # No tracker anywhere this project's work could be: the map says which
+        # of the two it is - no space at all, or a space without a tracker.
+        nowhere = _project_space(space, project_id) is None and _readable_directory(
+            _workspace(space)
+        ) is None
+        if nowhere:
+            return TasksSlice(_no_tasks(ReasonCode.NO_SPACE), ReasonCode.NO_SPACE)
         return TasksSlice(_no_tasks(ReasonCode.NO_TRACKER), ReasonCode.NO_TRACKER)
     try:
         answer = await asyncio.wait_for(
@@ -405,6 +621,9 @@ async def _tasks(space: Any, project_id: str) -> TasksSlice:
         "available": True,
         "reason": None,
         "reason_code": None,
+        # Which folder these tasks were read from: the project's own space or
+        # the workspace a one-user server works in.
+        "source": source,
         "items": items[:TASKS_LIMIT],
         "total": len(items),
         "truncated": len(items) > TASKS_LIMIT,
@@ -468,9 +687,14 @@ def _chats(space: Any, project_id: str) -> dict[str, Any]:
                 running = bool(turns.is_running(chat_id))
             except Exception:  # noqa: BLE001
                 running = False
-        _, _, links, links_total, link_counts = _activity(
+        activity, _, links, links_total, link_counts = _activity(
             space, chat_id, project_id, running=running
         )
+        # Who and what works on this chat right now: the executors of its
+        # orchestrate book and the sub-agents its own trace shows. Both are
+        # bounded, payload-free names, so a desk of the office tells a person
+        # what happens on it without opening the chat's detail.
+        subagents = _book_subagents(metadata) + _trace_subagents(activity)
         items.append(
             {
                 "chat_id": chat_id,
@@ -481,6 +705,13 @@ def _chats(space: Any, project_id: str) -> dict[str, Any]:
                 "task_links": links,
                 "task_links_total": links_total,
                 "task_link_counts": link_counts,
+                # The newest public step: the action the desk is doing.
+                "last_step": _last_step(activity),
+                # Its sub-agents, newest first, and how many of them work now.
+                "subagents": subagents[:SUBAGENTS_LIMIT],
+                "active_agents": sum(
+                    1 for entry in subagents if entry.get("status") == "running"
+                ),
             }
         )
     # The running chats above the idle ones; newest first; the id breaks a tie.
@@ -651,17 +882,34 @@ def _file_counts(items: List[dict[str, Any]]) -> dict[str, int]:
 
 def _no_files(code: ReasonCode) -> dict[str, Any]:
     return {"available": False, "reason": REASON_TEXT[code], "reason_code": code.value,
+            # Nothing was read, so nothing names a place it was read from.
+            "source": None,
+            "note": None,
             "items": [], "total": 0, "truncated": False,
             "counts": _file_counts([])}
 
 
-def _listing(entries: List[dict[str, Any]]) -> dict[str, Any]:
-    items = []
+def _visible(entries: List[Any]) -> List[dict[str, Any]]:
+    """The entries a map may show: a named file, never tool state or a dot entry."""
+    shown: List[dict[str, Any]] = []
     for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         name = str(entry.get("name") or "")
         # Tools keep their state in hidden folders; they are not the project's files.
         if not name or name.startswith("."):
             continue
+        shown.append(entry)
+    return shown
+
+
+def _listing(
+    entries: List[dict[str, Any]], *, source: str, note: Optional[str] = None
+) -> dict[str, Any]:
+    """The files section of one folder: its entries, and where they were read."""
+    items = []
+    for entry in _visible(entries):
+        name = str(entry.get("name") or "")
         kind = entry.get("kind") if entry.get("kind") in FILE_KINDS else "other"
         items.append(
             {
@@ -677,6 +925,12 @@ def _listing(entries: List[dict[str, Any]]) -> dict[str, Any]:
         "available": True,
         "reason": None,
         "reason_code": None,
+        # Which folder this is: the project's own space, a chat's space, or the
+        # workspace a one-user server works in.
+        "source": source,
+        # One sentence for a person: why these files, when it is not the
+        # project's own space that was read. Never a path.
+        "note": note,
         "items": items[:FILES_LIMIT],
         "total": len(items),
         "truncated": len(items) > FILES_LIMIT,
@@ -685,29 +939,114 @@ def _listing(entries: List[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-async def _files(space: Any, project_id: str) -> dict[str, Any]:
-    """The top level of the project's space: what is on disk there, nothing more."""
+def _file_sources(space: Any, project_id: str, chats: List[str]) -> List[tuple[str, Path, Optional[str]]]:
+    """Where this project's files can be, best first: source, folder and note.
+
+    The project's own space is what the map shows when it keeps one. Two more
+    places are where a project's work really is, and a map that answered "0
+    files" without looking there would be false:
+
+    * a chat's own space - with chat spaces on, the chats of a project work in
+      spaces of their own, so a project's own space can stay empty;
+    * the workspace - a server without per-project spaces works in one folder,
+      and that folder is the project's.
+
+    Only this user's own spaces are ever named: a chat is looked at only after
+    it was listed as a chat of *this* project, and the workspace is offered
+    only where the server keeps no per-project space at all. A folder on
+    another machine (a device's working directory) is not a folder this server
+    can read, so it is not offered.
+    """
+    found: List[tuple[str, Path, Optional[str]]] = []
     directory = _project_space(space, project_id)
-    if directory is None:
-        return _no_files(ReasonCode.NO_SPACE)
-    try:
-        info = os.lstat(directory)
-    except FileNotFoundError:
-        # Nothing written there yet: an empty space, and the map does not make it.
-        return _listing([])
-    except OSError:
-        return _no_files(ReasonCode.UNREADABLE)
-    if not stat.S_ISDIR(info.st_mode):
-        return _no_files(ReasonCode.NOT_A_FOLDER)
+    if directory is not None:
+        found.append((SOURCE_PROJECT, directory, None))
+    for chat_id in chats[:FILES_CHATS_LOOKED_AT]:
+        # The map creates nothing: a chat's space that does not exist yet is
+        # not a place files are, so it is not offered as one.
+        chat = _readable_directory(_chat_space(space, project_id, chat_id))
+        if chat is not None:
+            found.append((SOURCE_CHAT, chat, CHAT_FILES_NOTE))
+    workspace = _readable_directory(_workspace(space))
+    if workspace is not None:
+        found.append((SOURCE_WORKSPACE, workspace, WORKSPACE_FILES_NOTE))
+    return found
+
+
+async def _list_folder(directory: Path) -> Optional[List[dict[str, Any]]]:
+    """The entries of *directory*, or None when it cannot be read now.
+
+    The folder is listed by the same code the files page uses, off the event
+    loop and under the map's own deadline.
+    """
     try:
         listing = await asyncio.wait_for(
             asyncio.to_thread(list_folder, directory, ""), FOLDER_TIMEOUT_SECONDS
         )
     except asyncio.TimeoutError:
-        return _no_files(ReasonCode.FILES_TIMEOUT)
+        raise
     except Exception:  # noqa: BLE001 - gone meanwhile, refused: no files, not a 500
-        return _no_files(ReasonCode.UNREADABLE)
-    return _listing([entry for entry in listing.get("entries") or [] if isinstance(entry, dict)])
+        return None
+    entries = listing.get("entries") if isinstance(listing, dict) else None
+    return list(entries) if isinstance(entries, list) else None
+
+
+async def _read_directory(directory: Path) -> tuple[Optional[ReasonCode], List[Any]]:
+    """List one folder for the map: its entries, or the typed reason it was not read.
+
+    A missing folder is not an error - nothing was written there yet - and it
+    answers an empty list, so the caller can tell "nothing there" from "could
+    not look".
+    """
+    try:
+        info = os.lstat(directory)
+    except FileNotFoundError:
+        return None, []
+    except OSError:
+        return ReasonCode.UNREADABLE, []
+    if not stat.S_ISDIR(info.st_mode):
+        return ReasonCode.NOT_A_FOLDER, []
+    try:
+        entries = await _list_folder(directory)
+    except asyncio.TimeoutError:
+        return ReasonCode.FILES_TIMEOUT, []
+    if entries is None:
+        return ReasonCode.UNREADABLE, []
+    return None, entries
+
+
+async def _files(space: Any, project_id: str, chats: Optional[List[str]] = None) -> dict[str, Any]:
+    """The top level of the project's files: what is on disk, and where from.
+
+    The project's own space is read first. When it holds nothing visible (or
+    does not exist yet) the places its work really is are tried in turn, and
+    the answer says which one it read - a person never sees "0 files" while
+    the work sits in a chat's space or in the workspace.
+    """
+    sources = _file_sources(space, project_id, list(chats or []))
+    if not sources:
+        return _no_files(ReasonCode.NO_SPACE)
+    # Why the project's *own* space was not read, when it was not: another
+    # folder that cannot be read is not this project's answer.
+    reason: Optional[ReasonCode] = None
+    empty: Optional[dict[str, Any]] = None
+    for source, directory, note in sources:
+        code, entries = await _read_directory(directory)
+        if code is not None:
+            if source == SOURCE_PROJECT and reason is None:
+                reason = code
+            continue
+        if _visible(entries):
+            return _listing(entries, source=source, note=note)
+        # A readable but empty folder: an honest zero, kept until a later place
+        # is found to hold the work this project is doing.
+        if empty is None:
+            empty = _listing([], source=source, note=note)
+    if reason is not None:
+        return _no_files(reason)
+    if empty is not None:
+        return empty
+    return _no_files(ReasonCode.NO_SPACE)
 
 
 def _files_url(space: Any, project_id: str, chats: List[str]) -> Optional[str]:
@@ -814,6 +1153,10 @@ def _run_item(entry: dict[str, Any], context_id: str, ordinal: int) -> dict[str,
     return {
         "id": run_id,
         "turn_id": turn_id,
+        # The conversation the run belongs to: the execution's own when the
+        # record names one, the chat's otherwise. Never a task: a run carries
+        # none, and a task is a link of the plan, not of the run.
+        "context_id": _detail_id(entry.get("context_id")) or _detail_id(context_id),
         "agent": _detail_text(entry.get("agent_name"), DETAIL_AGENT_LIMIT) or "unknown",
         "status": "failed" if failed else ("done" if end is not None else "running"),
         "start_time": start,
@@ -899,7 +1242,8 @@ def _message_operations(metadata: dict[str, Any], execution_id: str) -> List[dic
     return operations
 
 
-def _message_run(execution_id: str, turn_id: Optional[str], metadata: dict[str, Any]) -> dict[str, Any]:
+def _message_run(execution_id: str, turn_id: Optional[str], metadata: dict[str, Any],
+                 context_id: str) -> dict[str, Any]:
     """A run record for an assistant message whose own run is not in the window.
 
     A legacy trace names no turn; its message is the only honest owner of its
@@ -908,6 +1252,8 @@ def _message_run(execution_id: str, turn_id: Optional[str], metadata: dict[str, 
     return {
         "id": execution_id,
         "turn_id": turn_id,
+        # The chat the run belongs to, so a fallback run reads like a stored one.
+        "context_id": _detail_id(context_id),
         "agent": _detail_text(metadata.get("agent"), DETAIL_AGENT_LIMIT) or "unknown",
         "status": "done",
         "start_time": None,
@@ -952,7 +1298,7 @@ def _chat_detail(messages_snapshot: dict[str, Any], executions_snapshot: dict[st
         # owns its trace through a run of its own, never through a guessed one.
         execution_id = f"turn:{turn_id}" if turn_id is not None else f"message:{item['id']}"
         if execution_id not in runs_by_id:
-            runs_by_id[execution_id] = _message_run(execution_id, turn_id, metadata)
+            runs_by_id[execution_id] = _message_run(execution_id, turn_id, metadata, context_id)
             runs.append(runs_by_id[execution_id])
         for operation in _message_operations(metadata, execution_id):
             if operation["id"] in seen_operations:  # one operation id, one row
@@ -1017,8 +1363,13 @@ def register_map_routes(api: APIRouter, current_space: Any,
         project = store.get(project_id)
         if project is None:  # deleted between the two reads
             raise HTTPException(status_code=404, detail="Project not found")
-        tasks, files = await asyncio.gather(_tasks(space, project_id), _files(space, project_id))
+        # The chats are read first: the files section needs the project's own
+        # chats to know where its work is when its own space holds nothing.
         chats = _chats(space, project_id)
+        tasks, files = await asyncio.gather(
+            _tasks(space, project_id),
+            _files(space, project_id, [item["chat_id"] for item in chats["items"]]),
+        )
         payload = {
             "project": _project_payload(project),
             "path": _ancestors(store, project),

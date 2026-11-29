@@ -7,6 +7,9 @@ const THEME_SYSTEM = "M12 5.8a6.2 6.2 0 1 0 0 12.4 6.2 6.2 0 0 0 0-12.4zM12 5.8v
 
 export const ICONS = {
   chevron: "M9 6l6 6-6 6",
+  // The same chevron, drawn down: a chip that opens a panel says "there is
+  // more underneath" without a rotation that leaves the glyph off-centre.
+  chevronDown: "M6 9l6 6 6-6",
   plus: "M12 5v14M5 12h14",
   menu: "M4 7h16M4 12h16M4 17h16",
   close: "M6 6l12 12M18 6L6 18",
@@ -24,7 +27,9 @@ export const ICONS = {
   share: "M12 4v10M8 8l4-4 4 4M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5",
   check: "M5 13l4 4L19 7",
   edit: "M4 20h4L20 8l-4-4L4 16z",
-  folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  // A folder drawn on whole units, symmetric about y=12 (5..19) so it sits
+  // level with the chevron beside it: a tab of its own height, then the body.
+  folder: "M3 7a2 2 0 0 1 2-2h4.2l2 2.6H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   monitor: "M3 5h18v11H3zM8 20h8M12 16v4",
   // The server's own mark (`Cloud` in ui/target-picker.js): work that stays
   // here, on no computer of the user's.

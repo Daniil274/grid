@@ -213,8 +213,8 @@ kbd {
   border-radius: var(--radius-pill);
   background: var(--bg-2);
   color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

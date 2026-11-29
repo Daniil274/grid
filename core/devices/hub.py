@@ -266,6 +266,7 @@ class DeviceHub:
         *,
         holder: str,
         allowed: Optional[str] = None,
+        borrow: bool = False,
         timeout: float = CALL_SECONDS,
     ) -> types.CallToolResult:
         """Call *tool* of the device for conversation *holder*; *allowed* is the class the caller may use.
@@ -275,6 +276,14 @@ class DeviceHub:
         ``shell_exec``, ...) that way, and they are not an agent's look, do or
         run. An agent's tool always names its class, so the classes still tell
         its tools apart (tools.device_tools).
+
+        ``borrow=True`` is the owner's own window looking at the device - the
+        folder picker's listing and its "make a folder" - and it neither asks
+        for the lease nor takes it: the user reading their own disks is not a
+        second conversation, and a chat that just ran a tool must not make
+        that window fail for the next five minutes (``LEASE_SECONDS``), nor
+        must the window hand the chat's lease back. A person who has taken
+        control of the device still holds it: their screen is the one truth.
         """
         device = self.get(user_id, device_id)
         spec = device.tools.get(tool)
@@ -295,11 +304,12 @@ class DeviceHub:
             raise DeviceError(
                 f"A person has taken control of {device.name}; wait until they give it back, then look again."
             )
-        if device.held_by_other(holder):
+        if not borrow and device.held_by_other(holder):
             raise DeviceError(
                 f"{device.name} is in use by another conversation or agent; use another device or start a new machine."
             )
-        device.holder, device.held_until = holder, time.time() + LEASE_SECONDS
+        if not borrow:
+            device.holder, device.held_until = holder, time.time() + LEASE_SECONDS
         try:
             result = await asyncio.wait_for(device.session.call_tool(tool, arguments), timeout)
         except asyncio.TimeoutError as exc:
@@ -307,7 +317,9 @@ class DeviceHub:
         finally:
             device.calls += 1
             device.last_used = time.time()
-            device.held_until = time.time() + LEASE_SECONDS
+            # A borrowed call leaves the chat's lease exactly as it found it.
+            if not borrow:
+                device.held_until = time.time() + LEASE_SECONDS
         return result
 
     async def system_call(
@@ -318,6 +330,7 @@ class DeviceHub:
         arguments: Optional[Dict[str, Any]] = None,
         *,
         holder: str,
+        borrow: bool = False,
         timeout: float = CALL_SECONDS,
     ) -> types.CallToolResult:
         """Call a system method of the node for the server's own backend.
@@ -326,9 +339,20 @@ class DeviceHub:
         ``fs_edit``, ``fs_append``, ``fs_glob``, ``fs_grep``, ``shell_exec``,
         ``tool_exec``) is not an agent's look, do or run: the class check is
         skipped, the lease and the person's control still hold.
+
+        ``borrow=True`` reads the device without taking or checking a lease
+        (see :meth:`call`): the folder picker shows the user their own disks
+        while a chat is running on that node.
         """
         return await self.call(
-            user_id, device_id, method, dict(arguments or {}), holder=holder, allowed=ANY, timeout=timeout
+            user_id,
+            device_id,
+            method,
+            dict(arguments or {}),
+            holder=holder,
+            allowed=ANY,
+            borrow=borrow,
+            timeout=timeout,
         )
 
     def release(self, holder: str) -> None:

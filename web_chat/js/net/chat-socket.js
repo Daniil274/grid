@@ -114,9 +114,14 @@ export class ChatConnection {
    * running turn and its tools follow it from the next call on. The server
    * answers with `execution_target`: the state the chat is in afterwards, its
    * devices included, so a refused switch leaves the page showing what is true.
+   *
+   * A switch that names no folder sends none - the key is left out, not sent
+   * empty - so the server keeps the folder this target was last worked in
+   * (web_chat.space.set_execution_target): changing *where* must never erase
+   * *which folder*.
    */
-  executionTarget(target, workdir = "") {
-    return this._post({ action: "execution_target", target, workdir });
+  executionTarget(target, workdir = undefined) {
+    return this._post({ action: "execution_target", target, ...(typeof workdir === "string" ? { workdir } : {}) });
   }
 
   /** Allow or decline a call the policy holds for the user; `remember` allows the tool for the turn. */

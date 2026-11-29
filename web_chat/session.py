@@ -1693,12 +1693,16 @@ class ChatSession:
         The answer is the state the chat is in afterwards - the target, its
         folder and the devices it may switch to - so a refused switch leaves the
         client showing what is true, not what it asked for.
+
+        A switch that names no folder keeps the one the chat worked in on that
+        target (``None``, not ``""``): picking Cloud and then the same node
+        again must return the user to their folder, not to the node's default.
         """
         if target is None:
             # A client asking where this chat works: nothing changes.
             await self.send({"type": "execution_target", "ok": True, **self.space.execution_target(self.context_id)})
             return
-        folder = workdir if isinstance(workdir, str) else ""
+        folder = workdir if isinstance(workdir, str) else None
         ok = isinstance(target, str) and self.space.set_execution_target(self.context_id, target, folder)
         state = self.space.execution_target(self.context_id)
         await self.send({"type": "execution_target", "ok": bool(ok), **state})

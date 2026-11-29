@@ -45,6 +45,7 @@ const BACKGROUND = OFFICE_COLORS.background;
 const CLICK_SLOP = 6;
 const ORBIT_SENSITIVITY = 0.0055;
 const KEY_ZOOM_STEP = 1.13;
+const textState = (value) => String(value ?? "").toLowerCase();
 
 const CUBE_VERTEX = `#version 300 es
 precision highp float;
@@ -259,6 +260,7 @@ export function createOfficeView(container, options = {}) {
     onSelect: typeof options.onSelect === "function" ? options.onSelect : () => {},
     onUnavailable: typeof options.onUnavailable === "function" ? options.onUnavailable : () => {},
     pointers: new Map(),
+    hoveredId: null,
     drag: null,
     pinch: null,
     resources: null,
@@ -382,7 +384,10 @@ export function createOfficeView(container, options = {}) {
     });
     state.byId = new Map(state.model.nodes.map((node) => [node.id, node]));
     state.related = new Set(state.selectedId ? relatedIds(state.scene, state.selectedId).slice(1) : []);
-    snapshot.textContent = `${state.model.summary.snapshot} · ${state.model.counts.tasks} tasks · ${state.model.counts.chats} desks · ${state.model.counts.files} files · ${state.model.counts.reports} closure reports`;
+    // A snapshot that could not read its file slice says so; it never prints a
+    // false "0 files" for a directory nobody listed.
+    const filesWord = state.map?.files?.available === false ? "files unavailable" : `${state.model.counts.files} files`;
+    snapshot.textContent = `${state.model.summary.snapshot} · ${state.model.counts.tasks} tasks · ${state.model.counts.chats} desks · ${filesWord} · ${state.model.counts.reports} closure reports`;
     hint.textContent = state.model.detail.hint;
     focusButton.disabled = !state.selectedId || !state.byId.has(state.selectedId);
     const relationWords = officeRelations(state.model, state.selectedId);
@@ -537,9 +542,16 @@ export function createOfficeView(container, options = {}) {
     for (const node of state.model.nodes) {
       if (node.kind === "collection") continue;
       const selected = node.id === state.selectedId;
-      const priority = selected ? -5 : state.related.has(node.id) ? -2 : node.kind === "project" ? -2.5 :
+      const hovered = node.id === state.hoveredId;
+      const rawState = textState(node.state ?? node.dimensions?.status);
+      const runningTask = node.kind === "task" && ["in_progress", "running"].includes(rawState);
+      const subagent = node.kind === "subagent";
+      // A hovered object is as loud as a selected one, and running work is
+      // always named, even when the label pool is crowded.
+      const priority = selected ? -5 : hovered ? -4.5 : state.related.has(node.id) ? -2 :
+        runningTask || subagent ? -2.2 : node.kind === "project" ? -2.5 :
         ["active", "waiting", "blocked", "failed"].includes(node.status.tone) ? -1 : 0;
-      candidates.push({ id: node.id, point: node.labelPosition, text: officeObjectLabel(node), priority, selected });
+      candidates.push({ id: node.id, point: node.labelPosition, text: officeObjectLabel(node), priority, selected, hovered });
     }
     // Closure reports point at their canonical task; they are not extra facts.
     for (const report of state.model.reports) {
@@ -556,7 +568,7 @@ export function createOfficeView(container, options = {}) {
       const x = clamp(candidate.projected.x, width / 2 + 5, Math.max(width / 2 + 5, state.width - width / 2 - 5));
       const y = candidate.projected.y;
       const rect = { left: x - width / 2, right: x + width / 2, top: y - 13, bottom: y + 13 };
-      if (!candidate.selected && occupied.some((other) => rect.left < other.right + 6 && rect.right + 6 > other.left && rect.top < other.bottom + 5 && rect.bottom + 5 > other.top)) continue;
+      if (!candidate.selected && !candidate.hovered && occupied.some((other) => rect.left < other.right + 6 && rect.right + 6 > other.left && rect.top < other.bottom + 5 && rect.bottom + 5 > other.top)) continue;
       occupied.push(rect);
       accepted.push({ ...candidate, x, y });
     }
@@ -687,6 +699,17 @@ export function createOfficeView(container, options = {}) {
     return hit?.id ?? null;
   }
 
+  /** The pick id under a client point, using the same ray maths as a click. */
+  function objectAt(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect?.();
+    const width = Math.max(1, rect?.width || state.width);
+    const height = Math.max(1, rect?.height || state.height);
+    const ray = screenRay(state.camera, width / height,
+      ((clientX - (rect?.left ?? 0)) / width) * 2 - 1,
+      1 - ((clientY - (rect?.top ?? 0)) / height) * 2, radiusOf(state.model.bounds));
+    return pickNode(state.model.pickTargets, ray, { padding: 0.08 })?.id ?? null;
+  }
+
   const listeners = [];
   function listen(target, type, handler, options) {
     target.addEventListener(type, handler, options);
@@ -706,6 +729,17 @@ export function createOfficeView(container, options = {}) {
     else { state.pinch = null; if (state.drag) state.drag.moved = true; }
   }
   function pointerMove(event) {
+    if (state.pointers.size === 0) {
+      // Hover (no drag): name whatever object sits under the cursor, so tasks,
+      // desks, helpers and tools reveal themselves without a click.
+      const id = objectAt(event.clientX, event.clientY);
+      if (id !== state.hoveredId) {
+        state.hoveredId = id;
+        if (canvas.style) canvas.style.cursor = id ? "pointer" : "";
+        schedule();
+      }
+      return;
+    }
     if (!state.pointers.has(event.pointerId)) return;
     state.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     stopTransition();
@@ -781,6 +815,13 @@ export function createOfficeView(container, options = {}) {
     state.drag = null;
     state.pinch = null;
   });
+  listen(canvas, "pointerleave", () => {
+    if (state.pointers.size) return;
+    if (!state.hoveredId) return;
+    state.hoveredId = null;
+    if (canvas.style) canvas.style.cursor = "";
+    schedule();
+  });
   listen(canvas, "wheel", (event) => {
     event.preventDefault?.();
     stopTransition();
@@ -823,7 +864,7 @@ export function createOfficeView(container, options = {}) {
         }
       }
       if (typeof next.onSelect === "function") state.onSelect = next.onSelect;
-      if (changed) { normalizeModel(); rebuildBuffers(); }
+      if (changed) { state.hoveredId = null; normalizeModel(); rebuildBuffers(); }
       schedule();
       return api;
     },

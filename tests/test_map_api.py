@@ -227,6 +227,8 @@ def test_the_map_has_the_page_contract(client, space, tracker):
     # The map shows where a task is, never what it says.
     assert "SECRET" not in json.dumps(body)
     assert tasks["counts"]["in_progress"] == 1
+    # A task carries the place it was read from, like a file.
+    assert tasks["source"] == map_api.SOURCE_PROJECT
 
     # Newest chat first; the other project's chat never appears.
     assert [item["chat_id"] for item in body["chats"]["items"]] == ["chat-1", "chat-2"]
@@ -236,10 +238,16 @@ def test_the_map_has_the_page_contract(client, space, tracker):
     assert set(body["chats"]["items"][0]) == {
         "chat_id", "title", "updated_at", "active", "awaiting_approval",
         "task_links", "task_links_total", "task_link_counts",
+        # The desk's own state: the newest public action and its sub-agents,
+        # so the office shows what happens without opening a chat.
+        "last_step", "subagents", "active_agents",
     }
+    assert body["chats"]["items"][0]["last_step"] is None
+    assert body["chats"]["items"][0]["subagents"] == []
 
     files = body["files"]
     assert files["available"] is True
+    assert files["source"] == map_api.SOURCE_PROJECT and files["note"] is None
     assert [item["name"] for item in files["items"]] == ["notes.md"]
     assert files["items"][0]["kind"] == "file" and files["items"][0]["size"] == 2
 
@@ -510,7 +518,7 @@ def test_a_running_chats_live_plan_replaces_the_stored_one(client, space, tracke
     assert "SECRET" not in response.text
 
 
-def test_the_map_carries_no_activity_of_a_stored_or_a_live_turn(client, space, tracker):
+def test_the_map_carries_only_the_newest_public_step_and_no_narration(client, space, tracker):
     root = project(space)
     space._views = [view("chat-1", root.id)]
     space.messages["chat-1"] = [traced(activity_step(
@@ -532,17 +540,22 @@ def test_the_map_carries_no_activity_of_a_stored_or_a_live_turn(client, space, t
     response = client.get(f"/api/projects/{root.id}/map")
     item = response.json()["chats"]["items"][0]
 
-    # The map is a summary: neither the stored trace nor the live turn's own
-    # report is drawn into it; the detail is the one place activity is read.
+    # The map is a summary: one step names what the desk does now, and the
+    # rest of the trace stays in the chat's own detail.
     assert set(item) == {
         "chat_id", "title", "updated_at", "active", "awaiting_approval",
         "task_links", "task_links_total", "task_link_counts",
+        "last_step", "subagents", "active_agents",
     }
+    assert item["last_step"] == {
+        "id": "live-message", "kind": "message", "title": "Live narration",
+        "status": "done", "at_ms": 0, "duration_ms": None, "context_id": "root",
+    }
+    # A message's narration and a step's payload never reach the map.
     assert "SECRET stored narration" not in response.text
-    assert "Stored" not in response.text
+    assert "Reading the file" not in response.text
+    assert "Live 0" not in response.text
     assert "Live step" not in response.text
-    assert "live-message" not in response.text
-    assert "Live narration" not in response.text
 
 
 def test_the_chat_detail_keeps_the_hierarchy_and_the_map_has_no_activity(
@@ -599,6 +612,111 @@ def test_the_chat_detail_keeps_the_hierarchy_and_the_map_has_no_activity(
     assert operations[4]["status"] == "running"
     assert operations[5]["status"] == "running"
     assert "SECRET" not in response.text
+
+
+def test_a_chats_executors_are_its_subagents_on_the_map(client, space, tracker):
+    """The orchestrate book is what a desk shows without opening the chat."""
+    root = project(space)
+    chat = view("chat-1", root.id)
+    chat["metadata"][map_api.ORCHESTRATE_EXECUTORS_KEY] = {
+        "ctx-old": {
+            "label": "Executor · prj-1111-old",
+            "bead_id": f"{root.id}-old",
+            "context_id": "ctx-old",
+            "status": "done",
+            "task": "SECRET task text",
+            "instructions": "SECRET instructions",
+            "init_tools": {"TOOL_TASK": "SECRET init tools"},
+        },
+        "ctx-new": {
+            "label": "Executor · prj-2222-new [grid-op]",
+            "context_id": "ctx-new",
+            "status": "running",
+            "task_bindings": [{"bead_id": f"{root.id}-new", "context_id": "ctx-new"}],
+            "init_tools": {"SECRET": "SECRET"},
+        },
+    }
+    space._views = [chat]
+
+    response = client.get(f"/api/projects/{root.id}/map")
+    item = response.json()["chats"]["items"][0]
+
+    # Newest first, and each entry names where it works and which task it holds -
+    # never the instructions or the tools the executor was given.
+    assert item["subagents"] == [
+        {
+            "context_id": "ctx-new",
+            "label": "Executor · prj-2222-new [grid-op]",
+            "status": "running",
+            "parent_id": None,
+            "task_id": f"{root.id}-new",
+            "source": "executor",
+        },
+        {
+            "context_id": "ctx-old",
+            "label": "Executor · prj-1111-old",
+            "status": "done",
+            "parent_id": None,
+            "task_id": f"{root.id}-old",
+            "source": "executor",
+        },
+    ]
+    assert item["active_agents"] == 1
+    assert "SECRET" not in response.text
+
+
+def test_a_traces_agent_steps_are_the_subagents_of_its_chat(client, space, tracker):
+    """A chat whose book is gone still shows the sub-agents its trace opened."""
+    root = project(space)
+    space._views = [view("chat-1", root.id)]
+    steps = [
+        activity_step("s1", "tool", title="Root action"),
+        activity_step(
+            "a1", "agent", title="Executor · prj-1", status="running",
+            subtitle="SECRET prompt", input_payload={"prompt": "SECRET input"},
+        ),
+        activity_step("a2", "agent", title="Executor · prj-2", status="done", parent_id="a1"),
+        activity_step("s2", "tool", title="A work", status="running", parent_id="a1"),
+    ]
+    space.messages["chat-1"] = [traced(*steps)]
+
+    response = client.get(f"/api/projects/{root.id}/map")
+    item = response.json()["chats"]["items"][0]
+
+    # The turn's own agent is not a sub-agent; the nested one hangs from it.
+    assert item["subagents"] == [
+        {
+            "context_id": "a1",
+            "label": "Executor · prj-1",
+            "status": "running",
+            "parent_id": "root",
+            "task_id": None,
+            "source": "trace",
+        },
+        {
+            "context_id": "a2",
+            "label": "Executor · prj-2",
+            "status": "done",
+            "parent_id": "a1",
+            "task_id": None,
+            "source": "trace",
+        },
+    ]
+    assert item["active_agents"] == 1
+    # A prompt or a payload of a sub-agent stays in the chat's own detail.
+    assert "SECRET" not in response.text
+
+
+def test_a_chat_that_did_nothing_has_no_step_and_no_subagent(client, space, tracker):
+    """An empty chat is drawn empty: no invented desk, no invented work."""
+    root = project(space)
+    space._views = [view("chat-1", root.id)]
+
+    item = client.get(f"/api/projects/{root.id}/map").json()["chats"]["items"][0]
+
+    assert item["last_step"] is None
+    assert item["subagents"] == []
+    assert item["active_agents"] == 0
 
 
 def test_the_detail_hides_reasoning_payloads_and_unsafe_file_refs(client, space, tracker):
@@ -838,6 +956,96 @@ def test_files_are_the_projects_space_without_tool_state(client, space, tracker)
     # No absolute path anywhere in the answer.
     assert str(directory) not in json.dumps(body)
     assert all(not str(item["path"]).startswith("/") for item in files["items"])
+
+
+def test_files_come_from_a_chats_space_when_the_projects_own_holds_nothing(
+    client, space, tracker, tmp_path
+):
+    """With chat spaces, the work is in a chat's space: "0 files" would be a lie."""
+    root = project(space)
+    space._views = [view("chat-1", root.id)]
+    chat_space = tmp_path / "chat-spaces" / "space-1"
+    chat_space.mkdir(parents=True)
+    (chat_space / "report.md").write_text("done", encoding="utf-8")
+    (chat_space / ".git").mkdir()
+    space.chat_roots = lambda context_id: (
+        SimpleNamespace(chat=chat_space, project_id=root.id) if context_id == "chat-1" else None
+    )
+
+    files = client.get(f"/api/projects/{root.id}/map").json()["files"]
+
+    assert files["available"] is True
+    assert files["source"] == map_api.SOURCE_CHAT
+    assert files["note"] == map_api.CHAT_FILES_NOTE
+    assert [item["name"] for item in files["items"]] == ["report.md"]
+    assert "space-1" not in json.dumps(files)
+
+
+def test_a_chat_of_another_project_is_no_source_of_files(client, space, tracker):
+    """A chat's space is read only for a chat the map listed as this project's."""
+    root = project(space)
+    space._views = [view("chat-1", root.id)]
+    elsewhere = space.layout.project_spaces / "prj-00000000-other"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "THEIR SECRET.md").write_text("x", encoding="utf-8")
+    space.chat_roots = lambda context_id: SimpleNamespace(
+        chat=elsewhere, project_id="prj-00000000-other"
+    )
+
+    files = client.get(f"/api/projects/{root.id}/map").json()["files"]
+
+    assert files["source"] == map_api.SOURCE_PROJECT
+    assert "THEIR SECRET.md" not in json.dumps(files)
+
+
+def test_a_one_user_server_reads_the_files_of_its_workspace(tmp_path, tracker):
+    """Without per-project spaces the workspace *is* where the project works."""
+    space = FakeSpace(tmp_path / "u1", project_spaces=False)
+    root = space.project_store.create("One folder")
+    workspace = Path(space.workspace_path)
+    workspace.mkdir(parents=True)
+    (workspace / "notes.md").write_text("hi", encoding="utf-8")
+    (workspace / ".grid").mkdir()
+    client = TestClient(make_app({"u1": space}))
+
+    files = client.get(f"/api/projects/{root.id}/map").json()["files"]
+
+    assert files["available"] is True
+    assert files["source"] == map_api.SOURCE_WORKSPACE
+    assert files["note"] == map_api.WORKSPACE_FILES_NOTE
+    assert [item["name"] for item in files["items"]] == ["notes.md"]
+    # The folder itself is never spelled out.
+    assert str(workspace) not in json.dumps(files)
+
+
+def test_a_one_user_server_reads_the_tracker_of_its_workspace(tmp_path, tracker):
+    """A tracker in the workspace is this project's, and the map says where it read."""
+    space = FakeSpace(tmp_path / "u1", project_spaces=False)
+    root = space.project_store.create("One folder")
+    workspace = Path(space.workspace_path)
+    make_tracker(workspace, root.id)
+    tracker.answer = {"success": True, "data": [issue(f"{root.id}-a")]}
+    client = TestClient(make_app({"u1": space}))
+
+    tasks = client.get(f"/api/projects/{root.id}/map").json()["tasks"]
+
+    assert tasks["available"] is True
+    assert tasks["source"] == map_api.SOURCE_WORKSPACE
+    assert [item["id"] for item in tasks["items"]] == [f"{root.id}-a"]
+    assert tracker.calls[0][1] == workspace
+
+
+def test_the_workspace_tracker_of_another_project_is_still_refused(tmp_path, tracker):
+    """Sharing a folder does not share tasks: the prefix check still holds."""
+    space = FakeSpace(tmp_path / "u1", project_spaces=False)
+    root = space.project_store.create("One folder")
+    make_tracker(Path(space.workspace_path), root.id)
+    tracker.answer = {"success": True, "data": [issue("prj-00000000-other-a")]}
+    client = TestClient(make_app({"u1": space}))
+
+    tasks = client.get(f"/api/projects/{root.id}/map").json()["tasks"]
+
+    assert tasks == map_api._no_tasks(map_api.ReasonCode.FOREIGN_TRACKER)
 
 
 def test_a_project_without_a_space_answers_no_files(tmp_path, tracker):
@@ -1315,7 +1523,11 @@ def test_the_chat_detail_is_the_safe_hierarchy_of_one_chat(client, space, tracke
     assert body["messages"]["truncated"] is False
 
     assert body["executions"]["items"] == [{
-        "id": "turn:t-1", "turn_id": "t-1", "agent": "dev", "status": "done",
+        "id": "turn:t-1", "turn_id": "t-1",
+        # The execution's own conversation, kept with the run so the office can
+        # bind a run to the chat it belongs to.
+        "context_id": "chat-1",
+        "agent": "dev", "status": "done",
         "start_time": 100.0, "end_time": 101.5, "duration_ms": 1500, "error": False,
     }]
     assert body["executions"]["total"] == 1
@@ -1539,14 +1751,19 @@ def test_the_lightweight_map_is_unchanged_by_the_detail(client, space, tracker):
     body = client.get(f"/api/projects/{root.id}/map").json()
     item = body["chats"]["items"][0]
 
-    # The map lists a chat's summary only, never its transcript or its activity.
+    # The map lists a chat's summary only: the newest public step of its work,
+    # never its transcript and never the whole trace.
     assert [entry["chat_id"] for entry in body["chats"]["items"]] == ["chat-1"]
     assert set(item) == {
         "chat_id", "title", "updated_at", "active", "awaiting_approval",
         "task_links", "task_links_total", "task_link_counts",
+        "last_step", "subagents", "active_agents",
     }
     assert "messages" not in item and "executions" not in item and "activity" not in item
-    assert "s-1" not in json.dumps(body)
+    assert item["last_step"]["id"] == "s-1" and item["last_step"]["title"] == "One"
+    # One step is not the trace: the detail's items and payloads stay there.
+    assert "input_preview" not in json.dumps(body)
+    assert item["subagents"] == [] and item["active_agents"] == 0
 
     # The detail is a second read: it carries what the map left out, and it
     # leaves the lightweight answer exactly as it was.

@@ -334,6 +334,28 @@ def test_every_response_carries_the_security_headers(client):
             assert response.headers[name] == value
 
 
+def test_the_admin_drawer_carries_performance_and_regressions(server, accounts):
+    """The Server card's second half: the assets the page loads for it are all served."""
+    accounts.create_user("root", PASSWORD, role="admin")
+    root = signed_in(server, "root")
+
+    html = root.get("/").text
+    for marker in ('id="admin-perf"', "card adminPerf", "styles/perf.css"):
+        assert marker in html, marker
+
+    script = root.get("/static/js/accounts/perf.js")
+    styles = root.get("/static/styles/perf.css")
+    admin_js = root.get("/static/js/accounts/admin.js")
+    api_client = root.get("/static/js/net/api.js")
+
+    assert script.status_code == 200 and "class PerfPanel" in script.text
+    assert styles.status_code == 200 and ".adminPerf__pill" in styles.text
+    # The drawer starts and stops the panel with itself.
+    assert "this.perf.start()" in admin_js.text and "this.perf.stop()" in admin_js.text
+    for name in ("adminPerf", "trimServerMemory", "/api/admin/perf"):
+        assert name in api_client.text, name
+
+
 def test_a_space_whose_container_cannot_start_is_refused(accounts):
     from web_chat.space import IsolationUnavailable
 

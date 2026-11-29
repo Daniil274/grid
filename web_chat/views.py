@@ -52,6 +52,14 @@ CONVERSATION_METADATA_FIELDS = (
     "active_branch",
     "migration",
     "origin",
+    # Where the chat's tools act, and the folder it works in on each target
+    # (core.factory.execution). The page paints the chips from these before any
+    # other request lands: without them a chat opened on a node showed "Cloud"
+    # until the execution endpoint answered, and a chat switched away from and
+    # back read as the server's.
+    "execution_target",
+    "execution_workdir",
+    "execution_workdirs",
 )
 
 

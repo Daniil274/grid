@@ -79,6 +79,11 @@ class ConversationCreateRequest(BaseModel):
     agent_key: Optional[str] = None
     workspace: Optional[str] = Field(default=None, max_length=4096)
     project_id: Optional[str] = Field(default=None, max_length=64)
+    #: Where the new chat's tools act from its very first turn (core.factory.execution):
+    #: "cloud", or "device:<id>". Absent is the server, which is what a chat that
+    #: says nothing works on - a page that leaves the choice out never moves one.
+    execution_target: Optional[str] = Field(default=None, max_length=80)
+    execution_workdir: Optional[str] = Field(default=None, max_length=4096)
 
 
 class ProjectCreateRequest(BaseModel):
@@ -132,11 +137,15 @@ class WorkspaceRequest(BaseModel):
 class ExecutionRequest(BaseModel):
     """Where a chat's tools act: ``cloud``, the server, or ``device:<id>``.
 
-    ``workdir`` is the folder on that device; empty means the device's own.
+    ``workdir`` is the folder on that device. It is optional, and the three
+    cases are the whole point of the switch: **absent** keeps the folder the
+    chat last worked in on that target - so ``node -> cloud -> node`` comes
+    back where the user left it, never in the folder the node booted in -
+    ``""`` asks for the device's own folder, and a path sets it.
     """
 
     target: str = Field(default="cloud", max_length=80)
-    workdir: str = Field(default="", max_length=4096)
+    workdir: Optional[str] = Field(default=None, max_length=4096)
 
 
 class ActionReviewRequest(BaseModel):

@@ -1926,6 +1926,12 @@ class ContextManager:
     BRANCH_INHERITED = (
         "title", "title_locked", "created_by_web", "system_key", "agent_key",
         "routed_system", "routed_agent", "session_epochs", "workspace", "chat_space",
+        # Where the chat works (core.factory.execution): a branch of a chat that
+        # ran on a node works on that node, in that folder - its copy of the
+        # history is the same turn for turn, and its tools belong in the same
+        # place. The per-target folders come with it, so a branch remembers the
+        # folder of every node the conversation was ever pointed at.
+        "execution_target", "execution_workdir", "execution_workdirs",
     )
 
     def branch_root(self, context_id: str) -> str:

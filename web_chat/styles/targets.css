@@ -17,8 +17,12 @@
 }
 
 .routeChip__icon {
-  display: flex;
-  flex-shrink: 0;
+  display: inline-flex;
+  flex: 0 0 16px;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
   color: var(--text-3);
 }
 
@@ -39,10 +43,12 @@
 }
 
 /* A name too long for the chip is not written at all (ui/target-picker.js):
-   the glyph alone says where the tools act, the title carries the name. */
+   the glyph alone says where the tools act, the title carries the name. The
+   padding stays even on both sides, so the folder and the chevron sit centred
+   in the pill rather than hugging its edges. */
 .routeChip.is-compact {
   gap: 6px;
-  padding-right: 8px;
+  padding: 5px 10px;
 }
 
 .routeChip.is-compact .routeChip__text {
@@ -153,8 +159,8 @@
 
 .workdirBar {
   display: flex;
-  gap: 8px;
-  align-items: center;
+  gap: 6px;
+  align-items: flex-start;
   margin-top: 12px;
 }
 
@@ -163,10 +169,23 @@
   transform: rotate(-90deg);
 }
 
+.workdirBar__copy {
+  flex-shrink: 0;
+}
+
+/* The path keeps its own row and wraps: the one-row bar cut it to "/root/Gri…"
+   on a phone, i.e. it lost the end - the part that says where you are. Every
+   segment is a jump and the whole path is still one Copy away. */
 .workdirPath {
-  flex: 1;
-  overflow: hidden;
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0;
   min-width: 0;
+  /* Four lines of crumbs; the box is border-box, so the padding is added. */
+  max-height: calc(4 * 1.5em + 12px);
+  overflow-y: auto;
   padding: 5px 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-xs);
@@ -174,8 +193,85 @@
   color: var(--text-2);
   font-family: var(--font-mono);
   font-size: 11.5px;
-  text-overflow: ellipsis;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.workdirPath[data-active="true"] {
+  border-color: var(--accent-line);
+}
+
+/* A segment and the chevron before it stay on one line, so a wrap never
+   leaves a "▸" hanging at the start of a row. */
+.workdirPath__crumb {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.workdirPath__sep {
+  padding: 0 3px;
+  color: var(--text-3);
+  user-select: none;
+}
+
+.workdirPath__seg {
+  padding: 0 2px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  text-align: left;
   white-space: nowrap;
+  transition: background 120ms var(--ease), color 120ms var(--ease);
+}
+
+button.workdirPath__seg {
+  cursor: pointer;
+}
+
+button.workdirPath__seg:hover,
+button.workdirPath__seg:focus-visible {
+  background: var(--bg-3);
+  color: var(--accent);
+}
+
+.workdirPath__seg.is-current {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.workdirPath__none {
+  color: var(--text-3);
+}
+
+/* What the chat works in, and the one thing to press - a row of its own, so
+   the buttons never squeeze the path. */
+.workdirActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.workdirHint {
+  flex: 1 1 100%;
+  margin: 0;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.workdirHint[data-active="true"] {
+  color: var(--accent);
+}
+
+.workdirActions__use {
+  margin-left: auto;
 }
 
 .workdirBookmarks {
@@ -229,6 +325,11 @@
   transition: border-color 120ms var(--ease), background 120ms var(--ease);
 }
 
+.workdirRow.is-current .workdirRow__open {
+  border-color: var(--accent-line);
+  background: var(--bg-3);
+}
+
 .workdirRow__open:hover,
 .workdirRow__open:focus-visible {
   border-color: var(--accent-line);
@@ -263,15 +364,43 @@
   color: var(--accent);
 }
 
+.workdirRow__use.is-current,
+.workdirRow__use:disabled {
+  border-color: var(--accent-line);
+  color: var(--accent);
+  cursor: default;
+}
+
+/* The two forms are the rare way through: folded, they leave the folder list -
+   the reason the popover exists - the height on a phone. */
+.workdirMore {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.workdirMore__summary {
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  list-style-position: inside;
+  user-select: none;
+}
+
+.workdirMore__summary:hover {
+  color: var(--text);
+}
+
 .workdirForm {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: flex-end;
   margin-top: 12px;
 }
 
 .workdirForm .field {
-  flex: 1;
+  flex: 1 1 180px;
   min-width: 0;
 }
 
@@ -307,11 +436,54 @@
   /* The folder picker hangs from the whole bar, inside the screen. */
   .popover--target,
   .popover--workdir {
+    /* Below the bar, never above it. `.topbar` carries a backdrop-filter, and
+       any element with one is the containing block of its `position: fixed`
+       children: a bottom sheet measured its `bottom: 0` against the bar's
+       lower edge (50px from the top of the screen) and flew off the top,
+       leaving only its last strip visible. Anchored to the bar instead, the
+       sheet opens downward and always fits. */
+    top: calc(100% + 6px);
     right: 12px;
     left: 12px;
     width: auto;
-    max-height: calc(100dvh - 150px);
+    max-height: calc(100dvh - 80px);
     overflow-y: auto;
+  }
+
+  /* The folder picker is a list on a phone: the head, the path and the buttons
+     stay where they are and only the folders scroll, so the one thing being
+     read gets the height that is left. */
+  .popover--workdir.is-open {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .popover--workdir > .popover__head,
+  .popover--workdir > .workdirBar,
+  .popover--workdir > .workdirActions,
+  .popover--workdir > .workdirBookmarks,
+  .popover--workdir > .workdirMore,
+  .popover--workdir > .workdirStatus {
+    flex: 0 0 auto;
+  }
+
+  .popover--workdir .workdirList {
+    flex: 1 1 auto;
+    max-height: none;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  /* Three lines of crumbs and no more: past that the path scrolls inside its
+     own box, never cut to "/root/Gri…". */
+  .popover--workdir .workdirPath {
+    max-height: calc(3 * 1.5em + 12px);
+  }
+
+  .popover--workdir .workdirActions__use {
+    flex: 1 1 100%;
+    margin-left: 0;
   }
 
   .workdirList,

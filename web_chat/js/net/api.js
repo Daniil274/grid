@@ -73,11 +73,27 @@ export const api = {
   /** Where a chat's tools act: the server ("cloud") or one of the user's devices. */
   executionTarget: (id) =>
     request(`/api/chat/conversations/${encodeURIComponent(id)}/execution`, { cache: "no-store" }),
+  /**
+   * Move the chat to *target*. The folder is optional and its absence is
+   * meaningful: omitted keeps the folder that target was last worked in, `""`
+   * asks for the device's own, a path sets it (web_chat/schemas.ExecutionRequest).
+   */
   setExecutionTarget: (id, target, workdir) =>
-    request(`/api/chat/conversations/${encodeURIComponent(id)}/execution`, json("PUT", { target, workdir })),
+    request(
+      `/api/chat/conversations/${encodeURIComponent(id)}/execution`,
+      json("PUT", typeof workdir === "string" ? { target, workdir } : { target }),
+    ),
   serverStatus: () => request("/api/server/status", { cache: "no-store", signal: AbortSignal.timeout(5000) }),
   adminServer: () => request("/api/admin/server", { cache: "no-store", signal: AbortSignal.timeout(5000) }),
   restartServer: () => request("/api/admin/server/restart", { method: "POST" }),
+  /**
+   * Performance history and the regression verdict (web_chat/perf_monitor.py):
+   * the window is one of 1h, 24h, 7d, 30d.
+   */
+  adminPerf: (window = "24h") =>
+    request(`/api/admin/perf?window=${encodeURIComponent(window)}`, { cache: "no-store", signal: AbortSignal.timeout(15000) }),
+  /** Give back memory to the OS and fold the WAL down; answers with the freed bytes. */
+  trimServerMemory: () => request("/api/admin/perf/trim", { method: "POST" }),
   bootstrap: () => request("/api/chat/bootstrap"),
   /**
    * Speech to text (web_chat/voice.py): raw WAV bytes in, `{ text, elapsed_ms }`

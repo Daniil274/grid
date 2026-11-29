@@ -18,18 +18,31 @@
 
 import { debounce, h, icon, replace } from "../lib/dom.js";
 import { ICONS } from "./icons.js";
+// Where the work happens, and the folder each target was left in: the memory
+// that lets `node -> Cloud -> node` come back to the user's folder rather than
+// to the one the node booted in (lib/execution.js).
+import {
+  CLOUD,
+  folderName,
+  pathSegments,
+  resolveWorkdir,
+  targetOf,
+} from "../lib/execution.js";
 
-/** The chat works on the server: no device, no folder of its own. */
-const CLOUD = "cloud";
-
-/** The last segment of a path, whatever separators it uses. */
-function folderName(path) {
-  const parts = String(path || "").split(/[\\/]+/).filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : String(path || "");
-}
-
-/** A device's target value (`device:<id>`), as the server spells it. */
-const targetOf = (device) => `device:${device.device}`;
+/** Two paths name the same folder: case, separator and trailing slash aside. */
+const samePath = (a, b) => {
+  // Trailing separators go, the root stays: "/" and "C:\" are folders like any
+  // other, and stripping their only separator would leave "" - which is "no
+  // folder at all" here, so the chat would never see it as the one it is in.
+  const clean = (value) => {
+    const text = String(value ?? "").trim().replace(/\\/g, "/");
+    if (text === "") return "";
+    const bare = text.replace(/\/+$/, "");
+    return bare === "" ? "/" : bare;
+  };
+  const left = clean(a);
+  return left !== "" && left.toLowerCase() === clean(b).toLowerCase();
+};
 
 /** One line that installs the node and pairs it, per platform, *code* included. */
 function installers(origin, code) {
@@ -42,12 +55,16 @@ function installers(origin, code) {
   };
 }
 
-/** A row of the folder list: the name opens the folder, `Use` picks it. */
-function folderRow(entry, { onOpen, onUse }) {
+/**
+ * A row of the folder list: the name opens the folder, `Use` picks it. The
+ * folder the chat already works in says so - its button reads "Using" and is
+ * not a second way to ask for what is already true.
+ */
+function folderRow(entry, { onOpen, onUse, current = false }) {
   const path = entry.path || entry.name;
   return h(
     "div.workdirRow",
-    {},
+    { class: current ? "is-current" : "" },
     h(
       "button.workdirRow__open",
       { type: "button", title: path, on: { click: () => onOpen(path) } },
@@ -56,8 +73,10 @@ function folderRow(entry, { onOpen, onUse }) {
     ),
     h("button.workdirRow__use", {
       type: "button",
-      text: "Use",
-      title: `Work in ${path}`,
+      text: current ? "Using" : "Use",
+      class: current ? "is-current" : "",
+      disabled: current,
+      title: current ? `This chat already works in ${path}` : `Work in ${path}`,
       on: { click: () => onUse(path) },
     }),
   );
@@ -236,15 +255,21 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
     const mode = device ? "device" : "cloud";
     if (mode !== chipMode) {
       chipMode = mode;
-      if (iconNode) replace(iconNode, icon(device ? ICONS.monitor : ICONS.cloud, { size: 14 }));
+      if (iconNode) replace(iconNode, icon(device ? ICONS.monitor : ICONS.cloud, { size: 16 }));
     }
-    const folderPath = device ? state.executionWorkdir || device.default_workdir || "" : "";
+    const folderPath = device ? resolveWorkdir(state, targetOf(device)) : "";
+    const folderLabel = folderPath ? folderName(folderPath) : "";
+    // The bar does not spell a path. The one a device reports is the folder it
+    // started in - `/root/GridWorkspace` for a node run as a service - so it
+    // read as somebody else's machine; printed beside the chip's name it also
+    // pushed both chips into their glyphs (is-compact below). The folder's own
+    // name is what the chip is for; the full path lives in the picker it opens.
     const title = device
-      ? `The tools act on ${device.name}${folderPath ? `, in ${folderPath}` : ""}`
+      ? `The tools act on ${device.name}`
       : "The tools act on this server, in the chat's workspace";
     if (device) {
       nameNode.textContent = device.name;
-      metaNode.textContent = [device.platform || device.kind, folderPath].filter(Boolean).join(" · ");
+      metaNode.textContent = device.platform || device.kind || "device";
       button.dataset.mode = "device";
     } else {
       nameNode.textContent = "Cloud";
@@ -257,10 +282,9 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
     // A folder is a device's folder: on the server the workspace says it.
     folder.button.hidden = !device;
     if (device) {
-      folder.nameNode.textContent = folderPath ? folderName(folderPath) : "Choose a folder";
-      folder.metaNode.textContent = folderPath || "The device's folder";
-      folder.button.title = folderPath
-        ? `This chat works in ${folderPath} on ${device.name}`
+      folder.nameNode.textContent = folderLabel || "Choose a folder";
+      folder.button.title = folderLabel
+        ? `This chat works in ${folderLabel} on ${device.name}`
         : `Choose the folder this chat works in on ${device.name}`;
     }
     // Compacting one chip frees width for the other: fit both until they
@@ -282,19 +306,27 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
         description: "Files, search and commands run on this Grid server, in the chat's workspace.",
         meta: "the server · its workspace",
         active: !deviceIn(state),
-        onPick: () => pick({ target: CLOUD, workdir: "" }),
+        // Only the target moves: the folder the chat worked in on its device is
+        // kept (web_chat/space.set_execution_target), so bringing the chat back
+        // to the server never erases where it was, and returning restores it.
+        onPick: () => pick({ target: CLOUD }),
       }),
       ...devices.map((device) =>
         option({
           iconPath: ICONS.monitor,
           title: device.name,
           description: `Files, search and commands run on this device (${device.kind || "device"}). Anything outside its folder is put to you first.`,
-          meta: [device.platform, device.default_workdir, (device.capabilities || []).join(", ")]
+          // No folder here either: it is the one the node started in, and the
+          // folder this chat works in is the chip's to say once it is chosen.
+          meta: [device.platform, device.kind, (device.capabilities || []).join(", ")]
             .filter(Boolean)
             .join(" · "),
           active: targetOf(device) === state.executionTarget,
-          onPick: () =>
-            pick({ target: targetOf(device), workdir: state.executionWorkdir || device.default_workdir || "" }),
+          // Nor does a device carry the folder of another one: this machine
+          // opens where *it* was left. A POSIX path sent to a Windows node is
+          // no folder at all, and the user's own folder must not be replaced by
+          // the one the node booted in.
+          onPick: () => pick({ target: targetOf(device) }),
         }),
       ),
     ];
@@ -317,6 +349,16 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
   /** What the device last answered about one folder (web_chat/devices_api.py). */
   let listing = null;
   let loading = 0;
+  // Which device the listing on screen belongs to, and the folder the chat had
+  // there when it was read: a tick of the device poll, a resize or a rename must
+  // not pull the user out of the folder they are browsing, while another device
+  // - or the same one, pointed elsewhere - is another read.
+  let shownTarget = "";
+  let shownWorkdir = "";
+  // The folder the crumbs name: what was asked for, which is the chat's own
+  // folder before the node has answered as well. The list may still be on its
+  // way, but where the chat works is never a mystery.
+  let shownPath = "";
 
   const status = (text, tone = "") => {
     folder.status.textContent = text;
@@ -324,21 +366,125 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
     folder.status.hidden = !text;
   };
 
+  /**
+   * Why a folder could not be read, in the user's words.
+   *
+   * 409 is the node being busy with a chat - a lease of a few minutes that a
+   * running turn keeps renewing (core/devices/hub.py). The picker borrows the
+   * device instead of asking for a lease of its own, so this should not be
+   * seen any more; saying what it means beats a bare refusal either way.
+   */
+  const readError = (error) => {
+    const text = error?.message || "The folders could not be read.";
+    return error?.status === 409
+      ? `The computer is busy with a chat right now (${text}). Try Refresh in a moment.`
+      : text;
+  };
+
+  /**
+   * The path as crumbs that wrap, never as a line that is cut off.
+   *
+   * The bar used to be one flex row: Up, the path with `text-overflow: ellipsis`
+   * and `min-width: 0`, Refresh and "Use this folder". On a phone the buttons
+   * took all but ~100px, and the ellipsis cut the *end* - the part a person
+   * reads to know where they are - so the bar said "/root/Gri…". Here the path
+   * owns its row, wraps, shows every segment whole, and each segment is a jump:
+   * click "GridWorkspace" and the picker reads that folder.
+   */
+  function renderCrumbs(path) {
+    const crumbs = pathSegments(path);
+    folder.path.title = path || "";
+    folder.path.dataset.path = path || "";
+    if (!crumbs.length) {
+      replace(folder.path, h("span.workdirPath__none", { text: "…" }));
+      return;
+    }
+    replace(
+      folder.path,
+      crumbs.map((crumb, index) => {
+        const current = index === crumbs.length - 1;
+        return h(
+          "span.workdirPath__crumb",
+          {},
+          index ? h("span.workdirPath__sep", { text: "▸", "aria-hidden": "true" }) : null,
+          current
+            ? h("span.workdirPath__seg.is-current", { text: crumb.label, title: crumb.path })
+            : h("button.workdirPath__seg", {
+                type: "button",
+                text: crumb.label,
+                title: `Open ${crumb.path}`,
+                class: crumb.root ? "workdirPath__seg--root" : "",
+                on: { click: () => void load(crumb.path) },
+              }),
+        );
+      }),
+    );
+  }
+
+  /** The folder the chat works in on the device on screen, as the chat has it. */
+  function activeWorkdir(state = store.get()) {
+    const device = deviceIn(state);
+    return device ? resolveWorkdir(state, targetOf(device)) : "";
+  }
+
+  /**
+   * Say, before the click, whether the folder being browsed is already the
+   * chat's - the main button says what it will do ("Use this folder") or what
+   * is true ("Using this folder"), and a line above it names the folder the
+   * chat really works in, so browsing and working are never confused.
+   */
+  function renderActive(state = store.get()) {
+    const active = activeWorkdir(state);
+    const browsing = listing?.path || shownPath || listing?.workdir || "";
+    const here = Boolean(browsing) && samePath(browsing, active);
+    folder.path.dataset.active = String(here);
+    if (folder.use) {
+      folder.use.dataset.active = String(here);
+      folder.use.disabled = here;
+      folder.use.textContent = here ? "Using this folder" : "Use this folder";
+      folder.use.title = here
+        ? "This chat already works in this folder"
+        : "Have this chat work in the folder shown";
+    }
+    if (folder.hint) {
+      const device = deviceIn(state);
+      folder.hint.textContent = !device
+        ? "Choose a device first."
+        : here
+          ? "This chat works here."
+          : active
+            ? `This chat works in ${folderName(active) || active} — browse freely, then use the folder you want.`
+            : "This chat works in the folder the device started in.";
+      folder.hint.title = active;
+      folder.hint.dataset.active = String(here);
+    }
+  }
+
   function renderListing() {
     const answer = listing;
     if (!answer) {
-      replace(folder.list, h("p.routeHint", { text: "Choose a device first." }));
+      // The path is known before the list is: the chat's folder, or the one
+      // just asked for. "Choose a device first" is only true without a device.
+      replace(folder.list, h("p.routeHint", {
+        text: deviceIn(store.get()) ? "Reading the folders…" : "Choose a device first.",
+      }));
+      renderCrumbs(shownPath);
+      renderActive();
       return;
     }
-    folder.path.textContent = answer.path || answer.workdir || "…";
-    folder.path.title = answer.path || "";
+    renderCrumbs(answer.path || shownPath || answer.workdir || "");
+    renderActive();
     replace(
       folder.list,
       answer.detail
         ? h("p.routeHint", { text: answer.detail })
         : answer.dirs?.length
           ? answer.dirs.map((entry) =>
-              folderRow(entry, { onOpen: (path) => void load(path), onUse: (path) => use(path) }),
+              folderRow(entry, {
+                onOpen: (path) => void load(path),
+                onUse: (path) => use(path),
+                current: samePath(entry.path, activeWorkdir()),
+              }),
             )
           : h("p.routeHint", { text: "No subfolder here. Create one below, or type a path." }),
     );
@@ -380,16 +526,34 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
     const device = deviceIn(store.get());
     if (!device) return;
     const asked = ++loading;
+    // The folder is named at once - the chat's own, or the one the user just
+    // asked for - so the bar never shows "…" while the node is answering, and
+    // "Use this folder" already has a folder to use.
+    shownPath = String(path || "").trim() || shownWorkdir;
+    // A folder that was never read has no rows: the last one's must not pass
+    // for this one's (they are another folder, and possibly another device).
+    if (!listing || !samePath(listing.path, shownPath)) listing = null;
     status("Reading the folders…");
+    renderCrumbs(shownPath);
+    renderActive();
+    renderListing();
     try {
-      const answer = await api.deviceDirs(device.device, path || "");
+      const answer = await api.deviceDirs(device.device, shownPath || "");
       if (asked !== loading) return;
       listing = answer;
+      shownPath = answer.path || shownPath;
       status("");
       renderListing();
     } catch (error) {
       if (asked !== loading) return;
-      status(error.message, "error");
+      // Nothing of the previous folder stays on screen as if it were this one:
+      // an empty popover is a folder with no subfolders, a failed read is not.
+      listing = null;
+      const text = readError(error);
+      replace(folder.list, h("p.routeHint", { text }));
+      renderCrumbs(shownPath);
+      renderActive();
+      status(text, "error");
     }
   }
 
@@ -398,7 +562,16 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
     const state = store.get();
     const device = deviceIn(state);
     const chosen = String(path || "").trim();
-    if (!device || !chosen) return;
+    // A press that does nothing is a broken button: say what is missing.
+    if (!device) {
+      status("Choose a computer first.", "error");
+      return;
+    }
+    if (!chosen) {
+      status("Choose a folder first, or type its path below.", "error");
+      return;
+    }
+    status("");
     closeAll();
     onChange({ target: targetOf(device), workdir: chosen });
   }
@@ -420,7 +593,16 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
     }
     folderMenu.open();
     const state = store.get();
-    void load(state.executionWorkdir || deviceIn(state)?.default_workdir || "");
+    // The popover opens where the chat works, not at the root: the folder the
+    // user chose on this device, or the one the node started in. The path is
+    // named before the first row arrives (see load), so the bar and "Use this
+    // folder" are never an empty "…" while the node answers.
+    shownTarget = state.executionTarget;
+    shownWorkdir = activeWorkdir(state);
+    shownPath = shownWorkdir;
+    renderCrumbs(shownPath);
+    renderActive(state);
+    void load(shownWorkdir);
   });
 
   for (const panel of [popover, folder.popover]) {
@@ -443,29 +625,40 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
   }
 
   folder.up.addEventListener("click", () => {
+    const here = listing?.path || shownPath;
     if (listing?.parent) void load(listing.parent);
-    else if (listing?.path) {
+    else if (here) {
       // A node that names no parent still has one: ask for its folder's own.
-      const path = String(listing.path).replace(/[\\/]+$/, "");
+      const path = String(here).replace(/[\\/]+$/, "");
       const parent = path.replace(/[\\/][^\\/]+$/, "");
       if (parent && parent !== path) void load(parent);
     }
   });
-  folder.reload.addEventListener("click", () => void load(listing?.path || ""));
-  folder.use.addEventListener("click", () => use(listing?.path || ""));
+  folder.reload.addEventListener("click", () => void load(listing?.path || shownPath || shownWorkdir));
+  // The folder on screen, whether or not its list has arrived: the chat's own
+  // folder is already known when the popover opens.
+  folder.use.addEventListener("click", () => use(listing?.path || shownPath || shownWorkdir));
   folder.newForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const device = deviceIn(store.get());
     const name = folder.newInput.value.trim();
-    if (!device || !name) return;
+    if (!device) {
+      status("Choose a computer first.", "error");
+      return;
+    }
+    if (!name) {
+      status("Name the folder first.", "error");
+      return;
+    }
     try {
       // The node makes the folder and answers with the listing it is in.
-      listing = await api.makeDeviceDir(device.device, listing?.path || "", name);
+      listing = await api.makeDeviceDir(device.device, listing?.path || shownPath || shownWorkdir || "", name);
       folder.newInput.value = "";
+      shownPath = listing.path || shownPath;
       status("");
       renderListing();
     } catch (error) {
-      status(error.message, "error");
+      status(readError(error), "error");
     }
   });
   folder.pathForm.addEventListener("submit", (event) => {
@@ -493,17 +686,48 @@ export function createTargetPicker({ nodes, store, api, onChange, onCopied }) {
     });
   }
 
+  // The path is the one thing a person needs in another window - a terminal, a
+  // chat - and a path cut to "/root/Gri…" is not it: the crumbs wrap instead,
+  // and this copies the whole of it.
+  folder.copy?.addEventListener("click", async () => {
+    const path = listing?.path || shownPath || listing?.workdir || "";
+    if (!path) return;
+    try {
+      await navigator.clipboard.writeText(path);
+      onCopied?.("Folder path copied");
+    } catch {
+      status("Select the path and copy it", "error");
+    }
+  });
+
   document.addEventListener("click", () => closeAll());
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && (targetMenu.isOpen() || folderMenu.isOpen())) closeAll();
   });
 
-  store.watch(["executionTarget", "executionWorkdir", "devices"], (state) => {
+  store.watch(["executionTarget", "executionWorkdir", "executionWorkdirs", "devices"], (state) => {
     renderChip(state);
     renderList(state);
-    // A listing is about one device: another target needs its own.
-    if (folderMenu.isOpen() && deviceIn(state)) void load(state.executionWorkdir || "");
-    else if (!deviceIn(state)) listing = null;
+    const device = deviceIn(state);
+    if (!device) {
+      // No device, no folder: the popover has nothing to browse.
+      listing = null;
+      shownTarget = "";
+      shownWorkdir = "";
+      shownPath = "";
+      return;
+    }
+    // A listing is about one device and the folder the chat had there: another
+    // target, or the same one pointed somewhere else, is another read.
+    const target = targetOf(device);
+    const wanted = resolveWorkdir(state, target);
+    const moved = target !== shownTarget || wanted !== shownWorkdir;
+    shownTarget = target;
+    shownWorkdir = wanted;
+    // Closed, the popover follows the chat; open, it stays where the user is
+    // browsing, and only a real move pulls it back (load below).
+    if (!folderMenu.isOpen()) shownPath = wanted;
+    if (moved && folderMenu.isOpen()) void load(wanted);
   });
 
   // The chip is only as wide as the viewport allows (`max-width: 46vw` in

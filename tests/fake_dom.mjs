@@ -155,7 +155,10 @@ class FakeElement extends FakeNode {
   }
 
   click() {
-    for (const fn of this.listeners.click ?? []) fn({ target: this });
+    // The handlers here all stop a panel click from closing the panel; a
+    // fake with no document tree still has to accept the call.
+    const event = { target: this, stopPropagation: () => {}, preventDefault: () => {} };
+    for (const fn of this.listeners.click ?? []) fn(event);
   }
 
   /** Focus lands here, as far as these tests can see it. */

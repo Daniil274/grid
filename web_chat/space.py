@@ -79,7 +79,10 @@ from core.factory.execution import (
     CLOUD,
     EXECUTION_TARGET_KEY,
     EXECUTION_WORKDIR_KEY,
+    EXECUTION_WORKDIRS_KEY,
     resolve_target,
+    target_key,
+    workdirs_of,
 )
 from core.factory.policy import POLICY_FILTER_KEY
 from core.managers.container_manager import ContainerManager
@@ -1910,31 +1913,58 @@ class UserSpace:
         The choice lives in the conversation's metadata (like the policy
         filter), so it survives a restart and shows up in the chat's state; the
         devices are the ones connected now.
+
+        ``workdirs`` is the folder last chosen on **each** target, so the page
+        can say what a node will open at before the chat is moved there:
+        switching to the server and back keeps the folder the user chose, and
+        one node's folder is never carried onto another.
         """
         metadata = self.conversation_metadata(context_id)
         target = metadata.get(EXECUTION_TARGET_KEY)
-        workdir = metadata.get(EXECUTION_WORKDIR_KEY)
+        chosen = target if isinstance(target, str) and target else CLOUD
+        workdirs = workdirs_of(metadata)
+        workdir = workdirs.get(chosen)
         return {
-            "target": target if isinstance(target, str) and target else CLOUD,
+            "target": chosen,
             "workdir": workdir if isinstance(workdir, str) else "",
+            "workdirs": workdirs,
             "devices": self.device_choices(),
         }
 
-    def set_execution_target(self, context_id: str, target: Any, workdir: Any = "") -> bool:
+    def set_execution_target(self, context_id: str, target: Any, workdir: Optional[str] = None) -> bool:
         """Point conversation *context_id* at *target* from now on, its running
         turn included: ``"cloud"`` for the server, ``"device:<id>"`` for one of
         the user's devices. False - and nothing changed - for a device this user
         does not have connected now.
 
+        *workdir* is the folder on that target, and it is what the three cases
+        of the choice differ in: omitted (``None``) keeps what the chat last
+        worked in on that target - so ``node -> cloud -> node`` comes back to
+        the folder the user chose, not to the folder the node started in;
+        ``""`` asks for the device's own folder; a path sets it.
+
         The user's choice only: the tools read it through the factory
         (core.factory.execution), and no agent tool reaches this.
         """
-        resolved = resolve_target(self.user_id, target, workdir)
+        metadata = self.conversation_metadata(context_id) or {}
+        workdirs = workdirs_of(metadata)
+        # An omitted folder is the one this target was left in. Never "" when a
+        # path is remembered: an empty string is the explicit "device's own".
+        # The map's keys are canonical ("cloud", "device:<id>"), so the target
+        # the client sent is read under that key and not under its own spelling.
+        folder_in = workdir if isinstance(workdir, str) else workdirs.get(target_key(target), "")
+        resolved = resolve_target(self.user_id, target, folder_in)
         if resolved is None:
             return False
         value, folder = resolved
+        workdirs[value] = folder
         self.conversations.update_context_metadata(
-            context_id, {EXECUTION_TARGET_KEY: value, EXECUTION_WORKDIR_KEY: folder}
+            context_id,
+            {
+                EXECUTION_TARGET_KEY: value,
+                EXECUTION_WORKDIR_KEY: folder,
+                EXECUTION_WORKDIRS_KEY: workdirs,
+            },
         )
         # Every system this chat may run under follows at once; the running turn
         # reads the target per call, so it moves with the user's switch.

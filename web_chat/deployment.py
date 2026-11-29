@@ -28,7 +28,15 @@ from core.config import Config
 from core.pricing import Price, PriceBook
 from core.system_store import SystemStore
 from web_chat.entitlements import Plans
-from schemas.schemas import PersonalAgentsPolicy, PricingPolicy, ProviderUsageConfig, ReviewPolicy, UploadsPolicy, UserLimitsPolicy
+from schemas.schemas import (
+    PersonalAgentsPolicy,
+    PricingPolicy,
+    ProviderSubscriptionConfig,
+    ProviderUsageConfig,
+    ReviewPolicy,
+    UploadsPolicy,
+    UserLimitsPolicy,
+)
 
 logger = logging.getLogger("grid.web_chat.deployment")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -189,10 +197,24 @@ class Deployment:
     def policy_config(self) -> Optional[Config]:
         """The operator-owned action policy for every routed system.
 
-        The catalog wins, matching the CLI runtime; a system's own policy is the
-        fallback when no catalog policy is enabled.
+        The routing catalog wins, matching the CLI runtime; a server started
+        from a single config gives that config, which is the operator's own.
+        A user's system config is never this: it is where a user could name the
+        model that judges them, and the key that pays for it (core.factory.policy).
         """
-        return self.catalog
+        return self.catalog or self.config
+
+    def operator_credentials(self):
+        """The server's own keys, for its own calls (core.credentials.OperatorCredentials).
+
+        The action policy's validator, the auto-router and the delivery/voice
+        decisions models spend these and never a user's plan: the key is read
+        from the operator's config at request time, so it is never kept in a
+        model object nor handed to a user's agent.
+        """
+        from core.credentials import OperatorCredentials
+
+        return OperatorCredentials(self.catalog or self.config)
 
     @property
     def action_policy(self) -> Optional[Any]:
@@ -227,10 +249,24 @@ class Deployment:
         return user_config.current_document(path)
 
     def voice_enabled(self) -> bool:
-        """Whether the chat offers voice at all: ``voice.enabled``, off by default.
-        Off, the voice routes refuse (403) and the page shows no voice controls."""
+        """Whether the chat offers voice: ``voice.enabled``, or a provider set.
+
+        Off, the voice routes refuse (403) and the page shows no voice
+        controls. A user who configured a remote STT/TTS provider has asked
+        for voice by that act, so a complete remote setup counts as on even
+        without ``enabled: true`` (see ``VoiceService.enabled``).
+        """
         voice = self.voice_config_dict().get("voice") or {}
-        return isinstance(voice, dict) and voice.get("enabled", False) is True
+        if not isinstance(voice, dict):
+            return False
+        if voice.get("enabled") is True:
+            return True
+        return any(
+            str((voice.get(section) or {}).get("provider") or "").strip().lower()
+            not in {"", "auto", "local", "none", "faster-whisper", "faster_whisper", "fasterwhisper", "silero", "windows"}
+            for section in ("stt", "tts")
+            if isinstance(voice.get(section), dict)
+        )
 
     # -- the config files an admin edits ----------------------------------------
     def config_files(self) -> List[ConfigFile]:
@@ -330,8 +366,16 @@ class Deployment:
                 usage_cfg = ProviderUsageConfig(**raw_usage) if isinstance(raw_usage, dict) else ProviderUsageConfig()
             except Exception:  # noqa: BLE001
                 usage_cfg = ProviderUsageConfig()
+            raw_sub = spec.get("subscription")
+            try:
+                subscription_cfg = (
+                    ProviderSubscriptionConfig(**raw_sub) if isinstance(raw_sub, dict) else None
+                )
+            except Exception:  # noqa: BLE001 - a broken block makes the provider a plain key, not a crash
+                subscription_cfg = None
             providers[str(key)] = SimpleNamespace(
                 name=str(spec.get("name") or key),
+                label=spec.get("label"),
                 auth=spec.get("auth") or "api_key",
                 base_url=spec.get("base_url") or "",
                 api_key_env=spec.get("api_key_env"),
@@ -339,6 +383,9 @@ class Deployment:
                 api_keys=spec.get("api_keys") or (),
                 claude_binary=spec.get("claude_binary"),
                 usage=usage_cfg,
+                # A provider that declares its windows is a subscription lazy
+                # agents may spend; the id in a config is not a vendor list.
+                subscription=subscription_cfg,
             )
         # External registries can change while the system YAML stays the same.
         # Their loader caches parsed files by mtime; only inline configs can use
@@ -482,6 +529,7 @@ class Deployment:
             self.load()
             return
         self._validate_selection_edit(yaml.safe_load(original) or {}, payload)
+        dedupe_model_chains(payload)
         GridConfig(**resolve_document(payload, path))
         self._atomic_config_write(path, merge_yaml(original, payload), expected=original)
         self.load()
@@ -507,8 +555,12 @@ class Deployment:
             self.save_structured_config({field: parsed.get(field, parsed)}, target)
             return
         document = yaml.safe_load(yaml_content) or {}
+        repeated = dedupe_model_chains(document)
         self._validate_selection_edit(yaml.safe_load(original) or {}, document)
         GridConfig(**resolve_document(document, path))
+        if repeated:
+            # A repeated fallback key goes; the rest of the file keeps its comments.
+            yaml_content = merge_yaml(yaml_content, {"agents": document.get("agents") or {}})
         self._atomic_config_write(path, yaml_content, expected=original)
         self.load()
 
@@ -538,6 +590,31 @@ class Deployment:
         from core import user_config
 
         user_config.write_text(path, content, expected=expected)
+
+
+def dedupe_model_chains(document: Dict[str, Any]) -> bool:
+    """Drop a model repeated inside one agent's fallback chain.
+
+    The same key twice is not a fallback - it is the same model two times over,
+    and ``schemas.AgentConfig`` refuses it (``Agent model fallback list must not
+    contain duplicates``). An edit can end up with one (a value the form did not
+    offer, written back next to itself); the chain keeps its order and loses the
+    repeat. Returns whether anything changed.
+    """
+    changed = False
+    agents = document.get("agents") if isinstance(document, dict) else None
+    if not isinstance(agents, dict):
+        return False
+    for agent in agents.values():
+        if not isinstance(agent, dict):
+            continue
+        chain = agent.get("model")
+        if isinstance(chain, list):
+            kept = list(dict.fromkeys(str(model) for model in chain))
+            if kept != chain:
+                agent["model"] = kept
+                changed = True
+    return changed
 
 
 def _round_trip() -> Any:

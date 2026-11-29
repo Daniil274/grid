@@ -1,0 +1,404 @@
+/**
+ * Performance & Regressions in the #admin drawer (js/accounts/perf.js).
+ *
+ * A verdict banner, four pills, then either the three charts on one time axis
+ * or the build table - never both. Every colour comes from tokens.css, so the
+ * light theme and the theme switch need nothing here.
+ */
+
+.adminPerf {
+  /* The series. Named once so a chart and its legend can never drift apart. */
+  --perf-rss: var(--accent);
+  --perf-pss: var(--accent-2);
+  --perf-idle: var(--text-2);
+  --perf-list: var(--tool-read);
+  --perf-open: var(--ok);
+  --perf-step: var(--warn);
+  --perf-loop: var(--danger);
+  --perf-db: var(--accent);
+  --perf-wal: var(--warn);
+
+  display: grid;
+  gap: 14px;
+}
+
+.adminPerf .card__head {
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.adminPerf .card__head h3 {
+  margin-bottom: 4px;
+}
+
+/* -- the switches ---------------------------------------------------------- */
+.adminPerf__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.adminPerf__barSpace {
+  flex: 1 1 auto;
+}
+
+.adminPerf__switch {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.adminPerf__option {
+  padding: 5px 11px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: color 120ms var(--ease), background 120ms var(--ease);
+}
+
+.adminPerf__option:hover {
+  color: var(--text-2);
+}
+
+.adminPerf__option.is-active {
+  background: var(--bg-3);
+  color: var(--text);
+  box-shadow: var(--shadow-1);
+}
+
+.adminPerf__option:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 1px;
+}
+
+/* -- the verdict ----------------------------------------------------------- */
+.adminPerf__banner {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+}
+
+.adminPerf__banner[data-tone="ok"] {
+  border-color: color-mix(in srgb, var(--ok) 40%, transparent);
+  background: color-mix(in srgb, var(--ok) 8%, var(--bg-1));
+}
+
+.adminPerf__banner[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+  background: color-mix(in srgb, var(--warn) 9%, var(--bg-1));
+}
+
+.adminPerf__banner[data-tone="danger"] {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  background: color-mix(in srgb, var(--danger) 9%, var(--bg-1));
+}
+
+.adminPerf__badge {
+  flex: none;
+  padding: 3px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  color: var(--text-2);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.adminPerf__banner[data-tone="ok"] .adminPerf__badge {
+  border-color: color-mix(in srgb, var(--ok) 55%, transparent);
+  color: var(--ok);
+}
+
+.adminPerf__banner[data-tone="warn"] .adminPerf__badge {
+  border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+  color: var(--warn);
+}
+
+.adminPerf__banner[data-tone="danger"] .adminPerf__badge {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  color: var(--danger);
+}
+
+.adminPerf__bannerText {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.adminPerf__headline {
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.adminPerf__causes {
+  margin: 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 2px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.adminPerf__causes strong {
+  color: var(--text);
+  font-weight: 550;
+}
+
+/* -- the four numbers ------------------------------------------------------ */
+.adminPerf__pills {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+}
+
+.adminPerf__pill {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+}
+
+.adminPerf__pill[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+}
+
+.adminPerf__pillTitle {
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 550;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.adminPerf__pillMain {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.adminPerf__pillMeta {
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* -- the charts ------------------------------------------------------------ */
+.adminPerf__timeline {
+  display: grid;
+  gap: 14px;
+}
+
+.adminPerf__figure {
+  margin: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.adminPerf__caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.adminPerf__chartTitle {
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: 0.03em;
+}
+
+.adminPerf__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.adminPerf__legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.adminPerf__swatch {
+  width: 9px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--text-3);
+}
+
+.adminPerf__legendItem[data-tone="rss"] .adminPerf__swatch { background: var(--perf-rss); }
+.adminPerf__legendItem[data-tone="pss"] .adminPerf__swatch { background: var(--perf-pss); }
+.adminPerf__legendItem[data-tone="idle"] .adminPerf__swatch { background: var(--perf-idle); }
+.adminPerf__legendItem[data-tone="list"] .adminPerf__swatch { background: var(--perf-list); }
+.adminPerf__legendItem[data-tone="open"] .adminPerf__swatch { background: var(--perf-open); }
+.adminPerf__legendItem[data-tone="step"] .adminPerf__swatch { background: var(--perf-step); }
+.adminPerf__legendItem[data-tone="loop"] .adminPerf__swatch { background: var(--perf-loop); }
+.adminPerf__legendItem[data-tone="db"] .adminPerf__swatch { background: var(--perf-db); }
+.adminPerf__legendItem[data-tone="wal"] .adminPerf__swatch { background: var(--perf-wal); }
+
+.adminPerf__chart {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.adminPerf__grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.adminPerf__axisValue {
+  fill: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A deploy, a restart, a trim, a regression: a dashed line and a small head. */
+.adminPerf__marker line {
+  stroke: var(--text-3);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+
+.adminPerf__markerHead {
+  fill: var(--text-3);
+}
+
+.adminPerf__marker--deploy line,
+.adminPerf__marker--deploy .adminPerf__markerHead { stroke: var(--accent); fill: var(--accent); }
+
+.adminPerf__marker--trim line,
+.adminPerf__marker--trim .adminPerf__markerHead { stroke: var(--ok); fill: var(--ok); }
+
+.adminPerf__marker--regression line,
+.adminPerf__marker--regression .adminPerf__markerHead { stroke: var(--danger); fill: var(--danger); }
+
+.adminPerf__line {
+  fill: none;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.adminPerf__line.is-dashed {
+  stroke-dasharray: 5 4;
+  stroke-width: 1.4;
+}
+
+.adminPerf__line--rss { stroke: var(--perf-rss); }
+.adminPerf__line--pss { stroke: var(--perf-pss); }
+.adminPerf__line--idle { stroke: var(--perf-idle); }
+.adminPerf__line--list { stroke: var(--perf-list); }
+.adminPerf__line--open { stroke: var(--perf-open); }
+.adminPerf__line--step { stroke: var(--perf-step); }
+.adminPerf__line--loop { stroke: var(--perf-loop); }
+.adminPerf__line--db { stroke: var(--perf-db); }
+.adminPerf__line--wal { stroke: var(--perf-wal); }
+
+.adminPerf__area {
+  stroke: none;
+  fill: var(--text-3);
+  opacity: 0.16;
+}
+
+.adminPerf__area--rss { fill: var(--perf-rss); }
+.adminPerf__area--db { fill: var(--perf-db); }
+
+.adminPerf__dot { fill: var(--text-2); }
+.adminPerf__dot--rss { fill: var(--perf-rss); }
+.adminPerf__dot--pss { fill: var(--perf-pss); }
+.adminPerf__dot--idle { fill: var(--perf-idle); }
+.adminPerf__dot--list { fill: var(--perf-list); }
+.adminPerf__dot--open { fill: var(--perf-open); }
+.adminPerf__dot--step { fill: var(--perf-step); }
+.adminPerf__dot--loop { fill: var(--perf-loop); }
+.adminPerf__dot--db { fill: var(--perf-db); }
+.adminPerf__dot--wal { fill: var(--perf-wal); }
+
+/* The same markers, written out under the charts where they can be read. */
+.adminPerf__events {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+}
+
+.adminPerf__eventChip {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.adminPerf__eventChip[data-kind="deploy"] { border-color: var(--accent-line); color: var(--accent); }
+.adminPerf__eventChip[data-kind="trim"] { border-color: color-mix(in srgb, var(--ok) 45%, transparent); color: var(--ok); }
+.adminPerf__eventChip[data-kind="regression"] { border-color: color-mix(in srgb, var(--danger) 45%, transparent); color: var(--danger); }
+
+/* -- the build table ------------------------------------------------------- */
+.adminPerf__builds {
+  font-variant-numeric: tabular-nums;
+}
+
+.adminPerf__builds th,
+.adminPerf__builds td {
+  white-space: nowrap;
+}
+
+.adminPerf__builds tr.is-current td {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.adminPerf__builds tr.is-regression td {
+  color: var(--text-2);
+}
+
+.adminPerf__chip {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 550;
+  letter-spacing: 0.03em;
+}
+
+.adminPerf__chip[data-tone="current"] { border-color: var(--accent-line); color: var(--accent); }
+.adminPerf__chip[data-tone="ok"] { border-color: color-mix(in srgb, var(--ok) 45%, transparent); color: var(--ok); }
+.adminPerf__chip[data-tone="warn"] { border-color: color-mix(in srgb, var(--warn) 45%, transparent); color: var(--warn); }
+.adminPerf__chip[data-tone="danger"] { border-color: color-mix(in srgb, var(--danger) 45%, transparent); color: var(--danger); }
+.adminPerf__chip[data-tone="muted"] { color: var(--text-3); }
+
+/* -- the line under it all ------------------------------------------------- */
+.adminPerf__note {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.adminPerf__note[data-tone="ok"] { color: var(--ok); }
+.adminPerf__note[data-tone="error"] { color: var(--danger); }

@@ -23,8 +23,55 @@ logger = logging.getLogger("grid.agent_factory")
 EXECUTION_TARGET_KEY = "execution_target"
 #: The folder on the device the conversation works in; "" means the device's own.
 EXECUTION_WORKDIR_KEY = "execution_workdir"
+#: The folder last chosen on each target: ``{"device:<id>": path, "cloud": ""}``.
+#: Switching a chat to the server and back - or from one node to another - must
+#: not cost the user the folder they chose: a node the chat worked in at
+#: ``/root/GridWorkspace/lightllm`` opens there again, and a folder of one node
+#: never travels to another.
+EXECUTION_WORKDIRS_KEY = "execution_workdirs"
 
 CLOUD = "cloud"
+
+
+def workdirs_of(metadata: Any) -> Dict[str, str]:
+    """The folders remembered per target in a conversation's metadata.
+
+    A chat written before the map existed carries only the single
+    ``execution_workdir`` of the target it was on; that entry is read as the
+    map's, so an old chat keeps the folder it was working in.
+    """
+    if not isinstance(metadata, dict):
+        return {}
+    raw = metadata.get(EXECUTION_WORKDIRS_KEY)
+    workdirs = (
+        {key: value for key, value in raw.items() if isinstance(key, str) and isinstance(value, str)}
+        if isinstance(raw, dict)
+        else {}
+    )
+    target = metadata.get(EXECUTION_TARGET_KEY)
+    current = metadata.get(EXECUTION_WORKDIR_KEY)
+    if isinstance(target, str) and target and isinstance(current, str) and not workdirs.get(target):
+        workdirs[target] = current
+    return workdirs
+
+
+def target_key(target: Any) -> str:
+    """The key *target* is remembered under in ``execution_workdirs``.
+
+    The map is written with what ``resolve_target`` returns - ``"cloud"`` or
+    ``"device:<id>"`` - so a target the client spelled its own way (padding,
+    case, an id with spaces around it) is looked up under that same key instead
+    of missing the folder this chat last worked in there. A target that names
+    no known shape is kept as it reads, minus the padding: it is not ours to
+    rewrite.
+    """
+    from core.devices import execution
+
+    value = target.strip() if isinstance(target, str) else ""
+    if not value or value.casefold() == CLOUD:
+        return CLOUD
+    device_id = execution.device_id_of(value)
+    return execution.target_for(device_id) if device_id is not None else value
 
 
 def resolve_target(user_id: str, target: Any, workdir: Any = "") -> Optional[Tuple[str, str]]:
@@ -91,7 +138,9 @@ class ExecutionTargets:
             stored = metadata.get(EXECUTION_TARGET_KEY)
             if isinstance(stored, str) and self._target_is_known(stored):
                 target = stored
-                stored_workdir = metadata.get(EXECUTION_WORKDIR_KEY)
+                # The map is the source of truth; the single key it replaced is
+                # still read, by `workdirs_of`, as the entry of its own target.
+                stored_workdir = workdirs_of(metadata).get(stored)
                 workdir = stored_workdir if isinstance(stored_workdir, str) else ""
             else:
                 target, workdir = CLOUD, ""
@@ -169,9 +218,22 @@ class ExecutionTargets:
         store = getattr(self, "context_manager", None)
         if context_id and store is not None:
             try:
+                # The folders of the other targets stay: a chat brought back to
+                # the server keeps the folder it worked in on its device, and
+                # returning to that device opens it there again.
+                workdirs = {}
+                try:
+                    workdirs = workdirs_of(store.get_context_metadata(context_id) or {})
+                except Exception:  # noqa: BLE001 - metadata is a convenience
+                    workdirs = {}
+                workdirs[value] = folder
                 store.update_context_metadata(
                     context_id,
-                    {EXECUTION_TARGET_KEY: value, EXECUTION_WORKDIR_KEY: folder},
+                    {
+                        EXECUTION_TARGET_KEY: value,
+                        EXECUTION_WORKDIR_KEY: folder,
+                        EXECUTION_WORKDIRS_KEY: workdirs,
+                    },
                 )
             except Exception:  # noqa: BLE001 - a turn in flight keeps the live value
                 logger.warning("Could not keep the execution target of %s", context_id, exc_info=True)

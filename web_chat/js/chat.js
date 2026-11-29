@@ -10,6 +10,7 @@
 import { api } from "./net/api.js";
 import { ChatConnection } from "./net/chat-socket.js";
 import { toast } from "./ui/toast.js";
+import { CLOUD, rememberedWorkdir, resolveWorkdir, withWorkdir } from "./lib/execution.js";
 
 /**
  * How long a burst of "the page is back" events - hidden to visible, the page
@@ -885,12 +886,16 @@ export class ChatController {
     // metadata says nothing. A chat on a device names it, with its folder, so
     // the very first call of a freshly loaded page runs where the chip says.
     const onDevice = typeof executionTarget === "string" && executionTarget !== "" && executionTarget !== "cloud";
+    // A folder the page does not know is left unsaid: an empty string means
+    // "the device's own folder" to the server, and sending it would wipe the
+    // folder this node was last worked in.
+    const folder = typeof executionWorkdir === "string" ? executionWorkdir.trim() : "";
     return {
       system_key: systemKey,
       agent_key: agentKey,
       ...(policyFilter ? { policy_filter: policyFilter } : {}),
       ...(onDevice
-        ? { execution_target: executionTarget, execution_workdir: executionWorkdir ?? "" }
+        ? { execution_target: executionTarget, ...(folder ? { execution_workdir: folder } : {}) }
         : {}),
     };
   }
@@ -906,13 +911,29 @@ export class ChatController {
    * folder (`core/devices/execution.py`). The page shows the choice at once; the
    * server is told over the turn's socket when there is one - so a running turn
    * and its tools follow it from the next call - and over REST otherwise.
+   *
+   * The two halves of the choice move separately, and that is the whole point:
+   * a selection that names no folder (`{target}`) changes *where* the work
+   * happens and keeps *which folder* that target was left in, while a selection
+   * that names one (`{target, workdir}`) picks the folder on the target the chat
+   * is already on. So `node -> Cloud -> node` comes back to the folder the user
+   * chose, and the folder of one node never travels to another.
    */
-  setExecutionTarget({ target, workdir = "" }) {
-    const contextId = this._store.get().contextId;
+  setExecutionTarget({ target, workdir }) {
+    const state = this._store.get();
+    const contextId = state.contextId;
     if (!contextId || typeof target !== "string") return;
-    this._store.set({ executionTarget: target, executionWorkdir: workdir });
-    if (this._connection?.executionTarget(target, workdir)) return;
-    void this._pushExecutionTarget(contextId, target, workdir);
+    const named = typeof workdir === "string";
+    // An un-named folder is looked up here, not left empty: the chip has to name
+    // the folder the server will restore before the server has said so.
+    const folder = named ? workdir : resolveWorkdir(state, target);
+    this._store.set({
+      executionTarget: target,
+      executionWorkdir: folder,
+      executionWorkdirs: withWorkdir(state.executionWorkdirs, target, folder),
+    });
+    if (this._connection?.executionTarget(target, named ? workdir : undefined)) return;
+    void this._pushExecutionTarget(contextId, target, named ? workdir : undefined);
   }
 
   async _pushExecutionTarget(contextId, target, workdir) {
@@ -939,14 +960,57 @@ export class ChatController {
   }
 
   /**
+   * The folders remembered per target: what the page remembers, with a chat's
+   * own metadata filling the targets the page has never been on.
+   *
+   * The page's map is the user's latest word - `setExecutionTarget` writes it
+   * when they pick a folder, and it is kept in localStorage - while a chat's
+   * metadata is the folder that chat last ran in, which can be much older. The
+   * other way round, opening an old chat dragged the map back to that chat's
+   * folder and, through the map, the localStorage and every later switch: the
+   * user changed the node's folder to `/root`, opened another chat, and found
+   * `/root/GridWorkspace/lightllm` back. A chat still fills the gaps, and an
+   * empty folder never erases a remembered one.
+   */
+  _chatWorkdirs(metadata) {
+    const workdirs = {};
+    const stored = metadata?.execution_workdirs;
+    if (stored && typeof stored === "object") {
+      for (const [target, value] of Object.entries(stored)) {
+        if (typeof value === "string" && value) workdirs[target] = value;
+      }
+    }
+    const target = metadata?.execution_target;
+    const folder = metadata?.execution_workdir;
+    if (typeof target === "string" && target && typeof folder === "string" && folder) workdirs[target] = folder;
+    // The user's own latest choice wins over any chat's older one.
+    return { ...workdirs, ...this._store.get().executionWorkdirs };
+  }
+
+  /**
    * The server's answer about the target. It is the state afterwards, never an
    * echo of what was asked: a refused switch leaves the page on the truth.
    */
   _applyExecutionTarget(state) {
     if (!state || typeof state.target !== "string") return;
+    const target = state.target;
+    const fromServer = typeof state.workdir === "string" ? state.workdir : "";
+    const workdirs = this._chatWorkdirs({
+      execution_target: target,
+      execution_workdir: fromServer,
+      execution_workdirs: state.workdirs,
+    });
+    // Read through the memory, not straight off the answer: a node opens where
+    // the user left it, not where an older chat's metadata says it was, and
+    // whatever the next turn sends (`_selection`) is then the folder on screen.
+    const folder = resolveWorkdir(
+      { ...this._store.get(), executionTarget: target, executionWorkdirs: workdirs, executionWorkdir: fromServer },
+      target,
+    );
     this._store.set({
-      executionTarget: state.target,
-      executionWorkdir: typeof state.workdir === "string" ? state.workdir : "",
+      executionTarget: target,
+      executionWorkdir: folder,
+      executionWorkdirs: withWorkdir(workdirs, target, folder),
       ...(Array.isArray(state.devices) ? { devices: state.devices } : {}),
     });
   }
@@ -1001,19 +1065,38 @@ export class ChatController {
     if (leaving) this._rememberPlace(leaving);
     this._detach();
     this._voice?.cleanup();
-    const { systemKey, agentKey, activeProject } = this._store.get();
+    const state = this._store.get();
+    const { systemKey, agentKey, activeProject, executionTarget, executionWorkdirs } = state;
+    // The folder of the target on screen, from the memory when the chat did not
+    // name one: a new chat opens where the user last worked, not at the folder
+    // the node booted in.
+    const executionWorkdir = resolveWorkdir(state, executionTarget);
+    const onDevice = typeof executionTarget === "string" && executionTarget !== "" && executionTarget !== CLOUD;
     const conversation = await api.createConversation({
       system_key: systemKey,
       agent_key: agentKey,
       project_id: activeProject ?? null,
+      // "New chat" is not a way back to the server: the choice the user made in
+      // the chat on screen travels with the creation, so no first turn of the
+      // new chat can run on the server by accident.
+      ...(onDevice
+        ? {
+            execution_target: executionTarget,
+            ...(executionWorkdir ? { execution_workdir: executionWorkdir } : {}),
+          }
+        : {}),
     });
     if (intent !== this._navigationIntent) return;
     this._store.set({
       contextId: conversation.id, rootId: conversation.id, resumable: false, hasAgentContext: false, compacting: false,
       chatWorkspace: conversation.workspace ?? null, workspaceLocked: false, reference: null,
-      // A chat that has not run yet works here: a device is chosen per chat.
-      executionTarget: "cloud", executionWorkdir: "",
+      // A chat that has not run yet works where the user pointed it: the target
+      // and the folders of its devices stay as they are (lib/execution.js).
+      executionTarget, executionWorkdir, executionWorkdirs,
     });
+    // What the server made of the choice: a device that went away during the
+    // call leaves the new chat on the server, and the chip must say so.
+    if (conversation.execution) this._applyExecutionTarget(conversation.execution);
     this._transcript.clear();
     // An empty transcript is this chat's: nothing to remember yet, and nothing
     // of the one it replaced.
@@ -1083,6 +1166,26 @@ export class ChatController {
     const selection = keepSelection
       ? {}
       : { systemKey: payload.metadata?.system_key ?? null, agentKey: payload.metadata?.agent_key ?? null };
+    // Where this chat works (core.factory.execution). A chat that names no
+    // target - one made before the choice existed, or one that never left the
+    // server - does not drag the user back onto the server: the target on
+    // screen stays, and the next turn records it with the chat. Its folder is
+    // read through the page's memory first, so opening a chat never undoes the
+    // folder the user chose a moment ago in another one (lib/execution.js).
+    const metadata = payload.metadata ?? {};
+    const previous = this._store.get();
+    const named = typeof metadata.execution_target === "string" && metadata.execution_target !== "";
+    const executionTarget = named ? metadata.execution_target : previous.executionTarget || CLOUD;
+    const executionWorkdirs = this._chatWorkdirs(metadata);
+    const executionWorkdir = resolveWorkdir(
+      {
+        ...previous,
+        executionTarget,
+        executionWorkdirs,
+        executionWorkdir: typeof metadata.execution_workdir === "string" ? metadata.execution_workdir : "",
+      },
+      executionTarget,
+    );
     this._store.set({
       contextId: payload.id,
       rootId: payload.root ?? payload.id,
@@ -1090,9 +1193,16 @@ export class ChatController {
       hasAgentContext: Boolean(payload.metadata?.routed_agent),
       chatWorkspace: payload.metadata?.workspace ?? null,
       // Where this chat works (core.factory.execution): its own choice, kept
-      // with the chat, not the one the previous chat was on.
-      executionTarget: payload.metadata?.execution_target || "cloud",
-      executionWorkdir: payload.metadata?.execution_workdir ?? "",
+      // with the chat, not the one the previous chat was on - and painted from
+      // the metadata this read carried, so the chip names it before any other
+      // request answers. A field left out of the metadata whitelist
+      // (web_chat/views.py) read as "Cloud" here until the execution endpoint
+      // landed, which is how a chat on a node looked like a chat on the server -
+      // and a chat with no target of its own keeps the one on screen, so
+      // switching chats does not cost the user their node.
+      executionTarget,
+      executionWorkdir,
+      executionWorkdirs,
       // A reference-only target keeps its source link on screen (ui/reference-banner.js).
       reference: payload.metadata?.migration?.action === "context.reference_bootstrap"
         ? payload.metadata.migration
@@ -1344,7 +1454,13 @@ export class ChatController {
       })
       // Where this chat works, as the server now has it: the answer to a
       // switch, its devices included - whether the switch was accepted or not.
-      .on("execution_target", (state) => this._applyExecutionTarget(state))
+      .on("execution_target", (state) => {
+        // Only the chat on screen takes a repaint: a frame of a connection the
+        // page has already left belongs to another chat, and applying it would
+        // put that chat's node and folder on this one's chips.
+        if (this._connection !== connection) return;
+        this._applyExecutionTarget(state);
+      })
       .on("steered", live(({ text, images }) => {
         this._transcript.addBefore(message, { role: "user", content: text, images: images ?? [], timestamp: Date.now() });
       }))

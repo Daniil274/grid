@@ -15,12 +15,13 @@ import { hideOverlay, showOverlay } from "../ui/overlay.js";
 import { copyText } from "../ui/toast.js";
 import { tokens } from "../lib/format.js";
 import { buildLabel, buildTitle } from "./build-info.js";
+import { PerfPanel } from "./perf.js";
 
 const when = (seconds) => new Date(seconds * 1000).toLocaleString();
 
 export class AccountsDrawer {
   /**
-   * @param {object} nodes drawer, backdrop, closeButton, refreshButton, reviews, users, invites, inviteForm, created, status
+   * @param {object} nodes drawer, backdrop, closeButton, refreshButton, reviews, users, invites, inviteForm, created, status, perf
    * @param {{currentUser: () => ?object}} options the signed-in admin
    */
   constructor(nodes, { currentUser }) {
@@ -29,6 +30,8 @@ export class AccountsDrawer {
     this.tiers = [];
     //: Provider presets an invite's key may be for: kind -> the name a person sees.
     this.kinds = {};
+    //: The Server card's performance half: read while the drawer is open, stopped when it closes.
+    this.perf = new PerfPanel({ root: nodes.perf });
     this._bind();
     document.addEventListener("grid:server-status", (event) => this._renderServer(event.detail));
   }
@@ -38,17 +41,23 @@ export class AccountsDrawer {
     showOverlay(this.nodes.drawer);
     this.nodes.created.hidden = true;
     this._status("");
+    // Reads on its own timer; opening the drawer is what starts it.
+    this.perf.start();
     await this._load();
   }
 
   close() {
     this.nodes.drawer.classList.remove("is-open");
     hideOverlay(this.nodes.drawer);
+    this.perf.stop();
   }
 
   _bind() {
     const { drawer, backdrop, closeButton, refreshButton, inviteForm } = this.nodes;
-    refreshButton.addEventListener("click", () => this._load());
+    refreshButton.addEventListener("click", () => {
+      this._load();
+      this.perf.refresh();
+    });
     backdrop.addEventListener("click", () => this.close());
     closeButton.addEventListener("click", () => this.close());
     inviteForm.addEventListener("submit", (event) => {

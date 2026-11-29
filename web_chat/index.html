@@ -31,6 +31,7 @@
   <link rel="stylesheet" href="/static/styles/reference.css">
   <link rel="stylesheet" href="/static/styles/targets.css">
   <link rel="stylesheet" href="/static/styles/share.css">
+  <link rel="stylesheet" href="/static/styles/perf.css">
 </head>
 <body>
   <div class="app">
@@ -107,7 +108,7 @@
               <span class="routeChip__name" id="route-name">Loading…</span>
               <span class="routeChip__meta" id="route-meta"></span>
             </span>
-            <span class="routeChip__chevron" data-icon="chevron" data-icon-size="14"></span>
+            <span class="routeChip__chevron" data-icon="chevronDown" data-icon-size="16"></span>
           </button>
 
           <div class="popover popover--route" id="route-popover" role="dialog" aria-label="Choose where messages run">
@@ -131,12 +132,12 @@
         <div class="topbar__target" id="target-picker">
           <button class="routeChip routeChip--target" id="target-chip" type="button" aria-haspopup="dialog" data-mode="cloud"
                   title="Where this chat's tools act: this server, or a computer of yours">
-            <span class="routeChip__icon" data-icon="cloud" data-icon-size="14"></span>
+            <span class="routeChip__icon" data-icon="cloud" data-icon-size="16"></span>
             <span class="routeChip__text">
               <span class="routeChip__name" id="target-name">Cloud</span>
               <span class="routeChip__meta" id="target-meta"></span>
             </span>
-            <span class="routeChip__chevron" data-icon="chevron" data-icon-size="14"></span>
+            <span class="routeChip__chevron" data-icon="chevronDown" data-icon-size="16"></span>
           </button>
 
           <div class="popover popover--target" id="target-popover" role="dialog" aria-label="Where this chat's tools act">
@@ -169,12 +170,11 @@
 
           <button class="routeChip routeChip--workdir" id="workdir-chip" type="button" aria-haspopup="dialog" hidden
                   title="The folder this chat's tools work in on the device">
-            <span class="routeChip__icon" data-icon="folder" data-icon-size="14"></span>
+            <span class="routeChip__icon" data-icon="folder" data-icon-size="16"></span>
             <span class="routeChip__text">
               <span class="routeChip__name" id="workdir-name">Folder</span>
-              <span class="routeChip__meta" id="workdir-meta"></span>
             </span>
-            <span class="routeChip__chevron" data-icon="chevron" data-icon-size="14"></span>
+            <span class="routeChip__chevron" data-icon="chevronDown" data-icon-size="16"></span>
           </button>
 
           <div class="popover popover--workdir" id="workdir-popover" role="dialog" aria-label="Working folder on the device">
@@ -182,35 +182,49 @@
               <h2>Working folder</h2>
               <p>A change inside this folder is ordinary work; anything outside it is put to you first.</p>
             </div>
+            <!-- The path owns its row and wraps: as one flex row with the
+                 buttons, it was cut to "/root/Gri…" on a phone - the end, where
+                 a person reads where they are, was the part that went. -->
             <div class="workdirBar">
               <button class="iconBtn iconBtn--sm workdirBar__up" id="workdir-up" type="button" title="Up one folder" aria-label="Up one folder" data-icon="chevron"></button>
-              <code class="workdirPath" id="workdir-path">…</code>
-              <button class="btn btn--ghost btn--xs" id="workdir-reload" type="button" title="Read this folder again">Refresh</button>
-              <button class="btn btn--primary btn--xs" id="workdir-use" type="button" title="Have this chat work in the folder shown">Use this folder</button>
+              <code class="workdirPath" id="workdir-path" aria-label="Path of the folder shown">…</code>
+              <button class="iconBtn iconBtn--sm workdirBar__copy" id="workdir-copy" type="button" title="Copy the full path" aria-label="Copy the full path" data-icon="copy"></button>
+            </div>
+            <!-- What the chat works in, and the one thing to press. -->
+            <div class="workdirActions">
+              <p class="workdirHint" id="workdir-hint"></p>
+              <button class="btn btn--ghost btn--xs workdirActions__reload" id="workdir-reload" type="button" title="Read this folder again" data-icon="repeat">Refresh</button>
+              <button class="btn btn--primary btn--xs workdirActions__use" id="workdir-use" type="button" title="Have this chat work in the folder shown">Use this folder</button>
             </div>
             <div class="workdirBookmarks" id="workdir-bookmarks"></div>
             <div class="workdirList" id="workdir-list"></div>
-            <form class="workdirForm" id="workdir-new-form">
-              <label class="field">
-                <span class="field__label">New folder here</span>
-                <input class="control" id="workdir-new" name="folder" type="text" maxlength="255" placeholder="notes" autocomplete="off" spellcheck="false">
-              </label>
-              <button class="btn btn--ghost" type="submit" data-icon="plus">Create</button>
-            </form>
-            <form class="workdirForm" id="workdir-path-form">
-              <label class="field">
-                <span class="field__label">Or type a path</span>
-                <input class="control" id="workdir-input" name="path" type="text" maxlength="4096" placeholder="C:\Users\me\project" autocomplete="off" spellcheck="false">
-              </label>
-              <button class="btn btn--primary" type="submit">Use this folder</button>
-            </form>
+            <!-- Both forms stay, folded: they are the rare way through, and on a
+                 phone they used to take half the popover's height away from the
+                 folder list, which is what the popover is for. -->
+            <details class="workdirMore" id="workdir-more">
+              <summary class="workdirMore__summary">Type a path, or make a folder</summary>
+              <form class="workdirForm" id="workdir-new-form">
+                <label class="field">
+                  <span class="field__label">New folder here</span>
+                  <input class="control" id="workdir-new" name="folder" type="text" maxlength="255" placeholder="notes" autocomplete="off" spellcheck="false">
+                </label>
+                <button class="btn btn--ghost" type="submit" data-icon="plus">Create</button>
+              </form>
+              <form class="workdirForm" id="workdir-path-form">
+                <label class="field">
+                  <span class="field__label">Or type a path</span>
+                  <input class="control" id="workdir-input" name="path" type="text" maxlength="4096" placeholder="C:\Users\me\project" autocomplete="off" spellcheck="false">
+                </label>
+                <button class="btn btn--ghost" type="submit">Go</button>
+              </form>
+            </details>
             <p class="workdirStatus" id="workdir-status" role="status" aria-live="polite"></p>
           </div>
         </div>
 
         <div class="topbar__status">
           <span class="statusText" id="runtime-status" data-state="ready"></span>
-          <button class="pill" id="workspace-pill" type="button" title="Copy workspace path" hidden></button>
+          <button class="pill" id="workspace-pill" type="button" title="Working folder of this chat: choose another" hidden></button>
           <button class="btn btn--ghost topbar__new" id="new-chat-top" type="button" data-icon="plus">New chat</button>
         </div>
       </header>
@@ -308,6 +322,7 @@
             <p class="field__hint" id="admin-server-status" role="status" aria-live="polite"></p>
             <p class="field__hint" id="admin-build" hidden></p>
           </section>
+          <section class="card adminPerf" id="admin-perf" aria-label="Performance and regressions"></section>
           <section class="card">
             <div class="card__head">
               <h3>Pending actions</h3>

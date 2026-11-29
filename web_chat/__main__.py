@@ -503,6 +503,7 @@ def multi_user_options(deployment, args: argparse.Namespace) -> dict:
         "browser_machines": args.browser_machines,
         "lazy_path": data_dir / "lazy.db",
         "telegram_path": data_dir / "telegram.db",
+        "perf_path": data_dir / "perf_history.sqlite",
         # The Usage page shows the machine's Claude Code login to admins only
         # (web_chat.usage_snapshot): here, as for models, it is an admin's alone.
         "local_cli_login": True,

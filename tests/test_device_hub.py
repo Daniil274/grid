@@ -315,6 +315,47 @@ async def test_the_node_names_the_directory_it_works_in_and_the_server_calls_its
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def test_the_folder_picker_borrows_a_device_a_chat_is_working_on():
+    """The owner's own window is not a second conversation (web_chat/devices_api.py).
+
+    A chat that ran a tool on the node holds it for LEASE_SECONDS (five
+    minutes). The folder picker listing the user's own disks used to ask for a
+    lease under another holder and was refused with 409 for those five minutes:
+    an empty popover and no way to pick a folder while the chat that used the
+    node was still warm.
+    """
+    hub = DeviceHub()
+    driver = FakeFiles()
+    tasks, hub_end = await connected(hub, driver)
+    try:
+        await hub.call("alice", "dev-1", "fs_list_dirs", {"path": "/"}, holder="chat-a", allowed=LOOK)
+        (device,) = hub.devices("alice")
+        assert device.holder == "chat-a"
+        held_until = device.held_until
+
+        # Borrowed: the listing answers although the chat holds the node...
+        result = await hub.system_call(
+            "alice", "dev-1", "fs_list_dirs", {"path": "/home/alice"}, holder="web/alice", borrow=True
+        )
+        assert json.loads(result.content[0].text)["path"] == "/home/alice"
+        # ...and the chat keeps its lease, untouched and not given back by the
+        # picker's own release.
+        assert device.holder == "chat-a" and device.held_until >= held_until
+        hub.release("web/alice")
+        assert device.holder == "chat-a"
+
+        # A call that does not borrow still waits its turn: borrowing is the
+        # owner's window, not a way round the lease for everybody.
+        with pytest.raises(DeviceError, match="in use by another conversation"):
+            await hub.system_call("alice", "dev-1", "fs_list_dirs", {}, holder="web/alice")
+        with pytest.raises(DeviceError, match="A person has taken control"):
+            await hub.take_control("alice", "dev-1", True)
+            await hub.system_call("alice", "dev-1", "fs_list_dirs", {}, holder="web/alice", borrow=True)
+    finally:
+        await hub_end.close()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def test_a_viewer_that_goes_away_gives_the_person_s_control_back():
     hub = DeviceHub()
     driver = FakeScreen()

@@ -481,6 +481,52 @@ async def test_the_dirs_endpoint_lists_a_devices_folders_and_makes_one(tmp_path,
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def test_the_folder_picker_answers_while_a_chat_holds_the_device(tmp_path, fresh_hub):
+    """GET and POST /dirs borrow a node a chat is working on (web_chat/devices_api.py).
+
+    A chat that ran a tool on the node holds it for LEASE_SECONDS (five
+    minutes). The picker used to ask for a lease of its own under another holder
+    and was refused with 409 for all that time: an empty popover and no way to
+    pick a folder while the chat that used the node was still warm. It borrows
+    instead, and leaves the chat's lease exactly where it was.
+    """
+    from core.devices.hub import DeviceError
+    from tests.test_device_hub import FakeFiles
+
+    files = FakeFiles()
+    tasks, end = await connected(fresh_hub, files)
+    try:
+        app, _ = _app(tmp_path, fresh_hub)
+        async with served(app) as client:
+            # The chat works on the node: its lease is the one that counts.
+            await fresh_hub.call("alice", "dev-1", "fs_list_dirs", {}, holder="chat-a", allowed="look")
+            (device,) = fresh_hub.devices("alice")
+            assert device.holder == "chat-a"
+            held_until = device.held_until
+
+            # The owner's own window still reads the folders, and makes one.
+            listing = (await client.get("/api/devices/dev-1/dirs", params={"path": "/home"})).json()
+            assert listing["path"] == "/home" and files.calls[-1]["path"] == "/home"
+            made = (await client.post(
+                "/api/devices/dev-1/dirs", json={"path": "/home/alice", "mkdir": "/home/alice/new"}
+            )).json()
+            assert made["created"] == "/home/alice/new"
+
+            # Borrowing changed nothing about the chat's lease: same holder, not
+            # renewed and not given back, so another chat still waits its turn.
+            assert device.holder == "chat-a" and device.held_until <= held_until
+            with pytest.raises(DeviceError, match="in use by another conversation"):
+                await fresh_hub.call("alice", "dev-1", "fs_list_dirs", {}, holder="chat-b", allowed="look")
+
+            # A person at the machine outranks the owner's window too.
+            await fresh_hub.take_control("alice", "dev-1", True)
+            refused = await client.get("/api/devices/dev-1/dirs")
+            assert refused.status_code == 409 and "taken control" in refused.json()["detail"]
+    finally:
+        await end.close()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def test_a_device_without_fs_tools_still_says_where_it_works(tmp_path, fresh_hub):
     from tests.test_device_hub import WorkdirNode
 

@@ -11,6 +11,7 @@ import { $, $$, h, icon } from "./lib/dom.js";
 import { createStore } from "./lib/store.js";
 import { api } from "./net/api.js";
 import { tokens } from "./lib/format.js";
+import { readExecutionMemory, writeExecutionMemory } from "./lib/execution.js";
 import { ChatController } from "./chat.js";
 import { createAudioRecorder } from "./ui/audio-recorder.js";
 import { AccountsDrawer } from "./accounts/admin.js";
@@ -32,7 +33,7 @@ import { createProjectContext, setActiveProject, storedProject, trackActiveProje
 import { SpeechPlayer, synthesizeSentence } from "./ui/speech.js";
 import { ICONS } from "./ui/icons.js";
 import { createThemeToggle } from "./ui/theme.js";
-import { copyText, toast } from "./ui/toast.js";
+import { toast } from "./ui/toast.js";
 // Loaded for its side effect: turns #runtime-status into a polite live region.
 import "./ui/overlay.js";
 import { createTranscript } from "./ui/transcript.js";
@@ -98,6 +99,12 @@ const store = createStore({
   // Where the chat's tools act (ui/target-picker.js): "cloud", the server, or
   // "device:<id>" - one of the user's computers - with the folder it works in.
   executionTarget: "cloud",
+  // The folder last chosen on each target (lib/execution.js). A chat has its
+  // own choice in its metadata; this is what a chat that has none - a new one -
+  // starts with, so "New chat" no longer drops the user back onto the server.
+  executionWorkdirs: {},
+  // The folder of the target on screen: `executionWorkdirs[executionTarget]`,
+  // the chat's own when it is new information, else the device's own folder.
   executionWorkdir: "",
   // The devices a chat may switch to, as the server reports them when connected.
   devices: [],
@@ -181,6 +188,19 @@ async function boot() {
   // The bug button in the rail's head, the account menu's item and anything
   // else marked `data-bug-report` open the one report dialog (ui/report-dialog.js).
   bindBugReportTriggers();
+
+  // Where the page was left: the target the user last chose and the folder of
+  // each device they chose it in (lib/execution.js). A conversation carries its
+  // own choice and paints over this as soon as it opens; this is what a page
+  // that lands on "New chat" - and a reload - starts on, instead of the server.
+  const rememberedExecution = readExecutionMemory();
+  if (rememberedExecution) {
+    store.set({
+      executionTarget: rememberedExecution.target,
+      executionWorkdirs: rememberedExecution.workdirs,
+      executionWorkdir: rememberedExecution.workdirs[rememberedExecution.target] ?? "",
+    });
+  }
 
   const speech = new SpeechPlayer({
     synthesize: synthesizeSentence,
@@ -576,10 +596,11 @@ async function boot() {
       folder: {
         button: $("#workdir-chip"),
         nameNode: $("#workdir-name"),
-        metaNode: $("#workdir-meta"),
         popover: $("#workdir-popover"),
         up: $("#workdir-up"),
         path: $("#workdir-path"),
+        copy: $("#workdir-copy"),
+        hint: $("#workdir-hint"),
         reload: $("#workdir-reload"),
         use: $("#workdir-use"),
         bookmarks: $("#workdir-bookmarks"),
@@ -596,6 +617,10 @@ async function boot() {
     onChange: (selection) => chat.setExecutionTarget(selection),
     onCopied: (message) => toast(message),
   });
+  // The memory the picker reads first: the target the user left the page on and
+  // the folder of every device they chose it in survive the reload
+  // (lib/execution.js; a chat's own choice still travels in its metadata).
+  store.watch(["executionTarget", "executionWorkdirs"], (state) => writeExecutionMemory(state));
 
   createThemeToggle($("#theme-toggle"));
 
@@ -679,6 +704,7 @@ async function boot() {
       inviteForm: $("#admin-invite-form"),
       created: $("#admin-invite-created"),
       status: $("#admin-status"),
+      perf: $("#admin-perf"),
     },
     { currentUser: () => store.get().user },
   );
@@ -765,12 +791,14 @@ async function boot() {
   }
 
   const shownWorkspace = ({ chatWorkspace, workspacePath }) => chatWorkspace || workspacePath;
+  // The pill opens the workspace chooser; it never prints the path. It only
+  // appears where a choice is offered, and only while the tools act on this
+  // server: on a device the folder chip answers, and the server's own
+  // `/data/users/<id>/workspace` was there all the same - a path that was not
+  // where anything ran.
   $("#workspace-pill").addEventListener("click", () => {
     const state = store.get();
-    if (!state.chooseWorkspace) {
-      copyText(shownWorkspace(state), "Workspace path copied");
-      return;
-    }
+    if (!state.chooseWorkspace) return;
     openWorkspaceDialog({
       current: shownWorkspace(state),
       started: state.workspaceLocked,
@@ -851,7 +879,7 @@ async function boot() {
   document.addEventListener("grid:turn-settled", refreshAccountUsage);
   void refreshAccountUsage();
 
-  store.subscribe(({ workspacePath, chatWorkspace, chooseWorkspace, isolated, streaming, compacting, hasAgentContext, contextId, restartPending, serverUnavailable }) => {
+  store.subscribe(({ chatWorkspace, chooseWorkspace, executionTarget, isolated, streaming, compacting, hasAgentContext, contextId, restartPending, serverUnavailable }) => {
     // Isolation says nothing while the chat is idle: on this server it is
     // simply how things run, so the label stays quiet instead of naming it.
     const label = serverUnavailable ? "Reconnecting to server…" : restartPending ? "Server restarting · waiting for saved steps" : compacting ? "Compacting context…" : streaming ? "Working" : isolated ? "" : "Local runtime";
@@ -860,11 +888,12 @@ async function boot() {
     $("#compact-context").disabled = !contextId || !hasAgentContext || streaming || compacting || Boolean(restartPending);
     $("#compact-context").setAttribute("aria-busy", String(compacting));
     $("#compact-context .compactLabel").textContent = compacting ? "Compacting…" : "Compact context";
-    const workspace = chatWorkspace || workspacePath;
-    $("#workspace-pill").textContent = workspace;
-    $("#workspace-pill").hidden = !workspace;
-    $("#workspace-pill").title = chooseWorkspace ? "Working directory of this chat: choose another" : "Copy workspace path";
-    $("#workspace-pill").dataset.chosen = String(Boolean(chatWorkspace));
+    const onServer = !executionTarget || executionTarget === "cloud";
+    const pill = $("#workspace-pill");
+    pill.hidden = !(chooseWorkspace && onServer);
+    pill.textContent = "Workspace";
+    pill.title = "Working folder of this chat: choose another";
+    pill.dataset.chosen = String(Boolean(chatWorkspace));
     setWorkspaceChat(contextId);
   });
 

@@ -14,7 +14,7 @@
  */
 
 export const OFFICE_MODEL_VERSION = 1;
-export const MAX_OFFICE_LABELS = 24;
+export const MAX_OFFICE_LABELS = 36;
 export const OFFICE_DPR_CAP = 1.75;
 
 export const OFFICE_COLORS = Object.freeze({
@@ -130,6 +130,71 @@ function statusPartColor(node) {
   return officeState(node).color;
 }
 
+/** The three columns of the task board: queue (left), in progress, done. */
+const TASK_BUCKET = Object.freeze({ queue: "queue", progress: "progress", done: "done" });
+const TASK_BOARD = Object.freeze({
+  queue: { xs: [-25.2, -21.0, -16.8, -12.6], depth: 0.45, size: [3.85, 1.25, 0.28] },
+  progress: { xs: [-7.2, -2.4, 2.4, 7.2], depth: 0.56, size: [4.4, 1.45, 0.36] },
+  done: { xs: [10.6, 14.8, 19.0, 23.2], depth: 0.45, size: [3.85, 1.25, 0.28] },
+});
+
+/** Which board column a task belongs to by its own state word, never its look. */
+function taskBucketOf(task) {
+  const raw = text(task?.state ?? task?.item?.state ?? task?.item?.status ?? task?.dimensions?.status).toLowerCase();
+  if (["in_progress", "running"].includes(raw)) return TASK_BUCKET.progress;
+  if (["closed", "done", "completed", "accepted", "cancelled", "canceled", "stopped", "skipped"].includes(raw)) {
+    return TASK_BUCKET.done;
+  }
+  return TASK_BUCKET.queue;
+}
+
+/**
+ * The subagents of one chat, from the chat's own summary and the loaded detail
+ * (a delegated `agent` operation and the execution it opened), deduplicated by
+ * context/operation id and by label, capped at four helpers around a desk.
+ */
+function subagentsOf(chat, chatId, detailNodes) {
+  const out = [];
+  const seen = new Set();
+  const seenLabels = new Set();
+  const add = (id, label, status, taskId, source) => {
+    const key = text(id).trim();
+    const name = known(label) ?? key;
+    if (!key || !name || seen.has(key)) return;
+    const labelKey = name.toLowerCase();
+    if (seenLabels.has(labelKey)) return;
+    seen.add(key);
+    seenLabels.add(labelKey);
+    const raw = text(status).toLowerCase();
+    out.push({
+      key,
+      label: name,
+      status: raw === "active" ? "running" : raw === "done" ? "completed" : raw || "unknown",
+      taskId: known(taskId),
+      source,
+    });
+  };
+  for (const entry of arrayOf(chat?.item?.subagents)) {
+    if (!entry || typeof entry !== "object") continue;
+    // The backend names where it learned of the subagent (its orchestrate book
+    // or the turn's trace); keep that, and only fall back to "summary" when an
+    // older answer carried no source at all.
+    add(entry.context_id ?? entry.id, entry.label ?? entry.title, entry.status, entry.task_id, known(entry.source) ?? "summary");
+  }
+  for (const node of detailNodes) {
+    if (chatIdOf(node) !== chatId) continue;
+    if (node.kind === "execution" && text(node.dimensions?.slice) === "subexecutions") {
+      const raw = text(node.dimensions?.id);
+      const prefix = `sub:${chatId}:`;
+      const key = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+      add(key, node.title, node.state ?? node.dimensions?.status, null, "subexecutions");
+    } else if (node.kind === "operation" && text(node.item?.kind) === "agent") {
+      add(node.item?.id, node.item?.title ?? node.title, node.state ?? node.dimensions?.status, node.item?.task_id, "operation");
+    }
+  }
+  return out.slice(0, 4);
+}
+
 /** A small bounded snapshot note; no invisible truncation is allowed. */
 function sliceNote(section, singular) {
   const shown = arrayOf(section?.items).length;
@@ -220,7 +285,9 @@ export function createOfficeModel(scene, options = {}) {
   const backZ = -21;
   const chatRows = Math.max(1, Math.ceil(chats.length / 4));
   const frontZ = Math.max(24, -10 + (chatRows - 1) * 11 + 12);
-  const taskRows = Math.max(1, Math.ceil(tasks.length / 12));
+  const taskBuckets = { queue: [], progress: [], done: [] };
+  for (const task of tasks) taskBuckets[taskBucketOf(task)].push(task);
+  const taskRows = Math.max(1, ...Object.values(taskBuckets).map((bucket) => Math.ceil(bucket.length / 4)));
   const fileRows = Math.max(1, Math.ceil(files.length / 8));
   const backHeight = Math.max(10, 4.2 + taskRows * 1.55);
   const fileHeight = Math.max(9, 4 + fileRows * 1.55);
@@ -236,27 +303,52 @@ export function createOfficeModel(scene, options = {}) {
   for (let x = -24; x <= 24; x += 6) addPart("floor-seam", [x, 0.015, (backZ + frontZ) / 2], [0.035, 0.025, frontZ - backZ - 1], OFFICE_COLORS.floorLine);
   for (let z = -15; z < frontZ; z += 6) addPart("floor-seam", [0, 0.018, z], [58, 0.025, 0.035], OFFICE_COLORS.floorLine);
 
-  // -- Task wall: real tickets, priorities, statuses and dependencies. -------
-  tasks.forEach((task, index) => {
-    const column = index % 12;
-    const row = Math.floor(index / 12);
-    const x = (column - 5.5) * 4.4;
-    const y = 2.8 + row * 1.55;
-    const z = backZ + 0.45;
-    const node = addObject(task, [x, y, z], [3.85, 1.25, 0.28], "tasks", {
-      caption: Number.isFinite(task.item?.priority) ? `P${task.item.priority}` : "Priority not given",
-      labelPosition: [x, y + 0.85, z + 0.25],
+  // -- Task wall: three kanban columns (queue / in progress / done). ---------
+  // Tickets are grouped by their own state word; the centre column is pushed
+  // forward and framed so "running now" reads first. A status change moves a
+  // ticket between columns - that is the board's job - while the order inside
+  // a column stays the scene's stable order.
+  const boardTop = Math.max(7, backHeight - 1);
+  for (const bucketName of ["queue", "progress", "done"]) {
+    const board = TASK_BOARD[bucketName];
+    const list = taskBuckets[bucketName];
+    const [width, height, depth] = board.size;
+    list.forEach((task, index) => {
+      const column = index % board.xs.length;
+      const row = Math.floor(index / board.xs.length);
+      const x = board.xs[column];
+      const y = (bucketName === "progress" ? 3.0 : 2.8) + row * 1.6;
+      const z = backZ + board.depth;
+      const node = addObject(task, [x, y, z], board.size, "tasks", {
+        caption: Number.isFinite(task.item?.priority) ? `P${task.item.priority}` : "Priority not given",
+        labelPosition: [x, y + height / 2 + 0.35, z + 0.25],
+      });
+      addPart("task-ticket", node.position, node.size, OFFICE_COLORS.task, node.id);
+      addPart("task-state", [x - width / 2 + 0.21, y, z + depth / 2 + 0.05], [0.14, height * 0.77, 0.09], statusPartColor(task), node.id);
+      if (bucketName === "progress") {
+        addPart("task-active-frame", [x, y, z - 0.04], [width + 0.24, height + 0.24, 0.13], OFFICE_COLORS.active, node.id);
+      }
+      if (Number.isFinite(task.item?.priority)) {
+        addPart("task-priority", [x + width / 2 - 0.38, y + height * 0.29, z + depth / 2 + 0.06], [0.46, 0.28, 0.08], OFFICE_COLORS.paperDark, node.id);
+      }
+      if (known(task.item?.close_reason)) {
+        addPart("task-closure-tab", [x + width / 2 - 0.5, y - height * 0.32, z + depth / 2 + 0.07], [0.75, 0.18, 0.08], OFFICE_COLORS.done, node.id);
+      }
     });
-    addPart("task-ticket", node.position, node.size, OFFICE_COLORS.task, node.id);
-    addPart("task-state", [x - 1.72, y, z + 0.19], [0.14, 0.96, 0.09], statusPartColor(task), node.id);
-    if (Number.isFinite(task.item?.priority)) {
-      addPart("task-priority", [x + 1.46, y + 0.36, z + 0.2], [0.46, 0.28, 0.08], OFFICE_COLORS.paperDark, node.id);
-    }
-    if (known(task.item?.close_reason)) {
-      addPart("task-closure-tab", [x + 1.35, y - 0.4, z + 0.21], [0.75, 0.18, 0.08], OFFICE_COLORS.done, node.id);
-    }
-  });
+  }
+  // Vertical dividers and a bright frame around the "in progress" band.
+  for (const dividerX of [-8.85, 8.85]) {
+    addPart("board-divider", [dividerX, (boardTop + 1.1) / 2, backZ + 0.14], [0.22, boardTop - 1.1, 0.3], OFFICE_COLORS.wallEdge);
+  }
+  addPart("board-column-frame", [0, boardTop - 0.22, backZ + 0.16], [17.4, 0.18, 0.12], OFFICE_COLORS.active);
+  addPart("board-column-frame", [0, 1.02, backZ + 0.16], [17.4, 0.18, 0.12], OFFICE_COLORS.active);
+  for (const edgeX of [-8.85, 8.85]) {
+    addPart("board-column-frame", [edgeX, (boardTop + 1.02) / 2, backZ + 0.16], [0.18, boardTop - 1.02, 0.12], OFFICE_COLORS.active);
+  }
   addZone("zone:tasks", `TASKS · ${tasks.length}`, sliceNote(map.tasks, "Tasks"), [-27.5, Math.min(backHeight - 1, 7), backZ + 0.6], collections.find((node) => collectionName(node) === "work")?.id ?? null);
+  addZone("zone:task-queue", `OPEN / QUEUE · ${taskBuckets.queue.length}`, "Not started · open, ready, planned, blocked", [-17.5, boardTop - 0.55, backZ + 0.6]);
+  addZone("zone:task-progress", `IN PROGRESS · ${taskBuckets.progress.length}`, "Running now · highlighted", [0, boardTop - 0.55, backZ + 0.66]);
+  addZone("zone:task-done", `DONE / CLOSED · ${taskBuckets.done.length}`, "Closed · acceptance is not implied", [17.4, boardTop - 0.55, backZ + 0.6]);
 
   // -- Chat workstations: furniture and a seated figure per real chat. -------
   chats.forEach((chat, index) => {
@@ -269,11 +361,26 @@ export function createOfficeModel(scene, options = {}) {
     const sessionAgents = [...new Set(ownDetail.map((node) => known(node.dimensions?.agent)).filter(Boolean))];
     const runningAgents = [...new Set(ownDetail.filter((node) => ["running", "in_progress"].includes(text(node.state)) && node.dimensions?.agent).map((node) => text(node.dimensions.agent)))];
     const agent = runningAgents.length === 1 ? runningAgents[0] : null;
-    const lastStep = arrayOf(chat.item?.steps).map(text).filter((value) => value.trim()).at(-1) ?? "";
+    const lastStepItem = chat.item?.last_step;
+    const lastStepTitle = typeof lastStepItem === "string" ? lastStepItem : text(lastStepItem?.title);
+    const stepLine = arrayOf(chat.item?.steps).map(text).filter((value) => value.trim()).at(-1) ?? "";
+    const currentAction = typeof chat.item?.current_action === "string"
+      ? chat.item.current_action
+      : text(chat.item?.current_action?.title);
+    const detailAction = detailNodes
+      .filter((entry) => chatIdOf(entry) === chatId && entry.kind === "operation")
+      .map((entry) => text(entry.title)).filter(Boolean).at(-1) ?? "";
+    const actionText = lastStepTitle || stepLine || currentAction || detailAction;
+    const chatSubagents = subagentsOf(chat, chatId, detailNodes);
+    const activeAgents = Number.isFinite(chat.item?.active_agents) ? Math.max(0, Math.floor(chat.item.active_agents)) : 0;
+    const helperWord = chatSubagents.length
+      ? `${chatSubagents.length} subagent${chatSubagents.length === 1 ? "" : "s"}`
+      : activeAgents ? `${activeAgents} active agent${activeAgents === 1 ? "" : "s"}` : "";
+    const caption = [actionText, helperWord].filter(Boolean).join(" · ");
     const node = addObject(chat, [x, 1.25, z], [9, 2.5, 5.4], "chats", {
       agent,
       sessionAgents,
-      caption: lastStep,
+      caption,
       labelPosition: [x, 5.1, z + 2.2],
     });
     addPart("desk-top", [x, 2.05, z], [8.4, 0.35, 4.6], OFFICE_COLORS.desk, node.id);
@@ -281,10 +388,14 @@ export function createOfficeModel(scene, options = {}) {
     for (const legX of [-3.55, 3.55]) for (const legZ of [-1.75, 1.75]) {
       addPart("desk-leg", [x + legX, 1, z + legZ], [0.3, 2, 0.3], OFFICE_COLORS.metal, node.id);
     }
-    addPart("monitor", [x, 3.25, z - 1.25], [3.3, 1.8, 0.25], OFFICE_COLORS.screen, node.id);
-    addPart("monitor-frame", [x, 4.18, z - 1.25], [3.5, 0.12, 0.35], OFFICE_COLORS.metal, node.id);
-    addPart("monitor-stand", [x, 2.48, z - 1.1], [0.28, 0.75, 0.28], OFFICE_COLORS.metal, node.id);
-    addPart("monitor-status", [x, 3.92, z - 1.08], [2.75, 0.16, 0.08], statusPartColor(chat), node.id);
+    // The agent sits at z + 2.85 and faces -Z, so the lit screen faces +Z (the
+    // agent's face) and the metal shell sits behind it at -Z, with a status
+    // lamp on the top edge that reads from the camera's side of the desk.
+    addPart("monitor-back", [x, 3.25, z - 1.58], [3.5, 1.95, 0.28], OFFICE_COLORS.metal, node.id);
+    addPart("monitor", [x, 3.25, z - 1.42], [3.3, 1.8, 0.1], OFFICE_COLORS.screen, node.id);
+    addPart("monitor-frame", [x, 4.16, z - 1.5], [3.55, 0.12, 0.42], OFFICE_COLORS.metal, node.id);
+    addPart("monitor-stand", [x, 2.48, z - 1.62], [0.28, 0.75, 0.28], OFFICE_COLORS.metal, node.id);
+    addPart("monitor-status", [x, 4.28, z - 1.58], [2.6, 0.14, 0.3], statusPartColor(chat), node.id);
     addPart("keyboard", [x, 2.29, z + 0.72], [2.6, 0.12, 0.9], OFFICE_COLORS.metal, node.id);
     addPart("chair-seat", [x, 1.2, z + 3.15], [2.1, 0.32, 1.9], OFFICE_COLORS.chair, node.id);
     addPart("chair-back", [x, 2, z + 3.85], [2.1, 1.8, 0.3], OFFICE_COLORS.chair, node.id);
@@ -296,15 +407,64 @@ export function createOfficeModel(scene, options = {}) {
     addPart("worker-leg-right", [x + 0.38, 0.78, z + 2.15], [0.42, 1.25, 0.55], OFFICE_COLORS.chair, node.id);
     addTarget(node, [x, 2.4, z + 2.85], [2.2, 4.4, 2.2], ":worker");
 
+    // -- Helper desks around the chat desk: one seated figure per subagent. --
+    // Only the chat's own summary and the already-loaded detail are read; no
+    // helper is invented. Up to four sit left/right of the main desk.
+    const helperSpots = [[-5.9, -2.1], [5.9, -2.1], [-5.9, 1.7], [5.9, 1.7]];
+    chatSubagents.forEach((sub, subIndex) => {
+      const [dx, dz] = helperSpots[subIndex];
+      const sx = x + dx;
+      const sz = z + dz;
+      const subStatus = officeState({ kind: "subagent", state: sub.status });
+      const subNode = {
+        id: `subagent:${chat.id}:${sub.key}`,
+        kind: "subagent",
+        title: sub.label,
+        href: "",
+        position: [sx, 1.6, sz],
+        size: [3.0, 2.9, 2.4],
+        state: sub.status,
+        status: subStatus,
+        caption: [subStatus.label, sub.taskId ? `task ${sub.taskId}` : ""].filter(Boolean).join(" · "),
+        labelPosition: [sx, 4.2, sz],
+        dimensions: { type: "subagent", status: sub.status, provenance: { chat: chatId, source: sub.source } },
+        item: { id: sub.key, label: sub.label, status: sub.status, task_id: sub.taskId, parent_id: chatId, source: sub.source },
+      };
+      nodes.push(subNode);
+      byId.set(subNode.id, subNode);
+      addTarget(subNode, subNode.position, subNode.size);
+      addPart("subdesk-top", [sx, 1.75, sz], [3.0, 0.25, 2.2], OFFICE_COLORS.desk, subNode.id);
+      addPart("subdesk-leg", [sx - 1.1, 0.9, sz + 0.75], [0.22, 1.6, 0.22], OFFICE_COLORS.metal, subNode.id);
+      addPart("subdesk-leg", [sx + 1.1, 0.9, sz + 0.75], [0.22, 1.6, 0.22], OFFICE_COLORS.metal, subNode.id);
+      addPart("sub-monitor-back", [sx, 2.6, sz - 0.75], [1.6, 0.95, 0.18], OFFICE_COLORS.metal, subNode.id);
+      addPart("sub-monitor", [sx, 2.6, sz - 0.62], [1.5, 0.85, 0.09], OFFICE_COLORS.screen, subNode.id);
+      addPart("sub-monitor-status", [sx, 3.12, sz - 0.75], [1.1, 0.1, 0.16], subStatus.color, subNode.id);
+      addPart("sub-worker-torso", [sx, 2.15, sz + 0.7], [0.8, 1.05, 0.55], OFFICE_COLORS.person, subNode.id);
+      addPart("sub-worker-head", [sx, 2.9, sz + 0.62], [0.58, 0.58, 0.55], OFFICE_COLORS.skin, subNode.id);
+      addPart("sub-worker-arm", [sx - 0.5, 2.2, sz + 0.05], [0.2, 0.22, 0.9], OFFICE_COLORS.person, subNode.id);
+      addPart("sub-worker-arm", [sx + 0.5, 2.2, sz + 0.05], [0.2, 0.22, 0.9], OFFICE_COLORS.person, subNode.id);
+      addPart("sub-chair", [sx, 1.05, sz + 1.2], [1.25, 0.25, 1.1], OFFICE_COLORS.chair, subNode.id);
+      addPart("sub-chair-back", [sx, 1.65, sz + 1.7], [1.25, 1.2, 0.2], OFFICE_COLORS.chair, subNode.id);
+      addPart("sub-status-lamp", [sx + 1.2, 2.0, sz - 0.2], [0.22, 0.22, 0.22], subStatus.color, subNode.id);
+      routes.push({
+        id: `delegates:${chat.id}->${subNode.id}`,
+        from: chat.id,
+        to: subNode.id,
+        kind: "delegates",
+        points: [[x, 2.5, z], [x, 2.2, sz], [sx, 2.05, sz]].map((point) => vec(point)),
+        relation: `${chat.title} delegates to ${sub.label}`,
+      });
+    });
+
     if (chat.state === "awaiting_approval") {
       // An amber physical barrier is waiting, never an animated working avatar.
       addPart("approval-post", [x - 3.5, 1.15, z + 4.8], [0.28, 2.3, 0.28], OFFICE_COLORS.waiting, node.id);
       addPart("approval-post", [x + 3.5, 1.15, z + 4.8], [0.28, 2.3, 0.28], OFFICE_COLORS.waiting, node.id);
       addPart("approval-barrier", [x, 1.75, z + 4.8], [7.2, 0.38, 0.32], OFFICE_COLORS.waiting, node.id);
     } else if (chat.state === "in_progress") {
-      addPart("active-screen-bar", [x - 0.8, 3.25, z - 1.08], [0.25, 0.85, 0.08], OFFICE_COLORS.active, node.id);
-      addPart("active-screen-bar", [x, 3.25, z - 1.08], [0.25, 0.85, 0.08], OFFICE_COLORS.active, node.id);
-      addPart("active-screen-bar", [x + 0.8, 3.25, z - 1.08], [0.25, 0.85, 0.08], OFFICE_COLORS.active, node.id);
+      addPart("active-screen-bar", [x - 0.8, 3.25, z - 1.34], [0.25, 0.85, 0.07], OFFICE_COLORS.active, node.id);
+      addPart("active-screen-bar", [x, 3.25, z - 1.34], [0.25, 0.85, 0.07], OFFICE_COLORS.active, node.id);
+      addPart("active-screen-bar", [x + 0.8, 3.25, z - 1.34], [0.25, 0.85, 0.07], OFFICE_COLORS.active, node.id);
     }
   });
   // The chat caption floats above the front-left floor, clear of the closure
@@ -337,7 +497,16 @@ export function createOfficeModel(scene, options = {}) {
   for (let column = 0; column <= 8; column += 1) {
     addPart("file-shelf-post", [27.6, fileHeight / 2, -17 + column * 4], [0.25, fileHeight, 0.22], OFFICE_COLORS.metal);
   }
-  addZone("zone:files", `FILES · ${files.length}`, `${sliceNote(map.files, "Files")} · not results`, [26.2, Math.min(fileHeight - 0.8, 7.5), 16], collections.find((node) => collectionName(node) === "files")?.id ?? null);
+  const filesAvailable = map.files?.available !== false;
+  const filesNote = known(map.files?.note);
+  const filesWord = filesAvailable ? (filesNote ? `${filesNote}` : sliceNote(map.files, "Files")) : `files unavailable${filesNote ? ` · ${filesNote}` : ""}`;
+  addZone(
+    "zone:files",
+    `FILES · ${filesAvailable ? files.length : "unavailable"}`,
+    `${filesWord} · not results`,
+    [26.2, Math.min(fileHeight - 0.8, 7.5), 16],
+    collections.find((node) => collectionName(node) === "files")?.id ?? null,
+  );
 
   // -- Closure counter: only an explicit close_reason makes a report. --------
   const reportTasks = tasks.filter((task) => task.state === "closed" && known(task.item?.close_reason));
@@ -545,7 +714,12 @@ export function officeObjectLabel(node) {
   const short = title.length > 34 ? `${title.slice(0, 33)}…` : title;
   const priority = node?.kind === "task" && Number.isFinite(node?.item?.priority) ? ` P${node.item.priority}` : "";
   const agent = node?.kind === "execution" && known(node?.agent) ? ` · ${node.agent}` : "";
-  return `${status.icon} ${short}${priority} · ${status.label}${agent}`;
+  // A chat or helper with a real current action says it in the label; the state
+  // word stays first so the label never implies more than the snapshot holds.
+  const action = ["chat", "subagent"].includes(node?.kind) && known(node?.caption)
+    ? ` · ${text(node.caption).length > 52 ? `${text(node.caption).slice(0, 51)}…` : text(node.caption)}`
+    : "";
+  return `${status.icon} ${short}${priority} · ${status.label}${agent}${action}`;
 }
 
 /** A short textual equivalent of a selected object's real visible relations. */

@@ -148,11 +148,12 @@ NODE_TARGETS = ("grid-node-linux-amd64", "grid-node-linux-arm64", "grid-node-and
 
 
 def server_holder(user_id: str) -> str:
-    """The holder the server's own backend calls a device under.
+    """The holder the server's own backend names when it calls a device.
 
     It is not a conversation's, so it never waits on nor takes an agent's turn
-    in the same device; its lease is given back right after the call
-    (:meth:`DeviceHub.release`), so an agent finds the device free.
+    in the same device: the folder picker's calls go through it with
+    ``borrow=True``, which neither checks the lease nor takes one, so the chat
+    that is working on the node keeps it and the picker still answers.
     """
     return f"web/{user_id}"
 
@@ -478,7 +479,7 @@ def register_device_routes(
         return {"device": device_id, "person": body.taken}
 
     async def list_dirs_of(user_id: str, device_id: str, path: str, mkdir: str) -> Dict[str, Any]:
-        """Ask the device's node what is in a directory, and let its lease go."""
+        """Ask the device's node what is in a directory, borrowing it (no lease taken or given)."""
         try:
             device = hub.get(user_id, device_id)
         except DeviceError as exc:
@@ -503,12 +504,14 @@ def register_device_routes(
             asked["mkdir"] = mkdir
         holder = server_holder(user_id)
         try:
-            result = await hub.system_call(user_id, device_id, LIST_DIRS, asked, holder=holder)
+            # The owner looking at their own disks, from the chat's folder
+            # picker: no lease is asked for and none is taken. A chat that ran
+            # a tool on this node a second ago holds it for five minutes
+            # (LEASE_SECONDS), and a window of the same person's is not a second
+            # conversation - it was refused with 409 until this borrowed.
+            result = await hub.system_call(user_id, device_id, LIST_DIRS, asked, holder=holder, borrow=True)
         except DeviceError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        finally:
-            # The server's own call is over: an agent's turn finds the device free.
-            hub.release(holder)
         return _dirs_answer(device, where, mkdir, result)
 
     @api.get("/api/devices/{device_id}/dirs")

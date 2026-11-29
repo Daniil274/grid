@@ -57,11 +57,13 @@
 
 .routeChip {
   display: flex;
-  gap: 10px;
+  flex: 0 1 auto;
+  gap: 8px;
   align-items: center;
   min-width: 0;
   max-width: min(46vw, 420px);
-  padding: 5px 10px 5px 12px;
+  padding: 5px 12px;
+  overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--radius-pill);
   background: var(--bg-2);
@@ -103,10 +105,20 @@
 }
 
 .routeChip__chevron {
-  display: flex;
-  flex-shrink: 0;
+  display: inline-flex;
+  flex: 0 0 16px;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
   color: var(--text-3);
-  transform: rotate(90deg);
+}
+
+/* A 16px box holds the 24-unit glyph: the path inside is what is drawn at
+   this size, the box is what keeps the folder and the chevron on one line. */
+.routeChip__icon > svg,
+.routeChip__chevron > svg {
+  display: block;
 }
 
 .topbar__status {

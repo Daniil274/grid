@@ -25,7 +25,13 @@ from core.devices import execution
 from core.devices import hub as hub_module
 from core.devices.hub import DeviceError, DeviceHub
 from core.factory.auto_run import AutoRunTools
-from core.factory.execution import EXECUTION_TARGET_KEY, EXECUTION_WORKDIR_KEY, ExecutionTargets
+from core.factory.execution import (
+    EXECUTION_TARGET_KEY,
+    EXECUTION_WORKDIR_KEY,
+    EXECUTION_WORKDIRS_KEY,
+    ExecutionTargets,
+    workdirs_of,
+)
 from core.managers.instructions_builder import InstructionsBuilder
 from core.tool_threads import install as install_tool_threads
 from grid_node.node import DO, LOOK, RUN, Driver, Node, ToolSpec, text
@@ -615,8 +621,12 @@ async def test_the_choice_lives_in_the_conversation_and_no_one_elses(fresh_hub):
 
         assert factory.set_execution_target("device:dev-1")
         assert factory.execution_target_of() == ("device:dev-1", "/home/user/proj")
+        # The chat's own metadata carries the folder of *each* target it worked
+        # in, so coming back to this node opens it where the user left it.
         assert factory.context_manager.metadata["ctx-1"] == {
-            EXECUTION_TARGET_KEY: "device:dev-1", EXECUTION_WORKDIR_KEY: "/home/user/proj",
+            EXECUTION_TARGET_KEY: "device:dev-1",
+            EXECUTION_WORKDIR_KEY: "/home/user/proj",
+            EXECUTION_WORKDIRS_KEY: {"device:dev-1": "/home/user/proj"},
         }
         assert factory.target_device_id() == "dev-1"
         assert factory.execution_device()["name"] == "test machine"
@@ -683,7 +693,9 @@ async def test_the_space_offers_the_devices_of_the_user_and_keeps_the_choice(fre
 
         assert space.set_execution_target("ctx-1", "device:dev-1")
         assert stored["ctx-1"] == {
-            EXECUTION_TARGET_KEY: "device:dev-1", EXECUTION_WORKDIR_KEY: "/home/user/proj",
+            EXECUTION_TARGET_KEY: "device:dev-1",
+            EXECUTION_WORKDIR_KEY: "/home/user/proj",
+            EXECUTION_WORKDIRS_KEY: {"device:dev-1": "/home/user/proj"},
         }
         factory.set_execution_target.assert_called_once_with(
             "device:dev-1", "/home/user/proj", context_id="ctx-1", user_id="alice"
@@ -698,9 +710,12 @@ async def test_the_space_offers_the_devices_of_the_user_and_keeps_the_choice(fre
         assert space.execution_target("ctx-1")["target"] == "device:dev-1"
 
         assert space.set_execution_target("ctx-1", "cloud")
-        assert space.execution_target("ctx-1") == {
-            "target": "cloud", "workdir": "", "devices": state["devices"],
-        }
+        state = space.execution_target("ctx-1")
+        assert state["target"] == "cloud" and state["workdir"] == ""
+        # The server has no folder of its own, and the node's stays remembered:
+        # going back to it opens the folder the user chose, not its default.
+        assert state["workdirs"]["device:dev-1"] == "/home/user/proj"
+        assert state["devices"] == state["devices"]
     finally:
         await stop(tasks, end)
 
@@ -709,7 +724,7 @@ def test_a_space_without_devices_offers_none(monkeypatch):
     monkeypatch.setattr(hub_module, "_hub", DeviceHub())
     space, _factory, _stored = space_with_devices()
     assert space.device_choices() == []
-    assert space.execution_target("ctx-1") == {"target": "cloud", "workdir": "", "devices": []}
+    assert space.execution_target("ctx-1") == {"target": "cloud", "workdir": "", "workdirs": {}, "devices": []}
     assert not space.set_execution_target("ctx-1", "device:dev-1")
 
 
@@ -751,7 +766,9 @@ async def test_a_refused_switch_answers_with_the_state_the_chat_is_in():
     )
     session, socket = session_with(space)
     await session._dispatch(json.dumps({"action": "execution_target", "target": "device:dev-9"}))
-    space.set_execution_target.assert_called_once_with("ctx-1", "device:dev-9", "")
+    # No folder named is None - "keep the one this target was left in" - and
+    # never "", which would wipe it and send the node back to its default.
+    space.set_execution_target.assert_called_once_with("ctx-1", "device:dev-9", None)
     assert socket.sent == [{"type": "execution_target", "ok": False, **state}]
 
 
@@ -961,3 +978,84 @@ async def test_both_kinds_of_preparation_hand_the_same_tool_the_same_folder(fres
         "/workspace", run_context,
     )
     assert "dir=/workspace" in here_init and "dir=/workspace" in here_auto
+
+
+# -- the folder of each target, kept across switches -----------------------------
+async def test_every_target_keeps_its_own_folder(fresh_hub):
+    """`node -> Cloud -> node` comes back to the folder the user chose.
+
+    The chip used to send an empty folder with the server and with every node,
+    so the node's folder was wiped on the way out and the node's own
+    ``default_workdir`` was what came back - and a folder chosen on one node
+    travelled to the next.
+    """
+    driver, tasks, end = await on_device(fresh_hub)
+    try:
+        space, _factory, stored = space_with_devices()
+        # A folder the user picked on the node.
+        assert space.set_execution_target("ctx-1", "device:dev-1", "/home/user/proj/src")
+        assert space.execution_target("ctx-1")["workdir"] == "/home/user/proj/src"
+
+        # To the server: only the target moves, and the node's folder stays put.
+        assert space.set_execution_target("ctx-1", "cloud")
+        assert stored["ctx-1"][EXECUTION_WORKDIRS_KEY] == {
+            "device:dev-1": "/home/user/proj/src",
+            "cloud": "",
+        }
+
+        # Back on the node, naming no folder: the one it was left in returns,
+        # never the folder the node booted in.
+        assert space.set_execution_target("ctx-1", "device:dev-1")
+        state = space.execution_target("ctx-1")
+        assert state["target"] == "device:dev-1" and state["workdir"] == "/home/user/proj/src"
+
+        # An empty folder is the explicit "the device's own", not a lost one.
+        assert space.set_execution_target("ctx-1", "device:dev-1", "")
+        assert space.execution_target("ctx-1")["workdir"] == "/home/user/proj"
+    finally:
+        await stop(tasks, end)
+
+
+def test_an_old_chat_reads_its_single_folder_as_the_first_entry():
+    legacy = {EXECUTION_TARGET_KEY: "device:dev-1", EXECUTION_WORKDIR_KEY: "/home/user/proj/src"}
+    assert workdirs_of(legacy) == {"device:dev-1": "/home/user/proj/src"}
+
+    # The map wins over the older single value, and junk in it is dropped
+    # rather than raised on: metadata is a convenience, never a trap.
+    both = {**legacy, EXECUTION_WORKDIRS_KEY: {"device:dev-1": "/work", "cloud": "", "x": 1}}
+    assert workdirs_of(both) == {"device:dev-1": "/work", "cloud": ""}
+
+    assert workdirs_of(None) == {}
+    assert workdirs_of({}) == {}
+    # A folder with no target to belong to is nobody's.
+    assert workdirs_of({EXECUTION_WORKDIR_KEY: "/home/user/proj"}) == {}
+
+
+def test_the_page_and_a_branch_see_the_folder_of_every_target():
+    """The chip is painted from the chat's metadata, and a branch copies it."""
+    from core.context import ContextManager
+    from web_chat import views
+
+    for key in (EXECUTION_TARGET_KEY, EXECUTION_WORKDIR_KEY, EXECUTION_WORKDIRS_KEY):
+        # A field outside the page's whitelist never reaches the chip, which
+        # then says "Cloud" until the execution endpoint answers.
+        assert key in views.CONVERSATION_METADATA_FIELDS
+        assert key in ContextManager.BRANCH_INHERITED
+
+
+async def test_a_switch_that_names_no_folder_asks_to_keep_it():
+    """The socket half of the same rule: no folder in the message is None."""
+    state = {
+        "target": "cloud",
+        "workdir": "",
+        "workdirs": {"device:dev-1": "/home/user/proj/src"},
+        "devices": [],
+    }
+    space = SimpleNamespace(
+        set_execution_target=Mock(return_value=True),
+        execution_target=Mock(return_value=state),
+    )
+    session, socket = session_with(space)
+    await session._dispatch(json.dumps({"action": "execution_target", "target": "cloud"}))
+    space.set_execution_target.assert_called_once_with("ctx-1", "cloud", None)
+    assert socket.sent == [{"type": "execution_target", "ok": True, **state}]

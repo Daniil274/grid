@@ -100,6 +100,12 @@ MANIFEST = ROOT / "manifest.webmanifest"
 
 #: How often idle and stale spaces are looked for and retired.
 SWEEP_INTERVAL_SECONDS = 60.0
+#: How often the performance loop wakes to measure the event loop's lag.
+PERF_PROBE_INTERVAL_SECONDS = 5.0
+#: How long each lag probe waits before reading its overrun.
+PERF_PROBE_SECONDS = 1.0
+#: How often a full performance sample is written (the history's minute).
+PERF_SAMPLE_SECONDS = 60.0
 
 #: The message id the chat reserves for a step of the turn still running: its
 #: steps have no stored message to be asked about until the turn ends
@@ -311,6 +317,23 @@ def database_sizes(paths: dict[str, Optional[str]]) -> dict[str, Optional[int]]:
     return sizes
 
 
+def database_wal_bytes(paths: dict[str, Optional[str]]) -> int:
+    """The bytes the write-ahead logs of *paths* cost together.
+
+    An uncheckpointed WAL is write latency the server will pay later; the
+    performance history keeps it beside the databases' total size.
+    """
+    total = 0
+    for path in paths.values():
+        if not path:
+            continue
+        try:
+            total += os.path.getsize(str(path) + "-wal")
+        except OSError:
+            continue
+    return total
+
+
 def _timeline_db_path() -> Optional[str]:
     """The database the execution timeline is written to (core.tracing.tracer)."""
     try:
@@ -441,6 +464,7 @@ class WebChatServer:
         browser_machines: int = 0,
         lazy_path: Optional[Path] = None,
         telegram_path: Optional[Path] = None,
+        perf_path: Optional[Path] = None,
         snapshot: Optional[Any] = None,
         local_cli_login: bool = False,
     ) -> None:
@@ -465,6 +489,9 @@ class WebChatServer:
         is how many browser machines the server runs at once, 0 for none
         (core.devices.machines). ``lazy_path`` is the store of the lazy agents
         (web_chat.lazy); None runs none. ``local_cli_login``: this is the local,
+        ``perf_path`` is the performance history (web_chat.perf_monitor); None
+        keeps no history, and the admin page then says monitoring is off.
+        ``local_cli_login``: this is the local,
         single-user server, so the Claude Code CLI login of the machine is that
         one user's own and the Usage page may show and read it; a server with
         accounts leaves it False and never offers the machine login."""
@@ -484,6 +511,7 @@ class WebChatServer:
         self._guard = OriginGuard(allowed_origins, trusted_hosts=hosts)
         self._warm_user = warm_user
         self._sweeper: Optional[asyncio.Task] = None
+        self._perf_task: Optional[asyncio.Task] = None
         self.reviews = reviews
         # Which code this process runs, read once: a restart that seems to change
         # nothing can then be checked against the commit the server actually loaded.
@@ -518,6 +546,20 @@ class WebChatServer:
         self.restart = ServerRestart(
             spaces, restart_path, restart_callback, other_work=other_work, may_resume=may_resume,
         )
+        # The server's own history: a small bounded SQLite ring, written once a
+        # minute from the runtime status and read by the admin's performance
+        # page. Beside the other server databases; a broken file never keeps the
+        # server down, it only turns the history off.
+        from web_chat.perf_monitor import PerfMonitor
+
+        self.perf_monitor: Optional[PerfMonitor] = None
+        if perf_path is not None:
+            try:
+                self.perf_monitor = PerfMonitor(
+                    Path(perf_path), build_info=self.build_info, instance_id=self.restart.instance_id,
+                )
+            except Exception:  # noqa: BLE001 - monitoring must not stop the server
+                logger.exception("Could not open the performance history; monitoring is off")
         # Published chats: a snapshot per link, outside every space. Without a
         # directory the routes say sharing is off rather than publishing nowhere.
         from web_chat.shares import ShareStore
@@ -564,10 +606,15 @@ class WebChatServer:
                 response = JSONResponse({"detail": "Server restart in progress. Please try again shortly."}, status_code=503)
             else:
                 self._mutations += int(mutation)
+                started = time.perf_counter()
+                status_code = 500
                 try:
                     response = await call_next(request)
+                    status_code = response.status_code
                 finally:
                     self._mutations -= int(mutation)
+                    if request.url.path.startswith("/api/"):
+                        self._record_request(request, started, status_code)
             for name, value in SECURITY_HEADERS.items():
                 response.headers.setdefault(name, value)
             if request.url.path.startswith("/api/") and "etag" not in response.headers:
@@ -774,6 +821,10 @@ class WebChatServer:
             async with self.spaces.use(self._warm_user) as space:
                 space.schedule_warmup()
         self._sweeper = asyncio.get_running_loop().create_task(self._sweep_forever(), name="space-sweeper")
+        if self.perf_monitor is not None:
+            self._perf_task = asyncio.get_running_loop().create_task(
+                self._perf_forever(), name="perf-monitor"
+            )
         if self.machines is not None:
             await self.machines.prune_orphans()
         try:
@@ -797,6 +848,11 @@ class WebChatServer:
             self._sweeper.cancel()
             with suppress(asyncio.CancelledError):
                 await self._sweeper
+            if self._perf_task is not None:
+                self._perf_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._perf_task
+                self._perf_task = None
             await self.restart.close()
             await self.spaces.close()
             if self.voice is not None:
@@ -817,6 +873,35 @@ class WebChatServer:
                     self.auth.maintain()
             except Exception:
                 logger.exception("Server upkeep failed")
+
+    async def _perf_forever(self) -> None:
+        """Watch the loop and write a sample a minute, for the history.
+
+        A one-second sleep whose overrun is the loop's lag: a request that
+        holds the loop (a large JSON, a busy SQLite write) shows up here even
+        when no single route was slow. The sample itself is measured off the
+        loop, so reading a database size never adds to the lag it records.
+        """
+        monitor = self.perf_monitor
+        if monitor is None:
+            return
+        probes_per_sample = max(1, int(PERF_SAMPLE_SECONDS // PERF_PROBE_INTERVAL_SECONDS))
+        tick = 0
+        while True:
+            started = time.perf_counter()
+            await asyncio.sleep(PERF_PROBE_SECONDS)
+            lag_ms = max(0.0, (time.perf_counter() - started - PERF_PROBE_SECONDS) * 1000.0)
+            try:
+                monitor.record_loop_lag(lag_ms)
+            except Exception:  # noqa: BLE001 - a history write never stops the server
+                logger.debug("Could not record the loop lag", exc_info=True)
+            tick += 1
+            if tick % probes_per_sample == 0:
+                try:
+                    await asyncio.to_thread(self._perf_snapshot)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Could not take a performance sample")
+            await asyncio.sleep(max(0.0, PERF_PROBE_INTERVAL_SECONDS - PERF_PROBE_SECONDS))
 
     def _require_action_review_token(self, supplied: Optional[str]) -> None:
         expected = self.action_review_token
@@ -898,6 +983,7 @@ class WebChatServer:
             if accounts:
                 databases["accounts"] = accounts
         memory = process_memory()
+        sizes = database_sizes(databases)
         return {
             "memory": {
                 **memory,
@@ -914,10 +1000,106 @@ class WebChatServer:
                     int((space.get("sessions") or {}).get("open") or 0) for space in spaces
                 ),
             },
-            "databases": database_sizes(databases),
+            "databases": sizes,
+            "database_bytes": {
+                "total": sum(value for value in sizes.values() if value is not None),
+                "wal": database_wal_bytes(databases),
+            },
             "spaces": spaces,
             "measured_at": time.time(),
         }
+
+    # -- performance history ----------------------------------------------------
+    def _record_request(self, request: Request, started: float, status_code: int) -> None:
+        """Note one API request in the performance history; never fails a request."""
+        monitor = self.perf_monitor
+        if monitor is None:
+            return
+        try:
+            monitor.record_request(
+                request.method, request.url.path, (time.perf_counter() - started) * 1000.0, status_code,
+            )
+        except Exception:  # noqa: BLE001 - measuring a request must not break it
+            logger.debug("Could not record a request latency", exc_info=True)
+
+    def _active_turns(self) -> int:
+        """How many conversations are claimed right now, over every live space."""
+        total = 0
+        for space in self.spaces.live():
+            count = getattr(getattr(space, "turns", None), "claimed_count", None)
+            if isinstance(count, int):
+                total += count
+        return total
+
+    def _perf_snapshot(self) -> dict[str, Any]:
+        """Measure the process off the loop and write one performance sample."""
+        runtime = self._runtime_status()
+        monitor = self.perf_monitor
+        if monitor is not None:
+            try:
+                monitor.record_sample(runtime, active_turns=self._active_turns())
+            except Exception:  # noqa: BLE001 - a history write never affects serving
+                logger.exception("Could not record a performance sample")
+        return runtime
+
+    def _trim_memory(self) -> dict[str, Any]:
+        """Give back what the allocator holds and what the WALs pin, then measure it.
+
+        Every live space lets go of its parsed conversations
+        (:meth:`core.context.ContextManager.evict`), the WAL of each database
+        the server writes is truncated, and glibc's ``malloc_trim(0)`` returns
+        the freed heap to the OS. The difference in RSS before and after is
+        what the operator actually got back - best effort by nature.
+        """
+        from web_chat.spaces import release_memory
+
+        before = (process_memory() or {}).get("rss")
+        databases: list[str] = []
+        for space in self.spaces.live():
+            conversations = getattr(space, "conversations", None)
+            evict = getattr(conversations, "evict", None)
+            if callable(evict):
+                try:
+                    evict()
+                except Exception:  # noqa: BLE001 - a busy chat stays as it is
+                    logger.debug("Could not evict a space's chats", exc_info=True)
+            stats_of = getattr(space, "runtime_stats", None)
+            if not callable(stats_of):
+                continue
+            try:
+                known = stats_of().get("databases") or {}
+            except Exception:  # noqa: BLE001 - one broken space must not stop the trim
+                continue
+            catalog = known.get("catalog")
+            if catalog:
+                databases.append(str(catalog))
+                # The heavy steps live beside the catalog (web_chat.trace_store).
+                databases.append(str(Path(str(catalog)).with_name("trace_steps.sqlite")))
+        if self.perf_monitor is not None:
+            databases.append(str(self.perf_monitor.path))
+        for path in dict.fromkeys(databases):
+            self._checkpoint_database(path)
+        release_memory()
+        after = (process_memory() or {}).get("rss")
+        freed = max(0, int(before) - int(after)) if before is not None and after is not None else 0
+        return {"rss_before": before, "rss_after": after, "freed_bytes": freed}
+
+    @staticmethod
+    def _checkpoint_database(path: str) -> None:
+        """Truncate a database's WAL, if it is there; a busy one is left alone."""
+        import sqlite3
+
+        if not Path(path).exists():
+            return
+        for mode in ("TRUNCATE", "PASSIVE"):
+            try:
+                with sqlite3.connect(path, timeout=5) as connection:
+                    connection.execute("PRAGMA busy_timeout=5000")
+                    connection.execute(f"PRAGMA wal_checkpoint({mode})")
+                return
+            except sqlite3.Error:
+                logger.debug("Could not checkpoint %s (%s)", path, mode, exc_info=True)
+
 
     # -- the one-time early-version notice ---------------------------------------
     def _early_notice_seen(self, user: User) -> bool:
@@ -1186,6 +1368,43 @@ class WebChatServer:
                 logger.exception("Restart checkpoint is not writable")
                 raise HTTPException(status_code=503, detail="Cannot save the restart checkpoint; server was not stopped.") from exc
 
+        @api.get("/api/admin/perf", dependencies=[Depends(admin)])
+        async def performance_history(window: str = "24h") -> JSONResponse:
+            """The server's performance history: series, kpis, events and a verdict.
+
+            A live window takes a fresh sample first when the history is empty or
+            older than half a minute, so the page draws a point right after a
+            restart. The runtime status is measured in a thread; the rest is a
+            couple of indexed reads.
+            """
+            monitor = self.perf_monitor
+            if monitor is None:
+                raise HTTPException(status_code=404, detail="Performance history is disabled")
+            runtime = await asyncio.to_thread(self._runtime_status)
+            payload = await asyncio.to_thread(
+                monitor.query, window, runtime, self._active_turns()
+            )
+            return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+        @api.post("/api/admin/perf/trim", dependencies=[Depends(admin)])
+        async def trim_performance() -> JSONResponse:
+            """Evict idle chats, truncate the WALs and trim the heap; report what it freed."""
+            monitor = self.perf_monitor
+            if monitor is None:
+                raise HTTPException(status_code=404, detail="Performance history is disabled")
+            trimmed = await asyncio.to_thread(self._trim_memory)
+            monitor.record_event(
+                "trim", "Memory trimmed",
+                f"freed {trimmed['freed_bytes'] / _MIB:.1f} MiB "
+                f"(RSS {trimmed['rss_before']} → {trimmed['rss_after']} bytes)",
+            )
+            runtime = await asyncio.to_thread(self._perf_snapshot)
+            perf = await asyncio.to_thread(monitor.query, "24h", runtime, self._active_turns())
+            return JSONResponse(
+                {"ok": True, **trimmed, "runtime": runtime, "perf": perf},
+                headers={"Cache-Control": "no-store"},
+            )
+
         @api.get("/api/chat/bootstrap")
         async def bootstrap(
             space: UserSpace = Depends(current_space), user: User = Depends(current_user)
@@ -1394,7 +1613,21 @@ class WebChatServer:
                 from web_chat.projects_api import seed_project_context
 
                 seed_project_context(space, context_id, project_id)
-            return JSONResponse({"id": context_id, **selection, "workspace": workspace, "project_id": project_id})
+            execution = None
+            if body is not None and body.execution_target:
+                # A new chat starts where the user pointed the last one: the
+                # choice is the page's, and it comes with the creation so no
+                # turn can ever run on the server first (core.factory.execution).
+                # A device that went away leaves the chat on the server.
+                space.set_execution_target(context_id, body.execution_target, body.execution_workdir)
+                execution = space.execution_target(context_id)
+            return JSONResponse({
+                "id": context_id,
+                **selection,
+                "workspace": workspace,
+                "project_id": project_id,
+                "execution": execution,
+            })
 
         @api.put("/api/chat/conversations/{context_id}/workspace")
         async def choose_workspace(

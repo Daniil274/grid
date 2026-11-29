@@ -381,6 +381,51 @@ def _task_label(task: str) -> str:
     return label[:80] + ("…" if len(label) > 80 else "")
 
 
+#: The shape of a tracker id a task names: ``prj-…`` or ``bd-…``. A sub-agent
+#: named after the task it works on is a desk a person can find on the map.
+_BEAD_ID = re.compile(r"\b(?:prj|bd)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
+
+#: How long a sub-agent's own name may be; the public step title cuts it too.
+EXECUTOR_TITLE_LIMIT = 100
+
+
+def _executor_bead_id(*sources: Any) -> Optional[str]:
+    """The tracker id this call names in its task or its ``init_tools``, if any.
+
+    Both places are searched: a coordinator that starts an executor for a
+    tracked task has usually read that task first, and the id it read lands in
+    ``init_tools`` even when the task text does not repeat it. The first id
+    found wins - a run works on one task, and naming two would be a guess.
+    """
+    for source in sources:
+        if isinstance(source, (list, tuple, dict)):
+            try:
+                source = json.dumps(source, ensure_ascii=False, default=str)
+            except Exception:  # noqa: BLE001 - an argument that cannot be printed names no id
+                continue
+        if not isinstance(source, str):
+            continue
+        match = _BEAD_ID.search(source)
+        if match:
+            return match.group(0)
+    return None
+
+
+def _executor_title(handle: str, task: str, init_tools: Any, tier: Optional[str]) -> str:
+    """How this sub-agent is named in the caller's trace and on the office map.
+
+    A person looking at the map sees who works on what: the tracked task the
+    call names (``Executor · prj-…``), else the first words of its task, never
+    a bare role. The handle keeps a nameless call tied to the executor a later
+    call continues.
+    """
+    subject = _executor_bead_id(init_tools, task) or _task_label(task)
+    title = f"Executor · {subject}" if subject else f"Executor · {handle}"
+    if tier:
+        title = f"{title} [{tier}]"
+    return title[:EXECUTOR_TITLE_LIMIT]
+
+
 async def _executor_alive(factory: Any, chat_id: str, handle: str) -> bool:
     """Whether the executor's history is still there, so continuing it resumes it."""
     try:
@@ -414,6 +459,9 @@ async def _reusable_executors(factory: Any, chat_id: str, handle: str) -> List[D
             "status": record.get("status") or "unknown",
             "alive": await _executor_alive(factory, chat_id, other),
         }
+        if record.get("label"):
+            # The name the trace and the office map show for this executor.
+            entry["label"] = record["label"]
         for key in ("tier", "model", "model_key"):
             if record.get(key):
                 entry[key] = record[key]
@@ -609,6 +657,11 @@ async def orchestrate(
         # tracker, say) is current, and they belong to its instructions.
         parsed_init_tools = previous.get("init_tools")
 
+    # The name this sub-agent goes by: in the caller's trace (the ``agent``
+    # step under the orchestrate call) and on the office map, where a desk
+    # called just "Executor" tells a person nothing about the work on it.
+    executor_title = _executor_title(handle, task, parsed_init_tools, tier)
+
     base_instructions = _coerce_optional_str(agent_system_prompt) or previous.get("instructions")
 
     coerced_system_skills = _coerce_tool_list(system_skills) or previous.get("skills")
@@ -671,6 +724,14 @@ async def orchestrate(
     record = {
         # What it is about: the label a later call sees in ``reusable``.
         "task": _task_label(task),
+        # How this sub-agent is named where a person looks: the trace's
+        # ``agent`` step and the office map's desks.
+        "label": executor_title,
+        # The tracked task the call named, when it named one.
+        "bead_id": _executor_bead_id(parsed_init_tools, task),
+        # Its own id: the book's key, repeated here so a reader of this
+        # metadata (the office map) needs no second lookup to name it.
+        "context_id": handle,
         "instructions": base_instructions,
         "tools": coerced_executor_tools,
         "skills": coerced_system_skills,
@@ -708,7 +769,7 @@ async def orchestrate(
     observer = getattr(raw_ctx, "stream_observer", None)
     if hasattr(observer, "nested"):
         observer = observer.nested(
-            "Executor", call_id=getattr(context, "tool_call_id", None)
+            executor_title, call_id=getattr(context, "tool_call_id", None)
         )
     else:
         observer = None
@@ -795,9 +856,14 @@ async def orchestrate(
         resolved_model_key = executor_model_key
 
     status = outcome.stopped or "completed"
+    # The tasks this run claimed and how its own close left them: kept beside
+    # the executor, so the office map names the work of a desk without a
+    # second read of the lifecycle journal.
+    task_bindings = _task_binding_views(executor_ctx.task_bindings)
     _keep_executor(
         factory, active_context_id, handle,
-        {**record, "status": status, "model_key": resolved_model_key},
+        {**record, "status": status, "model_key": resolved_model_key,
+         "task_bindings": task_bindings},
     )
 
     # The tools the executor really had: a name the factory could not resolve
@@ -854,7 +920,6 @@ async def orchestrate(
                 f"{tally.subscription_calls} of {tally.calls} calls ran on a subscription: "
                 "priced at API rates, not billed"
             )
-    task_bindings = _task_binding_views(executor_ctx.task_bindings)
     if task_bindings:
         # The tasks this executor claimed, with how its run really left them;
         # ``completed`` only when its own close was confirmed by the tracker.
