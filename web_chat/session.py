@@ -45,6 +45,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from core import revisions
 from core.interruption import INTERRUPTED_TYPE, StopCause, is_resumable
 from core.pricing import format_usd
+from core.redaction import redacted
 from core.steering import SteerMessage
 from core.tool_check import summarize
 from web_chat.attachments import (
@@ -493,11 +494,22 @@ def public_activity(steps: Any) -> dict[str, Any]:
     }
 
 
+def _published_error(exc: BaseException) -> str:
+    """The failure text a turn may show and keep, with any echoed secret removed.
+
+    A chain of one model re-raises the provider's own error, as the exception
+    contract wants, and some providers quote the key they refused in it. This
+    is the last boundary before that text reaches the browser or the trace, so
+    it is sanitized here rather than edited at its source.
+    """
+    return redacted(error_text(exc))
+
+
 def revision_error_event(exc: revisions.ContextCompatibilityError) -> dict[str, Any]:
     """A refusal the client can act on: reason, machine code, conversation, details."""
     return {
         "type": "error",
-        "content": error_text(exc),
+        "content": _published_error(exc),
         "code": exc.code,
         "context_id": exc.context_id,
         "details": exc.details,
@@ -606,6 +618,16 @@ class AgentTurn:
         self._usd_budget_hit = False
         #: The workspace before the agent ran (core.checkpoints), for Restore.
         self._checkpoint: Optional[dict] = None
+        #: The pre-model operations, as one block of the trace: the wait for a
+        #: slot, admission, history, routing and warm-up. Opened lazily - a
+        #: turn that never runs must not leave a row behind - and closed once
+        #: the model is about to be asked.
+        self._prepare: Optional[Any] = None
+        #: The admission step inside that block, while the preamble runs.
+        self._admission: Optional[Any] = None
+        #: How much stored history the turn loaded, for its own row.
+        stored = self._stored_messages()
+        self._history_count = len(stored)
         self._observer = WebStreamObserver(
             self._recorder,
             emit_token=self._token,
@@ -617,7 +639,7 @@ class AgentTurn:
             # Every event of the turn carries the id a replay and a stored
             # message agree on (the same turn_id keys the checkpoints).
             turn_id=self.run_id,
-            plan=PlanBoard.continuing(self._recorder, self._stored_messages()),
+            plan=PlanBoard.continuing(self._recorder, stored),
         )
 
     def _stored_messages(self) -> list[dict[str, Any]]:
@@ -628,6 +650,67 @@ class AgentTurn:
             logger.debug("No stored messages to continue the plan from", exc_info=True)
             return []
         return list((snapshot or {}).get("messages") or [])
+
+    # -- the pre-model tree ------------------------------------------------
+    def prepare_step(self):
+        """The block the pre-model operations nest under, opened on first use.
+
+        It is opened at the turn's own origin (the recorder's), so its
+        interval covers the wait for a slot, admission and warm-up - the whole
+        time before the model was asked - on the same clock as every step.
+        """
+        if self._prepare is None:
+            self._prepare = self._recorder.open(
+                StepKind.PREPARE,
+                "Preparing this turn",
+                subtitle="Before the model is asked",
+            )
+        return self._prepare
+
+    def begin_admission(self):
+        """Open the admission row: revision, recovery and quota, before any work."""
+        parent = self.prepare_step()
+        self._admission = self._recorder.open(
+            StepKind.PREPARE,
+            "Admission",
+            parent_id=parent.id,
+            subtitle="Revision, recovery and quota",
+        )
+        return self._admission
+
+    def end_admission(self, *, admitted: bool) -> None:
+        """Settle the admission row: it let the turn run, or refused it."""
+        step, self._admission = self._admission, None
+        if step is None:
+            return
+        if admitted:
+            self._recorder.close(step, title="Admitted", subtitle="The turn may run")
+        else:
+            self._recorder.close(
+                step,
+                title="Not admitted",
+                subtitle="Refused before any work",
+                status=StepStatus.ERROR,
+                tone="warn",
+            )
+
+    def note_history(self) -> None:
+        """A row for the stored conversation the turn loaded, when it had any."""
+        if self._history_count <= 0:
+            return
+        self._recorder.note(
+            StepKind.PREPARE,
+            "History loaded",
+            parent_id=self.prepare_step().id,
+            subtitle=f"{self._history_count} stored message(s)",
+        )
+
+    def close_prepare(self, label: str) -> None:
+        """The model is about to be asked: the pre-model block is done."""
+        step, self._prepare = self._prepare, None
+        if step is None:
+            return
+        self._recorder.close(step, title=f"Prepared · {label}")
 
     @property
     def message(self) -> str:
@@ -908,6 +991,9 @@ class AgentTurn:
                 # with. Absent when no call reported usage, never a zero.
                 if self._recorder.last_input_tokens > 0:
                     done["context_tokens"] = self._recorder.last_input_tokens
+                # The answering response's own boundary (TTFT), on the same
+                # clock as the trace. Absent when no response start was seen.
+                done.update(self._recorder.timings())
                 await self._emit(done)
 
     # -- producer ----------------------------------------------------------
@@ -922,9 +1008,14 @@ class AgentTurn:
             self._observer.agent_label = label
             self._warn_about_tools(resolution, label)
 
+            # The pre-model tree: what happened before the model was asked,
+            # all under one block on the turn's own clock.
+            prepare = self.prepare_step()
+            self.note_history()
             step = self._recorder.open(
                 StepKind.PREPARE,
                 "Preparing the runtime",
+                parent_id=prepare.id,
                 subtitle=f"{resolution.system} · {resolution.agent}",
                 body=f"Workspace: {space.workspace_label_of(self._session.context_id)}",
             )
@@ -936,13 +1027,21 @@ class AgentTurn:
             manifest = revisions.preflight(self._session.manager, self._session.context_id)
             if manifest is not None and getattr(resolution.config, "config", None) is not None:
                 revisions.compatible(manifest, resolution.config, self._session.context_id)
+            warm = self._recorder.open(
+                StepKind.PREPARE,
+                "Warming the runtime",
+                parent_id=prepare.id,
+                subtitle=f"{resolution.system} · {resolution.agent}",
+            )
             await space.warm_agent(resolution.agent, resolution.system, context_id=self._session.context_id)
+            self._recorder.close(warm, title=f"Runtime warmed · {label}")
             if self._audio is not None:
                 runtime = await resolution.factory.create_agent(resolution.agent)
                 if not runtime_accepts_audio(runtime, self._audio):
                     await self._transcribe_audio()
             self._recorder.close(step, title=f"Runtime ready · {label}")
             self._checkpoint = await self._snapshot()
+            self.close_prepare(label)
 
             space.update_conversation_metadata(
                 self._session.context_id,
@@ -989,11 +1088,11 @@ class AgentTurn:
         except Exception as exc:
             self.outcome = "error"
             logger.exception("Web chat run failed")
-            self._recorder.fail(error_text(exc))
+            self._recorder.fail(_published_error(exc))
             event = (
                 revision_error_event(exc)
                 if isinstance(exc, revisions.ContextCompatibilityError)
-                else {"type": "error", "content": error_text(exc)}
+                else {"type": "error", "content": _published_error(exc)}
             )
             self._queue.put_nowait(event)
         finally:
@@ -1130,6 +1229,7 @@ class AgentTurn:
             routing_step = self._recorder.open(
                 StepKind.ROUTING,
                 "Choosing where to run",
+                parent_id=self.prepare_step().id,
                 subtitle="No system pinned" if system_key is None else f"System: {system_key}",
             )
 
@@ -1456,6 +1556,9 @@ class AgentTurn:
                 # payload compaction may drop, so a reload shows them again.
                 **({"ui": ui_blocks} if ui_blocks else {}),
                 **({"context_tokens": context_tokens} if context_tokens > 0 else {}),
+                # The answering response's own boundary, stored beside the
+                # trace so a reload shows the same TTFT the live block did.
+                **self._recorder.timings(),
             },
             when=turn_answer,
         )
@@ -1658,13 +1761,13 @@ class ChatSession:
             # the other commands stay responsive.
             images = await asyncio.to_thread(normalize_images, attached, self._image_config())
         except AttachmentError as exc:
-            await self.send({"type": "error", "content": error_text(exc)})
+            await self.send({"type": "error", "content": _published_error(exc)})
             await self.send({"type": "done"})
             return
         try:
             audio = await asyncio.to_thread(parse_audio_data_url, audio_payload) if audio_payload is not None else None
         except ValueError as exc:
-            await self.send({"type": "error", "content": error_text(exc)})
+            await self.send({"type": "error", "content": _published_error(exc)})
             await self.send({"type": "done"})
             return
         if self._turns.is_claimed(self.context_id):
@@ -1854,7 +1957,7 @@ class ChatSession:
         try:
             text, images = await self._keep_images(text, images)
         except AttachmentError as exc:
-            await self.send({"type": "error", "content": error_text(exc)})
+            await self.send({"type": "error", "content": _published_error(exc)})
             return
         try:
             item = queue.add(
@@ -1865,7 +1968,7 @@ class ChatSession:
                 front=delivery == "now",
             )
         except ValueError as exc:
-            await self.send({"type": "error", "content": error_text(exc)})
+            await self.send({"type": "error", "content": _published_error(exc)})
             return
         await turn.announce(
             {"type": "delivery", "id": item["id"], "delivery": delivery, "decided_by": decided_by}, also_to=self
@@ -2189,6 +2292,9 @@ class ChatSession:
             self._turns.register(self.context_id, turn, task)
             task.add_done_callback(self._turn_ended(turn))
         admitted = False
+        # Admission is the first child of the turn's pre-model block: the wait
+        # for a slot, the revision, the recovery and the quota, before any work.
+        turn.begin_admission()
         try:
             # A conversation this runtime cannot continue is refused before routing,
             # warm-up, the daily-turn quota and any metadata write: the client gets
@@ -2234,6 +2340,7 @@ class ChatSession:
             admitted = True
             return True
         finally:
+            turn.end_admission(admitted=admitted)
             if admitted:
                 # The gate opens: the turn's waiting task takes over here.
                 turn._admitted.set()

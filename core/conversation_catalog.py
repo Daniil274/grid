@@ -66,6 +66,13 @@ _FTS_SCHEMA = (
 #: How many ids one statement may carry: well under SQLite's parameter limit.
 _CHUNK = 400
 
+#: The layout this build writes. Version 2 stopped counting a project's
+#: automatic notes seed as a message and kept it out of a chat's first words and
+#: search text; a row written before that still describes such a chat with the
+#: seed in it, so the version is what makes the catalog re-read it once (see
+#: ContextCatalog._migrate). 0 is a catalog no versioned build has opened.
+CATALOG_VERSION = 2
+
 _COLUMNS = (
     "context_id", "metadata", "message_count", "visible_count", "first_user",
     "created_at", "updated_at", "size", "mtime_ns", "text",
@@ -118,6 +125,42 @@ class ContextCatalog:
                 # search is a LIKE over the same text (see search).
                 self._fts = False
                 logger.info("FTS5 is not available; chat search reads the rows instead")
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Clear what an older build indexed, once, before anything reads a row.
+
+        Only the catalog is touched - it is a derived index, never a chat. Every
+        stamp is cleared and the FTS index emptied, so the manager's first
+        load sees no row as up to date, reads each conversation once and writes
+        the row again (``_load_from_store`` compares ``size``/``mtime_ns``).
+        Opening the catalog again finds the version current and does nothing.
+        """
+        with self._lock:
+            found = self._db.execute("PRAGMA user_version").fetchone()
+            version = int(found[0] or 0) if found else 0
+            if version >= CATALOG_VERSION:
+                return
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                # Another opener may have migrated while we waited for the lock.
+                found = self._db.execute("PRAGMA user_version").fetchone()
+                if found and int(found[0]) >= CATALOG_VERSION:
+                    self._db.execute("COMMIT")
+                    return
+                cleared = self._db.execute("UPDATE chats SET size = NULL, mtime_ns = NULL").rowcount
+                if self._fts:
+                    self._db.execute("DELETE FROM chats_fts")
+                self._db.execute(f"PRAGMA user_version = {int(CATALOG_VERSION)}")
+                self._db.execute("COMMIT")
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+            if cleared:
+                logger.info(
+                    "Chat catalog %s brought to version %s: %d rows are re-read once",
+                    self.path, CATALOG_VERSION, cleared,
+                )
 
     def close(self) -> None:
         """Stop taking writes and close the file. Idempotent (core.context.close)."""

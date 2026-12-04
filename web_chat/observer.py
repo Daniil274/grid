@@ -16,7 +16,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from core.action_policy import is_policy_block
 from core.context import is_tool_result
@@ -97,6 +97,39 @@ class EventVisibility(str, Enum):
 def _event_text(value: Any, limit: int) -> str:
     text = value if isinstance(value, str) else ("" if value is None else str(value))
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _failure_line(failure: Any) -> str:
+    """One failed attempt: its model, the key when it has a name, and why.
+
+    Two keys of one provider share a model key, so the key label is what keeps
+    their diagnostics apart. ``kind`` is the compact verdict - a refused
+    credential versus a spent quota - while the provider's own words stay in
+    the body for whoever reads the details.
+    """
+    who = failure.key
+    label = getattr(failure, "label", "")
+    if label:
+        who = f"{failure.key} [{label}]"
+    kind = getattr(failure, "kind", "")
+    tag = f" ({kind})" if kind else ""
+    return f"- {who}{tag}: {failure.reason}"
+
+
+def _failure_body(failures: Sequence[Any]) -> str:
+    """One line per distinct attempt, an identical repeat counted beside it.
+
+    A key that meets the same refusal on every request of a turn is one fact,
+    not three: the line says it once with ``×n``. Different reasons keep their
+    own lines, so nothing a reader has to act on is folded away.
+    """
+    seen: dict[str, int] = {}
+    for failure in failures:
+        line = _failure_line(failure)
+        seen[line] = seen.get(line, 0) + 1
+    return "\n".join(
+        line if count == 1 else f"{line} (×{count})" for line, count in seen.items()
+    )
 
 
 def stable_event_id(kind: EventKind | str, origin: Any, content: Any = "") -> str:
@@ -858,6 +891,13 @@ class WebStreamObserver:
         self._writing: dict[tuple, Step] = {}
         self._written_chars: dict[tuple, int] = {}
         self._response_seq = 0
+        # The generation (model response) this stream is writing, minted at the
+        # provider's ``response.created`` - the one boundary the trace trusts.
+        # None between responses and whenever the boundary was never confirmed.
+        self._response_generation: Optional[str] = None
+        # A response completed: the next one must confirm itself with
+        # ``response.created``, or its steps keep ``generation_id = None``.
+        self._generation_stale = False
         self._model_key: Optional[str] = None
         # Rows of tools the host ran itself (auto_run_tools, init_tools), oldest first per tool.
         self._host_calls: dict[str, deque[Step]] = {}
@@ -1281,6 +1321,32 @@ class WebStreamObserver:
             return
         self._recorder.close(step, body=body, result_payload=payload, status=status)
 
+    def _note_failures(self, failures: Sequence[Any], *, same_model: bool) -> None:
+        """Show the failed attempts of this turn as one warn step.
+
+        Two keys of one model are two attempts, not two models: the title says
+        how many attempts failed and the subtitle names each model once, while
+        the body keeps one line per key with its own verdict. *same_model* says
+        the model answered on another of its keys after it was already shown, so
+        the step says that instead of pretending a model switch happened.
+        """
+        names = list(dict.fromkeys(failure.key for failure in failures))
+        repeated = len(names) != len(failures)
+        noun = "attempt" if repeated else "model"
+        plural = noun + "s" if len(failures) != 1 else noun
+        if same_model:
+            title = f"{len(failures)} {plural} failed; {names[0]} answered on another key"
+        else:
+            title = f"{len(failures)} {plural} failed before this answer"
+        self._recorder.note(
+            StepKind.ERROR,
+            title,
+            parent_id=self._parent_id,
+            subtitle=", ".join(names),
+            body=_failure_body(failures),
+            tone="warn",
+        )
+
     # -- entry point -------------------------------------------------------
     def handle_event(
         self, event: Any, *, agent_key: Optional[str] = None
@@ -1291,21 +1357,16 @@ class WebStreamObserver:
             from core.fallback_model import selected_model_key, take_selected_model_failures
 
             model_key = selected_model_key()
-            if model_key and model_key != self._model_key:
+            if model_key:
                 previous, self._model_key = self._model_key, model_key
+                same_model = previous == model_key
+                # Drain on every event: a failed key of the model that is
+                # already answering must be shown now, not attached to whatever
+                # model answers next. The list is empty on the usual event.
                 failures = take_selected_model_failures()
                 if failures:
-                    self._recorder.note(
-                        StepKind.ERROR,
-                        f"{len(failures)} model{'s' if len(failures) != 1 else ''} failed before this answer",
-                        parent_id=self._parent_id,
-                        subtitle=", ".join(failure.key for failure in failures),
-                        body="\n".join(
-                            f"- {failure.key}: {failure.reason}" for failure in failures
-                        ),
-                        tone="warn",
-                    )
-                if self._emit_event is not None:
+                    self._note_failures(failures, same_model=same_model)
+                if self._emit_event is not None and not same_model:
                     # ``from`` is the model the turn started on, or the one that
                     # failed this request: the page shows a switch, not a label.
                     self._emit_event({"type": "model", "key": model_key, "from": previous})
@@ -1369,7 +1430,24 @@ class WebStreamObserver:
         if data_type == "response.created":
             # A new model response: its output indexes start again from 0.
             self._response_seq += 1
+            # The one confirmed boundary of a generation: every step this
+            # answer produces carries its id, and its usage counts once for it.
+            self._response_generation = self._recorder.start_generation(self._parent_id)
+            self._generation_stale = False
+            # The response began streaming: start the answer's clock. This is
+            # the provider's own signal, not the request leaving us or reaching
+            # it, so the transport time before it is never counted as TTFT.
+            # Only the main agent's answer is the turn's answer; a sub-agent's
+            # TTFT belongs to its own block and is not this turn's headline.
+            if self._parent_id is None:
+                self._recorder.response_started()
             return None
+        if self._generation_stale:
+            # A response began without ``response.created``: its boundary is
+            # unknown, so its steps must not inherit the previous generation's
+            # identity (nor be attributed its tokens).
+            self._recorder.generation_unknown(self._parent_id)
+            self._generation_stale = False
         if data_type == "response.output_item.added":
             self._on_call_started(getattr(event, "data", None))
             return None
@@ -1388,7 +1466,13 @@ class WebStreamObserver:
             data = getattr(event, "data", None)
             response = field_of(data, "response")
             usage = field_of(data, "usage") or field_of(response, "usage")
-            self._recorder.record_usage(usage, parent_id=self._parent_id)
+            generation_id, self._response_generation = self._response_generation, None
+            # Whatever streams next is another response's: it must confirm its
+            # own boundary before any step is attributed to it.
+            self._generation_stale = True
+            self._recorder.record_usage(
+                usage, parent_id=self._parent_id, generation_id=generation_id
+            )
             self._recorder.end_reasoning(parent_id=self._parent_id)
         if not is_output_delta(data_type):
             # Tool call arguments stream as deltas of their own; they belong to
@@ -1401,6 +1485,10 @@ class WebStreamObserver:
             # answering. Some providers interleave blank output deltas with
             # reasoning; ending the step on those would shred it into fragments.
             self._recorder.end_reasoning(parent_id=self._parent_id)
+            # The answer's first visible token: this is the boundary the TTFT
+            # measures to, and only once per turn (the main agent's answer).
+            if self._parent_id is None:
+                self._recorder.first_token()
         self._narration += text
         self._emit_token(text)
         return text

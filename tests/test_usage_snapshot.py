@@ -35,7 +35,14 @@ def b64(value: dict) -> str:
 
 
 def id_token(claim: str = "acct-1") -> str:
-    return f"{b64({'alg': 'none'})}.{b64({'sub': 'u', chatgpt_quota.ACCOUNT_CLAIM: claim})}.sig"
+    """An ID token naming the account the way Codex reads it (nested claim)."""
+    auth = {chatgpt_quota.ACCOUNT_FIELD: claim}
+    return f"{b64({'alg': 'none'})}.{b64({'sub': 'user-of-the-sign-in', chatgpt_quota.AUTH_CLAIM: auth})}.sig"
+
+
+def flat_id_token(claim: str = "acct-1") -> str:
+    """An older ID token, with the account id as one flat claim."""
+    return f"{b64({'alg': 'none'})}.{b64({'sub': 'user-of-the-sign-in', chatgpt_quota.FLAT_ACCOUNT_CLAIM: claim})}.sig"
 
 
 # -- the ChatGPT plan's payload -------------------------------------------------------
@@ -80,13 +87,27 @@ def test_the_plan_windows_are_named_by_their_length_and_never_guessed():
         reading_from_payload({"rate_limit": None}, "u1", NOW)
 
 
-def test_the_account_id_comes_from_the_id_token_claim():
+def test_the_account_id_comes_from_the_nested_claim_like_codex_then_the_flat_one():
     assert account_id(id_token("acct-9")) == "acct-9"
+    assert account_id(flat_id_token("acct-8")) == "acct-8"
+    both = {
+        "sub": "user-of-the-sign-in",
+        chatgpt_quota.AUTH_CLAIM: {chatgpt_quota.ACCOUNT_FIELD: "acct-7"},
+        chatgpt_quota.FLAT_ACCOUNT_CLAIM: "acct-6",
+    }
+    assert account_id(f"{b64({'alg': 'none'})}.{b64(both)}.sig") == "acct-7"
+    # The sign-in's user id is never taken for the account.
+    assert account_id(f"{b64({'alg': 'none'})}.{b64({'sub': 'user-of-the-sign-in'})}.sig") is None
+    # A claim that is not a non-empty string is not an account; the flat one answers.
+    broken = {"sub": "user", chatgpt_quota.AUTH_CLAIM: {chatgpt_quota.ACCOUNT_FIELD: 7},
+              chatgpt_quota.FLAT_ACCOUNT_CLAIM: "acct-5"}
+    assert account_id(f"{b64({'alg': 'none'})}.{b64(broken)}.sig") == "acct-5"
     assert account_id("garbage") is None and account_id(None) is None
 
 
+@pytest.mark.parametrize("token", [id_token, flat_id_token], ids=["nested-claim", "flat-claim"])
 @pytest.mark.asyncio
-async def test_the_chatgpt_usage_call_sends_the_plan_token_and_account_and_returns_windows():
+async def test_the_chatgpt_usage_call_sends_the_plan_token_and_account_and_returns_windows(token):
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -95,11 +116,12 @@ async def test_the_chatgpt_usage_call_sends_the_plan_token_and_account_and_retur
 
     vault = SimpleNamespace(
         enabled=True,
-        state=lambda user, kind: {"id_token": id_token("acct-9")},
+        state=lambda user, kind: {"id_token": token("acct-9")},
         credential=_credential("access-1"),
     )
     reading = await fetch_usage(vault, "u1", transport=httpx.MockTransport(handler), now=NOW)
     assert reading.windows["five_hour"].used == 12
+    assert len(seen) == 1
     request = seen[0]
     assert str(request.url) == chatgpt_quota.USAGE_URL
     assert request.headers["Authorization"] == "Bearer access-1"
@@ -107,10 +129,51 @@ async def test_the_chatgpt_usage_call_sends_the_plan_token_and_account_and_retur
 
 
 @pytest.mark.asyncio
+async def test_a_sign_in_naming_no_account_is_asked_once_without_the_account_header():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=WHAM)
+
+    without_account = f"{b64({'alg': 'none'})}.{b64({'sub': 'user-of-the-sign-in'})}.sig"
+    vault = SimpleNamespace(
+        enabled=True,
+        state=lambda user, kind: {"id_token": without_account},
+        credential=_credential("access-2"),
+    )
+    reading = await fetch_usage(vault, "u1", transport=httpx.MockTransport(handler), now=NOW)
+    assert reading.windows["seven_day"].used == 70
+    assert len(seen) == 1
+    assert "ChatGPT-Account-Id" not in seen[0].headers
+    assert "user-of-the-sign-in" not in str(seen[0].headers)
+
+
+@pytest.mark.asyncio
+async def test_the_account_is_read_after_a_refresh_may_rotate_the_id_token():
+    seen = []
+    held = {"state": {"id_token": id_token("acct-old")}}
+
+    async def credential(user, kind):
+        held["state"] = {"id_token": id_token("acct-new")}
+        return SimpleNamespace(secret="access-3")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=WHAM)
+
+    vault = SimpleNamespace(enabled=True, state=lambda user, kind: held["state"], credential=credential)
+    await fetch_usage(vault, "u1", transport=httpx.MockTransport(handler), now=NOW)
+    assert seen[0].headers["ChatGPT-Account-Id"] == "acct-new"
+
+
+@pytest.mark.asyncio
 async def test_a_refused_usage_call_is_explained_without_numbers():
     vault = SimpleNamespace(enabled=True, state=lambda u, k: {"id_token": id_token()}, credential=_credential("a"))
-    with pytest.raises(QuotaUnavailable, match="did not accept"):
-        await fetch_usage(vault, "u1", transport=httpx.MockTransport(lambda r: httpx.Response(401)))
+    for refusal in (401, 403):
+        with pytest.raises(QuotaUnavailable, match="did not accept") as refused:
+            await fetch_usage(vault, "u1", transport=httpx.MockTransport(lambda r: httpx.Response(refusal)))
+        assert "access" not in str(refused.value)
     with pytest.raises(QuotaUnavailable, match="rate-limiting"):
         await fetch_usage(vault, "u1", transport=httpx.MockTransport(lambda r: httpx.Response(429)))
     no_login = SimpleNamespace(enabled=True, state=lambda u, k: None)

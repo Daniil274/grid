@@ -42,6 +42,7 @@ from starlette.requests import HTTPConnection
 from web_chat.build_info import read_build_info
 from web_chat.delivery import MessageQueue
 from web_chat.deployment import Deployment
+from web_chat import download_origin
 from web_chat.identity import DEFAULT_USER, Identify, User, admins_only, single_user
 from web_chat.schemas import (
     ActionReviewRequest,
@@ -62,7 +63,7 @@ from web_chat.schemas import (
 from web_chat.security import OriginGuard, TrustedHostMiddleware, refusal
 from web_chat.space import IsolationUnavailable, UserSpace, WorkspaceChoiceError
 from web_chat.spaces import SpacePool
-from core.interruption import COMPACTED_TYPE
+from core.interruption import COMPACTED_TYPE, is_legacy_project_context_seed
 from core import migration
 from web_chat.trace import is_tool_result
 from core.checkpoints import CheckpointError
@@ -565,6 +566,14 @@ class WebChatServer:
         from web_chat.shares import ShareStore
 
         self.shares = ShareStore(shares_dir) if shares_dir is not None else None
+        # Whole projects opened by a link: the same shares directory, its own
+        # ``projects`` subdirectory, so a chat share and a project share never
+        # share a file (or a token's meaning).
+        from web_chat.project_shares import ProjectShareStore
+
+        self.project_share_store = (
+            ProjectShareStore(shares_dir) if shares_dir is not None else None
+        )
         from web_chat.export import missing_export_dependencies
 
         missing_export = missing_export_dependencies()
@@ -640,6 +649,13 @@ class WebChatServer:
         from web_chat.uploads import register_upload_routes
 
         register_upload_routes(api, self.current_space, lambda: self.deployment.uploads_policy)
+        from web_chat.chunked_uploads import register_chunked_upload_routes
+
+        # A file of any size, in resumable chunks: the same guarantees for the
+        # owner's own workspace as the plain upload it shares its space with.
+        self.chunked_uploads = register_chunked_upload_routes(
+            api, self.current_space, lambda: self.deployment.uploads_policy
+        )
         from web_chat.explorer_api import register_explorer_routes
 
         # The files page: browse, edit and arrange the workspace.
@@ -651,7 +667,7 @@ class WebChatServer:
         from web_chat.projects_api import register_project_routes
 
         # The projects: the hierarchy over the user's conversations.
-        register_project_routes(api, self.current_space)
+        register_project_routes(api, self.current_space, self.project_share_store)
         from web_chat.map_api import register_map_routes
 
         # The visual GRID: one project as a map - its place, tasks, chats and results.
@@ -662,6 +678,18 @@ class WebChatServer:
         # A chat as a file, and a chat as a link anyone may read.
         register_export_routes(api, self.current_user, self.current_space, self.shares)
         register_public_share_routes(self.app, self.shares)
+        from web_chat.project_share_api import register_project_share_routes
+
+        # A whole project as a link: its files, its chats and its guests, with
+        # the same uploader the workspace uses for a very large file.
+        register_project_share_routes(
+            self.app,
+            api,
+            self.current_space,
+            self.project_share_store,
+            self.spaces,
+            lambda: self.deployment.uploads_policy,
+        )
         from web_chat.system_hub import register_system_routes
 
         register_system_routes(api, self.systems, self.current_user, self.current_space, admins_only(self.current_user))
@@ -1174,10 +1202,15 @@ class WebChatServer:
         page in front of them."""
         app, auth = self.app, self.auth
 
-        def page(path: Path) -> HTMLResponse:
+        def page(path: Path, meta: str = "") -> HTMLResponse:
             if not path.exists():
                 return HTMLResponse(f"<h1>web_chat/{path.name} not found</h1>", status_code=503)
-            return HTMLResponse(path.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+            # *meta* is the deployment's own head tag (the optional speed origin
+            # of the files page); every other page passes none.
+            return HTMLResponse(
+                download_origin.with_meta(path.read_text(encoding="utf-8"), meta),
+                headers={"Cache-Control": "no-store"},
+            )
 
         def client_file(path: Path, media_type: str) -> Response:
             """One of the client's own files, as it is on disk, never cached."""
@@ -1211,7 +1244,9 @@ class WebChatServer:
             # A shell: what it shows comes through the API, which checks who asks.
             if auth is not None and auth.user_of(request) is None:
                 return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
-            return page(FILES_HTML)
+            # The only place the optional speed origin reaches a browser, and
+            # only when the deployment set one (web_chat/download_origin.py).
+            return page(FILES_HTML, download_origin.meta_tag())
 
         @app.get("/devices", response_class=HTMLResponse)
         async def devices_page(request: Request) -> Any:
@@ -1608,11 +1643,6 @@ class WebChatServer:
                 except WorkspaceChoiceError as exc:
                     space.context_manager().delete_family(context_id)
                     raise HTTPException(status_code=400, detail=str(exc)) from None
-            if project_id is not None:
-                # A project with shared notes seeds the new chat with them.
-                from web_chat.projects_api import seed_project_context
-
-                seed_project_context(space, context_id, project_id)
             execution = None
             if body is not None and body.execution_target:
                 # A new chat starts where the user pointed the last one: the
@@ -2026,7 +2056,11 @@ class WebChatServer:
             view = manager.conversation_view(context_id)
             if view is None:
                 raise HTTPException(status_code=404, detail="Conversation not found")
-            shown = [msg for msg in view["messages"] if not is_tool_result(msg)]
+            shown = [
+                msg
+                for msg in view["messages"]
+                if not is_tool_result(msg) and not is_legacy_project_context_seed(msg)
+            ]
             pending = manager.pending_interruption(context_id) is not None
             # A compaction marker after an interruption does not end the dialogue.
             last_turn = max((i for i, msg in enumerate(shown) if (msg.metadata or {}).get("type") != COMPACTED_TYPE), default=-1)

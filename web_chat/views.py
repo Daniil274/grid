@@ -11,7 +11,12 @@ import math
 from typing import Any, Callable, Optional
 
 from core.compact import COMPACTED_TYPE
-from core.interruption import CONTINUATION_TYPE, interruption_of
+from core.interruption import (
+    CONTEXT_SEED_TYPE,
+    CONTINUATION_TYPE,
+    interruption_of,
+    is_legacy_project_context_seed,
+)
 from core.tool_check import backend_report, summarize
 from schemas.schemas import ImageContent
 from web_chat.systems import SystemRegistry
@@ -27,10 +32,6 @@ from web_chat.trace import (  # noqa: F401 - the lazy rule is shared with the li
 logger = logging.getLogger("grid.web_chat.views")
 
 UNTITLED = "New chat"
-
-#: The metadata type of a message that carries context into a fresh chat
-#: (web_chat.projects_api.SEED_TYPE, restated here to keep views import-light).
-CONTEXT_SEED_TYPE = "context_seed"
 
 #: Conversation metadata the chat itself reads (see web_chat/js/chat.js) plus
 #: the fields the history and revision APIs need. Everything else in the
@@ -76,7 +77,7 @@ def conversation_title(view: dict[str, Any]) -> str:
     if metadata.get("title") and metadata.get("title") != UNTITLED:
         return metadata["title"]
     for msg in view["messages"]:
-        if getattr(msg, "role", None) == "user":
+        if getattr(msg, "role", None) == "user" and not is_legacy_project_context_seed(msg):
             text = msg.get_text_content() if hasattr(msg, "get_text_content") else str(getattr(msg, "content", ""))
             text = " ".join(text.split())
             return text[:42] + ("..." if len(text) > 42 else "")
@@ -139,6 +140,11 @@ def serialize_message(msg: Any, *, resumable: bool = False, versions: Optional[d
     context_tokens = metadata.get("context_tokens")
     if isinstance(context_tokens, bool) or not isinstance(context_tokens, int) or context_tokens <= 0:
         context_tokens = None
+    # The answering response's boundary, stored with the turn (web_chat.trace):
+    # a reload shows the TTFT the live block showed, not a re-derived one.
+    ttft = metadata.get("ttft_ms")
+    if isinstance(ttft, bool) or not isinstance(ttft, (int, float)) or ttft < 0:
+        ttft = None
     return {
         "id": metadata.get("message_id"),
         "versions": versions,
@@ -148,6 +154,7 @@ def serialize_message(msg: Any, *, resumable: bool = False, versions: Optional[d
         "trace": trace,
         "duration_ms": duration,
         "context_tokens": context_tokens,
+        "ttft_ms": ttft,
         "kind": kind,
         "context": (
             {

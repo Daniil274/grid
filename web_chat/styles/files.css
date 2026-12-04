@@ -404,6 +404,14 @@ button.filesCrumb:hover { background: var(--bg-3); color: var(--text); }
   overflow: auto;
 }
 
+/* A media file fills the pane: the player brings its own frame, badge and
+   transport (styles/media-player.css), so the page adds only the gutter. */
+.filesPreview__body--media {
+  display: flex;
+  align-items: flex-start;
+  padding: 14px;
+}
+
 .filesPreview__body--image,
 .filesPreview__body--center {
   display: flex;

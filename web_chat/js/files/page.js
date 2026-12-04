@@ -27,6 +27,9 @@ import { highlight } from "../lib/highlight.js";
 import { languageFor } from "../lib/languages.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { decorateMath } from "../lib/math.js";
+import { createMediaPlayer, destroyMediaPlayer, mediaKind } from "../media/player.js";
+import { downloadFileResumable, isLargeFile, uploadChunkedFile } from "./transfer.js";
+import { downloadOrigin } from "./download-origin.js";
 
 const params = new URLSearchParams(location.search);
 const context = params.get("context") || "";
@@ -78,6 +81,11 @@ const api = {
   fileUrl: (path, inline = false) =>
     scoped(`/api/workspace/files/${path.split("/").map(encodeURIComponent).join("/")}`, inline ? { inline: "1" } : {}),
   zipUrl: (path) => scoped("/api/workspace/archive", { path }),
+  /** What a video really is, from its own header atoms (web_chat/media_probe.py). */
+  probeUrl: (path) =>
+    scoped(`/api/workspace/media-probe/${path.split("/").map(encodeURIComponent).join("/")}`),
+  /** Chunked uploads of files far too big for one POST (web_chat/chunked_uploads.py). */
+  sessionsUrl: () => scoped("/api/workspace/uploads/sessions"),
 };
 
 // -- paths ---------------------------------------------------------------------
@@ -136,6 +144,7 @@ const state = {
   search: null, // {query, matches, complete} while a search is shown
   clipboard: null, // {mode: "cut"|"copy", paths: []}
   file: null, // the open file: {path, info, text, editing, dirty, view}
+  player: null, // the media player on screen (media/player.js), if any
   expanded: new Set([""]),
   tree: new Map(), // folder path -> its subfolder names
   labels: new Map(), // path of another space (project, user) -> its title
@@ -603,7 +612,20 @@ async function confirmLeave() {
 async function openFile(path, { push = false, quiet = false } = {}) {
   if (state.file?.path !== path && !(await confirmLeave())) return;
   const name = nameOf(path);
-  state.file = { path, info: null, text: null, editing: false, dirty: false, view: MARKDOWN.test(name) ? "rendered" : "source" };
+  // A media file is not read through the text API: the listing already told us
+  // its size, and the player streams it by itself.
+  const kind = mediaKind(name);
+  const listed = state.entries.find((entry) => entry.path === path);
+  state.file = {
+    path,
+    kind,
+    size: listed?.size ?? null,
+    info: null,
+    text: null,
+    editing: false,
+    dirty: false,
+    view: MARKDOWN.test(name) ? "rendered" : "source",
+  };
   preview.hidden = false;
   document.body.classList.add("has-preview");
   if (!quiet) replace(preview, previewHeader(), h("div.filesPreview__body", {}, h("p.filesPreview__note", { text: "Opening…" })));
@@ -611,6 +633,10 @@ async function openFile(path, { push = false, quiet = false } = {}) {
   renderListing();
   if (IMAGE.test(name)) {
     state.file.image = true;
+    renderPreview();
+    return;
+  }
+  if (kind) {
     renderPreview();
     return;
   }
@@ -628,6 +654,7 @@ async function openFile(path, { push = false, quiet = false } = {}) {
 
 async function closeFile({ quiet = false } = {}) {
   if (!quiet && !(await confirmLeave())) return false;
+  releasePlayer();
   state.file = null;
   preview.hidden = true;
   document.body.classList.remove("has-preview");
@@ -675,16 +702,27 @@ function previewHeader() {
       actions.push(edit);
     }
     actions.push(
-      button("Download", RAISE.download, () => download([file.path])),
+      button("Download", RAISE.download, () =>
+        file.kind
+          ? // a media file's Download button takes the resumable path, and with
+            // it the deployment's speed origin when one is configured
+            void downloadResumable(file.path, file.size ?? null, { origin: downloadOrigin() })
+          : download([file.path]),
+      ),
       button("Copy path", ICONS.copy, () => copyText(file.path, "Path copied")),
       button("Rename or move", ICONS.edit, () => renameEntry({ path: file.path, name, kind: "file" })),
       button("Delete", ICONS.trash, () => removeEntries([{ path: file.path, name, kind: "file" }])),
     );
   }
   actions.push(button("Close", ICONS.close, () => closeFile()));
-  const meta = file.info
-    ? [fileSize(file.info.size), file.info.truncated ? "shown in part" : "", languageFor({ name }) || ""].filter(Boolean).join(" · ")
-    : "";
+  const bytes = file.info?.size ?? file.size ?? null;
+  const meta = [
+    bytes != null ? fileSize(bytes) : "",
+    file.info?.truncated ? "shown in part" : "",
+    file.kind ? "" : languageFor({ name }) || "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return h(
     "header.filesPreview__head",
     {},
@@ -699,17 +737,80 @@ function previewHeader() {
   );
 }
 
+/** The player on screen, so a replaced or closed view never keeps a stream. */
+function releasePlayer() {
+  if (state.player) {
+    destroyMediaPlayer(state.player);
+    state.player = null;
+  }
+}
+
+/**
+ * Download a file straight to the disk the user picks, 32 MiB at a time
+ * (js/files/transfer.js): a connection that drops mid-file costs one range, not
+ * the whole file. A browser without the File System Access API gets the
+ * ordinary download instead.
+ *
+ * `origin` is the deployment's speed origin, read from the page (never from a
+ * link or a setting a sender could name); "" means the ordinary origin and is
+ * what every deployment without one passes.
+ */
+async function downloadResumable(path, size = null, { origin = "" } = {}) {
+  const name = nameOf(path);
+  try {
+    const answer = await downloadFileResumable({
+      url: api.fileUrl(path),
+      name,
+      size,
+      origin,
+      onProgress: (progress) => status(`${name}: ${progress.text}`),
+      onStatus: (message) => status(message),
+    });
+    if (answer?.fallback) status(`Downloading ${name}…`);
+    else toast(`${name} saved`, { tone: "success" });
+  } catch (error) {
+    toast(`${name}: ${error.message}`, { tone: "error" });
+  } finally {
+    setTimeout(() => status(summary()), 4000);
+  }
+}
+
+/**
+ * A media file takes the whole preview pane: the file's own quality and frame
+ * rate, slower playback, frame stepping, and a stream that puts itself back
+ * together when the connection does (js/media/player.js).
+ */
+function mediaPreview(file) {
+  releasePlayer();
+  const size = file.size ?? null;
+  const player = createMediaPlayer({
+    src: api.fileUrl(file.path),
+    probeUrl: api.probeUrl(file.path),
+    name: nameOf(file.path),
+    size,
+    kind: file.kind,
+    onDownload: () => void downloadResumable(file.path, size),
+  });
+  state.player = player;
+  return h("div.filesPreview__body.filesPreview__body--media", {}, player);
+}
+
 function renderPreview() {
   const file = state.file;
   if (!file) return;
   let body;
   if (file.image) {
+    releasePlayer();
     const image = h("img.filesPreview__image", { src: api.fileUrl(file.path, true), alt: nameOf(file.path) });
     image.addEventListener("error", () => image.replaceWith(h("p.filesPreview__note", { text: "This picture cannot be shown." })));
     body = h("div.filesPreview__body.filesPreview__body--image", {}, image);
+  } else if (file.kind) {
+    body = mediaPreview(file);
   } else if (!file.info) {
+    releasePlayer();
     body = h("div.filesPreview__body", {}, h("p.filesPreview__note", { text: "Opening…" }));
   } else if (file.info.binary) {
+    releasePlayer();
     const button = h("button.btn.btn--primary", { type: "button", text: "Download" });
     button.addEventListener("click", () => download([file.path]));
     body = h(
@@ -720,6 +821,7 @@ function renderPreview() {
       button,
     );
   } else if (file.editing) {
+    releasePlayer();
     const area = h("textarea.filesEditor", { spellcheck: false, autocomplete: "off", "aria-label": `Contents of ${nameOf(file.path)}` });
     area.value = file.text;
     area.addEventListener("input", () => {
@@ -733,10 +835,12 @@ function renderPreview() {
     body = h("div.filesPreview__body.filesPreview__body--editor", {}, area);
     requestAnimationFrame(() => area.focus());
   } else if (file.view === "rendered" && MARKDOWN.test(file.path)) {
+    releasePlayer();
     const article = h("article.filesMarkdown", { html: renderMarkdown(file.text) });
     decorateMath(article);
     body = h("div.filesPreview__body", {}, article);
   } else {
+    releasePlayer();
     body = h("div.filesPreview__body", {}, codeView(file.text, languageFor({ name: nameOf(file.path) })));
   }
   const notes = file.info?.truncated
@@ -1003,7 +1107,26 @@ async function moveTo(paths) {
 }
 
 // -- upload --------------------------------------------------------------------
+/**
+ * Send *files* into *folder*.
+ *
+ * A file of a few megabytes goes in one multipart POST; anything larger - a
+ * long file, a folder of them - goes through the chunked uploader
+ * (js/files/transfer.js), which sends 16 MiB pieces three at a time, survives a
+ * dropped connection, and never starts a file over. The choice is by size, not
+ * by screen: a multi-gigabyte file would fail as a plain POST on any
+ * connection.
+ */
 function upload(files, folder = state.folder) {
+  const list = [...files];
+  if (!list.length) return;
+  const large = list.filter((file) => isLargeFile(file.size));
+  const small = list.filter((file) => !isLargeFile(file.size));
+  if (small.length) uploadPlain(small, folder);
+  if (large.length) void uploadResumable(large, folder);
+}
+
+function uploadPlain(files, folder = state.folder) {
   const list = [...files];
   if (!list.length) return;
   const body = new FormData();
@@ -1038,6 +1161,64 @@ function upload(files, folder = state.folder) {
   });
   status(`Uploading ${list.length} ${list.length === 1 ? "file" : "files"}…`);
   request.send(body);
+}
+
+/**
+ * The chunked path: exact progress, the speed and the time left, and a status
+ * line that says what is really happening when the network goes away and comes
+ * back ("continuing from 12.4 GB sent").
+ */
+async function uploadResumable(list, folder = state.folder) {
+  const saved = [];
+  for (const file of list) {
+    const label = `${file.name} (${fileSize(file.size)})`;
+    status(`Uploading ${label} in chunks…`);
+    let reportedAt = Date.now();
+    // A line that has not moved for this long is replaced by an honest one:
+    // the uploader reports every byte and every pause, so silence means the
+    // server is not answering, and the person should see that rather than a
+    // percent and a speed that stopped being true minutes ago.
+    const watchdog = setInterval(() => {
+      if (Date.now() - reportedAt < 30000) return;
+      status(`Uploading ${label}: no answer from the server for 30 s - still waiting…`);
+    }, 5000);
+    try {
+      const result = await uploadChunkedFile(file, {
+        sessionsUrl: api.sessionsUrl(),
+        dir: folder,
+        onProgress: (progress) => {
+          reportedAt = Date.now();
+          if (progress.state === "done") return;
+          // While the upload is holding for the network, the status line is
+          // the reason it is holding - a percent that has not moved yet must
+          // not take its place.
+          if (progress.state === "waiting") return;
+          status(
+            `Uploading ${label}: ${Number(progress.percent).toFixed(1)}% · ${progress.speed} · ${progress.eta} left`,
+          );
+        },
+        onStatus: (message) => {
+          reportedAt = Date.now();
+          status(message);
+        },
+      });
+      if (result) saved.push(result);
+      toast(`${result?.name ?? file.name} uploaded`, { tone: "success" });
+    } catch (error) {
+      status(`${file.name}: ${error.message}`, "error");
+      toast(`${file.name}: ${error.message}`, { tone: "error" });
+    } finally {
+      clearInterval(watchdog);
+    }
+  }
+  try {
+    await navigate(state.folder, { keepFile: true });
+  } catch {
+    status(`Uploaded, but the folder could not be refreshed.`, "error");
+  }
+  state.selected = new Set(saved.map((file) => file.path).filter((path) => parentOf(path) === state.folder));
+  renderListing();
+  status(summary());
 }
 
 // -- drag and drop -------------------------------------------------------------

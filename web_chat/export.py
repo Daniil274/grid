@@ -24,6 +24,8 @@ from datetime import datetime
 from typing import Any, Iterable, Optional, Sequence, Union
 from xml.sax.saxutils import escape as xml_escape
 
+from core.interruption import is_legacy_project_context_seed
+
 #: What a shared snapshot may hold, images included: a chat larger than this is
 #: refused rather than written to a public file. The page itself has no limit.
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
@@ -149,8 +151,10 @@ def document_of(view: dict[str, Any]) -> ExportDocument:
     """The conversation *view* (ContextManager.conversation_view) as a document.
 
     Only what a reader of the chat saw: user and assistant messages, in order.
-    A carried-context seed is kept as the agent's briefing; tool results,
-    compaction markers, system messages and the model's private trace are not.
+    A carried-context seed a Continue wrote is kept as the agent's briefing; a
+    project's automatic seed is not (it is no longer written, and one an old
+    build left behind is not part of the dialogue). Tool results, compaction
+    markers, system messages and the model's private trace are not.
     """
     from web_chat.views import conversation_title, serialize_message
 
@@ -158,7 +162,7 @@ def document_of(view: dict[str, Any]) -> ExportDocument:
     for stored in view.get("messages") or ():
         from web_chat.trace import is_tool_result
 
-        if is_tool_result(stored):
+        if is_tool_result(stored) or is_legacy_project_context_seed(stored):
             continue
         record = serialize_message(stored)
         role = record.get("role") or "assistant"
@@ -214,7 +218,7 @@ def snapshot_of(view: dict[str, Any]) -> tuple[ExportDocument, dict[str, Any]]:
 
     messages: list[dict[str, Any]] = []
     for stored in view.get("messages") or ():
-        if is_tool_result(stored):
+        if is_tool_result(stored) or is_legacy_project_context_seed(stored):
             continue
         record = serialize_message(stored)
         if record.get("role") not in {"user", "assistant", "system"}:

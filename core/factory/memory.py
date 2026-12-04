@@ -28,6 +28,7 @@ from typing import Any
 
 from core.compact import CompactMessage
 from core.compact.compact_conversation import _call_llm_for_summary
+from core.interruption import is_legacy_project_context_seed
 from core.memory import MemoryCategory, MemoryLayer, MemoryRecord, MemoryScope
 from core.memory.embeddings import DEFAULT_QUERY_INSTRUCTION, Embedder
 from core.memory.llm_extract import EPISODE_KEY
@@ -212,7 +213,7 @@ class MemoryUpkeep:
             return request
         earlier: list[str] = []
         for message in reversed(messages):
-            if getattr(message, "role", None) != "user":
+            if getattr(message, "role", None) != "user" or is_legacy_project_context_seed(message):
                 continue
             text = message.get_text_content() if hasattr(message, "get_text_content") else ""
             if text and text.strip() != request:

@@ -198,7 +198,13 @@ def test_conversations_of_one_user_are_invisible_to_another():
 
 
 def test_every_api_route_acts_for_an_identified_user():
-    """No route under /api is reachable without the server's identification."""
+    """No route under /api is reachable without the server's identification.
+
+    ``/api/public/`` is the one exception by design: a share link (a chat's or
+    a whole project's) is opened by a holder of the token, who has no account.
+    Those routes authenticate the token - and a guest's own token - instead of a
+    user, and every one of them answers only through the share's store.
+    """
     server = two_user_server()
 
     def dependencies(dependant):
@@ -206,7 +212,12 @@ def test_every_api_route_acts_for_an_identified_user():
             yield sub.call
             yield from dependencies(sub)
 
-    api_routes = [route for route in server.app.routes if getattr(route, "path", "").startswith("/api")]
+    api_routes = [
+        route
+        for route in server.app.routes
+        if getattr(route, "path", "").startswith("/api")
+        and not getattr(route, "path", "").startswith("/api/public/")
+    ]
     assert api_routes
     for route in api_routes:
         assert server.current_user in set(dependencies(route.dependant)), route.path

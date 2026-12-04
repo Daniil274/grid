@@ -61,6 +61,40 @@ All notable changes to Grid are recorded here. The format follows
 
 ### Fixed
 
+- A new chat no longer opens with a copy of its project's notes pushed in, and
+  a copy already stored is left out of every reader that would show it - the
+  page, the title, the model's history, search, an export, a published
+  snapshot, a memory, a daily report and a review's evidence - by its stored
+  metadata (`type` "context_seed", `source_id` "project:…"), never by its
+  words. The chat catalog is a derived index and is rebuilt once on open, so a
+  row an older build wrote stops answering a search with the seed
+  (`core/context.py`, `core/conversation_catalog.py`, `web_chat/digest.py`,
+  `web_chat/review/evidence.py`). Two leftovers keep the text: an SDK session
+  stores the seed as an ordinary user item without the metadata, so it cannot
+  be told from a typed message without reading it (left as it is), and an
+  export downloaded before this change is a copy the server no longer owns.
+
+- A large upload no longer looks frozen at "0% · 0 KB/s" while it is in fact
+  travelling. The bar, the speed and the time left now count the bytes
+  `XMLHttpRequest.upload.onprogress` reports for the chunks still in the air, so
+  they move from the first second instead of waiting for a whole chunk to land;
+  the percentage is shown to a tenth (`web_chat/js/files/transfer.js`,
+  `web_chat/js/files/page.js`, `web_chat/js/ui/composer.js`,
+  `web_chat/js/project-share.js`).
+- A chunk is abandoned only when it moves no byte for 45 s (it was 15 s, which
+  a phone's uplink calls a stall while it is still working), and the wait for
+  the server's answer after the last byte of a chunk gets a grace of its own, so
+  a live chunk is no longer killed on the finish line. An upload opens with one
+  chunk in flight and brings the others in once the first has landed - three
+  chunks at once only split a mobile uplink three ways and delay the first sign
+  of life. A pause for the network keeps its message ("continuing from …
+  sent") until bytes actually move again.
+- A chunk is 4 MiB for a new upload (`DEFAULT_CHUNK_MB`) and 8 MiB where a
+  policy predates the setting (`web_chat/chunked_uploads.py`,
+  `schemas/schemas.py`); a session that is already open keeps the size it was
+  opened with, so a half-sent upload goes on at its old offsets
+  (`web_chat/chunked_uploads.py`).
+
 - The configuration page's revision is the revision of the document *in force*.
   It used to hash the checkout's file while showing the user layer's text, so
   once the operator had a file of their own every save was refused as

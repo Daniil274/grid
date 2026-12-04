@@ -1,0 +1,16 @@
+[Unit]
+Description=Opt-in read-only BBR download origin for Grid (staging)
+Documentation=file:/root/grid/deploy/bbr-ingress/README.md
+# Only meaningful after setup.sh has built the namespace; not enabled by
+# default and deliberately without [Install], so `systemctl enable` cannot
+# make it start at boot by accident.
+After=network-online.target nginx.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/root/grid/deploy/bbr-ingress/start.sh
+ExecStop=/root/grid/deploy/bbr-ingress/stop.sh
+# The namespace, veth, DNAT and rendered config come from setup.sh; teardown.sh
+# removes them. This unit neither creates nor destroys them.
+TimeoutStartSec=30

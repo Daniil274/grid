@@ -29,6 +29,7 @@ from openai import APIConnectionError, APIStatusError
 from core import key_health
 from core.credentials import CredentialError, credential_error_in
 from core.modalities import IMAGE, MEDIA, NAMES, PDF, replace_modalities, request_modalities
+from core.redaction import redacted
 
 
 logger = logging.getLogger("grid.models.fallback")
@@ -166,6 +167,12 @@ _POLICY_MARKERS = (
 _AUTHORITY_MARKERS = ("permission denied", "not authorized", "not allowed")
 
 
+def _failure_status(exc: BaseException) -> Optional[int]:
+    """The typed HTTP status behind *exc*, when the SDK reported one."""
+    status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
 def _provider_words(exc: BaseException) -> str:
     """The exception's own message plus the provider's response body, lowered.
 
@@ -280,10 +287,18 @@ class ModelFailure:
 
     The reason is the provider's own words, capped, so a step shows what the
     request actually met: a status, a gateway id, a refusal.
+
+    ``label`` is the provider key that was tried, when the model is reached by
+    several keys of one provider: two attempts on the same model are otherwise
+    indistinguishable. ``kind`` is the compact verdict on that key -
+    ``"credentials"`` (401/402/403) or ``"cooldown"`` (a spent quota) - so a reader
+    tells a key to reconnect from one that resets on its own.
     """
 
     key: str
     reason: str
+    label: str = ""
+    kind: str = ""
 
 
 class ModelSelection:
@@ -318,9 +333,11 @@ class ModelSelection:
         """Record that *key* now produces the live stream."""
         self._key = key
 
-    def failed(self, key: str, reason: str) -> None:
+    def failed(self, key: str, reason: str, label: str = "", kind: str = "") -> None:
         """Record that *key* was tried and died with *reason*."""
-        self._failures.append(ModelFailure(key=key, reason=str(reason)[:500]))
+        self._failures.append(
+            ModelFailure(key=key, reason=redacted(reason)[:500], label=label, kind=kind)
+        )
 
     def take_failures(self) -> list[ModelFailure]:
         """The failures not yet shown, cleared as they are handed over."""
@@ -384,13 +401,13 @@ def _report_model_key(key: str) -> None:
     selection.selected(key)
 
 
-def _report_model_failure(key: str, reason: str) -> None:
+def _report_model_failure(key: str, reason: str, label: str = "", kind: str = "") -> None:
     """Record *key*'s death for the bound selection, as ``_report_model_key``."""
     selection = _SELECTION.get()
     if selection is None:
         selection = ModelSelection()
         _SELECTION.set(selection)
-    selection.failed(key, reason)
+    selection.failed(key, reason, label=label, kind=kind)
 
 
 @dataclass(frozen=True)
@@ -519,10 +536,41 @@ class FallbackModel(Model):
         )
         attempts.appendleft((candidate, leave_out))
         return True
+
     def _missing(self, candidate: ModelCandidate, needed: FrozenSet[str]) -> FrozenSet[str]:
         return frozenset(m for m in needed if candidate.accepts(m) is False)
 
-    def _attempts(self, items: Any) -> deque:
+    def _ordered_candidates(self) -> tuple[ModelCandidate, ...]:
+        """The chain with a refused or spent key behind its healthy reserve.
+
+        The agent cache keeps one FallbackModel for many turns, so a key that
+        said no on the previous request must not be asked first on the next
+        one. Only the keys of one model change order among themselves; the
+        models' order stays the agent's. A key whose rest is over, and one that
+        never failed, keep the config's order, and no key is ever dropped.
+        """
+        ordered: list[ModelCandidate] = []
+        group: list[ModelCandidate] = []
+
+        def flush() -> None:
+            if group:
+                ordered.extend(
+                    key_health.healthy_first(
+                        group[0].provider, group, label=lambda candidate: candidate.label
+                    )
+                )
+                group.clear()
+
+        for candidate in self.candidates:
+            if group and (candidate.key, candidate.provider) != (
+                group[0].key, group[0].provider
+            ):
+                flush()
+            group.append(candidate)
+        flush()
+        return tuple(ordered)
+
+    def _attempts(self, items: Any, candidates: Sequence[ModelCandidate]) -> deque:
         """(candidate, the modalities its request leaves out) in the order to try.
 
         The models that may take everything the request carries go first, in
@@ -531,8 +579,8 @@ class FallbackModel(Model):
         """
         needed = request_modalities(items)
         if not needed:
-            return deque((candidate, frozenset()) for candidate in self.candidates)
-        plans = [(c, self._missing(c, needed)) for c in self.candidates]
+            return deque((candidate, frozenset()) for candidate in candidates)
+        plans = [(c, self._missing(c, needed)) for c in candidates]
         able = [plan for plan in plans if not plan[1]]
         unable = sorted((plan for plan in plans if plan[1]), key=lambda plan: len(plan[1]))
         return deque(able + unable)
@@ -588,12 +636,16 @@ class FallbackModel(Model):
         errors: list[str] = []
         originals: list[BaseException] = []
         items = self._input_of(args, kwargs)
-        attempts = self._attempts(items)
+        attempts = self._attempts(items, self._ordered_candidates())
         while attempts:
             candidate, leave_out = attempts.popleft()
             try:
                 call_args, call_kwargs = self._call(candidate, leave_out, args, kwargs)
-                return await candidate.model.get_response(*call_args, **call_kwargs)
+                response = await candidate.model.get_response(*call_args, **call_kwargs)
+                # The key answered: any rest learned from an earlier refusal no
+                # longer describes it (a rotated secret, a window that reset).
+                key_health.clear(candidate.provider, candidate.label)
+                return response
             except Exception as exc:
                 if not can_fallback(exc):
                     raise
@@ -603,15 +655,19 @@ class FallbackModel(Model):
                     continue
                 # A credential refused while signing the request, not a network failure.
                 exc = credential_error_in(exc) or exc
-                errors.append(f"{candidate.key}: {type(exc).__name__}: {exc}")
+                reason = redacted(f"{type(exc).__name__}: {exc}")
+                kind = key_health.failure_kind(reason, _failure_status(exc))
+                errors.append(f"{candidate.key}: {reason}")
                 originals.append(exc)
-                _report_model_failure(candidate.key, f"{type(exc).__name__}: {exc}")
-                key_health.note_failure(candidate.provider, candidate.label, f"{type(exc).__name__}: {exc}")
+                _report_model_failure(candidate.key, reason, label=candidate.label, kind=kind)
+                key_health.note_failure(
+                    candidate.provider, candidate.label, reason, status=_failure_status(exc)
+                )
                 logger.warning(
                     "Model '%s' failed%s: %s",
                     candidate.key,
                     "; trying next fallback" if attempts else "",
-                    exc,
+                    reason,
                 )
         raise self._give_up(errors, originals)
 
@@ -619,7 +675,7 @@ class FallbackModel(Model):
         errors: list[str] = []
         originals: list[BaseException] = []
         items = self._input_of(args, kwargs)
-        attempts = self._attempts(items)
+        attempts = self._attempts(items, self._ordered_candidates())
         while attempts:
             candidate, leave_out = attempts.popleft()
             events: list[Any] = []
@@ -641,6 +697,8 @@ class FallbackModel(Model):
                         # it before its first event reaches the consumer, so an
                         # observer attributes every event of the turn correctly.
                         _report_model_key(candidate.key)
+                        # The key answered, so an older rest no longer describes it.
+                        key_health.clear(candidate.provider, candidate.label)
                         for initial in events:
                             yield initial
                         events.clear()
@@ -649,14 +707,16 @@ class FallbackModel(Model):
             except _StreamFailure as failure:
                 if not failure.fallback and not can_fallback(failure):
                     raise
-                errors.append(f"{candidate.key}: {failure}")
+                reason = redacted(str(failure))
+                kind = key_health.failure_kind(reason)
+                errors.append(f"{candidate.key}: {reason}")
                 originals.append(failure)
-                _report_model_failure(candidate.key, str(failure))
-                key_health.note_failure(candidate.provider, candidate.label, str(failure))
+                _report_model_failure(candidate.key, reason, label=candidate.label, kind=kind)
+                key_health.note_failure(candidate.provider, candidate.label, reason)
                 logger.warning(
                     "Model '%s' reported %s%s",
                     candidate.key,
-                    failure,
+                    reason,
                     "; trying next fallback" if attempts else "",
                 )
                 continue
@@ -670,15 +730,19 @@ class FallbackModel(Model):
                 if self._refused(candidate, leave_out, exc, attempts, items):
                     continue
                 exc = credential_error_in(exc) or exc
-                errors.append(f"{candidate.key}: {type(exc).__name__}: {exc}")
+                reason = redacted(f"{type(exc).__name__}: {exc}")
+                kind = key_health.failure_kind(reason, _failure_status(exc))
+                errors.append(f"{candidate.key}: {reason}")
                 originals.append(exc)
-                _report_model_failure(candidate.key, f"{type(exc).__name__}: {exc}")
-                key_health.note_failure(candidate.provider, candidate.label, f"{type(exc).__name__}: {exc}")
+                _report_model_failure(candidate.key, reason, label=candidate.label, kind=kind)
+                key_health.note_failure(
+                    candidate.provider, candidate.label, reason, status=_failure_status(exc)
+                )
                 logger.warning(
                     "Model '%s' stream failed%s: %s",
                     candidate.key,
                     "; trying next fallback" if attempts else "",
-                    exc,
+                    reason,
                 )
                 continue
 

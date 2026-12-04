@@ -1,0 +1,27 @@
+# Rendered by ../setup.sh into /run/bbr-ingress/relay.conf
+# Host namespace bridge: a namespace cannot reach Grid on 127.0.0.1, so the
+# in-namespace nginx talks to this veth-only listener instead. Plain proxy.
+worker_processes 1;
+pid @STATE@/relay.pid;
+error_log @STATE@/relay-error.log warn;
+events { worker_connections 512; }
+http {
+    access_log @STATE@/relay-access.log;
+    client_body_temp_path @STATE@/relay-body;
+    proxy_temp_path @STATE@/relay-proxy;
+    fastcgi_temp_path @STATE@/relay-fastcgi;
+    uwsgi_temp_path @STATE@/relay-uwsgi;
+    scgi_temp_path @STATE@/relay-scgi;
+    server_tokens off;
+    server {
+        listen @HOST_IP@:@RELAY_PORT@;
+        location / {
+            proxy_pass http://@UPSTREAM@;
+            proxy_http_version 1.1;
+            proxy_set_header Host $http_host;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_read_timeout 1h;
+        }
+    }
+}

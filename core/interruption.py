@@ -39,6 +39,14 @@ from core.steering import Steering
 INTERRUPTED_TYPE = "agent_interrupted"
 #: ``metadata["type"]`` of the stored user entry of a Continue without text.
 CONTINUATION_TYPE = "continuation"
+#: ``metadata["type"]`` of the message that carries context into a freshly
+#: started chat - a Continue writes one (web_chat.projects_api).
+CONTEXT_SEED_TYPE = "context_seed"
+#: The ``metadata["source_id"]`` prefix of a seed written from a project's
+#: shared notes (``project:<project id>``). A chat used to get such a seed
+#: automatically when it was created in a project; that auto-seed is gone, so
+#: a stored one is left over from an older build.
+PROJECT_CONTEXT_SEED_PREFIX = "project:"
 #: ``metadata["type"]`` of the display-only marker a chat thread shows where its
 #: context was compacted. It lives only in the visible conversation log - the
 #: model's session never sees it - and is not part of the dialogue: an
@@ -46,6 +54,30 @@ CONTINUATION_TYPE = "continuation"
 COMPACTED_TYPE = "context_compacted"
 #: What a Continue without text stores as the user's message.
 CONTINUE_TEXT = "Continue."
+
+
+def is_legacy_project_context_seed(message: Any) -> bool:
+    """Whether *message* is the automatic seed a chat got from its project's notes.
+
+    Strict on the stored metadata: the seed ``type`` and the project's
+    ``source_id`` prefix. The words are never matched - a user may type the
+    same text, and a fork or copy keeps the metadata while the text is not a
+    marker. A seed a Continue writes names the source conversation instead, so
+    it is not matched and still travels to the continued chat.
+
+    An agent's stored SDK session holds what the model saw as plain items, with
+    no metadata: a seed already there cannot be told from a typed message
+    without reading the text, so it is left in that history deliberately.
+
+    *message* may be a stored message or the bare metadata mapping.
+    """
+    metadata = message if isinstance(message, dict) else (getattr(message, "metadata", None) or {})
+    source_id = metadata.get("source_id")
+    return (
+        metadata.get("type") == CONTEXT_SEED_TYPE
+        and isinstance(source_id, str)
+        and source_id.startswith(PROJECT_CONTEXT_SEED_PREFIX)
+    )
 
 # Bounds on what the record keeps; it is stored with the conversation and sent
 # to the model, so nothing in it may grow without limit.

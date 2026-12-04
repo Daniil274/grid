@@ -170,6 +170,9 @@ class Step:
     tone: str = "neutral"
     policy: Optional[dict[str, Any]] = None
     parent_id: Optional[str] = None  # the ``agent`` step this one runs under
+    #: The model response (generation) this step belongs to, when the
+    #: provider confirmed one with ``response.created``; ``None`` = unknown.
+    generation_id: Optional[str] = None
     tool: str = ""  # the tool a ``tool`` or ``agent`` step called, as titled
     tokens_in: int = 0  # prompt tokens of the model responses this step spent
     tokens_out: int = 0  # completion tokens of the model responses this step spent
@@ -192,6 +195,7 @@ class Step:
             "tone": self.tone,
             "policy": self.policy,
             "parent_id": self.parent_id,
+            "generation_id": self.generation_id,
             "tool": self.tool,
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
@@ -282,6 +286,30 @@ def context_refs(arguments: Any) -> list[ContextRef]:
     return refs
 
 
+def stream_breakdown(
+    *,
+    response_ms: int,
+    first_token_ms: Optional[int] = None,
+    end_ms: Optional[int] = None,
+) -> dict[str, int]:
+    """The answering response's own clock: wait for the first token, then streaming.
+
+    Measured from the start of the response that produced the answer (the
+    provider's ``response.created``), so a tool-first turn (whose first model
+    call only wrote a call) reports the answer's TTFT, not the turn's. It is
+    not the request send time, which is not observable here. The same shape
+    serves a live frame and a stored message.
+    """
+    record: dict[str, int] = {}
+    if first_token_ms is not None:
+        record["ttft_ms"] = max(int(first_token_ms) - int(response_ms), 0)
+    if end_ms is not None:
+        record["total_ms"] = max(int(end_ms) - int(response_ms), 0)
+        if first_token_ms is not None:
+            record["streaming_ms"] = max(int(end_ms) - int(first_token_ms), 0)
+    return record
+
+
 class TraceRecorder:
     """Owns the steps of a single turn: mints them, closes them, emits upserts.
 
@@ -313,12 +341,30 @@ class TraceRecorder:
         # usage arrives sees this same amount: parallel calls from one
         # response all spent it together, so none should read as free.
         self._pending_usage: dict[Optional[str], tuple[int, int, bool]] = {}
+        # One model response (a *generation*) per agent stream, minted when the
+        # provider confirms it with ``response.created`` - the only boundary
+        # this trace can trust. Every step of that answer carries the same id;
+        # a stream whose boundary was never confirmed has no id at all.
+        self._generation_ids = itertools.count(1)
+        self._generation: dict[Optional[str], Optional[str]] = {}
+        #: Tokens of a generation, written once and handed to each of its steps
+        #: exactly once - however late they open or however often they claim.
+        self._generation_usage: dict[str, tuple[int, int]] = {}
+        self._generation_credited: set[str] = set()
         self._tokens_in = 0
         self._tokens_out = 0
         # The prompt size of the turn's latest model call of the main agent -
         # what the model actually saw when it last ran. Sub-agent calls live in
         # their own contexts and do not describe this conversation's context.
         self._last_input = 0
+        # The answering model's own clock: when its latest request went out,
+        # and when the first visible token of that request arrived. A turn
+        # whose first model call only wrote a tool call re-opens the request
+        # at the next call, so the time-to-first-token describes the answer,
+        # not the turn.
+        self._response_ms: Optional[int] = None
+        self._first_token_ms: Optional[int] = None
+        self._ttft_ms: Optional[int] = None
 
     @property
     def elapsed_ms(self) -> int:
@@ -343,15 +389,115 @@ class TraceRecorder:
         """
         return self._last_input
 
+    @property
+    def response_ms(self) -> Optional[int]:
+        """When the answering model's latest response began streaming.
+
+        This is the provider's ``response.created`` event - the first moment
+        the trace can see that response - **not** when the request left the
+        client or reached the provider. The time before it (transport and
+        queueing) is outside this boundary and is not claimed as TTFT.
+        """
+        return self._response_ms
+
+    @property
+    def first_token_ms(self) -> Optional[int]:
+        """When the first visible token of the answer arrived."""
+        return self._first_token_ms
+
+    @property
+    def ttft_ms(self) -> Optional[int]:
+        """The wait for the answer's first token, from its response's start."""
+        return self._ttft_ms
+
+    # -- the answering model's boundary -----------------------------------
+    def response_started(self) -> int:
+        """Mark the answering response's streaming start; returns its trace-time.
+
+        Driven by the provider's ``response.created`` event, which says a
+        response exists - not that the request was sent. The send itself is
+        not observable here and is never invented. A later call supersedes an
+        earlier one that produced no visible token (a tool-first call).
+        """
+        self._response_ms = self.elapsed_ms
+        return self._response_ms
+
+    def first_token(self) -> Optional[int]:
+        """Mark the answer's first visible token; returns TTFT once, then None.
+
+        Only the first visible token after a response start is the boundary:
+        the answer's clock starts once, whatever the provider interleaves it
+        with. A response that wrote no answer - a tool call - is superseded by
+        the next :meth:`response_started` before its TTFT is claimed, so a
+        tool-first turn measures the answering response.
+        """
+        if self._first_token_ms is not None or self._response_ms is None:
+            return None
+        self._first_token_ms = self.elapsed_ms
+        self._ttft_ms = max(self._first_token_ms - self._response_ms, 0)
+        return self._ttft_ms
+
+    def timings(self, *, end_ms: Optional[int] = None) -> dict[str, int]:
+        """The answering response's timings (``ttft_ms``, ...), for a done frame.
+
+        Empty when no response start was marked: an unknown time is left out,
+        never filled with a zero.
+        """
+        if self._response_ms is None:
+            return {}
+        return stream_breakdown(
+            response_ms=self._response_ms,
+            first_token_ms=self._first_token_ms,
+            end_ms=self.elapsed_ms if end_ms is None else end_ms,
+        )
+
+    # -- generations --------------------------------------------------------
+    def start_generation(self, parent_id: Optional[str] = None) -> str:
+        """A new model response of *parent_id*'s stream began; returns its id.
+
+        Driven by ``response.created``: the same confirmed boundary the
+        answer's clock uses. The id is local to this turn (``g1``, ``g2``...) -
+        a provider's ``response.id`` cannot be trusted, some providers fake it
+        or send none at all. The id stays current after the response completes
+        too: its tool-call rows stream after ``response.completed`` and are
+        still that answer's work.
+        """
+        generation_id = f"g{next(self._generation_ids)}"
+        self._generation[parent_id] = generation_id
+        return generation_id
+
+    def generation_unknown(self, parent_id: Optional[str] = None) -> None:
+        """The next response of *parent_id*'s stream opened without a boundary.
+
+        Its steps are not attributed to the previous generation: an id is an
+        identity, and one answer's identity must not leak onto another. They
+        keep ``generation_id = None`` and the legacy ``parent_id`` accounting.
+        """
+        self._generation[parent_id] = None
+
+    def generation_of(self, parent_id: Optional[str] = None) -> Optional[str]:
+        """The generation *parent_id*'s stream is writing, or ``None`` if unknown."""
+        return self._generation.get(parent_id)
+
     # -- step lifecycle ----------------------------------------------------
     def open(self, kind: StepKind, title: str, **fields: Any) -> Step:
-        """Announce a step that is still in flight."""
+        """Announce a step that is still in flight.
+
+        The step joins its agent stream's current generation, when one was
+        confirmed, and takes that generation's tokens if they were already
+        reported: a call row written before its response completed still shows
+        what the response spent. With no confirmed generation the legacy
+        ``parent_id`` bucket applies, unchanged.
+        """
         parent_id = fields.get("parent_id")
-        pending = self._pending_usage.get(parent_id)
-        if pending:
-            fields["tokens_in"] = fields.get("tokens_in", 0) + pending[0]
-            fields["tokens_out"] = fields.get("tokens_out", 0) + pending[1]
-            self._pending_usage[parent_id] = (pending[0], pending[1], True)
+        generation_id = fields.get("generation_id") or self._generation.get(parent_id)
+        fields["generation_id"] = generation_id
+        if generation_id is None:
+            pending = self._pending_usage.get(parent_id)
+            if pending:
+                fields["tokens_in"] = fields.get("tokens_in", 0) + pending[0]
+                fields["tokens_out"] = fields.get("tokens_out", 0) + pending[1]
+                self._pending_usage[parent_id] = (pending[0], pending[1], True)
         step = Step(
             id=f"s{next(self._ids)}",
             kind=kind,
@@ -360,8 +506,20 @@ class TraceRecorder:
             **fields,
         )
         self._steps[step.id] = step
+        if generation_id is not None:
+            self._credit_generation(step, generation_id)
         self._publish(step)
         return step
+
+    def _credit_generation(self, step: Step, generation_id: str) -> bool:
+        """Given *step* its generation's tokens once; ``True`` when it took them."""
+        usage = self._generation_usage.get(generation_id)
+        if usage is None or step.id in self._generation_credited:
+            return False
+        step.tokens_in += usage[0]
+        step.tokens_out += usage[1]
+        self._generation_credited.add(step.id)
+        return True
 
     def close(
         self, step: Step, *, status: StepStatus = StepStatus.DONE, **fields: Any
@@ -401,22 +559,44 @@ class TraceRecorder:
         step.body += delta
         self._emit({"type": "reasoning", "id": step.id, "delta": delta})
 
-    def record_usage(self, usage: Any, *, parent_id: Optional[str] = None) -> None:
+    def record_usage(
+        self,
+        usage: Any,
+        *,
+        parent_id: Optional[str] = None,
+        generation_id: Optional[str] = None,
+    ) -> None:
         """Count one model response's tokens: the turn's total, always, and the
         step that response lived in, when it has one to name.
 
-        ``usage`` is the completed response's usage object (or dict). The
-        tokens go to that parent's open reasoning step - thinking streams
-        before the response completes - or, when the response opened none, to
-        the step that opens next under the same parent: a response's tool
-        calls stream as items right after it completes. A response that opens
-        no step at all (the final answer) stays in the turn's total, which the
-        ``done`` frame carries.
+        ``usage`` is the completed response's usage object (or dict).
+        ``generation_id`` names the response it belongs to, when the provider
+        confirmed it (:meth:`start_generation`). Its tokens are written **once
+        per generation** and handed to every step of that generation - the
+        thinking step open now, and any row that opens later or claims after
+        (:meth:`open`, :meth:`claim_usage`). Reporting the same generation's
+        usage again is a no-op, so a replayed or repeated frame never doubles
+        a count. With no confirmed generation (``None``) the legacy
+        ``parent_id`` bucket applies exactly as before: the tokens go to that
+        parent's open reasoning step - thinking streams before the response
+        completes - or, when the response opened none, to the step that opens
+        next under the same parent: a response's tool calls stream as items
+        right after it completes. A response that opens no step at all (the
+        final answer) stays in the turn's total, which the ``done`` frame
+        carries.
         """
         tokens_in = int(field_of(usage, "input_tokens", "prompt_tokens") or 0)
         tokens_out = int(field_of(usage, "output_tokens", "completion_tokens") or 0)
         if not tokens_in and not tokens_out:
             return
+        # A completed response also says which generation is current: a
+        # response that opened without ``response.created`` clears it, so its
+        # rows never borrow the previous answer's identity.
+        self._generation[parent_id] = generation_id
+        if generation_id is not None:
+            if generation_id in self._generation_usage:
+                return  # already counted, once, for this generation
+            self._generation_usage[generation_id] = (tokens_in, tokens_out)
         if parent_id is None and tokens_in > 0:
             # The newest prompt of the main conversation: it supersedes the
             # earlier one instead of adding to it (they overlap).
@@ -430,8 +610,16 @@ class TraceRecorder:
                 pass
         step = self._open_reasoning.get(parent_id)
         if step is not None:
-            step.tokens_in += tokens_in
-            step.tokens_out += tokens_out
+            if generation_id is not None:
+                step.generation_id = generation_id
+                self._credit_generation(step, generation_id)
+            else:
+                step.tokens_in += tokens_in
+                step.tokens_out += tokens_out
+            return
+        if generation_id is not None:
+            # Held on the generation itself: every step that opens for it
+            # later takes it in :meth:`open` or :meth:`claim_usage`.
             return
         held = self._pending_usage.get(parent_id)
         # A bucket no step has claimed yet still belongs to an earlier response
@@ -446,7 +634,11 @@ class TraceRecorder:
     def claim_usage(self, step: Step) -> None:
         """*step* opened before its response completed - a call shown while the
         model wrote it - and takes that response's tokens now, as a step
-        opening after the response would (:meth:`open`)."""
+        opening after the response would (:meth:`open`). A step whose
+        generation's tokens are already on it takes nothing twice."""
+        if step.generation_id is not None:
+            self._credit_generation(step, step.generation_id)
+            return
         pending = self._pending_usage.get(step.parent_id)
         if not pending:
             return

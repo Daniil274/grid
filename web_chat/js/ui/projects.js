@@ -9,6 +9,7 @@
 
 import { h, icon, replace } from "../lib/dom.js";
 import { ICONS } from "./icons.js";
+import { openProjectShareDialog } from "./project-share-dialog.js";
 import { swatchOf } from "./sidebar.js";
 
 /** Where the last active project is remembered, across reloads. */
@@ -46,6 +47,19 @@ export function syncProjectUrl(id) {
 /** Select a project (`null` = no project). The store's watchers persist it. */
 export function setActiveProject(store, id) {
   store.set({ activeProject: id || null });
+}
+
+/**
+ * "Share project…": publish the active project at its own link, or edit the
+ * link it already has (ui/project-share-dialog.js).
+ *
+ * One place the rest of the app reaches it through, beside the actions that
+ * already live here: the rail's menu, and whatever else names a project later.
+ * @param {{id: string, title?: string}} project
+ * @returns {HTMLDialogElement} the open dialog
+ */
+export function openProjectShare(project) {
+  return openProjectShareDialog({ project });
 }
 
 /** Mirror the active project into localStorage and the URL as it changes. */

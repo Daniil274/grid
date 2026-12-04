@@ -1,0 +1,166 @@
+# Rendered by ../setup.sh into @STATE@/download-origin.conf
+#
+# A READ-ONLY download origin that runs INSIDE the @NS@ network namespace
+# (that is where BBR comes from). It is not a general proxy: the only
+# upstream it has is the live nginx on this host (:443), and the only route
+# it carries is the one download route of the app, for GET and HEAD.
+#
+#     client --@PUBLIC_PORT@(DNAT)--> [ns @NS@] nginx (TLS, BBR)
+#                                          |
+#                                          v  https://@UPSTREAM_AUTHORITY@  (live nginx, host)
+#                                     access decision, bytes, ranges
+#
+# So authorization, cookies, Range/If-Range/ETag, Content-Length and the
+# error bodies are the live nginx's and Grid's own; this file never talks to
+# Grid directly and never adds a route.
+worker_processes 2;
+pid @STATE@/ingress.pid;
+error_log @STATE@/ingress-error.log warn;
+events { worker_connections 1024; }
+http {
+    access_log @STATE@/ingress-access.log;
+    client_body_temp_path @STATE@/ingress-body;
+    proxy_temp_path @STATE@/ingress-proxy;
+    fastcgi_temp_path @STATE@/ingress-fastcgi;
+    uwsgi_temp_path @STATE@/ingress-uwsgi;
+    scgi_temp_path @STATE@/ingress-scgi;
+    sendfile on;
+    tcp_nopush on;
+    server_tokens off;
+    keepalive_timeout 65;
+    default_type application/octet-stream;
+
+    # -- strict CORS: exact origins, echoed; never a wildcard ----------------
+    # No Origin header (a plain navigation / the browser's own download
+    # manager) is not a CORS request and passes without CORS headers.
+    map $http_origin $bbr_cors_origin {
+        default "";
+@CORS_ALLOW@
+    }
+    # 1 = an Origin that is not on the list: refused before any proxy.
+    map $http_origin $bbr_origin_bad {
+        default 1;
+        ""      0;
+@CORS_ALLOW_BAD@
+    }
+    map $bbr_cors_origin $bbr_credentials {
+        ""      "";
+        default "true";
+    }
+    map $bbr_cors_origin $bbr_expose {
+        ""      "";
+        default "Content-Length, Content-Range, ETag, Content-Disposition, Accept-Ranges, Cache-Control";
+    }
+    # The only methods this origin answers at all.
+    map $request_method $bbr_read_method {
+        default 0;
+        GET     1;
+        HEAD    1;
+    }
+
+    # A name that is not ours: close the connection, serve nothing.
+    server {
+        listen 443 ssl http2 default_server;
+        server_name _;
+        ssl_certificate     @TLS_CERT@;
+        ssl_certificate_key @TLS_KEY@;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_session_cache shared:BBRDEFAULT:1m;
+        ssl_session_tickets off;
+        return 444;
+    }
+
+    server {
+        listen 443 ssl http2;
+        server_name @SERVER_NAME@;
+
+        ssl_certificate     @TLS_CERT@;
+        ssl_certificate_key @TLS_KEY@;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_session_cache shared:BBRDLS:10m;
+        ssl_session_timeout 1d;
+        ssl_session_tickets off;
+
+        # parity with the live vhost (a GET/HEAD carries no body at all)
+        client_max_body_size 32m;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+
+        # Everything that is not the download route of the app is not here.
+        location / { return 404; }
+        # the route's own name without a file: refused here instead of the
+        # automatic "/api/workspace/files/" redirect nginx would send
+        location = /api/workspace/files { return 404; }
+
+        location ^~ /api/workspace/files/ {
+            # dot segments are refused here, before Grid: $uri is already
+            # decoded and normalized, so "%2e%2e" arrives here as ".." - the
+            # app's own path walk refuses them too, this just keeps them from
+            # travelling any further.
+            if ($uri ~* "\.\.") { return 400; }
+            if ($uri ~ "\\\\")   { return 400; }
+            # a CORS preflight is answered locally, never proxied
+            if ($request_method = OPTIONS) { return 418; }
+            if ($bbr_origin_bad) { return 403; }
+            if ($bbr_read_method = 0) { return 405; }
+            error_page 418 = @bbr_preflight;
+
+            # our hop failed (connect refused / timed out): hand the client
+            # back to the ordinary origin; RFC 307 keeps method and Range.
+            error_page 502 504 = @bbr_fallback;
+
+            proxy_pass @UPSTREAM@;
+            proxy_http_version 1.1;
+            proxy_ssl_server_name on;
+            proxy_ssl_name @SERVER_NAME@;
+            proxy_ssl_verify @SSL_VERIFY@;
+            # the live chain crosses several intermediates (leaf -> YE1 ->
+            # Root YE -> X2 -> X1): the default depth of 1 cannot build it
+            proxy_ssl_verify_depth @SSL_VERIFY_DEPTH@;
+            proxy_ssl_trusted_certificate @SSL_TRUST@;
+
+            # The live vhost decides who may read: it sees the name it knows
+            # and the host-only grid_session cookie the browser already has.
+            proxy_set_header Host @SERVER_NAME@;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $remote_addr;
+            proxy_set_header X-Forwarded-Proto https;
+            # The Origin this origin already checked is not passed on: the
+            # live vhost's own list is about its port, and this request is a
+            # read (GET/HEAD) that changes nothing.
+            proxy_set_header Origin "";
+            proxy_set_header Referer "";
+            proxy_set_header Connection "";
+
+            # bytes and ranges: pass through, never buffer a body to disk
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_read_timeout 1h;
+            proxy_send_timeout 1h;
+            proxy_connect_timeout 5s;
+            proxy_next_upstream off;
+
+            add_header Access-Control-Allow-Origin      $bbr_cors_origin always;
+            add_header Access-Control-Allow-Credentials $bbr_credentials always;
+            add_header Access-Control-Expose-Headers    $bbr_expose always;
+            add_header Vary                             "Origin" always;
+        }
+
+        location @bbr_preflight {
+            if ($bbr_origin_bad) { return 403; }
+            if ($http_access_control_request_method !~ ^(GET|HEAD)$) { return 405; }
+            add_header Access-Control-Allow-Origin      $bbr_cors_origin always;
+            add_header Access-Control-Allow-Credentials "true" always;
+            add_header Access-Control-Allow-Methods     "GET, HEAD" always;
+            add_header Access-Control-Allow-Headers     "Range, If-Range" always;
+            add_header Access-Control-Max-Age           "600" always;
+            add_header Vary                             "Origin" always;
+            return 204;
+        }
+
+        location @bbr_fallback {
+            add_header X-BBR-Fallback "live" always;
+            add_header Cache-Control "no-store" always;
+            return 307 https://@SERVER_NAME@$request_uri;
+        }
+    }
+}

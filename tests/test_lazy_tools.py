@@ -436,7 +436,8 @@ def test_a_steps_chat_belongs_to_the_tasks_project(tmp_path):
     context_id = ensure_conversation(space, task)
     assert space.metadata[context_id]["project_id"] == project.id
     assert space.metadata[context_id]["lazy_task"] == "lazy-1"
-    assert space.messages and "Ship on Monday" in space.messages[0][2]
+    # The project's notes are not pushed into the chat as an auto-seed.
+    assert space.messages == []
 
 
 def test_a_task_without_a_project_makes_an_ordinary_chat(tmp_path):
@@ -640,7 +641,7 @@ def test_a_repeat_rounds_chat_belongs_to_the_project(tmp_path):
 
     context_id = ensure_conversation(space, following)
     assert space.metadata[context_id]["project_id"] == project.id
-    assert "Ship on Monday" in space.messages[0][2]
+    assert space.messages == []
 
 
 def test_concurrent_creations_with_one_request_id_make_one_task(world):

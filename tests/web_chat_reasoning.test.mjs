@@ -34,21 +34,24 @@ test("a sub-agent's steps nest in its block, not in the caller's timeline", () =
   const panel = createReasoningPanel();
   panel.hydrate([
     step("s1", { kind: "reasoning", title: "Thinking", body: "plan" }),
-    step("s2", { kind: "agent", title: "coder", body: "All tests pass." }),
-    step("s3", { title: "bash_tool", parent_id: "s2" }),
-    step("s4", { title: "read_file", parent_id: "s2" }),
-    step("s5", { title: "git.diff" }),
+    step("s2", { kind: "agent", title: "coder", body: "All tests pass.", generation_id: "g1" }),
+    step("s3", { title: "bash_tool", parent_id: "s2", generation_id: "g2" }),
+    step("s4", { title: "read_file", parent_id: "s2", generation_id: "g2" }),
+    step("s5", { title: "git.diff", generation_id: "g1" }),
   ], { durationMs: 5_000 });
 
   const top = topList(panel);
-  assert.deepEqual(titles(top), ["Thinking", "coder", "git.diff"]);
-  const block = rows(top)[1];
-  assert.equal(block.dataset.kind, "agent");
-  assert.deepEqual(titles(agentList(block)), ["bash_tool", "read_file"]);
-  // The collapsed block still says how much work is inside it.
-  assert.match(block.find("step__subtitle").textContent, /2 steps/);
-  // The headline counts what the caller did; the delegation is one step.
-  assert.match(panel.el.find("reasoning__timer").textContent, /3 steps/);
+  // Two calls the agent made one after the other are one line to read.
+  assert.deepEqual(titles(top), ["Thinking", "Sequential calls"]);
+  const run = rows(top)[1];
+  assert.equal(run.dataset.kind, "agent");
+  assert.deepEqual(titles(agentList(run)), ["coder", "git.diff"]);
+  const block = rows(agentList(run))[0];
+  // The sub-agent's own calls nest in its block, not beside it.
+  assert.deepEqual(titles(agentList(rows(agentList(block))[0])), ["bash_tool", "read_file"]);
+  // The run says what it holds, and the headline counts it as one step.
+  assert.match(run.find("step__subtitle").textContent, /2 calls: coder, git.diff/);
+  assert.match(panel.el.find("reasoning__timer").textContent, /2 steps/);
 });
 
 test("the block ends with the sub-agent's report", () => {
@@ -70,15 +73,19 @@ test("the task reads as the words the sub-agent was given", () => {
 
 test("a call turns into an agent block in place once its sub-agent starts", () => {
   const panel = createReasoningPanel();
-  panel.upsert(step("s1", { title: "first" }));
-  panel.upsert(step("s2", { title: "Agent", status: "running", duration_ms: null }));
+  panel.upsert(step("s1", { title: "first", generation_id: "g1" }));
+  panel.upsert(step("s2", { title: "Agent", status: "running", duration_ms: null, generation_id: "g1" }));
   panel.upsert(step("s3", { title: "last" }));
-  panel.upsert(step("s2", { kind: "agent", title: "coder", status: "running", duration_ms: null }));
+  panel.upsert(step("s2", { kind: "agent", title: "coder", status: "running", duration_ms: null, generation_id: "g1" }));
   panel.upsert(step("s4", { title: "bash_tool", parent_id: "s2", status: "running", duration_ms: null }));
 
   const top = topList(panel);
-  assert.deepEqual(titles(top), ["first", "coder", "last"]);
-  assert.deepEqual(titles(agentList(rows(top)[1])), ["bash_tool"]);
+  // The finished call stands alone; the run still holds the working agent, so
+  // it stays last until that agent reports.
+  assert.deepEqual(titles(top), ["last", "Sequential calls"]);
+  const run = rows(top)[1];
+  assert.deepEqual(titles(agentList(run)), ["first", "coder"]);
+  assert.deepEqual(titles(agentList(rows(agentList(run))[1])), ["bash_tool"]);
 });
 
 test("a running sub-agent's block stays out of the way until the reader opens it", () => {
@@ -215,13 +222,16 @@ test("a retracted step inside a block is removed from that block", () => {
   assert.equal(panel.isEmpty, false);
 });
 
-test("traces stored before blocks existed still render flat", () => {
+test("legacy traces with no generation id keep every call on its own row", () => {
   const panel = createReasoningPanel();
   const legacy = [step("s1", { title: "Agent" }), step("s2", { title: "general-purpose › bash_tool" })];
   for (const entry of legacy) delete entry.parent_id;
   panel.hydrate(legacy);
 
-  assert.deepEqual(titles(topList(panel)), ["Agent", "general-purpose › bash_tool"]);
+  const top = topList(panel);
+  // Without a reliable generation boundary next to each other in time says
+  // nothing about one model response: the calls stay rows, not one run.
+  assert.deepEqual(titles(top), ["Agent", "general-purpose › bash_tool"]);
 });
 
 test("a step shows the tokens its own model responses spent", () => {
@@ -442,11 +452,15 @@ test("a closed block draws a mark per step and flags a failure inside", () => {
   const panel = createReasoningPanel();
   panel.hydrate([
     step("a", { kind: "agent", title: "coder" }),
-    step("b", { title: "read_file", tool: "read_file", parent_id: "a" }),
-    step("c", { title: "bash_tool", status: "error", tone: "error", parent_id: "a" }),
+    step("b", { title: "read_file", tool: "read_file", parent_id: "a", generation_id: "g1" }),
+    step("c", { title: "bash_tool", status: "error", tone: "error", parent_id: "a", generation_id: "g1" }),
   ]);
   const block = rows(topList(panel))[0];
-  const marks = block.findAll("step__mark");
+  // The two calls are one line inside the block, so the block wears one mark;
+  // the run it holds wears a mark per call, and the failure is still flagged.
+  assert.equal(block.find("step__strip").findAll("step__mark").length, 1);
+  const run = rows(agentList(block))[0];
+  const marks = run.find("step__strip").findAll("step__mark");
   assert.equal(marks.length, 2);
   assert.equal(marks[0].dataset.family, "read");
   assert.equal(marks[1].dataset.status, "error");
@@ -494,14 +508,14 @@ test("an open block starts with a fold row that says what it did and folds it", 
   const panel = createReasoningPanel();
   panel.hydrate([
     step("a", { kind: "agent", title: "coder", duration_ms: 4200 }),
-    step("b", { title: "read_file", parent_id: "a" }),
-    step("c", { title: "bash_tool", parent_id: "a" }),
+    step("b", { title: "read_file", parent_id: "a", generation_id: "g1" }),
+    step("c", { title: "bash_tool", parent_id: "a", generation_id: "g1" }),
   ]);
   const block = rows(topList(panel))[0];
   block.find("step__head").click();
   assert.ok(block.classList.contains("is-open"));
   const fold = block.find("step__fold");
-  assert.match(fold.find("step__foldLabel").textContent, /Worked for .*2 steps/);
+  assert.match(fold.find("step__foldLabel").textContent, /Worked for .*1 step/);
   fold.click();
   assert.ok(!block.classList.contains("is-open"));
   assert.equal(block.find("step__head").getAttribute("aria-expanded"), "false");
@@ -543,9 +557,10 @@ test("a failed tool row's fold row says it failed; thinking has none", () => {
     step("t", { title: "bash_tool", status: "error", tone: "error", body: "boom", duration_ms: 20 }),
     step("r", { kind: "reasoning", title: "Thinking", body: "plan" }),
   ]);
-  const [tool, thinking] = rows(topList(panel));
-  assert.match(tool.find("step__foldLabel").textContent, /^Failed after /);
-  assert.equal(thinking.find("step__fold"), null);
+  const list = topList(panel);
+  const byTitle = (title) => rows(list).find((row) => row.find("step__title").textContent === title);
+  assert.match(byTitle("bash_tool").find("step__foldLabel").textContent, /^Failed after /);
+  assert.equal(byTitle("Thinking").find("step__fold"), null);
 });
 
 test("a public message stays out of the trace unless the panel shows them", () => {
@@ -559,9 +574,9 @@ test("a public message stays out of the trace unless the panel shows them", () =
 
 test("with showPublicMessages a public message is one compact line in its place", () => {
   const panel = createReasoningPanel({ showPublicMessages: true });
-  panel.upsert(step("s1", { title: "read_file" }));
+  panel.upsert(step("s1", { title: "read_file", generation_id: "g1" }));
   panel.upsert(step("m1", { kind: "message", title: "Looking", body: "Reading the config." }));
-  panel.upsert(step("s2", { title: "git.diff" }));
+  panel.upsert(step("s2", { title: "git.diff", generation_id: "g1" }));
 
   const list = topList(panel);
   assert.equal(rows(list).length, 3);
@@ -583,9 +598,10 @@ test("with showPublicMessages a public message is one compact line in its place"
   assert.equal(message.find("step__messageText").textContent, "Read it: all good.");
 
   // A nested message is compact too, but stays inside its sub-agent block.
-  panel.upsert(step("a1", { kind: "agent", title: "coder" }));
+  panel.upsert(step("a1", { kind: "agent", title: "coder", generation_id: "g1" }));
   panel.upsert(step("m2", { kind: "message", title: "Note", body: "Fixed.", parent_id: "a1" }));
-  const block = rows(list).at(-1);
+  const run = rows(list).find((row) => row.dataset.kind === "agent");
+  const block = rows(agentList(run)).find((row) => row.find("step__title").textContent === "coder");
   const nested = rows(agentList(block))[0];
   assert.equal(nested.find("step__messageText").textContent, "Fixed.");
   assert.equal(nested.find("step__title"), null);
@@ -655,4 +671,273 @@ test("the attached frame re-bases the live clock on the server's elapsed", () =>
   assert.equal(panel.el.find("reasoning__timer").textContent, "40s");
   assert.equal(rows(topList(panel))[0].find("step__foldTime").textContent, "35s");
   panel.finish(40_000);
+});
+
+
+test("a parallel batch wears the agents icon only when one of its calls delegates to an agent", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("p1", { kind: "agent", title: "Parallel calls", tool: "parallel", detail: '{"calls": [{"tool": "read_file"}]}' }),
+    step("p2", { title: "read_file", parent_id: "p1" }),
+    step("q1", { kind: "agent", title: "Parallel calls", tool: "parallel", detail: '{"calls": [{"tool": "bash_tool"}, {"tool": "orchestrate"}]}' }),
+    step("q2", { title: "bash_tool", parent_id: "q1" }),
+    step("q3", { kind: "agent", title: "orchestrate", parent_id: "q1" }),
+  ]);
+  const [tools, agents] = rows(topList(panel));
+  assert.equal(tools.find("step__icon").dataset.path, ICONS.tool, "plain tools: the tool icon");
+  assert.equal(agents.find("step__icon").dataset.path, ICONS.users, "a delegation inside: the agents icon");
+});
+
+test("a parallel batch lists its calls in the order they ended, the unfinished one last", () => {
+  const panel = createReasoningPanel();
+  const batch = () => rows(topList(panel))[0];
+  panel.upsert(step("p1", { kind: "agent", title: "Parallel calls", tool: "parallel", status: "running", duration_ms: null }));
+  panel.upsert(step("a", { title: "a", parent_id: "p1", at_ms: 0, status: "running", duration_ms: null }));
+  panel.upsert(step("b", { title: "b", parent_id: "p1", at_ms: 1, status: "running", duration_ms: null }));
+  panel.upsert(step("c", { title: "c", parent_id: "p1", at_ms: 2, status: "running", duration_ms: null }));
+  assert.deepEqual(titles(agentList(batch())), ["a", "b", "c"], "in order of start while all run");
+
+  panel.upsert(step("b", { parent_id: "p1", at_ms: 1, duration_ms: 50 }));
+  assert.deepEqual(titles(agentList(batch())), ["b", "a", "c"], "the one that finished goes before those still running");
+  panel.upsert(step("c", { parent_id: "p1", at_ms: 2, duration_ms: 10 }));
+  panel.upsert(step("a", { parent_id: "p1", at_ms: 0, duration_ms: 100 }));
+  assert.deepEqual(titles(agentList(batch())), ["c", "b", "a"], "ended earliest first, ended last last");
+});
+
+test("the panel reads top-level tools in the order they ended, the unfinished one last", () => {
+  const panel = createReasoningPanel();
+  panel.start();
+  panel.upsert(step("p1", { kind: "agent", title: "Parallel calls", tool: "parallel", at_ms: 1, status: "running", duration_ms: null }));
+  panel.upsert(step("a", { title: "Show bead a", parent_id: "p1", at_ms: 2, status: "running", duration_ms: null }));
+  panel.upsert(step("b", { title: "Show bead b", parent_id: "p1", at_ms: 3, status: "running", duration_ms: null }));
+  panel.upsert(step("s1", { title: "Show bead 1", at_ms: 4, status: "running", duration_ms: null }));
+  panel.upsert(step("s2", { title: "Update bead 2", at_ms: 5, status: "running", duration_ms: null }));
+  panel.upsert(step("s3", { title: "Show bead 3", at_ms: 6, status: "running", duration_ms: null }));
+
+  // The running batch and calls sort by their start for as long as nothing ended.
+  assert.deepEqual(titles(topList(panel)), ["Parallel calls", "Show bead 1", "Update bead 2", "Show bead 3"]);
+
+  panel.upsert(step("s3", { at_ms: 6, duration_ms: 10 }));
+  panel.upsert(step("s1", { at_ms: 4, duration_ms: 30 }));
+  // Settled calls first, by when they ended; the ones still running keep their start order after them.
+  assert.deepEqual(titles(topList(panel)), ["s3", "s1", "Parallel calls", "Update bead 2"]);
+  panel.finish(100);
+});
+
+test("the pre-model block nests admission and warm-up as one tree", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("prep", { kind: "prepare", title: "Preparing this turn", at_ms: 0, duration_ms: 90 }),
+    step("adm", { kind: "prepare", title: "Admission", parent_id: "prep", at_ms: 0, duration_ms: 20 }),
+    step("hist", { kind: "prepare", title: "History loaded", parent_id: "prep", at_ms: 20, duration_ms: 0 }),
+    step("warm", { kind: "prepare", title: "Warming the runtime", parent_id: "prep", at_ms: 30, duration_ms: 50 }),
+    step("ask", { kind: "tool", title: "Search", at_ms: 100, duration_ms: 10 }),
+  ]);
+
+  const top = rows(topList(panel));
+  assert.deepEqual(titles(topList(panel)), ["Preparing this turn", "Search"]);
+  assert.deepEqual(titles(agentList(top[0])), ["Admission", "History loaded", "Warming the runtime"]);
+});
+
+test("the prepare block is the active branch while it runs, then folds", () => {
+  const panel = createReasoningPanel();
+  panel.start();
+  panel.upsert(step("prep", { kind: "prepare", status: "running", title: "Preparing this turn", at_ms: 0, duration_ms: null }));
+  const block = rows(topList(panel))[0];
+  assert.ok(block.classList.contains("is-open"), "the running pre-model block is open");
+
+  panel.upsert(step("adm", { kind: "prepare", status: "running", title: "Admission", parent_id: "prep", at_ms: 0, duration_ms: null }));
+  assert.deepEqual(titles(agentList(block)), ["Admission"]);
+
+  panel.finish(120);
+  panel.upsert(step("adm", { kind: "prepare", status: "done", title: "Admission", parent_id: "prep", at_ms: 0, duration_ms: 20 }));
+  panel.upsert(step("prep", { kind: "prepare", status: "done", title: "Preparing this turn", at_ms: 0, duration_ms: 20 }));
+  assert.ok(!block.classList.contains("is-open"), "a finished branch folds; a click reopens it");
+});
+
+test("a lazy parallel batch loads its record without leaving a placeholder behind", async () => {
+  const panel = createReasoningPanel();
+  const asked = [];
+  const loadStep = async (id) => {
+    asked.push(id);
+    return step(id, { kind: "agent", title: "Parallel calls", tool: "parallel", body: '{"results": []}' });
+  };
+  panel.hydrate([
+    step("p1", { kind: "agent", title: "Parallel calls", tool: "parallel", lazy: true, detail: "", body: "" }),
+    step("p2", { title: "read_file", parent_id: "p1" }),
+  ], { loadStep });
+  const batch = rows(topList(panel))[0];
+  batch.find("step__head").click();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(asked, ["p1"]);
+  // The batch shows its calls, never a payload of its own: no "Loading…" left
+  // hanging under the block once the record arrives.
+  assert.deepEqual(batch.findAll("payload__empty").map((node) => node.textContent), []);
+});
+
+test("calls made one after another read as one line, a single call does not", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("a", { title: "read_file", at_ms: 100, duration_ms: 50, generation_id: "g1" }),
+    step("b", { title: "read_file", at_ms: 200, duration_ms: 50, generation_id: "g1" }),
+    step("c", { title: "grep", at_ms: 300, duration_ms: 50, generation_id: "g1" }),
+    step("d", { title: "bash_tool", at_ms: 400, duration_ms: 50, generation_id: "g1" }),
+  ]);
+  const top = topList(panel);
+  assert.deepEqual(titles(top), ["Sequential calls"]);
+  const run = rows(top)[0];
+  assert.match(run.find("step__subtitle").textContent, /^4 calls: read_file ×2, grep, bash_tool$/);
+  assert.deepEqual(titles(agentList(run)), ["read_file", "read_file", "grep", "bash_tool"]);
+
+  const single = createReasoningPanel();
+  single.hydrate([step("one", { title: "read_file", at_ms: 100, duration_ms: 50 })]);
+  assert.deepEqual(titles(topList(single)), ["read_file"], "one call is not a group");
+});
+
+test("a call that overlaps the one before it does not join the run", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("a", { title: "slow", at_ms: 100, duration_ms: 500, generation_id: "g1" }),
+    step("b", { title: "overlapping", at_ms: 200, duration_ms: 50, generation_id: "g1" }),
+    step("c", { title: "after", at_ms: 1000, duration_ms: 50, generation_id: "g1" }),
+  ]);
+  const top = topList(panel);
+  // "slow" stands alone: nothing it could join; the two after it run back to back.
+  assert.deepEqual(titles(top), ["slow", "Sequential calls"]);
+  assert.deepEqual(titles(agentList(rows(top)[1])), ["overlapping", "after"]);
+});
+
+test("calls stamped a few milliseconds into each other still form one run", () => {
+  // Real trace: four bookkeeping calls 78, 13 and 9 ms apart. Each starts
+  // before the one before it ended, because start and end are stamped from
+  // different events - not because they overlapped.
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("a", { title: "Show bead", at_ms: 35_021, duration_ms: 94, generation_id: "g1" }),
+    step("b", { title: "Show bead", at_ms: 35_103, duration_ms: 21, generation_id: "g1" }),
+    step("c", { title: "Update bead", at_ms: 35_116, duration_ms: 79, generation_id: "g1" }),
+    step("d", { title: "Update bead", at_ms: 35_125, duration_ms: 131, generation_id: "g1" }),
+  ]);
+  const top = topList(panel);
+  assert.deepEqual(titles(top), ["Sequential calls"], "one run, not four rows");
+  assert.match(rows(top)[0].find("step__subtitle").textContent, /^4 calls: Show bead ×2, Update bead ×2$/);
+});
+
+test("a batch that ends between two calls ends the run", () => {
+  // Real trace: an Update bead at 35 s, a parallel batch running from 19 s to
+  // 421 s, then Find callers at 425 s. The batch closed between them, so the
+  // last two are not the continuation of the first.
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("show", { title: "Show bead", at_ms: 35_021, duration_ms: 94, generation_id: "g1" }),
+    step("batch", { kind: "agent", title: "Parallel calls", tool: "parallel", at_ms: 19_404, duration_ms: 402_102 }),
+    step("find", { title: "Find callers", at_ms: 425_349, duration_ms: 233, generation_id: "g1" }),
+    step("symbol", { title: "Symbol details", at_ms: 428_413, duration_ms: 218, generation_id: "g1" }),
+  ]);
+  const top = topList(panel);
+  assert.deepEqual(titles(top), ["Show bead", "Parallel calls", "Sequential calls"]);
+  assert.deepEqual(titles(agentList(rows(top)[2])), ["Find callers", "Symbol details"]);
+});
+
+test("a thought, a spoken line or the plan ends a run", () => {
+  const like = (id, f = {}) => step(id, { at_ms: 100, duration_ms: 50, generation_id: "g1", ...f });
+  const thought = createReasoningPanel();
+  thought.hydrate([
+    like("a", { title: "read_file" }),
+    like("b", { title: "read_file", at_ms: 200 }),
+    like("t", { kind: "reasoning", title: "Thinking", at_ms: 300, duration_ms: 500 }),
+    like("c", { title: "read_file", at_ms: 900 }),
+    like("d", { title: "read_file", at_ms: 1000 }),
+  ]);
+  assert.deepEqual(titles(topList(thought)), ["Sequential calls", "Thinking", "Sequential calls"]);
+
+  const spoken = createReasoningPanel({ showPublicMessages: true });
+  spoken.hydrate([
+    like("a", { title: "read_file" }),
+    like("b", { title: "read_file", at_ms: 200 }),
+    like("m", { kind: "message", title: "Said", body: "Looking", at_ms: 300, duration_ms: 10 }),
+    like("c", { title: "read_file", at_ms: 900 }),
+    like("d", { title: "read_file", at_ms: 1000 }),
+  ]);
+  // A message row has no title of its own: it says its words.
+  const lines = rows(topList(spoken)).map((row) => row.find("step__title") ?? row.find("step__messageText"));
+  assert.deepEqual(lines.map((node) => node.textContent), ["Sequential calls", "Looking", "Sequential calls"]);
+});
+
+test("a run that loses its second call is a call again", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("a", { title: "read_file", at_ms: 100, duration_ms: 50, generation_id: "g1" }),
+    step("b", { title: "grep", at_ms: 200, duration_ms: 50, generation_id: "g1" }),
+  ]);
+  const run = rows(topList(panel))[0];
+  assert.equal(run.find("step__title").textContent, "Sequential calls");
+
+  panel.remove("b");
+  assert.deepEqual(titles(topList(panel)), ["read_file"], "one call left: no group");
+});
+
+test("a run with a failure inside opens itself while the turn runs", () => {
+  const panel = createReasoningPanel();
+  panel.start();
+  panel.upsert(step("a", { title: "read_file", at_ms: 100, generation_id: "g1" }));
+  panel.upsert(step("b", { title: "bash_tool", status: "error", tone: "error", at_ms: 200, duration_ms: 5, generation_id: "g1" }));
+  const run = rows(topList(panel))[0];
+  assert.equal(run.find("step__title").textContent, "Sequential calls");
+  assert.ok(run.classList.contains("is-open"), "the failure is not hidden behind a fold");
+  assert.equal(run.find("step__flag").dataset.kind, "error", "the run wears the failure itself");
+  panel.finish(300);
+});
+
+
+test("a generation's calls form one run and its usage counts once", () => {
+  const panel = createReasoningPanel();
+  // One model response streams two calls: each row carries that response's
+  // usage, so the run's own line says it once instead of adding the copies.
+  // The later copy holds the response's final reading, not a partial one.
+  panel.hydrate([
+    step("a", { title: "Search text", at_ms: 100, duration_ms: 50, generation_id: "g1", tokens_in: 113_000, tokens_out: 212 }),
+    step("b", { title: "Read file", at_ms: 200, duration_ms: 50, generation_id: "g1", tokens_in: 115_000, tokens_out: 220 }),
+  ]);
+  const run = rows(topList(panel))[0];
+  assert.equal(run.find("step__title").textContent, "Sequential calls");
+  assert.match(run.find("step__subtitle").textContent, /^2 calls: Search text, Read file$/);
+  assert.equal(run.find("step__usage").textContent, "↑115k ↓220");
+});
+
+test("calls of different generations never form one run", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("a", { title: "first answer", at_ms: 100, duration_ms: 50, generation_id: "g1" }),
+    step("b", { title: "second answer", at_ms: 200, duration_ms: 50, generation_id: "g2" }),
+    step("c", { title: "second answer again", at_ms: 300, duration_ms: 50, generation_id: "g2" }),
+  ]);
+  // The first call is a response of its own; the two after it are the next one.
+  const top = topList(panel);
+  assert.deepEqual(titles(top), ["first answer", "Sequential calls"]);
+  assert.deepEqual(titles(agentList(rows(top)[1])), ["second answer", "second answer again"]);
+});
+
+test("a call with no generation id neither joins nor bridges a run", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("a", { title: "read_file", at_ms: 100, duration_ms: 50, generation_id: "g1" }),
+    step("unknown", { title: "legacy call", at_ms: 200, duration_ms: 50 }),
+    step("b", { title: "grep", at_ms: 300, duration_ms: 50, generation_id: "g1" }),
+  ]);
+  // Two calls of one response, but a row that says nothing about its
+  // generation sits between them: neither may be assumed to belong to it.
+  assert.deepEqual(titles(topList(panel)), ["read_file", "legacy call", "grep"]);
+});
+
+test("a live turn groups only calls of one generation", () => {
+  const panel = createReasoningPanel();
+  panel.start();
+  panel.upsert(step("a", { title: "read_file", at_ms: 100, duration_ms: 50, generation_id: "g1" }));
+  panel.upsert(step("b", { title: "grep", at_ms: 200, duration_ms: 50, generation_id: "g2" }));
+  panel.upsert(step("c", { title: "bash_tool", at_ms: 300, duration_ms: 50, generation_id: "g1" }));
+  // "b" closed the g1 run; "c" is another g1 response and stays on its own.
+  assert.deepEqual(titles(topList(panel)), ["read_file", "grep", "bash_tool"]);
+  panel.finish(400);
 });

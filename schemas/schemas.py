@@ -678,9 +678,31 @@ class UploadsPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
-    max_file_mb: int = Field(default=25, ge=1, le=1024, description="Largest file one upload may be")
+    max_file_mb: int = Field(
+        default=32768,
+        ge=1,
+        le=102400,
+        description="Largest file one upload may be; a chunked upload (web_chat.chunked_uploads) carries it in pieces",
+    )
     max_files: int = Field(default=10, ge=1, le=100, description="Files one upload may carry")
-    quota_mb: int = Field(default=500, ge=1, description="What a user's uploads/ may hold in all")
+    quota_mb: int = Field(
+        default=1048576, ge=1, le=10485760, description="What a user's uploads/ may hold in all"
+    )
+    chunk_size_mb: int = Field(
+        default=8,
+        ge=1,
+        le=64,
+        description=(
+            "How big one chunk of a resumable upload is, and the largest a client may ask for "
+            "(web_chat.chunked_uploads); a session keeps the size it was opened with"
+        ),
+    )
+    session_ttl_hours: int = Field(
+        default=48,
+        ge=1,
+        le=168,
+        description="How long an unfinished chunked upload survives without a byte; after that it is swept away",
+    )
 
 
 class UserLimitsPolicy(BaseModel):

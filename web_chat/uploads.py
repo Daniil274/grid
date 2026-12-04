@@ -14,7 +14,14 @@ instance.
                                         (``?dir=<folder>``: into that existing folder
                                         instead - the explorer's uploads)
     GET  /api/workspace/files/{path}    one file of the workspace, as an attachment
-                                        (``?inline=1``: a raster image, inline)
+                                        (``?inline=1``: an image, video or audio file,
+                                        inline); byte ranges, ``206`` and an ETag, so a
+                                        video can be played and seeked (web_chat.media_response)
+    HEAD /api/workspace/files/{path}    the same answer without the bytes
+    GET  /api/workspace/media-probe/{path}
+                                        what an MP4/MOV file is - codecs, size, fps,
+                                        duration, keyframes - read from its headers only
+                                        (web_chat.media_probe)
 
 A chat with a space of its own (web_chat.space, chat spaces) names the other
 spaces it reaches by a path's first name: ``project/docs/a.md`` is a file of
@@ -45,12 +52,14 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import JSONResponse, StreamingResponse
-from starlette.background import BackgroundTask
+from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from utils.confined_fs import SUPPORTED as BY_DESCRIPTOR
+from web_chat.media_probe import probe_mp4_fd
+from web_chat.media_response import file_response, sniff_media_type
 
 UPLOADS_DIR = "uploads"
 CHUNK = 1024 * 1024
@@ -111,6 +120,26 @@ def is_safe_svg(head: bytes) -> bool:
     if not text.startswith(("<?xml", "<svg", "<!--", "<!doctype svg")):
         return False
     return "<svg" in text
+
+
+def inline_media(fd: int, name: str) -> tuple[Optional[str], dict[str, str]]:
+    """What a file of the workspace is served as when the client asks for it inline.
+
+    ``?inline=1`` shows it inside the chat's own page, so only three things
+    qualify: a real raster image (by its magic bytes, never by its name), an
+    ``.svg`` that opens like a plain SVG document - served under a sandboxing
+    CSP, which is what keeps the document harmless even when its URL is opened
+    directly - and audio or video a browser may play. Anything else keeps the
+    octet-stream attachment :func:`web_chat.media_response.file_response` gives
+    it: a workspace file is never rendered as a page of this site.
+    """
+    head = os.pread(fd, SVG_SNIFF_BYTES, 0)
+    media_type = image_media_type(head[:12])
+    if media_type is not None:
+        return media_type, {}
+    if name.lower().endswith(".svg") and is_safe_svg(head):
+        return "image/svg+xml", {"Content-Security-Policy": SVG_CSP}
+    return sniff_media_type(head), {}
 
 
 class UploadError(ValueError):
@@ -555,61 +584,61 @@ def register_upload_routes(
                 item["url"] = download_url(item["path"])
         return JSONResponse({"files": saved})
 
-    @api.get("/api/workspace/files/{path:path}")
+    @api.api_route("/api/workspace/files/{path:path}", methods=["GET", "HEAD"])
     async def download(
-        path: str, inline: bool = False, context: Optional[str] = None, space: Any = Depends(current_space)
-    ) -> StreamingResponse:
+        request: Request,
+        path: str,
+        inline: bool = False,
+        context: Optional[str] = None,
+        space: Any = Depends(current_space),
+    ) -> Response:
+        """One file of the workspace: its bytes, or a byte range of them.
+
+        The file was opened with ``O_NOFOLLOW`` inside the workspace, and
+        :func:`web_chat.media_response.file_response` takes the descriptor from
+        here on: ranges, ``ETag``/``If-Range``, ``HEAD`` and ``416`` answer the
+        same for a multi-gigabyte file and for a text file.
+        """
         try:
             fd, name, size = open_in_workspace(*locate(space, context, path))
         except UploadError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
-
-        # ``?inline=1`` shows a picture inside the chat's own page: a real
-        # raster image, or an ``.svg`` that looks like a plain SVG document and
-        # is served under a sandboxing CSP (scripts and any request blocked,
-        # even when its URL is opened directly). Anything else stays a forced
-        # attachment.
-        handle = os.fdopen(fd, "rb")
-        media_type = None
-        extra_headers: dict[str, str] = {}
-        if inline:
-            head = handle.read(SVG_SNIFF_BYTES)
-            media_type = image_media_type(head[:12])
-            if media_type is None and name.lower().endswith(".svg") and is_safe_svg(head):
-                media_type = "image/svg+xml"
-                extra_headers = {
-                    "Content-Security-Policy": SVG_CSP,
-                    "X-Content-Type-Options": "nosniff",
-                }
-            handle.seek(0)
-
-        def chunks():
-            with handle:
-                remaining = size
-                while remaining:
-                    block = handle.read(min(CHUNK, remaining))
-                    if not block:
-                        break
-                    remaining -= len(block)
-                    yield block
-
-        # A non-image is always an attachment: a workspace file is never
-        # rendered as a page of this site.
-        from urllib.parse import quote
-
-        return StreamingResponse(
-            chunks(),
-            media_type=media_type or "application/octet-stream",
-            headers={
-                # The agent can still truncate or rewrite this open inode.
-                # StreamingResponse must not promise the old size as its
-                # Content-Length, and a growing file must not stream forever.
-                "Content-Disposition": (
-                    f"{'inline' if media_type else 'attachment'}; "
-                    f"filename*=UTF-8''{quote(name)}"
-                ),
-                "Cache-Control": "no-store",
-                **extra_headers,
-            },
-            background=BackgroundTask(handle.close),
+        try:
+            media_type, extra_headers = inline_media(fd, name) if inline else (None, {})
+        except BaseException:
+            os.close(fd)
+            raise
+        return file_response(
+            fd,
+            name,
+            size=size,
+            request=request,
+            inline=inline,
+            media_type=media_type,
+            extra_headers=extra_headers,
         )
+
+    @api.get("/api/workspace/media-probe/{path:path}")
+    async def media_probe(
+        path: str, context: Optional[str] = None, space: Any = Depends(current_space)
+    ) -> JSONResponse:
+        """What an MP4/MOV file of the workspace is, as JSON.
+
+        Read from the atom tree alone (web_chat.media_probe): codecs, picture
+        size, exact frame rate, duration, bitrate, whether ``moov`` is at the
+        start, and the keyframes a player may seek to. A file that is no such
+        container is a ``415``.
+        """
+        try:
+            fd, name, size = open_in_workspace(*locate(space, context, path))
+        except UploadError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        try:
+            probed = await run_in_threadpool(probe_mp4_fd, fd, size)
+        finally:
+            os.close(fd)
+        if probed is None:
+            raise HTTPException(
+                status_code=415, detail=f"{name} is not an MP4 or MOV file."
+            )
+        return JSONResponse(probed)

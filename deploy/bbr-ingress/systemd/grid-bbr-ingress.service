@@ -1,0 +1,18 @@
+[Unit]
+Description=Grid opt-in BBR ingress (separate netns; INACTIVE by default)
+Documentation=file:///root/grid/deploy/bbr-ingress/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/root/grid/deploy/bbr-ingress
+ExecStartPre=/root/grid/deploy/bbr-ingress/setup.sh
+ExecStart=/root/grid/deploy/bbr-ingress/start.sh
+ExecStop=/root/grid/deploy/bbr-ingress/teardown.sh
+TimeoutStartSec=60
+TimeoutStopSec=60
+
+# No [Install] section on purpose: the unit can be started by hand for review
+# but cannot be target-enabled by accident.

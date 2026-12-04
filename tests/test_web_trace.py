@@ -12,6 +12,7 @@ from web_chat.trace import (
     TraceRecorder,
     context_refs,
     normalize_steps,
+    slim_step,
 )
 
 
@@ -965,3 +966,236 @@ def test_the_model_that_answered_is_announced_and_a_switch_names_the_one_it_left
     assert models[-1] == {"type": "model", "key": "gpt-6.2-sol", "from": "glm-5.3"}
     failed = [step for step in harness.steps() if "failed before this answer" in step["title"]]
     assert [step["subtitle"] for step in failed] == ["glm-5.3"]
+
+
+def test_two_keys_of_one_model_fail_without_repeating_the_model_name():
+    """A model reached by two keys fails twice with the same name. The summary
+    names it once; the diagnostics keep each key and whether it needs a
+    reconnect (credentials) or only time (cooldown)."""
+    from core.fallback_model import ModelSelection, model_selection
+
+    harness = Harness()
+    selection = ModelSelection()
+    selection.failed(
+        "muse-spark",
+        "AuthenticationError: Error code: 401 - Incorrect API key provided",
+        label="primary-key",
+        kind="credentials",
+    )
+    selection.failed(
+        "muse-spark",
+        "RateLimitError: Error code: 429 - rate limit reached",
+        label="reserve-key",
+        kind="cooldown",
+    )
+    selection.selected("muse-spark")
+
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", "Answering."))
+
+    failed = [step for step in harness.steps() if "failed before this answer" in step["title"]]
+    assert len(failed) == 1
+    step = failed[0]
+    # Two attempts, one model: the summary says so and names it once.
+    assert step["title"].startswith("2 attempts ")
+    assert step["subtitle"] == "muse-spark"
+    # Each key keeps its own verdict in the body.
+    assert "[primary-key] (credentials)" in step["body"]
+    assert "[reserve-key] (cooldown)" in step["body"]
+    assert "401" in step["body"] and "429" in step["body"]
+
+
+def test_a_failover_between_keys_of_the_same_model_is_shown_where_it_happens():
+    """A model that answered, then failed on its key and answered on the reserve
+    within the same turn is a notice of its own - not a model switch, and not a
+    warning glued to whatever model answers next."""
+    from core.fallback_model import ModelSelection, model_selection
+
+    harness = Harness()
+    selection = ModelSelection()
+    selection.selected("muse-spark")
+
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", "First answer."))
+
+    # The model is not switched: only its key changes underneath.
+    selection.failed(
+        "muse-spark",
+        "RateLimitError: Error code: 429 - rate limit reached",
+        label="primary-key",
+        kind="cooldown",
+    )
+    selection.selected("muse-spark")
+
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", "Second answer."))
+
+    notices = [
+        step for step in harness.steps() if "answered on another key" in step["title"]
+    ]
+    assert len(notices) == 1
+    assert notices[0]["subtitle"] == "muse-spark"
+    assert "[primary-key] (cooldown)" in notices[0]["body"]
+    # One model frame only: the page did not switch models.
+    model_frames = [frame for frame in harness.frames if frame.get("type") == "model"]
+    assert model_frames == [{"type": "model", "key": "muse-spark", "from": None}]
+
+
+def test_identical_failed_attempts_are_counted_and_different_reasons_kept_apart():
+    """The same refusal on every request of a turn is one line with ``×n``;
+    another key's own reason keeps its own line."""
+    from core.fallback_model import ModelSelection, model_selection
+
+    harness = Harness()
+    selection = ModelSelection()
+    for _ in range(2):
+        selection.failed(
+            "muse-spark",
+            "RateLimitError: Error code: 429 - rate limit reached",
+            label="primary-key",
+            kind="cooldown",
+        )
+    selection.failed(
+        "muse-spark",
+        "AuthenticationError: Error code: 401 - Incorrect API key provided",
+        label="reserve-key",
+        kind="credentials",
+    )
+    selection.selected("muse-spark")
+
+    with model_selection(selection):
+        harness.feed(raw("response.output_text.delta", "Answering."))
+
+    failed = [step for step in harness.steps() if "failed before this answer" in step["title"]]
+    assert len(failed) == 1
+    step = failed[0]
+    assert step["title"].startswith("3 attempts ")
+    lines = step["body"].splitlines()
+    assert len(lines) == 2
+    assert lines[0].endswith("(×2)")
+    assert "[primary-key] (cooldown)" in lines[0]
+    assert "[reserve-key] (credentials)" in lines[1]
+    assert "401" in lines[1]
+
+
+def created() -> RawResponsesStreamEvent:
+    """A ``response.created`` raw event: the one confirmed generation boundary."""
+    return RawResponsesStreamEvent(data=SimpleNamespace(type="response.created"))
+
+
+def test_two_generations_with_equal_usage_keep_separate_ids_and_counts():
+    harness = Harness()
+    harness.feed(created(), raw("response.reasoning_text.delta", "First."), completed(1200, 150))
+    harness.feed(created(), raw("response.reasoning_text.delta", "Second."), completed(1200, 150))
+
+    first, second = [step for step in harness.steps() if step["kind"] == StepKind.REASONING.value]
+    assert first["generation_id"]
+    assert second["generation_id"]
+    assert first["generation_id"] != second["generation_id"]
+    # Equal usage on two generations is two responses, not one answer counted twice.
+    assert (first["tokens_in"], first["tokens_out"]) == (1200, 150)
+    assert (second["tokens_in"], second["tokens_out"]) == (1200, 150)
+    assert harness.recorder.tokens_in == 2400
+    assert harness.recorder.tokens_out == 300
+
+
+def test_parallel_calls_of_one_generation_share_its_id_and_take_its_usage_once_each():
+    harness = Harness()
+    harness.feed(created(), raw("response.reasoning_text.delta", "Writing the calls."))
+    calls = [("glob_tool", "c1"), ("read_file", "c2")]
+    for index, (name, call_id) in enumerate(calls):
+        harness.feed(chat_call_started(name, call_id, index))
+    harness.feed(completed(1200, 150))
+    for name, call_id in calls:
+        harness.feed(tool_called(name, call_id, '{"pattern": "*"}'))
+
+    rows = [step for step in harness.steps() if step["kind"] == StepKind.TOOL.value]
+    assert len(rows) == 2
+    assert len({row["generation_id"] for row in rows}) == 1
+    assert rows[0]["generation_id"]
+    # One answer's usage is shown on each of its rows, never multiplied on one.
+    assert [(row["tokens_in"], row["tokens_out"]) for row in rows] == [(1200, 150)] * 2
+    assert harness.recorder.tokens_in == 1200
+
+
+def test_a_step_opened_after_its_generations_usage_takes_it_once():
+    recorder = TraceRecorder(lambda event: None)
+    generation = recorder.start_generation()
+    recorder.record_usage(
+        SimpleNamespace(input_tokens=40, output_tokens=8), generation_id=generation
+    )
+    step = recorder.open(StepKind.TOOL, "Read file")
+    assert step.generation_id == generation
+    assert (step.tokens_in, step.tokens_out) == (40, 8)
+
+    # Claiming a step that already took its generation's usage changes nothing.
+    recorder.claim_usage(step)
+    assert (step.tokens_in, step.tokens_out) == (40, 8)
+    # Nor does reporting the same generation's usage again double the turn.
+    recorder.record_usage(
+        SimpleNamespace(input_tokens=40, output_tokens=8), generation_id=generation
+    )
+    assert (recorder.tokens_in, recorder.tokens_out) == (40, 8)
+    # The id is part of the stored trace, not only the live frame.
+    assert recorder.snapshot()[0]["generation_id"] == generation
+
+
+def test_a_stream_without_a_confirmed_boundary_has_no_generation():
+    harness = Harness()
+    # No ``response.created``: the legacy per-parent bucket, exactly as before.
+    harness.feed(completed(10, 5), tool_called("read_file", "call-1", '{"path": "a.py"}'))
+
+    [step] = harness.steps()
+    assert step["generation_id"] is None
+    assert (step["tokens_in"], step["tokens_out"]) == (10, 5)
+
+
+def test_a_response_that_never_confirmed_its_boundary_does_not_inherit_the_last_generation():
+    harness = Harness()
+    harness.feed(created(), raw("response.reasoning_text.delta", "One."), completed(10, 1))
+    # A second response begins without ``response.created``: unknown, not the first.
+    harness.feed(raw("response.reasoning_text.delta", "Two."), completed(20, 2))
+
+    first, second = [step for step in harness.steps() if step["kind"] == StepKind.REASONING.value]
+    assert first["generation_id"]
+    assert second["generation_id"] is None
+    assert (first["tokens_in"], first["tokens_out"]) == (10, 1)
+    assert (second["tokens_in"], second["tokens_out"]) == (20, 2)
+    assert harness.recorder.tokens_in == 30
+
+
+def test_a_subagents_answer_has_its_own_generation():
+    harness = Harness()
+    harness.feed(created(), raw("response.reasoning_text.delta", "Parent."))
+    child = harness.observer.nested("Executor", call_id="call-1")
+    child.handle_event(created())
+    child.handle_event(raw("response.reasoning_text.delta", "Child."))
+    child.handle_event(completed(10, 2))
+    harness.feed(completed(100, 5))
+
+    parent_step, child_step = [
+        step for step in harness.steps() if step["kind"] == StepKind.REASONING.value
+    ]
+    assert parent_step["generation_id"]
+    assert child_step["generation_id"]
+    assert parent_step["generation_id"] != child_step["generation_id"]
+    assert (parent_step["tokens_in"], parent_step["tokens_out"]) == (100, 5)
+    assert (child_step["tokens_in"], child_step["tokens_out"]) == (10, 2)
+
+
+def test_a_stored_trace_without_generations_still_reads():
+    steps = normalize_steps(
+        [{"id": "s1", "kind": "tool", "title": "Read file", "at_ms": 0, "tokens_in": 4}]
+    )
+    assert steps[0]["title"] == "Read file"
+    assert "generation_id" not in steps[0]
+
+
+def test_the_slim_wire_and_stored_copy_keep_a_steps_generation():
+    step = {
+        "id": "s1", "kind": "tool", "title": "Read", "at_ms": 0,
+        "generation_id": "g2", "body": "x" * 5000,
+    }
+    light = slim_step(step)
+    assert light["generation_id"] == "g2"
+    assert light["lazy"] is True and "body" not in light

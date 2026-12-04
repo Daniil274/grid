@@ -1,10 +1,13 @@
-"""How a stored message serializes: the carried-context seed becomes a card.
+"""How a stored message serializes: a carried-context seed becomes a card.
 
-The chat only draws the "Context carried from <source>" card when a message
+The chat draws the "Context carried from <source>" card when a message
 serializes with ``kind`` "context" and a ``context`` object (see
-web_chat/js/ui/message.js and transcript.js). A seed written by
-web_chat.projects_api carries ``type`` "context_seed"; these tests pin the
-mapping that keeps the card rendering.
+web_chat/js/ui/message.js and transcript.js). These tests pin that mapping.
+
+A ``source_id`` naming a project (``project:<id>``) is the old automatic notes
+seed: it is no longer written, and ``serialize_message``'s callers - the page,
+an export, a public snapshot - leave it out before this point. What is pinned
+below is the marker's shape, not a path a project seed still takes.
 """
 
 from types import SimpleNamespace
@@ -25,7 +28,9 @@ def test_a_context_seed_serializes_as_a_context_card():
     assert view["content"] == "Context carried from the source chat."
 
 
-def test_a_project_seed_names_the_project_it_came_from():
+def test_a_seed_that_names_a_project_is_still_mapped_as_a_context_card():
+    # Not reachable from a page any more (see the module docstring): kept so a
+    # later reader of the marker does not have to guess its shape.
     message = SimpleNamespace(
         role="user",
         content="Project context: notes",

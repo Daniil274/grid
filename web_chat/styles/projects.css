@@ -65,3 +65,230 @@
 .projectDialog__delete {
   margin-right: auto;
 }
+
+/* -- publishing a project (js/ui/project-share-dialog.js) -------------------- */
+
+.projectShareDialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg-1);
+  color: var(--text);
+  box-shadow: var(--shadow-2);
+}
+
+.projectShareDialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.projectShareDialog__form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow: auto;
+  max-height: calc(100vh - 88px);
+}
+
+.projectShareDialog__heading {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.projectShareDialog__hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Two modes, two promises: a card each, and only the chosen one's settings
+   exist below. */
+.projectShareDialog__modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.projectShareDialog__mode {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.projectShareDialog__mode:hover {
+  border-color: var(--line-strong);
+}
+
+.projectShareDialog__mode:has(input:checked) {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.projectShareDialog__radio {
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.projectShareDialog__modeText {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.projectShareDialog__modeHint {
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.projectShareDialog__contributor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.projectShareDialog__contributor[hidden] {
+  display: none;
+}
+
+.projectShareDialog__legend {
+  padding: 0 4px;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.projectShareDialog__field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.projectShareDialog__label {
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.projectShareDialog__note {
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.projectShareDialog__toggle {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.projectShareDialog__toggle > span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.projectShareDialog__check {
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.projectShareDialog__limits {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.projectShareDialog__number {
+  width: 100%;
+}
+
+.projectShareDialog__shared {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+}
+
+.projectShareDialog__shared[hidden] {
+  display: none;
+}
+
+.projectShareDialog__linkRow {
+  display: flex;
+  gap: 8px;
+}
+
+.projectShareDialog__link {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.projectShareDialog__linkActions {
+  display: flex;
+  gap: 8px;
+}
+
+.projectShareDialog__guests {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.projectShareDialog__status {
+  min-height: 16px;
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.projectShareDialog__status[data-tone="error"] {
+  color: var(--danger);
+}
+
+.projectShareDialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.projectShareDialog__actions .btn--danger {
+  margin-right: auto;
+}
+
+@media (max-width: 560px) {
+  .projectShareDialog__modes,
+  .projectShareDialog__limits {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

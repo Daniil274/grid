@@ -21,6 +21,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from core.interruption import is_legacy_project_context_seed
+
 log = logging.getLogger(__name__)
 MAX_ATTEMPTS = 4
 BACKOFF = 900
@@ -98,6 +100,11 @@ def collect(space: Any) -> tuple[list[Episode], dict]:
 
                 role, content = field("role"), field("content")
                 if role not in ("user", "assistant"):
+                    coverage["excluded_non_dialogue_messages"] += 1
+                    continue
+                if is_legacy_project_context_seed(message):
+                    # A project's old automatic notes seed: not something the
+                    # user said, so not an episode of a daily report either.
                     coverage["excluded_non_dialogue_messages"] += 1
                     continue
                 if not isinstance(content, str):

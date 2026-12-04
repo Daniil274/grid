@@ -47,6 +47,7 @@ from core.memory import (
 )
 from core.memory.distill import exchanges
 from core.memory.models import estimated_tokens
+from core.interruption import is_legacy_project_context_seed
 from web_chat.space import UserSpace
 
 Layer = Literal["L0", "L1", "L2", "L3"]
@@ -245,6 +246,8 @@ def _conversation_messages(space: UserSpace, context_id: str) -> list[dict[str, 
     messages: list[dict[str, Any]] = []
     for message in view["messages"][-SYNC_MESSAGES:]:
         role = getattr(message, "role", None)
+        if is_legacy_project_context_seed(message):
+            continue
         if role is None and isinstance(message, dict):
             role, content = message.get("role"), message.get("content", "")
         elif hasattr(message, "get_text_content"):

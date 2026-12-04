@@ -122,20 +122,21 @@ def test_a_chat_moves_to_a_project_and_is_detached(client):
 # -- seeding ----------------------------------------------------------------------
 
 
-def test_create_conversation_seeds_a_project_with_notes(client, space):
+def test_a_new_chat_is_not_seeded_with_its_projects_notes(client, space):
+    """Creating a chat in a project leaves it empty: the notes are not pushed in."""
     project = client.post("/api/projects", json={"title": "Grid"}).json()
     client.patch(f"/api/projects/{project['id']}", json={"notes": "Always run the tests."})
 
-    seeded_id = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
-    seeds = _seeds(space, seeded_id)
-    assert len(seeds) == 1 and seeds[0].role == "user"
-    assert "Always run the tests." in seeds[0].content
-    assert seeds[0].metadata["source_id"] == f"project:{project['id']}"
+    context_id = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
+    assert _messages(space, context_id) == []
 
-    # A project without notes, and no project at all, seed nothing.
-    quiet = client.post("/api/projects", json={"title": "quiet"}).json()
-    assert _seeds(space, client.post("/api/chat/conversations", json={"project_id": quiet["id"]}).json()["id"]) == []
-    assert _seeds(space, client.post("/api/chat/conversations", json={}).json()["id"]) == []
+
+def test_a_changed_note_is_not_pushed_into_a_chat_that_already_exists(client, space):
+    project = client.post("/api/projects", json={"title": "Grid"}).json()
+    context_id = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
+
+    client.patch(f"/api/projects/{project['id']}", json={"notes": "Always run the tests."})
+    assert _messages(space, context_id) == []
 
 
 def test_continue_inherits_the_project_and_seeds_the_plan(client, space):
@@ -173,6 +174,25 @@ def test_continue_tail_seeds_the_recent_messages(client, space):
     assert space.context_manager().get_context_metadata(new_id).get("project_id") is None
     seed = _seeds(space, new_id)[0].content
     assert "second question" in seed and "first answer" in seed
+
+
+def test_continue_tail_leaves_a_legacy_project_seed_behind(client, space):
+    """An old auto-seed is not copied into the continued chat as ordinary text."""
+    manager = space.context_manager()
+    source = client.post("/api/chat/conversations", json={}).json()["id"]
+    manager.append_message_to(
+        source,
+        "user",
+        "Project context: Launch\n\nShip on Monday",
+        {"type": "context_seed", "source_id": "project:prj-1", "source_title": "Launch"},
+    )
+    manager.append_message_to(source, "user", "a real question")
+    manager.append_message_to(source, "assistant", "a real answer")
+
+    new_id = client.post(f"/api/chat/conversations/{source}/continue", json={"strategy": "tail"}).json()["id"]
+    seed = _seeds(space, new_id)[0].content
+    assert "a real question" in seed and "a real answer" in seed
+    assert "Ship on Monday" not in seed
 
 
 def test_continue_defaults_to_the_plan_strategy(client, space):

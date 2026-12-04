@@ -29,8 +29,14 @@ from web_chat.lazy.accounts import CHATGPT, pool_key
 logger = logging.getLogger("grid.chatgpt_quota")
 
 USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
-#: The claim in the sign-in's ID token that names the ChatGPT account to ask about.
-ACCOUNT_CLAIM = "https://api.openai.com/auth.chatgpt_account_id"
+#: The verified claim in the sign-in's ID token that names the ChatGPT account
+#: to ask about. Codex reads the nested object below and takes its
+#: ``chatgpt_account_id``; sign-ins made before that shape carry the same id
+#: as one flat claim, which stays readable for them.
+AUTH_CLAIM = "https://api.openai.com/auth"
+ACCOUNT_FIELD = "chatgpt_account_id"
+#: The flat form of the same claim (``https://api.openai.com/auth.chatgpt_account_id``).
+FLAT_ACCOUNT_CLAIM = f"{AUTH_CLAIM}.{ACCOUNT_FIELD}"
 #: A window no longer than this is the short one; the other is the weekly one.
 SHORT_WINDOW = 6 * 3600.0
 
@@ -52,12 +58,29 @@ def _claims(token: str) -> Mapping[str, Any]:
     return decoded if isinstance(decoded, Mapping) else {}
 
 
+def _account_from(value: Any) -> Optional[str]:
+    """A claim's account id, when it is a non-empty string; never the sign-in's user."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
 def account_id(id_token: Optional[str]) -> Optional[str]:
-    """The ChatGPT account the sign-in belongs to, from its ID token."""
+    """The ChatGPT account the sign-in belongs to, from its ID token.
+
+    The nested ``https://api.openai.com/auth`` claim wins (the shape Codex
+    reads); a flat claim of the same name is the fallback for older sign-ins.
+    The token's user id (``sub``) is never used in its place.
+    """
     if not id_token:
         return None
-    claim = _claims(id_token).get(ACCOUNT_CLAIM)
-    return str(claim) if claim else None
+    claims = _claims(id_token)
+    auth = claims.get(AUTH_CLAIM)
+    if isinstance(auth, Mapping):
+        nested = _account_from(auth.get(ACCOUNT_FIELD))
+        if nested:
+            return nested
+    return _account_from(claims.get(FLAT_ACCOUNT_CLAIM))
 
 
 def _window_name(seconds: Optional[float], fallback: str) -> str:
@@ -141,7 +164,10 @@ async def fetch_usage(
     """Ask OpenAI for the user's plan windows; QuotaUnavailable when it will not say.
 
     The access token is refreshed through the vault first (the same path every
-    model request takes), and the account id comes from the stored ID token.
+    model request takes), and the account id comes from the ID token the vault
+    holds afterwards - a refresh can rotate it. A sign-in whose token names no
+    account is still asked once, without the account header: the reading may
+    belong to the token alone.
     """
     if vault is None or not getattr(vault, "enabled", False):
         raise QuotaUnavailable("This server cannot store the ChatGPT sign-in (GRID_SECRETS_KEY is not set).")
@@ -151,14 +177,17 @@ async def fetch_usage(
     credential = await vault.credential(user_id, CHATGPT)
     if credential is None:
         raise QuotaUnavailable("The ChatGPT sign-in cannot be used now. Sign in with ChatGPT again.")
+    # Read after the refresh: the vault may have stored a new ID token meanwhile.
+    renewed = vault.state(user_id, CHATGPT)
+    if renewed is not None:
+        state = renewed
     account = account_id(state.get("id_token"))
-    if account is None:
-        raise QuotaUnavailable("The ChatGPT sign-in does not name an account to ask about.")
     headers = {
         "Authorization": f"Bearer {credential.secret}",
-        "ChatGPT-Account-Id": account,
         "Accept": "application/json",
     }
+    if account is not None:
+        headers["ChatGPT-Account-Id"] = account
     try:
         async with httpx.AsyncClient(
             timeout=timeout, follow_redirects=False, trust_env=False, transport=transport

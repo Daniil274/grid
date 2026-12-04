@@ -132,22 +132,10 @@ def ensure_conversation(space: Any, task: Task, *, fresh: bool = False) -> str:
         # and its tracker are the ones the work is done in.
         project_id=task.project_id,
     )
-    if task.project_id:
-        _seed_project(space, context_id, task.project_id)
     assign = getattr(space, "assign_chat_space", None)
     if assign is not None:
         assign(context_id)
     return context_id
-
-
-def _seed_project(space: Any, context_id: str, project_id: str) -> None:
-    """Start the step's chat from its project's shared notes, as a chat of the project does."""
-    try:
-        from web_chat.projects_api import seed_project_context
-
-        seed_project_context(space, context_id, project_id)
-    except Exception:  # noqa: BLE001 - a chat without its notes is still a chat
-        logger.warning("Lazy step's chat could not be seeded with its project's notes", exc_info=True)
 
 
 class StepRunner:

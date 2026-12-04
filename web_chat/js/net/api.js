@@ -161,6 +161,17 @@ export const api = {
   createProject: (project) => request("/api/projects", json("POST", project)),
   updateProject: (id, patch) => request(`/api/projects/${encodeURIComponent(id)}`, json("PATCH", patch)),
   deleteProject: (id) => request(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /**
+   * The public link of a project (web_chat/project_share_api.py): `/p/{token}`.
+   * `viewer` is a read-only link; `contributor` lets guests upload large files
+   * and write in the project's chats.
+   */
+  getProjectShare: (projectId) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/share`, { cache: "no-store" }),
+  saveProjectShare: (projectId, body) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/share`, json("POST", body)),
+  revokeProjectShare: (projectId) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/share`, { method: "DELETE" }),
   /** Attach a chat to a project, or detach it (`null`). */
   setConversationProject: (id, projectId) =>
     request(`/api/chat/conversations/${encodeURIComponent(id)}/project`, json("PUT", { project_id: projectId })),

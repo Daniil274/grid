@@ -18,6 +18,7 @@
  */
 
 import { h, icon } from "../lib/dom.js";
+import { CHUNKED_UPLOAD_THRESHOLD, uploadChunkedFile } from "../files/transfer.js";
 import { ACCEPTED_TYPES, MAX_IMAGES, imageToDataUrl, rejectReason, sniffImageType } from "../lib/images.js";
 import { fileSize, withFiles } from "../lib/files.js";
 import { api } from "../net/api.js";
@@ -49,7 +50,7 @@ export function createComposer({
   // Pending entries reserve a place immediately, including across overlapping drops.
   let attachments = [];
   let nextId = 0;
-  const uploads = () => store.get().uploads ?? { enabled: false, max_file_mb: 25, max_files: 10 };
+  const uploads = () => store.get().uploads ?? { enabled: false, max_file_mb: 32768, max_files: 10 };
   const count = (kind) => attachments.filter((item) => item.kind === kind).length;
 
   // The field's height follows its text, so whatever fills it in code - a
@@ -116,7 +117,7 @@ export function createComposer({
 
   const renderTray = () => {
     tray.replaceChildren(
-      ...attachments.map(({ id, kind, name, url, bytes, pending: loading }) =>
+      ...attachments.map(({ id, kind, name, url, bytes, statusText, pending: loading }) =>
         h(
           kind === "image" && !loading ? "div.attachment" : "div.attachment.attachment--file",
           { "aria-busy": String(loading) },
@@ -124,7 +125,7 @@ export function createComposer({
             ? h("img.attachment__img", { src: url, alt: name })
             : [icon(ICONS.file, { size: 22 }), h("div.attachment__info", {},
               h("span.attachment__name", { text: name, title: name }),
-              h("span.attachment__size", { text: loading ? "Preparing…" : fileSize(bytes) }))],
+              h("span.attachment__size", { text: loading ? (statusText || "Preparing…") : fileSize(bytes) }))],
           h(
             "button.attachment__remove",
             { type: "button", title: "Remove attachment", "aria-label": `Remove ${name}`, on: { click: () => remove(id) } },
@@ -138,6 +139,8 @@ export function createComposer({
   };
 
   const remove = (id) => {
+    const target = attachments.find((item) => item.id === id);
+    target?.controller?.abort();
     attachments = attachments.filter((item) => item.id !== id);
     renderTray();
   };
@@ -172,6 +175,24 @@ export function createComposer({
       renderTray();
       try {
         if (kind === "image") item.url = await imageToDataUrl(file);
+        else if (file.size > CHUNKED_UPLOAD_THRESHOLD) {
+          const contextId = store.get().contextId;
+          const sessionsUrl = contextId
+            ? `/api/workspace/uploads/sessions?context=${encodeURIComponent(contextId)}`
+            : "/api/workspace/uploads/sessions";
+          item.controller = new AbortController();
+          const uploaded = await uploadChunkedFile(file, {
+            sessionsUrl,
+            signal: item.controller.signal,
+            onProgress: ({ percent }) => {
+              // Tenths: a message attachment can be hundreds of megabytes, and
+              // a whole percent of it takes a while on a phone.
+              item.statusText = `Uploading ${Number(percent).toFixed(1)}%…`;
+              renderTray();
+            },
+          });
+          Object.assign(item, uploaded);
+        }
         else {
           const result = await api.uploadFiles([file], store.get().contextId);
           Object.assign(item, result.files[0]);

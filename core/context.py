@@ -26,6 +26,7 @@ from core.interruption import (
     Interruption,
     StopReason,
     interruption_of,
+    is_legacy_project_context_seed,
     is_resumable,
 )
 from schemas import ContextMessage, AgentExecution
@@ -434,6 +435,12 @@ class ContextManager:
             # message under "messages", the shape a list already reads.
             first = record["messages"][0]
         first_messages: List[ContextMessage] = []
+        # A row keeps the marker of the message it previews (type/source_id), so
+        # a legacy project seed can be left out here without reading the chat.
+        first_marker = (
+            {key: first[key] for key in ("type", "source_id") if key in first}
+            if isinstance(first, dict) else {}
+        )
         if isinstance(first, dict) and first.get("role") and first.get("timestamp"):
             try:
                 first_messages = [ContextMessage(**first)]
@@ -451,6 +458,7 @@ class ContextManager:
             "message_count": int(record.get("message_count") or 0),
             "visible_count": int(record.get("visible_count") or 0),
             "first_messages": first_messages,
+            "first_marker": first_marker,
         }
 
     def _catalog_record(self, context_id: str, bucket: Dict[str, Any]) -> Dict[str, Any]:
@@ -467,8 +475,11 @@ class ContextManager:
         for message in conversation:
             if is_tool_result(message) or (getattr(message, "metadata", None) or {}).get("type") == COMPACTED_TYPE:
                 continue
+            if is_legacy_project_context_seed(message):
+                continue  # a project's auto-seed is not something the chat shows
             visible += 1
             if first_user is None and getattr(message, "role", None) == "user":
+                marker = getattr(message, "metadata", None) or {}
                 first_user = {
                     "role": "user",
                     "content": self._preview_text(
@@ -476,6 +487,11 @@ class ContextManager:
                     ),
                     "timestamp": getattr(message, "timestamp", None) or "",
                 }
+                # What the message is, not only what it says: a later start
+                # leaves a legacy project seed out of a cold row by this alone.
+                for key in ("type", "source_id"):
+                    if isinstance(marker, dict) and marker.get(key):
+                        first_user[key] = marker[key]
         return {
             "context_id": context_id,
             "metadata": metadata,
@@ -507,6 +523,8 @@ class ContextManager:
                 continue
             if entry_metadata.get("type") == COMPACTED_TYPE:
                 continue
+            if is_legacy_project_context_seed(entry_metadata):
+                continue  # a project's auto-seed is not something the chat shows
             visible += 1
             if first_user is None and role == "user":
                 first_user = {
@@ -514,6 +532,9 @@ class ContextManager:
                     "content": self._preview_text(content),
                     "timestamp": entry.get("timestamp") or "",
                 }
+                for key in ("type", "source_id"):
+                    if isinstance(entry_metadata, dict) and entry_metadata.get(key):
+                        first_user[key] = entry_metadata[key]
         return {
             "context_id": context_id,
             "metadata": metadata,
@@ -565,10 +586,15 @@ class ContextManager:
     def _row_of(self, context_id: str, bucket: Dict[str, Any]) -> Dict[str, Any]:
         """One conversation as a row; the caller holds the lock."""
         if bucket.get("cold"):
+            messages = list(bucket.get("first_messages") or [])
+            if is_legacy_project_context_seed(bucket.get("first_marker") or {}):
+                # Indexed before version 2, or by a build that kept the marker:
+                # the seed is not a message the chat shows.
+                messages = []
             return {
                 "id": context_id,
                 "metadata": copy.deepcopy(bucket.get("metadata") or {}),
-                "messages": list(bucket.get("first_messages") or []),
+                "messages": messages,
                 "message_count": int(bucket.get("message_count") or 0),
                 "visible_count": int(bucket.get("visible_count") or 0),
                 "created_at": bucket.get("created_at"),
@@ -577,7 +603,12 @@ class ContextManager:
             }
         record = self._catalog_record(context_id, bucket)
         first_user = next(
-            (message for message in (bucket.get("conversation") or []) if getattr(message, "role", None) == "user"),
+            (
+                message
+                for message in (bucket.get("conversation") or [])
+                if getattr(message, "role", None) == "user"
+                and not is_legacy_project_context_seed(message)
+            ),
             None,
         )
         return {
@@ -1528,6 +1559,7 @@ class ContextManager:
                     for msg in conversation
                     if isinstance(msg, ContextMessage)
                     and not is_tool_result(msg)
+                    and not is_legacy_project_context_seed(msg)
                     and (msg.metadata or {}).get("type") not in (COMPACTED_TYPE, INTERRUPTED_TYPE)
                     and not (isinstance(msg.content, str) and not msg.content.strip())
                 ]

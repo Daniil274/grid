@@ -9,6 +9,7 @@
 
 import { $, $$, h, icon } from "./lib/dom.js";
 import { createStore } from "./lib/store.js";
+import { createCoalescedRefresh } from "./lib/coalesce.js";
 import { api } from "./net/api.js";
 import { tokens } from "./lib/format.js";
 import { readExecutionMemory, writeExecutionMemory } from "./lib/execution.js";
@@ -91,7 +92,7 @@ const store = createStore({
   // The server offers voice (voice.enabled); off, no voice control is shown.
   voice: false,
   reviews: false,
-  uploads: { enabled: false, max_file_mb: 25, max_files: 10 },
+  uploads: { enabled: false, max_file_mb: 32768, max_files: 10 },
   // The action policy's filters ({default, approvals, filters}); null when off.
   policy: null,
   // The filter the user picked (ui/policy-switch.js).
@@ -127,12 +128,22 @@ function paintIcons(scope = document) {
   }
 }
 
+/**
+ * The rail's list, asked for from many places at once (a page load, an opened
+ * chat, a started turn). One request at a time, with the calls that arrive
+ * while it runs merged into a single follow-up (lib/coalesce.js) - and that
+ * follow-up keeps a refresh after a mutation from being swallowed.
+ */
+const refreshConversationList = createCoalescedRefresh(() => api.listConversations(), {
+  apply: (conversations) => store.set({ conversations }),
+  onError: (error) => console.warn("Could not list conversations", error),
+  // The list belongs to the signed-in user: an answer that lands after another
+  // account was chosen is that account's rail, not this one's.
+  scope: () => store.get().user?.id ?? null,
+});
+
 async function refreshConversations() {
-  try {
-    store.set({ conversations: await api.listConversations() });
-  } catch (error) {
-    console.warn("Could not list conversations", error);
-  }
+  await refreshConversationList();
 }
 
 /** Projects live on the server; an older server without the routes leaves the rail plain. */
@@ -833,7 +844,7 @@ async function boot() {
       systemsPage: Boolean(bootstrap.systems_page),
       voice: Boolean(bootstrap.voice),
       reviews: Boolean(bootstrap.reviews),
-      uploads: bootstrap.uploads ?? { enabled: false, max_file_mb: 25, max_files: 10 },
+      uploads: bootstrap.uploads ?? { enabled: false, max_file_mb: 32768, max_files: 10 },
       policy: bootstrap.policy ?? null,
     });
     await refreshConversations();

@@ -6,7 +6,25 @@
 # sign-in rate limit and the session cookie is marked Secure.
 
 chat.example.com {
-	encode zstd gzip
-	reverse_proxy 127.0.0.1:8000
+	# Files and uploads are never compressed: a file is already what it is, and
+	# a proxy that re-encodes a stream breaks resumable downloads - the
+	# Content-Length a client sizes its next range by stops matching the bytes
+	# on the wire, and 206 Partial Content cannot be answered from a stream
+	# whose length is only known once compressed. The write side is excluded
+	# too: a chunk's answer should not wait in a compressor's buffer while a
+	# large upload is nearly finished and the client is timing the round trip.
+	# These paths reach uvicorn untouched; everything else is still compressed.
+	@unencoded path /api/workspace/files/* /api/workspace/archive /api/workspace/uploads/* /api/workspace/uploads/sessions/* /api/public/projects/*
+	handle @unencoded {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:8000
+	}
+
 	header Strict-Transport-Security "max-age=31536000"
 }

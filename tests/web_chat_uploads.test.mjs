@@ -55,6 +55,10 @@ test("uploaded files wait for the server and use its actual name and path in the
   try {
     const ui = composer();
     ui.drop([new File(["data"], "report.csv", { type: "text/csv" })]);
+    // The composer reads the file's first bytes before it uploads it (a phone
+    // picker can hand a picture an empty type), so the request starts one
+    // microtask later.
+    await tick();
     assert.equal(request.url, "/api/workspace/uploads");
     assert.equal(request.options.body.get("files").name, "report.csv");
     assert.equal(request.options.headers, undefined); // browser adds multipart boundary
@@ -82,6 +86,8 @@ test("removing a pending upload keeps it out of the next message", async () => {
   try {
     const ui = composer();
     ui.drop([new File(["data"], "a.txt")]);
+    // Let the upload start, then take it away while it is still on the wire.
+    await tick();
     ui.tray.find("attachment__remove").click();
     finish({ ok: true, status: 200, json: async () => ({ files: [{ name: "a.txt", path: "uploads/a.txt", bytes: 4,
       url: "/api/workspace/files/uploads/a.txt" }] }) });

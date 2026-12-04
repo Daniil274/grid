@@ -9,13 +9,16 @@ chats each project holds.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List, Optional
 
 from core.context import is_tool_result
+from core.interruption import CONTEXT_SEED_TYPE, is_legacy_project_context_seed
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
 from web_chat.plan_board import STATES, latest_plan
+from web_chat.project_shares import ProjectShareError
 from web_chat.projects import Project, ProjectError
 from web_chat.schemas import (
     ContinueRequest,
@@ -25,8 +28,7 @@ from web_chat.schemas import (
 )
 from web_chat.tasks_api import _bd_for, _counts, _issues, _project_trackers, _task
 
-#: The metadata type of a message that carries context into a fresh chat.
-SEED_TYPE = "context_seed"
+logger = logging.getLogger("grid.web_chat.projects_api")
 
 #: How much of a chat's tail a ``tail`` continuation carries, and how long.
 TAIL_MESSAGES = 8
@@ -34,9 +36,15 @@ SEED_LIMIT = 20000
 ANSWER_TAIL_LIMIT = 2000
 
 
-def register_project_routes(api: APIRouter, current_space: Any) -> None:
-    """Mount the project routes on *api*; every one resolves the space itself."""
+def register_project_routes(
+    api: APIRouter, current_space: Any, project_shares: Any = None
+) -> None:
+    """Mount the project routes on *api*; every one resolves the space itself.
 
+    ``project_shares`` is the server's :class:`web_chat.project_shares.ProjectShareStore`
+    when it has one: a deleted project's public link is revoked with it, so a
+    link handed out yesterday cannot open a tombstone.
+    """
     @api.get("/api/projects")
     async def list_projects(space: Any = Depends(current_space)) -> JSONResponse:
         counts = {project_id: len(ids) for project_id, ids in space.conversations_by_project().items()}
@@ -75,6 +83,12 @@ def register_project_routes(api: APIRouter, current_space: Any) -> None:
             parent_id, moved_projects = space.project_store.delete(project_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Project not found") from None
+        if project_shares is not None:
+            # The link goes first: the project it named is about to stop existing.
+            try:
+                project_shares.revoke_project(space.user_id, project_id)
+            except ProjectShareError as exc:
+                logger.warning("The shared link of %s could not be revoked: %s", project_id, exc)
         moved_chats = _reparent_chats(space, project_id, parent_id)
         # Its space goes to the trash and its memory with it; its chats live on.
         release = getattr(space, "release_project", None)
@@ -126,7 +140,7 @@ def register_project_routes(api: APIRouter, current_space: Any) -> None:
             new_id,
             "user",
             seed,
-            {"type": SEED_TYPE, "source_id": context_id, "source_title": title},
+            {"type": CONTEXT_SEED_TYPE, "source_id": context_id, "source_title": title},
         )
         return JSONResponse(
             {"id": new_id, "project_id": project_id, "continued_from": context_id, "strategy": body.strategy},
@@ -202,19 +216,6 @@ def _trace_state(task: Dict[str, Any], statuses: Dict[str, Any]) -> str:
     return "waiting" if status == "deferred" else status
 
 
-def seed_project_context(space: Any, context_id: str, project_id: str) -> bool:
-    """Seed a fresh chat with its project's shared notes; False when there are none."""
-    project = space.project_store.get(project_id)
-    if project is None or not project.notes:
-        return False
-    return space.context_manager().append_message_to(
-        context_id,
-        "user",
-        f"Project context: {project.title}\n\n{project.notes}",
-        {"type": SEED_TYPE, "source_id": f"project:{project.id}", "source_title": project.title},
-    )
-
-
 def _plan_messages(manager: Any, context_id: str) -> List[Dict[str, Any]]:
     """The same recent slice a turn reads its plan from (plan_board.latest_plan)."""
     try:
@@ -262,7 +263,7 @@ def _seed_text(strategy: str, title: str, messages: List[Any], plan: Optional[Di
         chosen = [
             f"{message.role}: {_message_text(message)}"
             for message in messages
-            if not is_tool_result(message)
+            if not is_tool_result(message) and not is_legacy_project_context_seed(message)
         ][-TAIL_MESSAGES:]
         return "\n".join([*lines, "", *chosen])[:SEED_LIMIT]
     tasks = (plan or {}).get("tasks") or []

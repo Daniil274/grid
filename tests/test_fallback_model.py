@@ -923,3 +923,357 @@ async def test_a_model_that_refuses_the_plain_schema_too_still_fails_the_chain(m
         await model.get_response(None, "input", SimpleNamespace(key="outer"), tools=[StrictTool()])
     # One plain retry, then the provider's own verdict - never a loop.
     assert len(primary.response_settings) == 2
+
+
+# -- several keys of one model on one long-lived chain ----------------------
+#
+# The agent cache keeps one FallbackModel across turns, and a provider that
+# lists several keys turns them into several candidates of one model. A key the
+# provider refused must not be asked first on the next request: the same
+# instance has to start from a healthy key, without dropping the refused one.
+
+
+def _keyed_candidate(model_key, model, *, provider, label):
+    return ModelCandidate(
+        key=model_key,
+        model=model,
+        settings=SimpleNamespace(key=label),
+        provider=provider,
+        label=label,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_key_refused_for_credentials_is_not_asked_first_again():
+    from openai import AuthenticationError
+
+    from core import key_health
+
+    provider = "test-credential-route"
+    key_health.clear(provider)
+    primary = FakeModel(response_error=_status_error(
+        AuthenticationError,
+        401,
+        message="Error code: 401 - Incorrect API key provided: sk-secret-abc123",
+    ))
+    reserve = FakeModel(response="ok")
+    model = FallbackModel([
+        _keyed_candidate("muse", primary, provider=provider, label="primary-key"),
+        _keyed_candidate("muse", reserve, provider=provider, label="reserve-key"),
+    ])
+    selection = ModelSelection()
+
+    with model_selection(selection):
+        # First request: the primary key is refused, the reserve answers.
+        assert await model.get_response(None, "input", SimpleNamespace(key="outer")) == "ok"
+        # Same instance: the refused key is not spent again first.
+        assert await model.get_response(None, "input", SimpleNamespace(key="outer")) == "ok"
+
+    assert len(primary.response_settings) == 1
+    assert len(reserve.response_settings) == 2
+
+    failures = selection.take_failures()
+    assert len(failures) == 1
+    assert failures[0].key == "muse"
+    assert failures[0].label == "primary-key"
+    assert failures[0].kind == "credentials"
+    # The provider's words stay as diagnostics, a credential in them does not.
+    assert "401" in failures[0].reason
+    assert "sk-secret-abc123" not in failures[0].reason
+    key_health.clear(provider)
+
+
+@pytest.mark.asyncio
+async def test_a_key_in_cooldown_is_tried_after_its_healthy_reserve():
+    import httpx
+    from openai import RateLimitError
+
+    from core import key_health
+
+    provider = "test-quota-route"
+    key_health.clear(provider)
+    primary = FakeModel(response_error=RateLimitError(
+        "Error code: 429 - rate limit reached for requests",
+        response=httpx.Response(429, request=httpx.Request("POST", "https://api.example.test/v1")),
+        body=None,
+    ))
+    reserve = FakeModel(response="ok")
+    model = FallbackModel([
+        _keyed_candidate("muse", primary, provider=provider, label="primary-key"),
+        _keyed_candidate("muse", reserve, provider=provider, label="reserve-key"),
+    ])
+    selection = ModelSelection()
+
+    with model_selection(selection):
+        assert await model.get_response(None, "input", SimpleNamespace(key="outer")) == "ok"
+        assert await model.get_response(None, "input", SimpleNamespace(key="outer")) == "ok"
+
+    assert len(primary.response_settings) == 1
+    assert len(reserve.response_settings) == 2
+    failures = selection.take_failures()
+    assert [failure.kind for failure in failures] == ["cooldown"]
+    key_health.clear(provider)
+
+
+@pytest.mark.asyncio
+async def test_all_keys_failing_is_not_hidden_and_keeps_each_diagnostic():
+    import httpx
+    from openai import AuthenticationError, RateLimitError
+
+    from core import key_health
+
+    provider = "test-both-fail-route"
+    key_health.clear(provider)
+    primary = FakeModel(response_error=_status_error(
+        AuthenticationError, 401, message="Error code: 401 - key revoked"
+    ))
+    reserve = FakeModel(response_error=RateLimitError(
+        "Error code: 429 - rate limit reached",
+        response=httpx.Response(429, request=httpx.Request("POST", "https://api.example.test/v1")),
+        body=None,
+    ))
+    model = FallbackModel([
+        _keyed_candidate("muse", primary, provider=provider, label="primary-key"),
+        _keyed_candidate("muse", reserve, provider=provider, label="reserve-key"),
+    ])
+    selection = ModelSelection()
+
+    with model_selection(selection):
+        with pytest.raises(AllModelsFailedError) as failed:
+            await model.get_response(None, "input", SimpleNamespace(key="outer"))
+
+    # Every key's verdict survives: one refused credential, one spent window.
+    message = str(failed.value)
+    assert "401" in message and "429" in message
+    failures = selection.take_failures()
+    assert [(failure.label, failure.kind) for failure in failures] == [
+        ("primary-key", "credentials"),
+        ("reserve-key", "cooldown"),
+    ]
+    key_health.clear(provider)
+
+
+@pytest.mark.asyncio
+async def test_a_single_key_chain_keeps_its_own_error():
+    """Reordering never drops or wraps the only key: its own failure is raised."""
+    from core import key_health
+
+    provider = "test-single-route"
+    key_health.clear(provider)
+    error = RuntimeError("connection reset by peer")
+    model = FallbackModel([
+        _keyed_candidate("solo", FakeModel(response_error=error), provider=provider, label="only-key"),
+    ])
+
+    with pytest.raises(RuntimeError) as failed:
+        await model.get_response(None, "input", SimpleNamespace(key="outer"))
+
+    assert failed.value is error
+    key_health.clear(provider)
+
+
+def test_a_rested_key_changes_the_agent_cache_signature():
+    """The cache signature follows key health, so a rebuilt agent starts healthy."""
+    from core import key_health
+
+    provider = "test-signature-route"
+    key_health.clear(provider)
+    before = key_health.signature()
+
+    key_health.note_failure(provider, "key-1", "AuthenticationError: Error code: 401 - revoked")
+
+    after = key_health.signature()
+    assert after != before
+    assert f"{provider}:key-1" in after
+    key_health.clear(provider)
+
+
+def test_a_failure_verdict_is_read_typed_not_from_numbers_in_the_text():
+    """A count or a request id is not a status: only the type is a verdict.
+
+    The review's probes: a 429 whose message counts tokens ("Used 401") and a
+    5xx naming "request id 4013" must not be read as a refused credential, and
+    a 403 that names a plan must not rest the key at all.
+    """
+    from core import key_health
+
+    assert key_health.failure_kind(
+        "RateLimitError: Error code: 429 - Used 401 tokens this minute", 429
+    ) == "cooldown"
+    # No typed status: a bare number in prose decides nothing.
+    assert key_health.failure_kind("RateLimitError: Used 401 tokens this minute") is None
+    assert key_health.failure_kind("InternalServerError: request id 4013") is None
+    assert key_health.failure_kind("InternalServerError: request id 4013", 500) is None
+    assert key_health.failure_kind(
+        "ForbiddenError: Error code: 403 - this plan does not include the model", 403
+    ) is None
+    assert key_health.failure_kind("ForbiddenError: 403 the key was revoked", 403) == "credentials"
+    assert key_health.failure_kind(
+        "AuthenticationError: Error code: 401 - Incorrect API key provided", 401
+    ) == "credentials"
+    # A typed 429 is a cooldown whatever its message counts.
+    assert key_health.failure_kind("RateLimitError: HTTP 429 - slow down", 429) == "cooldown"
+
+    provider = "test-verdict-route"
+    key_health.clear(provider)
+    # A healthy key is not rested on a number that is not a verdict.
+    key_health.note_failure(provider, "healthy", "RateLimitError: Used 401 tokens this minute")
+    assert key_health.exhausted_until(provider, "healthy") is None
+    key_health.note_failure(provider, "healthy", "ForbiddenError: plan does not include it", status=403)
+    assert key_health.exhausted_until(provider, "healthy") is None
+    key_health.note_failure(provider, "healthy", "AuthenticationError: revoked", status=401)
+    assert key_health.exhausted_until(provider, "healthy") is not None
+    key_health.clear(provider)
+
+
+def test_redaction_closes_the_whole_secret_and_leaves_a_word_that_only_ends_in_sk():
+    from core.redaction import redacted
+
+    text = (
+        "client: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc "
+        "and access_token=abcdef1234567890"
+    )
+    clean = redacted(text)
+    assert "eyJhbGciOiJIUzI1NiJ9.abc" not in clean
+    assert "abcdef1234567890" not in clean
+    assert clean.count("[redacted]") == 2
+
+    for secret in (
+        "sk-live-abc123456789",
+        "SK-PROJ-abc123456789",
+        "gsk_abc123456789012345",
+        "AIzaSyD-abcdefghijklmnop123456",
+    ):
+        assert secret not in redacted(f"the provider rejected {secret}"), secret
+
+    # A word that merely ends in "sk-" is not a key.
+    assert redacted("task-sk-123456789") == "task-sk-123456789"
+
+
+def test_a_failed_key_reorders_only_its_own_models_keys():
+    """Keys move inside their model; the models keep the agent's order."""
+    from core import key_health
+
+    provider = "test-order-route"
+    key_health.clear(provider)
+    model = FallbackModel([
+        _keyed_candidate("first", FakeModel(response="one"), provider=provider, label="primary"),
+        _keyed_candidate("first", FakeModel(response="one"), provider=provider, label="reserve"),
+        _keyed_candidate("second", FakeModel(response="two"), provider=provider, label="primary"),
+    ])
+    key_health.rest(provider, "primary")
+
+    order = [(candidate.key, candidate.label) for candidate in model._ordered_candidates()]
+    # The first model's reserve leads it; the second model keeps its one key and
+    # never overtakes the first model.
+    assert order == [
+        ("first", "reserve"),
+        ("first", "primary"),
+        ("second", "primary"),
+    ]
+    key_health.clear(provider)
+
+
+def test_a_rest_is_bound_to_one_provider_and_one_label():
+    """The same label on another provider (or another label) is untouched."""
+    from types import SimpleNamespace
+
+    from core import key_health
+
+    first, second = "test-provider-a", "test-provider-b"
+    key_health.clear(first)
+    key_health.clear(second)
+    key_health.rest(first, "main")
+
+    assert key_health.exhausted_until(first, "main") is not None
+    assert key_health.exhausted_until(first, "reserve") is None
+    assert key_health.exhausted_until(second, "main") is None
+    entries = [SimpleNamespace(label="main"), SimpleNamespace(label="reserve")]
+    ordered = key_health.healthy_first(second, entries, label=lambda entry: entry.label)
+    assert [entry.label for entry in ordered] == ["main", "reserve"]
+    key_health.clear(first)
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_fallback_between_two_keys_reports_and_reorders():
+    from openai import AuthenticationError
+
+    from core import key_health
+
+    provider = "test-stream-key-route"
+    key_health.clear(provider)
+    primary = FakeModel(stream_error=_status_error(
+        AuthenticationError, 401, message="Error code: 401 - Incorrect API key provided: sk-live-abc123456789"
+    ))
+    reserve = FakeModel(events=[SimpleNamespace(type="response.output_text.delta", delta="hello")])
+    model = FallbackModel([
+        _keyed_candidate("muse", primary, provider=provider, label="primary-key"),
+        _keyed_candidate("muse", reserve, provider=provider, label="reserve-key"),
+    ])
+    selection = ModelSelection()
+
+    async def run() -> list:
+        return [event async for event in model.stream_response(model_settings=SimpleNamespace(key="outer"))]
+
+    with model_selection(selection):
+        assert [event.delta for event in await run()] == ["hello"]
+        assert [event.delta for event in await run()] == ["hello"]
+
+    assert selection.key == "muse"
+    failures = selection.take_failures()
+    assert [(failure.label, failure.kind) for failure in failures] == [("primary-key", "credentials")]
+    assert "sk-live-abc123456789" not in failures[0].reason
+    # The refused key is not streamed first on the next request of the turn.
+    assert len(primary.stream_settings) == 1
+    assert len(reserve.stream_settings) == 2
+    key_health.clear(provider)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_clears_the_rest_of_the_key_that_served():
+    """A key that answers is healthy again: a rotated secret or a reset window
+    must not keep it behind its reserve for the whole rest."""
+    from openai import AuthenticationError
+
+    from core import key_health
+
+    provider = "test-recovery-route"
+    key_health.clear(provider)
+    key_health.rest(provider, "primary-key")
+    key_health.rest(provider, "reserve-key")
+    model = FallbackModel([
+        _keyed_candidate(
+            "muse",
+            FakeModel(response_error=_status_error(AuthenticationError, 401, message="revoked")),
+            provider=provider,
+            label="primary-key",
+        ),
+        _keyed_candidate("muse", FakeModel(response="ok"), provider=provider, label="reserve-key"),
+    ])
+
+    assert await model.get_response(None, "input", SimpleNamespace(key="outer")) == "ok"
+
+    assert key_health.exhausted_until(provider, "reserve-key") is None
+    assert key_health.exhausted_until(provider, "primary-key") is not None
+    key_health.clear(provider)
+
+
+def test_the_published_terminal_error_keeps_no_secret():
+    """A chain of one model re-raises its own error - the contract - and the
+    publication boundary redacts what the provider echoed in it."""
+    from openai import AuthenticationError
+
+    from web_chat.session import _published_error
+
+    error = _status_error(
+        AuthenticationError, 401,
+        message="Error code: 401 - Incorrect API key provided: sk-live-abc123456789",
+    )
+    published = _published_error(error)
+
+    assert "sk-live-abc123456789" not in published
+    assert "[redacted]" in published
+    assert "401" in published
+    # The exception itself still carries its type and status for retry logic.
+    assert isinstance(error, AuthenticationError)
+    assert error.status_code == 401

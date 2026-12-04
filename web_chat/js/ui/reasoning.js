@@ -59,6 +59,39 @@ const FAMILY_ICONS = {
 };
 const familyIcon = (step) => ICONS[FAMILY_ICONS[toolFamily(step.tool)] ?? ""] ?? stepIcon(step.kind);
 
+/**
+ * The head of a parallel batch: the agents icon when one of its calls hands
+ * work to an agent (Agent, WebSpider, orchestrate), else the tool icon. The
+ * calls it runs are its rows; before they arrive, the batch's own envelope
+ * (`calls[].tool`) says the same.
+ */
+function batchIcon(step, rows) {
+  const tools = [...rows.values()].flatMap((row) => { const tool = row.tool?.(); return tool ? [tool] : []; });
+  if (!tools.length) {
+    try {
+      for (const call of JSON.parse(step.detail || "")?.calls ?? []) if (call?.tool) tools.push(call.tool);
+    } catch {
+      // Not a JSON envelope: no call is known yet.
+    }
+  }
+  return tools.some((tool) => toolFamily(tool) === "agent") ? ICONS.users : ICONS.tool;
+}
+
+/** Retrofit a head's glyph in place, as a step row does when its tool appears. */
+function setGlyph(glyph, path) {
+  if (glyph.dataset.path !== path) { glyph.dataset.path = path; replace(glyph, icon(path, { size: 14 })); }
+}
+
+/** When a step ended: a running one never has, so it sorts after every settled one. */
+const endAt = (step) => (step.status === "running" ? Infinity : (Number(step.at_ms) || 0) + (Number(step.duration_ms) || 0));
+/** Two calls that never ended keep the order they started in. */
+const startedAt = (step) => Number(step.at_ms) || 0;
+const byEnd = (a, b) => endAt(a) - endAt(b) || startedAt(a) - startedAt(b);
+
+/** Steps that hold a timeline of their own: a sub-agent's run, or the
+ * pre-model block (admission, history, routing, warm-up). */
+const isContainerStep = (step) => step.kind === "agent" || step.kind === "prepare";
+
 function refChip(ref) {
   const label = h("span", { text: ref.label });
   const glyph = icon(ICONS[ref.kind] ?? (ref.kind === "task" ? ICONS.check : ICONS.file), { size: 12 });
@@ -233,17 +266,20 @@ function disclosure(root, head, onOpen = null) {
  * @returns a promise of success, or null when nothing can fetch the step yet -
  * the row then stays stale, so opening it again loads it.
  */
-function loadOnOpen(load, step, apply, placeholder) {
+function loadOnOpen(load, step, apply, placeholder = null) {
   const fetch = load?.();
   if (typeof fetch !== "function") return null;
-  replace(placeholder, h("p.payload__empty", { text: "Loading…" }));
+  // A block that shows no payload of its own (a parallel batch, the pre-model
+  // block) has nowhere to put the placeholder: it loads silently, and its
+  // calls say what is happening.
+  if (placeholder) replace(placeholder, h("p.payload__empty", { text: "Loading…" }));
   return fetch(step.id)
     .then((full) => {
       apply({ ...step, ...full, lazy: false });
       return true;
     })
     .catch(() => {
-      replace(placeholder, h("p.payload__empty", { text: "Could not load this step's details." }));
+      if (placeholder) replace(placeholder, h("p.payload__empty", { text: "Could not load this step's details." }));
       return false;
     });
 }
@@ -352,6 +388,7 @@ function createStepRow(step, load = null) {
     },
     activity: () => title.textContent,
     tick() {},
+    tool: () => latest.tool, step: () => latest,
     mark: () => ({ kind: latest.kind, family: toolFamily(latest.tool), status: latest.status }),
     attention: own,
   };
@@ -392,6 +429,7 @@ function createMessageRow(step) {
     retry: () => {},
     activity: () => text.textContent,
     tick() {},
+    tool: () => "", step: () => latest,
     mark: () => ({ kind: "message", family: "", status: latest.status }),
     attention: () => (latest.status === "error" ? "error" : ""),
   };
@@ -413,6 +451,21 @@ function createTimeline(list) {
     /** What is happening right now, reaching into a running sub-agent. */
     activity() {
       return [...rows.values()].at(-1)?.activity() || "";
+    },
+    /**
+     * Read the rows in the order they ended: the call that finished last - or
+     * never did - is the last one. Rows keep their place while they run and
+     * are updated in place, so a settled list is reordered here.
+     */
+    order() {
+      const sorted = [...rows.entries()].sort((a, b) => byEnd(a[1].step(), b[1].step()));
+      const wanted = sorted.map(([, row]) => row.root);
+      // The map and the list can disagree - a row is moved into a run's block
+      // and the map keeps its own order - so what the list shows decides.
+      const shown = [...list.childNodes].filter((node) => node.dataset && rows.has(node.dataset.id));
+      if (wanted.length === shown.length && wanted.every((node, at) => shown[at] === node)) return;
+      for (const [id, row] of sorted) { rows.delete(id); rows.set(id, row); }
+      for (const [, row] of sorted) list.append(row.root);
     },
     tick(now) {
       for (const row of rows.values()) row.tick(now);
@@ -468,6 +521,10 @@ function taskText(detail) {
  * block shows its inner calls and its own subtitle, and nothing else.
  */
 const isParallelStep = (step) => step.tool === "parallel" || step.title === "Parallel calls";
+/** A run of calls the panel gathered itself, by the same rules a parallel batch is shown. */
+const isSequenceStep = (step) => step.tool === "sequence";
+/** A block that holds calls and shows no task or report of its own. */
+const isBatchStep = (step) => isParallelStep(step) || isSequenceStep(step);
 
 /**
  * A sub-agent's run: a row whose detail is the sub-agent's own timeline, framed
@@ -476,7 +533,7 @@ const isParallelStep = (step) => step.tool === "parallel" || step.title === "Par
  * @param {() => number} turnStart - when the turn began, for a live duration.
  */
 function createAgentRow(step, turnStart, load = null) {
-  const { head, title, subtitle, policy, usage, timing, approval, strip, flag } = stepHead(step, { rollup: true });
+  const { head, glyph, title, subtitle, policy, usage, timing, approval, strip, flag } = stepHead(step, { rollup: true });
   const timeline = createTimeline(h("ol.agent__steps"));
   const fold = createFoldBar();
   const foldBar = fold.el;
@@ -487,7 +544,7 @@ function createAgentRow(step, turnStart, load = null) {
   const refs = h("div.step__refsSlot");
   const root = h(
     "li.step.has-detail",
-    { dataset: { kind: "agent", status: step.status, tone: step.tone || "neutral" } },
+    { dataset: { kind: step.kind, status: step.status, tone: step.tone || "neutral" } },
     head,
     approval,
     refs,
@@ -503,7 +560,11 @@ function createAgentRow(step, turnStart, load = null) {
     if (current.lazy) {
       // See createStepRow: no source yet keeps the block retryable.
       if (loading) return;
-      const pending = loadOnOpen(load, current, update, report);
+      // A batch or the pre-model block never shows a report: its own payloads
+      // are not what the reader reads, so a placeholder there would be left
+      // behind once the record arrives.
+      const silent = isBatchStep(current) || current.kind === "prepare";
+      const pending = loadOnOpen(load, current, update, silent ? null : report);
       if (!pending) return;
       loading = true;
       pending.then((ok) => { if (!ok) { loading = false; stale = true; } });
@@ -513,12 +574,15 @@ function createAgentRow(step, turnStart, load = null) {
     // A parallel batch is its inner calls: no task above them, no report below.
     // A failed batch is an exception the reader has to see: its error shows in
     // the report's place, never the JSON envelope of the batch or its report.
-    if (isParallelStep(current)) {
+    if (isBatchStep(current)) {
       if (current.status === "error") {
         replace(report, renderPayload("Error", current.result_payload, current.body, { markdown: false, state: payloadState.result }));
       }
       return;
     }
+    // The pre-model block is its operation rows: it has no task or report of
+    // its own, only the steps that ran before the model was asked.
+    if (current.kind === "prepare") return;
     const asked = taskText(current.detail);
     replace(task, renderPayload("Task", current.input_payload, asked, { markdown: asked !== current.detail, state: payloadState.input }));
     replace(report, renderPayload(current.status === "error" ? "Error" : "Report", current.result_payload, current.body, { markdown: current.status !== "error", state: payloadState.result }));
@@ -572,15 +636,24 @@ function createAgentRow(step, turnStart, load = null) {
     // the JSON envelope of the batch is not words.
     // A failed batch says what broke - the first line of its error - instead
     // of only the count of calls that never reported.
-    const asked = isParallelStep(current)
+    const asked = isBatchStep(current)
       ? (current.status === "error" ? String(current.body || "").split("\n")[0].trim() : "") || current.subtitle || ""
       : taskText(current.detail || "").replace(/\s+/g, " ").trim() || current.subtitle;
     if (current.status === "running") {
       subtitle.textContent = timeline.activity() || asked || "Starting";
       return;
     }
-    const count = timeline.size ? plural(timeline.size, "step") : "";
+    // A run of calls says what it holds once: "4 calls: read ×2, grep" is
+    // already a count, so the step count would only repeat it.
+    const count = timeline.size && !isSequenceStep(current) ? plural(timeline.size, "step") : "";
     subtitle.textContent = [count, asked].filter(Boolean).join(" · ");
+  };
+
+  /** A parallel batch: its calls are read in the order they ended, and its head says whether it runs agents. */
+  const renderBatch = () => {
+    if (!isBatchStep(current)) return;
+    timeline.order();
+    setGlyph(glyph, batchIcon(current, timeline.rows));
   };
 
   const update = (next) => {
@@ -597,10 +670,21 @@ function createAgentRow(step, turnStart, load = null) {
     stale = true;
     if (root.classList.contains("is-open")) fill();
     renderSubtitle();
+    renderBatch();
     // A parallel batch opens while its calls run so the reader sees which tools
     // and agents they are, then folds out of the way once it reports. A
     // sub-agent's own block stays closed while it works; the reader opens it.
-    if (isParallelStep(next)) {
+    if (isBatchStep(next)) {
+      if (next.status === "running") suggest(true);
+      else if (wasRunning) suggest(false);
+    }
+    // A run the panel gathered itself is opened for a failure inside it: the
+    // reader did not ask for that call, so it must not be the one they miss.
+    if (isSequenceStep(next) && next.status === "error") suggest(true);
+    // The pre-model block is the active branch while the turn is starting: it
+    // opens so the reader sees admission, routing and warm-up, then folds once
+    // the model is asked - from then on only a click reopens it.
+    if (next.kind === "prepare") {
       if (next.status === "running") suggest(true);
       else if (wasRunning) suggest(false);
     }
@@ -609,7 +693,7 @@ function createAgentRow(step, turnStart, load = null) {
   update(step);
   return {
     root,
-    kind: "agent",
+    kind: step.kind,
     timeline,
     update,
     appendDelta() {},
@@ -622,6 +706,7 @@ function createAgentRow(step, turnStart, load = null) {
       const inner = current.status === "running" ? timeline.activity() : "";
       return inner ? `${title.textContent} › ${inner}` : title.textContent;
     },
+    tool: () => current.tool, step: () => current,
     /** Called on the panel's ticker: a running block keeps its clock moving. */
     tick(now) {
       if (current.status !== "running") return;
@@ -632,8 +717,8 @@ function createAgentRow(step, turnStart, load = null) {
       timeline.tick(now);
     },
     /** A child changed: refresh what the collapsed head says about it. */
-    refresh: renderSubtitle,
-    mark: () => ({ kind: "agent", family: toolFamily(current.tool), status: current.status }),
+    refresh: () => { timeline.order(); renderBatch(); renderSubtitle(); },
+    mark: () => ({ kind: current.kind || step.kind, family: toolFamily(current.tool), status: current.status }),
     attention: () => (approval.dataset.approvalId ? "approval" : timeline.attention() || (current.status === "error" ? "error" : "")),
     /** Open for a held call inside, whatever the reader had closed: they must see it. */
     reveal: () => setOpen(true),
@@ -747,11 +832,251 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
   // it everywhere else, so the panel would repeat the same sentence.
   const isPublicMessage = (step) => showPublicMessages && step.kind === "message";
   const makeRow = (step) =>
-    step.kind === "agent"
+    isContainerStep(step)
       ? createAgentRow(step, () => turnStartedAt, loadFor)
       : isPublicMessage(step)
         ? createMessageRow(step)
         : createStepRow(step, loadFor);
+
+  /**
+   * A run of calls the panel reads as one block, the way a parallel batch is.
+   *
+   * The server groups only what it started together: a `parallel` call and the
+   * pre-model block come with children of their own, and everything else
+   * arrives flat. Calls of one model response that never overlap - each
+   * starts after the one before it ended - are the same thing to read: one
+   * line that opens into its calls, not a list the reader scrolls past. The
+   * response's id is the boundary: calls without one, or of another response,
+   * never join. The grouping is the panel's: it holds for a live turn and for
+   * a stored trace alike, and the wire stays flat.
+   */
+  const sequences = new Map();  // the open run per timeline
+  const CALL_KINDS = new Set(["tool", "agent", "mcp"]);
+  /** The model response a call came from; a run holds only one response's calls. */
+  const generationOf = (step) => {
+    const id = step?.generation_id;
+    return typeof id === "string" && id.trim() ? id : null;
+  };
+  /**
+   * A call that may join a run: not a batch, not a thought or a message, and
+   * from a known model response. Two calls next to each other in time may be
+   * two responses; without a generation id nothing says they are one, so they
+   * stay rows of their own.
+   */
+  const isCall = (step) => Boolean(step) && CALL_KINDS.has(step.kind)
+    && !isBatchStep(step) && Boolean(generationOf(step));
+
+  /**
+   * The usage a run reports: one generation counts once, however many of its
+   * calls the run holds - every call of one model response carries that
+   * response's usage, so adding the calls would count one answer twice. A
+   * streaming call may carry an earlier, smaller reading of that usage; the
+   * latest one is the response's.
+   */
+  const runUsage = (calls) => {
+    const byGeneration = new Map();
+    let tokensIn = 0;
+    let tokensOut = 0;
+    for (const step of calls) {
+      const generation = generationOf(step);
+      if (!generation) {
+        tokensIn += Number(step.tokens_in) || 0;
+        tokensOut += Number(step.tokens_out) || 0;
+        continue;
+      }
+      const spent = byGeneration.get(generation) ?? { tokensIn: 0, tokensOut: 0 };
+      spent.tokensIn = Math.max(spent.tokensIn, Number(step.tokens_in) || 0);
+      spent.tokensOut = Math.max(spent.tokensOut, Number(step.tokens_out) || 0);
+      byGeneration.set(generation, spent);
+    }
+    for (const spent of byGeneration.values()) {
+      tokensIn += spent.tokensIn;
+      tokensOut += spent.tokensOut;
+    }
+    return { tokensIn, tokensOut };
+  };
+
+  /** What a run's own line says: its calls, counted as a parallel batch counts them. */
+  const callSummary = (calls) => {
+    const names = calls.map((step) => step.title).filter(Boolean);
+    const counted = names.map((name) => (names.filter((other) => other === name).length > 1
+      ? `${name} ×${names.filter((other) => other === name).length}`
+      : name));
+    return `${calls.length} calls: ${[...new Set(counted)].join(", ")}`;
+  };
+
+  /** The block's own step, rebuilt from the calls it holds right now. */
+  const runStep = (open) => {
+    const calls = open.members.map((id) => index.get(id)?.row.step()).filter(Boolean);
+    const at = Math.min(...calls.map((step) => Number(step.at_ms) || 0));
+    const running = calls.some((step) => step.status === "running");
+    const failed = calls.some((step) => step.status === "error");
+    const end = Math.max(...calls.map((step) => (step.status === "running"
+      ? Infinity
+      : (Number(step.at_ms) || 0) + (Number(step.duration_ms) || 0))));
+    const { tokensIn, tokensOut } = runUsage(calls);
+    return {
+      id: open.id,
+      kind: "agent",
+      title: "Sequential calls",
+      tool: "sequence",
+      status: running ? "running" : failed ? "error" : "done",
+      subtitle: callSummary(calls),
+      detail: "", body: "", refs: [],
+      at_ms: at,
+      duration_ms: running || !Number.isFinite(end) ? null : Math.max(end - at, 0),
+      tone: failed ? "error" : "neutral",
+      policy: null,
+      parent_id: open.parentId,
+      tokens_in: tokensIn,
+      tokens_out: tokensOut,
+    };
+  };
+
+  /** Put a call inside the run's block, in place of its parent's list. */
+  const moveIntoRun = (open, id) => {
+    const entry = index.get(id);
+    if (!entry) return;
+    entry.timeline.rows.delete(id);
+    open.container.timeline.rows.set(id, entry.row);
+    open.container.timeline.list.append(entry.row.root);
+    entry.timeline = open.container.timeline;
+    entry.parentId = open.id;
+  };
+
+  /** The run's block, standing where its first call stood. */
+  const openRun = (open) => {
+    const first = index.get(open.members[0]);
+    open.id = `seq:${open.parentId ?? "top"}:${open.members[0]}`;
+    const row = makeRow(runStep(open));
+    first.row.root.replaceWith(row.root);
+    open.origin.rows.delete(open.members[0]);
+    open.origin.rows.set(open.id, row);
+    index.set(open.id, { row, timeline: open.origin, parentId: open.parentId });
+    open.container = row;
+    for (const id of open.members) moveIntoRun(open, id);
+    open.origin.order();
+    // A failure inside a run the reader never opened is one they would miss.
+    if (row.step().status === "error") row.reveal();
+  };
+
+  const refreshRun = (open) => {
+    if (!open?.container) return;
+    open.container.update(runStep(open));
+    open.origin.order();
+  };
+
+  /** The open run a call is part of, if any. */
+  const runOf = (id) => {
+    for (const open of sequences.values()) if (open.members.includes(id)) return open;
+    return null;
+  };
+
+  /**
+   * The overlap two calls of one run may still show, in milliseconds.
+   *
+   * A call's start and the previous call's end are stamped from different
+   * events, so back-to-back calls leave a few tens of milliseconds of overlap
+   * on the trace: two `beads_show` calls 78 ms apart read as overlapping by
+   * 89 ms although they ran one after the other. That is the stamp, not
+   * concurrency; a real overlap is seconds long.
+   */
+  const OVERLAP_SLACK_MS = 300;
+
+  /**
+   * Whether another step of this list came or went between two calls.
+   *
+   * A run is one uninterrupted stretch of calls. A parallel batch that opens
+   * before a call and closes after it does not join the run (it is a batch),
+   * yet it sits across the list the whole time: when it ends between two
+   * calls, the work moved on and the next call is not their continuation.
+   */
+  const interruptedBetween = (list, members, from, to) => {
+    if (!(to > from)) return false;
+    for (const [id, row] of list.rows) {
+      if (members.includes(id)) continue;
+      const other = row.step();
+      // A plain call cannot come between two calls without starting or ending
+      // the run; what can is a block - a parallel batch, a sub-agent, the
+      // pre-model tree, the plan card.
+      if (!other || (!isContainerStep(other) && other.kind !== "plan")) continue;
+      const start = Number(other.at_ms);
+      if (!Number.isFinite(start)) continue;
+      if (start > from && start < to) return true;
+      if (other.status === "running" || other.duration_ms == null) continue;
+      const ended = start + Number(other.duration_ms);
+      if (ended > from && ended < to) return true;
+    }
+    return false;
+  };
+
+  /**
+   * Where a call belongs: the open run, when it continues it, else a run of
+   * its own. A call that breaks the run (another kind of step, a batch, a
+   * call of another parent, a real overlap with the previous call, or work
+   * that ended between them) closes it.
+   */
+  const placeCall = (step, timeline) => {
+    const parent = step.parent_id ? index.get(step.parent_id)?.row.step() : null;
+    // A call with no time at all (an old trace) is left where it came: nothing
+    // says whether it ran before or after its neighbour.
+    const timed = (call) => Boolean(call) && (Number(call.at_ms) > 0 || call.duration_ms != null);
+    if (!isCall(step) || isBatchStep(parent ?? {}) || !timed(step)) {
+      closeRun(timeline);
+      return;
+    }
+    const start = Number(step.at_ms) || 0;
+    const open = sequences.get(timeline);
+    if (open && open.parentId === (step.parent_id ?? null)
+      && open.generationId === generationOf(step)) {
+      const last = index.get(open.members.at(-1))?.row.step();
+      const endedAt = last && last.status !== "running" && last.duration_ms != null
+        ? (Number(last.at_ms) || 0) + Number(last.duration_ms)
+        : Infinity;
+      const from = Math.min(endedAt, start);
+      const to = Math.max(endedAt, start);
+      if (start + OVERLAP_SLACK_MS >= endedAt && !interruptedBetween(timeline, open.members, from, to)) {
+        open.members.push(step.id);
+        if (open.container) moveIntoRun(open, step.id);
+        else openRun(open);
+        refreshRun(open);
+        return;
+      }
+    }
+    closeRun(timeline);
+    sequences.set(timeline, {
+      id: null,
+      parentId: step.parent_id ?? null,
+      generationId: generationOf(step),
+      container: null,
+      members: [step.id],
+      origin: timeline,
+    });
+  };
+
+  /** The run stops growing; a run that never reached two calls leaves none. */
+  const closeRun = (timeline) => {
+    const open = sequences.get(timeline);
+    if (open) sequences.delete(timeline);
+  };
+
+  /** A call left the run: with fewer than two it is a call again, not a group. */
+  const dissolveRun = (timeline) => {
+    const open = sequences.get(timeline);
+    if (!open?.container) return;
+    sequences.delete(timeline);
+    const rest = open.members[0] ? index.get(open.members[0]) : null;
+    if (rest) {
+      open.container.timeline.rows.delete(open.members[0]);
+      timeline.rows.set(open.members[0], rest.row);
+      timeline.list.append(rest.row.root);
+      rest.timeline = timeline;
+      rest.parentId = open.parentId;
+    }
+    open.container.root.remove();
+    timeline.rows.delete(open.id);
+    index.delete(open.id);
+  };
 
   return {
     el: root,
@@ -828,6 +1153,9 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     /** Create or patch a step, addressed by `step.id`, inside its sub-agent's block. */
     upsert(step) {
       if (step.kind === "plan") {
+        // The plan is its own card, between what the agent did before it and
+        // after: a run of calls never spans it.
+        closeRun(top);
         plan.update(step);
         return;
       }
@@ -837,10 +1165,15 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       // messages (``showPublicMessages``), where the sentence is one compact line
       // in its chronological place. A nested message stays: it is part of the
       // sub-agent's report and never a message of this turn.
-      if (step.kind === "message" && !step.parent_id && !showPublicMessages) return;
+      if (step.kind === "message" && !step.parent_id && !showPublicMessages) {
+        // The sentence is shown elsewhere, but it still ends the run of calls
+        // it was said between.
+        closeRun(top);
+        return;
+      }
       root.hidden = false;
       const existing = index.get(step.id);
-      if (existing && (existing.row.kind === "agent") === (step.kind === "agent")) {
+      if (existing && isContainerStep(existing.row.step()) === isContainerStep(step)) {
         existing.row.update(step);
       } else {
         // A call becomes an agent block once its sub-agent starts: rebuild the
@@ -852,6 +1185,17 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
         timeline.rows.set(step.id, row);
         index.set(step.id, { row, timeline, parentId: existing?.parentId ?? step.parent_id });
       }
+      // A new call joins the open run when it continues it; one that updates
+      // belongs to a run already, whose own line follows what its calls did.
+      if (existing) {
+        const run = runOf(step.id);
+        if (run) refreshRun(run);
+      } else {
+        placeCall(step, index.get(step.id).timeline);
+      }
+      // Read in the order things ended: the call that finished last (or is
+      // still running) is the last one, at every level of the panel.
+      index.get(step.id).timeline.order();
       const held = index.get(step.id).row.attention() === "approval";
       for (const block of ancestors(step.id)) {
         block.refresh();
@@ -864,10 +1208,22 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     remove(id) {
       const entry = index.get(id);
       if (!entry) return;
+      // A call inside a run takes its leave from the run's own line: with one
+      // call left the group is gone and that call stands on its own again.
+      const run = entry.parentId ? index.get(entry.parentId) : null;
+      const runTimeline = run && isSequenceStep(run.row.step()) ? run.timeline : null;
       entry.row.root.remove();
       entry.timeline.rows.delete(id);
       const parents = [...ancestors(id)];
       index.delete(id);
+      if (runTimeline) {
+        const open = sequences.get(runTimeline);
+        if (open) {
+          open.members = open.members.filter((member) => member !== id);
+          if (open.members.length < 2) dissolveRun(runTimeline);
+          else refreshRun(open);
+        }
+      }
       for (const block of parents) block.refresh();
       if (!index.size) root.hidden = true;
       renderHeadline();

@@ -5,7 +5,8 @@ plain JSON:
 
 - ``target``: the answer - conversation, message, system, agent, turn;
 - ``conversation``: its title and the messages up to and including the
-  answer, sub-agent reports among them (images are counted, not copied);
+  answer, sub-agent reports among them (images are counted, not copied). An
+  old automatic project-notes seed is left out: the user never saw it;
 - ``turn``: the steps the chat recorded for the answer (tool calls and
   their results, policy decisions, errors) and the agent runs of the turn;
 - ``model_context``: the instructions and sections last sent to the model.
@@ -36,6 +37,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from core.context import is_tool_result
+from core.interruption import is_legacy_project_context_seed
 from core.managers.session_manager import agent_session_id
 from web_chat.review.redact import Redactor, bounded, environment_secrets
 
@@ -93,6 +95,9 @@ def collect(
     agent = answer_meta.get("agent") or conversation_meta.get("routed_agent")
     system = answer_meta.get("system") or conversation_meta.get("routed_system")
     shown, earlier = bounded(messages[: index + 1] if index is not None else messages, MAX_MESSAGES)
+    # A project's old automatic notes seed is not part of the conversation the
+    # user sees, and the report freezes what they saw: leave it out.
+    shown = [message for message in shown if not is_legacy_project_context_seed(message)]
     latest = index is None or not any(
         getattr(message, "role", None) == "assistant" and not is_tool_result(message)
         for message in messages[index + 1 :]
