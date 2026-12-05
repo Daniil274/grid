@@ -327,7 +327,11 @@ def test_the_trace_names_an_attachment_without_keeping_its_data():
     big = ToolOutputFileContent(file_data=data_url("audio/wav", WAV * 5000), filename="note.wav")
     payload = normalize_payload([ToolOutputText(text="📎 note.wav"), big], tool="file_read")
 
-    assert "note.wav (audio/wav) - sent to the model" in payload["raw_text"]
+    # Text parts carry the whole source here, so no second copy is kept as
+    # ``raw_text``; the client joins the parts.
+    text = "\n\n".join(part["data"] for part in payload["parts"] if part.get("kind") == "text")
+    assert "note.wav (audio/wav) - sent to the model" in text
+    assert "raw_text" not in payload
     assert len(json.dumps(payload)) < 2000
 
 
