@@ -186,7 +186,14 @@ test("saving an edited task patches only the fields that changed", async () => {
   const [form] = page.dialog.el.querySelectorAll("form");
   await form.listeners.submit[0]({ preventDefault() {} });
 
-  assert.deepEqual(patches, [{ id: "bd-1", patch: { title: "Alpha v2" } }]);
+  // Every write carries the action key the server's journal deduplicates on
+  // (web_chat/js/tasks/mutations.js); the edited fields are all that is sent
+  // besides it.
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].id, "bd-1");
+  const { request_id, ...fields } = patches[0].patch;
+  assert.match(request_id, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  assert.deepEqual(fields, { title: "Alpha v2" });
 });
 
 test("closing a task records the reason through the API", async () => {
