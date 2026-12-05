@@ -6,7 +6,7 @@
  * Run with the rest of the UI tests: `node --test tests/*.test.mjs`.
  */
 
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 
 import { installFakeDom } from "./fake_dom.mjs";
@@ -21,6 +21,21 @@ const { createTranscript } = await import("../web_chat/js/ui/transcript.js");
 const { createReasoningPanel } = await import("../web_chat/js/ui/reasoning.js");
 
 let clock = 0;
+
+// A started turn keeps its panels' clocks ticking until the view is cleared.
+// Without requestAnimationFrame (the fake DOM) a tick is a 16 ms setTimeout, so
+// a view left live at a test's end held the process open after every test had
+// passed. Every view is cleared once its test is over.
+const views = [];
+afterEach(() => {
+  for (const view of views.splice(0)) view.clear();
+});
+
+const createView = (options) => {
+  const view = createActivityView(options);
+  views.push(view);
+  return view;
+};
 
 /** One step frame of a live turn, as web_chat/trace.py puts it on the wire. */
 const step = (id, fields = {}) => ({
@@ -75,7 +90,7 @@ const stepTitles = (root) => root.findAll("step").map((row) =>
   row.find("step__messageText")?.textContent ?? row.find("step__title")?.textContent ?? "");
 
 test("only public messages and statuses reach the stream", () => {
-  const view = createActivityView();
+  const view = createView();
   assert.equal(view.add(event("e1", { kind: "report", visibility: "internal", content: "think", step_id: "s1" })), false);
   assert.equal(view.add(event("e2", { kind: "status", visibility: "internal", content: "Read secrets.env", step_id: "s2" })), false);
   assert.equal(view.add({ kind: "message", visibility: "public" }), false);
@@ -86,7 +101,7 @@ test("only public messages and statuses reach the stream", () => {
 });
 
 test("narration is prose, work is the main panel, and the answer is not drawn twice", () => {
-  const view = createActivityView();
+  const view = createView();
   view.apply([
     event("e1", { step_id: "s2", author: "coder", content: "Reading **the** diff." }),
     event("e2", { kind: "status", step_id: "s3", content: "Ran the tests" }),
@@ -105,7 +120,7 @@ test("narration is prose, work is the main panel, and the answer is not drawn tw
 });
 
 test("the activity view escapes what the agent wrote", () => {
-  const view = createActivityView();
+  const view = createView();
   view.add(event("e1", { step_id: "s1", content: "<script>alert(1)</script>" }));
   const html = view.el.find("msg__activityText").innerHTML;
   assert.equal(html.includes("<script"), false);
@@ -113,7 +128,7 @@ test("the activity view escapes what the agent wrote", () => {
 });
 
 test("messages and full execution panels alternate, and late updates stay in their segment", () => {
-  const view = createActivityView();
+  const view = createView();
   view.apply([
     event("e1", { step_id: "s1", content: "I will inspect the configuration." }),
     event("e2", { kind: "status", step_id: "s2", content: "Read config.yaml" }),
@@ -136,7 +151,7 @@ test("messages and full execution panels alternate, and late updates stay in the
 });
 
 test("each live message closes its execution panel and the next step opens another", () => {
-  const view = createActivityView();
+  const view = createView();
   view.start();
   view.upsert(step("s1", { title: "Read config.yaml", status: "running" }));
   const first = view.el.find("reasoning");
@@ -166,7 +181,7 @@ test("each live message closes its execution panel and the next step opens anoth
 });
 
 test("a sub-agent's work after a message is drawn after it, not in the block before", () => {
-  const view = createActivityView();
+  const view = createView();
   view.start();
   view.upsert(step("a1", { kind: "agent", title: "coder", status: "running" }));
   view.upsert(step("c1", { title: "Read app.py", parent_id: "a1" }));
@@ -183,7 +198,7 @@ test("a sub-agent's work after a message is drawn after it, not in the block bef
   assert.deepEqual(stepTitles(second), ["Grep symbols"]);
 
   // The same trace reloaded lays the stream out exactly the same way.
-  const stored = createActivityView();
+  const stored = createView();
   stored.hydrate([
     step("a1", { kind: "agent", title: "coder", at_ms: 0, status: "running" }),
     step("c1", { title: "Read app.py", parent_id: "a1", at_ms: 10 }),
@@ -219,7 +234,7 @@ test("a message before a call survives the answer, final output and reconnect", 
 });
 
 test("live message steps and stored events share one prose block", () => {
-  const view = createActivityView();
+  const view = createView();
   view.start();
   assert.equal(view.upsert(step("s2", { kind: "message", body: "Reading it now." })), true);
   assert.equal(view.observeStep(step("s2", { kind: "message", body: "Reading it now." })), true);
@@ -241,14 +256,14 @@ test("narration without an author takes the agent the turn was routed to", () =>
 test("full trace prose is never replaced by a capped public event", () => {
   const full = `begin ${"x".repeat(20_100)} end`;
   const capped = full.slice(0, 20_000);
-  const view = createActivityView();
+  const view = createView();
   view.start();
   view.upsert(step("m1", { kind: "message", body: full }));
   view.add(event("e1", { step_id: "m1", content: capped }));
   assert.ok(view.el.find("msg__activityText").innerHTML.includes(full));
   view.finish();
 
-  const stored = createActivityView();
+  const stored = createView();
   stored.apply([event("e1", { step_id: "m1", content: capped })]);
   stored.hydrate([step("m1", { kind: "message", body: full })]);
   assert.ok(stored.el.find("msg__activityText").innerHTML.includes(full));
@@ -260,7 +275,7 @@ test("plan updates after a message reuse the turn's one plan card", () => {
     title: "Plan",
     plan: { tasks: [{ id: "a", key: "", title, state: "ready", depends_on: [], turn: true }], total: 1 },
   });
-  const view = createActivityView();
+  const view = createView();
   view.start();
   view.upsert(plan("p1", "Research"));
   view.upsert(step("s1", { title: "Read config.yaml" }));
@@ -273,7 +288,7 @@ test("plan updates after a message reuse the turn's one plan card", () => {
 });
 
 test("each live segment reports its own usage, not the whole turn's", () => {
-  const view = createActivityView();
+  const view = createView();
   view.start();
   view.upsert(step("s1", { title: "First", tokens_in: 2, tokens_out: 1 }));
   view.upsert(step("m1", { kind: "message", body: "First stage done." }));
@@ -287,7 +302,7 @@ test("each live segment reports its own usage, not the whole turn's", () => {
 });
 
 test("one-block mode puts public messages in the full reasoning timeline", () => {
-  const view = createActivityView({ mode: "combined" });
+  const view = createView({ mode: "combined" });
   view.start();
   view.upsert(step("s1", { title: "Read config.yaml" }));
   view.upsert(step("m1", { kind: "message", title: "Narration", body: "Reading the config." }));
@@ -341,7 +356,7 @@ test("execution mode control lives in the assistant message actions", () => {
 });
 
 test("switching modes reprojects existing steps and the live turn", () => {
-  const view = createActivityView();
+  const view = createView();
   view.start();
   view.upsert(step("s1", { title: "Read config.yaml" }));
   view.upsert(step("m1", { kind: "message", title: "Narration", body: "Reading the config." }));
@@ -363,7 +378,7 @@ test("switching modes reprojects existing steps and the live turn", () => {
 });
 
 test("stored trace and events rebuild one chronological stream without duplicates", () => {
-  const view = createActivityView();
+  const view = createView();
   const replay = [
     event("e1", { step_id: "s2", author: "coder", content: "Read the config." }),
     event("e2", { kind: "status", step_id: "s1", content: "Read config.yaml" }),
@@ -392,7 +407,7 @@ test("stored trace and events rebuild one chronological stream without duplicate
 });
 
 test("the latest stored status wins without changing its stream position", () => {
-  const view = createActivityView();
+  const view = createView();
   const replay = [
     event("running", { kind: "status", step_id: "s1", content: "Run tests", status: "running" }),
     event("error", { kind: "status", step_id: "s1", content: "Run tests", status: "error" }),
@@ -404,7 +419,7 @@ test("the latest stored status wins without changing its stream position", () =>
 });
 
 test("stored execution segments retain lazy payload loading", async () => {
-  const view = createActivityView();
+  const view = createView();
   const loaded = [];
   view.hydrate([step("s1", { title: "Read app.py", lazy: true })], {
     loadStep: async (id) => {
@@ -476,7 +491,7 @@ test("the public list keeps order and drops duplicates by step", () => {
 });
 
 test("a child's explicit public commentary keeps its author and is drawn once", () => {
-  const view = createActivityView();
+  const view = createView();
   const live = event("child-1", {
     step_id: "s-child-1",
     author: "researcher",
@@ -501,7 +516,7 @@ test("a child's public commentary does not also remain inside its execution repo
     content: "Checking the router.",
     at_ms: 1,
   });
-  const view = createActivityView();
+  const view = createView();
   view.apply([commentary]);
   view.hydrate([
     step("a1", { kind: "agent", title: "researcher", at_ms: 0 }),
@@ -514,7 +529,7 @@ test("a child's public commentary does not also remain inside its execution repo
 });
 
 test("a child's internal output, report and thinking are never public", () => {
-  const view = createActivityView();
+  const view = createView();
   for (const internal of [
     { id: "r1", kind: "report", visibility: "internal", parent_id: "call-1", content: "private thinking" },
     { id: "r2", kind: "report", visibility: "internal", parent_id: "call-1", content: "sub-agent answer" },
@@ -531,7 +546,7 @@ test("a reloaded trace of unfinished work never invents a segment time", () => {
     step("s2", { title: "read_file", parent_id: "a1", status: "running", at_ms: 21_000, duration_ms: null }),
   ];
 
-  const view = createActivityView();
+  const view = createView();
   view.hydrate(work(), {});
   const headline = view.el.find("reasoning__headline").textContent;
   assert.doesNotMatch(headline, /Worked for/);
@@ -543,14 +558,14 @@ test("a reloaded trace of unfinished work never invents a segment time", () => {
 });
 
 test("a stored message shows the turn duration it recorded", () => {
-  const view = createActivityView();
+  const view = createView();
   view.hydrate([step("s1", { at_ms: 0, duration_ms: 10_000 })], { durationMs: 90_000 });
 
   assert.equal(view.el.find("reasoning__headline").textContent, "Worked for 1m 30s");
 });
 
 test("a live message before any work leaves no empty segment behind", () => {
-  const view = createActivityView();
+  const view = createView();
   view.start(80_000);
   view.upsert(step("m1", { kind: "message", body: "Stage two.", at_ms: 80_000 }));
   view.upsert(step("a1", { kind: "agent", title: "coder", status: "done", at_ms: 85_000, duration_ms: 5_000 }));
@@ -567,7 +582,7 @@ test("live and reloaded history agree on a narration-first segment", () => {
   let now = 0;
   Date.now = () => now;
   try {
-    const live = createActivityView();
+    const live = createView();
     live.start(0);
     now = 60_000;
     live.upsert(step("m1", { kind: "message", body: "On it.", at_ms: 60_000 }));
@@ -577,7 +592,7 @@ test("live and reloaded history agree on a narration-first segment", () => {
     const liveHeadline = live.el.find("reasoning__headline").textContent;
     assert.equal(liveHeadline, "Worked for 1m");
 
-    const stored = createActivityView();
+    const stored = createView();
     stored.hydrate([
       step("m1", { kind: "message", body: "On it.", at_ms: 60_000, duration_ms: 0 }),
       step("a1", { kind: "agent", title: "coder", status: "done", at_ms: 60_000, duration_ms: 60_000 }),
@@ -593,7 +608,7 @@ test("live and reloaded history agree on every narrated segment", () => {
   let now = 0;
   Date.now = () => now;
   try {
-    const live = createActivityView();
+    const live = createView();
     live.start(0);
     live.upsert(step("s1", { title: "first", at_ms: 0, duration_ms: 10_000 }));
     now = 10_000;
@@ -605,7 +620,7 @@ test("live and reloaded history agree on every narrated segment", () => {
     const liveHeadlines = live.el.findAll("reasoning__headline").map((node) => node.textContent);
     assert.deepEqual(liveHeadlines, ["Worked for 10s", "Worked for 1m 50s"]);
 
-    const stored = createActivityView();
+    const stored = createView();
     stored.hydrate([
       step("s1", { title: "first", at_ms: 0, duration_ms: 10_000 }),
       step("m1", { kind: "message", body: "Middle.", at_ms: 10_000, duration_ms: 0 }),
@@ -619,7 +634,7 @@ test("live and reloaded history agree on every narrated segment", () => {
 });
 
 test("overlapping calls are timed by their segment, not by a sum", () => {
-  const view = createActivityView();
+  const view = createView();
   view.hydrate([
     step("t1", { title: "first", at_ms: 0, duration_ms: 30_000 }),
     step("t2", { title: "second", at_ms: 10_000, duration_ms: 30_000 }),
@@ -631,7 +646,7 @@ test("overlapping calls are timed by their segment, not by a sum", () => {
 });
 
 test("a step that began after the page's elapsed shows no false zero before attached", () => {
-  const view = createActivityView();
+  const view = createView();
   view.start(10_000);
   view.upsert(step("a1", { kind: "agent", title: "coder", status: "running", at_ms: 40_000, duration_ms: null }));
   assert.equal(view.el.find("step__foldTime").textContent, "");
@@ -642,7 +657,7 @@ test("a step that began after the page's elapsed shows no false zero before atta
 });
 
 test("a legacy message without a real at_ms never zeroes the segment before it", () => {
-  const view = createActivityView();
+  const view = createView();
   view.hydrate([
     step("t", { title: "read_file", at_ms: 5_000, duration_ms: 1_000 }),
     step("m", { kind: "message", body: "Done.", at_ms: 0, duration_ms: 0 }),
@@ -654,7 +669,7 @@ test("a legacy message without a real at_ms never zeroes the segment before it",
 });
 
 test("a stopped segment keeps the interval it ran and its failure", () => {
-  const view = createActivityView();
+  const view = createView();
   view.hydrate([
     step("t", { title: "bash_tool", status: "error", tone: "error", at_ms: 0, duration_ms: 1_000 }),
     step("m", { kind: "message", body: "Stopped.", at_ms: 1_000, duration_ms: 0 }),
