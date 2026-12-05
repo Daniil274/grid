@@ -1274,7 +1274,10 @@ class TurnRunner:
                     if not retriable:
                         progress.recorded_failure = True
                         raise AgentError(f"Agent execution failed: {exc}") from exc
-                    if saved != session_mark:
+                    # Against the mark this attempt started from (the imported
+                    # session_mark function is not a mark: compared with one, it
+                    # never reads as equal, so every retry resumed).
+                    if saved != attempt_mark:
                         run_input = Interruption(
                             reason=StopReason.ERROR,
                             task="",
