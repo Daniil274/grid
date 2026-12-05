@@ -442,6 +442,9 @@ export function createTranscript({
             // The turn's ending context size, stored with the answer: a
             // reload shows the same number the live "done" frame showed.
             contextTokens: message.context_tokens ?? null,
+            // The model that answered, stored with the answer: the chip of
+            // the live "model" frames, shown again after a reload.
+            answerModel: message.answer_model ?? null,
           });
           handle.reasoning?.hydrate(message.trace, {
             loadStep: loadStep && message.id ? (stepId) => loadStep(message.id, stepId) : null,
@@ -515,6 +518,7 @@ export function createTranscript({
       handles.forEach((handle, index) => handle.adopt({
         id: stored[index].id, versions: stored[index].versions, checkpoint: stored[index].checkpoint ?? null,
         events: stored[index].events ?? [], contextTokens: stored[index].context_tokens ?? null,
+        answerModel: stored[index].answer_model ?? null,
       }));
       return true;
     },

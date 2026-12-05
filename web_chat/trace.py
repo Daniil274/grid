@@ -173,6 +173,10 @@ class Step:
     #: The model response (generation) this step belongs to, when the
     #: provider confirmed one with ``response.created``; ``None`` = unknown.
     generation_id: Optional[str] = None
+    #: The host ran this call before the model was asked (auto_run_tools,
+    #: init_tools): not the model's work, so it belongs to no generation and
+    #: takes no model usage; the page shows such calls in a block of their own.
+    startup: bool = False
     tool: str = ""  # the tool a ``tool`` or ``agent`` step called, as titled
     tokens_in: int = 0  # prompt tokens of the model responses this step spent
     tokens_out: int = 0  # completion tokens of the model responses this step spent
@@ -196,6 +200,7 @@ class Step:
             "policy": self.policy,
             "parent_id": self.parent_id,
             "generation_id": self.generation_id,
+            "startup": self.startup,
             "tool": self.tool,
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
@@ -488,11 +493,18 @@ class TraceRecorder:
         reported: a call row written before its response completed still shows
         what the response spent. With no confirmed generation the legacy
         ``parent_id`` bucket applies, unchanged.
+
+        A ``startup`` step (a tool the host ran before the model was asked)
+        belongs to no generation whatever is current, and takes no pending
+        usage: the model did not make that call.
         """
         parent_id = fields.get("parent_id")
-        generation_id = fields.get("generation_id") or self._generation.get(parent_id)
+        startup = bool(fields.pop("startup", False))
+        generation_id = None if startup else (fields.get("generation_id") or self._generation.get(parent_id))
         fields["generation_id"] = generation_id
-        if generation_id is None:
+        if startup:
+            fields["startup"] = True
+        elif generation_id is None:
             pending = self._pending_usage.get(parent_id)
             if pending:
                 fields["tokens_in"] = fields.get("tokens_in", 0) + pending[0]
@@ -636,7 +648,7 @@ class TraceRecorder:
         model wrote it - and takes that response's tokens now, as a step
         opening after the response would (:meth:`open`). A step whose
         generation's tokens are already on it takes nothing twice."""
-        if step.generation_id is not None:
+        if step.startup or step.generation_id is not None:
             self._credit_generation(step, step.generation_id)
             return
         pending = self._pending_usage.get(step.parent_id)
@@ -724,6 +736,13 @@ def normalize_steps(events: Iterable[Any]) -> list[dict[str, Any]]:
         if not isinstance(event, dict):
             continue
         if {"id", "kind", "at_ms"} <= event.keys():
+            # A set-up call saved before the ``startup`` mark names itself
+            # only by the observer's fixed subtitle; that exact subtitle on
+            # a tool row is the old explicit mark. It never was the model's
+            # call, so it keeps no generation either.
+            if not event.get("startup") and event.get("kind") == StepKind.TOOL.value \
+                    and event.get("subtitle") == "set-up step":
+                event = {**event, "startup": True, "generation_id": None}
             steps.append(event)
             continue
         legacy_kind = str(event.get("kind") or "")

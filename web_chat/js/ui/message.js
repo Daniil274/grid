@@ -179,12 +179,16 @@ function contextSize(tokens) {
  *   events the server stored with the message (`message.events`)
  * @param {?number} [options.contextTokens] assistant messages only: the prompt
  *   size of the turn's last model call, shown beside the actions
+ * @param {?{key: string, from: ?string}} [options.answerModel] assistant messages
+ *   only: the model that answered the turn as the server stored it with the
+ *   answer (`message.answer_model`), the chip the live "model" frames showed
  */
 export function createMessage({
   role, content = "", author = "", timestamp, onEdit, onSpeak, onReport, onContinue, onSwitchVersion, onDelete, onFork,
   onRetry, onContinueInNewChat, onRestore, kind = null, compaction = null, context = null, images = [], messageId = null, versions = null,
   checkpoint = null, events = [], executionMode = "segmented", onExecutionModeToggle = null,
   ui = [], origin = null, onUiSave = null, onUiSubmit = null, contextTokens = null, readOnly = false,
+  answerModel = null,
 }) {
   if (kind === "continuation") return createContinuationMarker({ timestamp });
   if (kind === "compaction") return createCompactionMarker({ timestamp, compaction });
@@ -388,6 +392,9 @@ export function createMessage({
         ? `Answered by ${name} after ${from} could not take this request`
         : `The model that answered this turn: ${name}`;
   };
+  // A stored answer names its model again: a reload shows the chip the live
+  // frames showed, a switch included.
+  if (answerModel?.key) setModel(answerModel.key, answerModel.from ?? null);
   // "‹ 2/3 ›": the versions of an edited message, each in its own branch.
   const switcher = h("span.msg__versions");
   let currentVersions = null;
@@ -561,7 +568,7 @@ export function createMessage({
       showCheckpoint(next);
     },
 
-    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens }) {
+    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens, answerModel: nextAnswerModel }) {
       storedId = nextId ?? storedId;
       // A block shown during the live turn could not reach the server yet;
       // now that the answer has an id its buttons and saves can work.
@@ -571,6 +578,7 @@ export function createMessage({
       // A reconnect redraws nothing twice: the activity view dedupes by step.
       if (nextEvents?.length) activity?.apply(nextEvents);
       if (nextContextTokens) setContextTokens(nextContextTokens);
+      if (nextAnswerModel?.key) setModel(nextAnswerModel.key, nextAnswerModel.from ?? null);
       refreshSpeak();
     },
 

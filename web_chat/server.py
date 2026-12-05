@@ -377,6 +377,27 @@ SECURITY_HEADERS = {
 }
 
 
+def stored_answer_model(message: Any) -> Optional[dict[str, Any]]:
+    """The model that answered a turn, as a stored message carries it.
+
+    The turn keeps ``answer_model`` - ``{"key", "from"}``, the model that
+    answered and, after a switch, the one it left - beside its trace, so a
+    page that reads the chat later shows the chip the live ``model`` frames
+    showed. Only a record with a key is an answer's model; a ``from`` that is
+    no name, or is the key itself, is no switch. Anything else is absent: the
+    chat shows nothing rather than a made-up label.
+    """
+    raw = (getattr(message, "metadata", None) or {}).get("answer_model")
+    if not isinstance(raw, dict):
+        return None
+    key = raw.get("key")
+    if not isinstance(key, str) or not key.strip():
+        return None
+    origin = raw.get("from")
+    switched = isinstance(origin, str) and origin.strip() and origin != key
+    return {"key": key, "from": origin if switched else None}
+
+
 def _revision_view(manager: Any, context_id: str) -> dict[str, Any]:
     """What a conversation is pinned to, for the history API (secret-free)."""
     from core import revisions
@@ -2081,6 +2102,10 @@ class WebChatServer:
                 # its trace (an older chat replays unchanged). Internal reports and
                 # thinking never pass this gate (web_chat.observer.public_events).
                 message["events"] = public_message_events(stored)
+                # The model that answered the turn, stored with its answer
+                # (web_chat.session._persist_trace): the chip the live "model"
+                # frames showed, for a page that reads the chat afterwards.
+                message["answer_model"] = stored_answer_model(stored)
                 # The request of a turn that changed files: Restore goes back to before it.
                 turn_id = (stored.metadata or {}).get("turn_id")
                 kept = checkpoints.get(turn_id) if message["role"] == "user" and turn_id else None

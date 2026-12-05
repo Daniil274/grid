@@ -899,6 +899,14 @@ class WebStreamObserver:
         # ``response.created``, or its steps keep ``generation_id = None``.
         self._generation_stale = False
         self._model_key: Optional[str] = None
+        # The model the turn started on: the ``from`` of its answer's chip when
+        # the answer came from another key.
+        self._first_model_key: Optional[str] = None
+        # A nested view (``nested``) narrates a sub-agent: its model is never
+        # the answer's, so it names no chip and keeps no answer model of its
+        # own - it reads the turn's.
+        self._nested = False
+        self._answer_view = self
         # Rows of tools the host ran itself (auto_run_tools, init_tools), oldest first per tool.
         self._host_calls: dict[str, deque[Step]] = {}
 
@@ -1089,6 +1097,8 @@ class WebStreamObserver:
         # live UI and history.
         child._commentary_log = self.events if self.events is not None else self._commentary_log
         child._emit_event = self._emit_event
+        child._nested = True
+        child._answer_view = self._answer_view
         child._author_key = author_key or agent_label or ""
         child._calls_by_id = self._calls_by_id
         child._calls_in_order = self._calls_in_order
@@ -1279,16 +1289,25 @@ class WebStreamObserver:
     # -- tools the host runs (auto_run_tools, init_tools) -------------------
     def tool_call_started(
         self, agent_key: Optional[str], tool_name: str, arguments: Any = None,
-        *, call_id: Optional[str] = None,
+        *, call_id: Optional[str] = None, startup: bool = False,
     ) -> None:
-        """Show a tool the host runs before the model is asked as a trace row."""
+        """Show a tool the host runs before the model is asked as a trace row.
+
+        Only a configured ``auto_run_tools`` call passes ``startup=True``: that
+        row is the host's own set-up call. It joins no generation (the one
+        current under this parent is the model's answer, or the next one's),
+        takes no model usage, and the page shows these calls in a block of
+        their own. ``init_tools`` are the caller's (the model's or the
+        orchestrator's) calls and keep the ordinary generation rules.
+        """
         name = str(tool_name or "tool")
         subtitle = tool_subtitle(name, arguments)
         if subtitle is None:
             subtitle = clip(summarize(arguments, 160).replace("\n", " "), 120)
         step = self._recorder.open(
             StepKind.TOOL, tool_title(name, None) or name, parent_id=self._parent_id,
-            tool=name, subtitle=subtitle or "set-up step", detail=summarize(arguments),
+            tool=name, startup=startup,
+            subtitle=subtitle or ("set-up step" if startup else ""), detail=summarize(arguments),
             input_payload=normalize_payload(arguments, role="input", tool=name),
         )
         self._host_calls.setdefault(name, deque()).append(step)
@@ -1357,16 +1376,29 @@ class WebStreamObserver:
             from core.fallback_model import selected_model_key, take_selected_model_failures
 
             model_key = selected_model_key()
-            if model_key:
-                previous, self._model_key = self._model_key, model_key
-                same_model = previous == model_key
-                # Drain on every event: a failed key of the model that is
-                # already answering must be shown now, not attached to whatever
-                # model answers next. The list is empty on the usual event.
-                failures = take_selected_model_failures()
-                if failures:
-                    self._note_failures(failures, same_model=same_model)
-                if self._emit_event is not None and not same_model:
+            # Drain on every event: a failed key of the model that is
+            # already answering must be shown now, not attached to whatever
+            # model answers next. The list is empty on the usual event.
+            failures = take_selected_model_failures()
+            if failures:
+                self._note_failures(failures, same_model=model_key == self._model_key)
+            # The turn's selection is one record for the whole turn
+            # (core.fallback_model.ModelSelection), and a sub-agent's stream
+            # writes its key into it too. Only the turn's own raw model stream
+            # names the answering model: a nested view never speaks for the
+            # answer, and a view handling an item event (the tool events around
+            # a sub-agent's run) may be reading the sub-agent's key. The turn's
+            # own key is read again at its next raw event.
+            if (
+                model_key
+                and not self._nested
+                and isinstance(event, RawResponsesStreamEvent)
+            ):
+                previous = self._model_key
+                if self._first_model_key is None:
+                    self._first_model_key = model_key
+                self._model_key = model_key
+                if self._emit_event is not None and previous != model_key:
                     # ``from`` is the model the turn started on, or the one that
                     # failed this request: the page shows a switch, not a label.
                     self._emit_event({"type": "model", "key": model_key, "from": previous})
@@ -1377,6 +1409,20 @@ class WebStreamObserver:
         except Exception:  # never let a rendering bug abort a run
             logger.exception("Failed to process web stream event")
         return None
+
+    def answer_model(self) -> Optional[dict[str, Any]]:
+        """The model that answered the turn, for the answer's stored chip.
+
+        ``{"key", "from"}``: the model of the turn's own stream, and the one
+        it started on when the answer came from another key. None before the
+        turn's stream named a model. A nested view answers for its turn.
+        """
+        view = self._answer_view
+        key = view._model_key
+        if key is None:
+            return None
+        origin = view._first_model_key
+        return {"key": key, "from": origin if origin != key else None}
 
     # -- tool calls being written -----------------------------------------
     def _writing_key(self, item_id: Any, data: Any) -> tuple:

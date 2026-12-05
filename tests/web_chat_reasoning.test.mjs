@@ -80,12 +80,11 @@ test("a call turns into an agent block in place once its sub-agent starts", () =
   panel.upsert(step("s4", { title: "bash_tool", parent_id: "s2", status: "running", duration_ms: null }));
 
   const top = topList(panel);
-  // The finished call stands alone; the run still holds the working agent, so
-  // it stays last until that agent reports.
-  assert.deepEqual(titles(top), ["last", "Sequential calls"]);
-  const run = rows(top)[1];
-  assert.deepEqual(titles(agentList(run)), ["first", "coder"]);
-  assert.deepEqual(titles(agentList(rows(agentList(run))[1])), ["bash_tool"]);
+  // "last" has no generation of its own and came between the two: it ends the
+  // run for good, live and stored alike - the call before it stands alone,
+  // and the agent's block (still working) is read last until it reports.
+  assert.deepEqual(titles(top), ["first", "last", "coder"]);
+  assert.deepEqual(titles(agentList(rows(top)[2])), ["bash_tool"]);
 });
 
 test("a running sub-agent's block stays out of the way until the reader opens it", () => {
@@ -574,8 +573,10 @@ test("a public message stays out of the trace unless the panel shows them", () =
 
 test("with showPublicMessages a public message is one compact line in its place", () => {
   const panel = createReasoningPanel({ showPublicMessages: true });
-  panel.upsert(step("s1", { title: "read_file", generation_id: "g1" }));
-  panel.upsert(step("m1", { kind: "message", title: "Looking", body: "Reading the config." }));
+  const read = step("s1", { title: "read_file", generation_id: "g1" });
+  const said = step("m1", { kind: "message", title: "Looking", body: "Reading the config." });
+  panel.upsert(read);
+  panel.upsert(said);
   panel.upsert(step("s2", { title: "git.diff", generation_id: "g1" }));
 
   const list = topList(panel);
@@ -592,8 +593,9 @@ test("with showPublicMessages a public message is one compact line in its place"
   assert.equal(message.find("payload__label"), null);
   assert.equal(message.find("icon").querySelector("path").getAttribute("d"), ICONS.message);
 
-  // The server re-sending the message updates the line in place.
-  panel.upsert(step("m1", { kind: "message", body: "Read it: all good." }));
+  // The server re-sending the message (with its own time) updates the line in
+  // place, and it still parts the calls around it.
+  panel.upsert({ ...said, body: "Read it: all good." });
   assert.equal(rows(list).length, 3);
   assert.equal(message.find("step__messageText").textContent, "Read it: all good.");
 
@@ -939,5 +941,128 @@ test("a live turn groups only calls of one generation", () => {
   panel.upsert(step("c", { title: "bash_tool", at_ms: 300, duration_ms: 50, generation_id: "g1" }));
   // "b" closed the g1 run; "c" is another g1 response and stays on its own.
   assert.deepEqual(titles(topList(panel)), ["read_file", "grep", "bash_tool"]);
+  panel.finish(400);
+});
+
+// -- one grouping for a live turn and a stored trace ----------------------
+
+const stored = (steps) => {
+  const panel = createReasoningPanel();
+  panel.hydrate(steps, { durationMs: 1_000 });
+  return panel;
+};
+const calls = () => [
+  step("a", { title: "read_file", at_ms: 100, duration_ms: 50, generation_id: "g1", tokens_in: 100, tokens_out: 5 }),
+  step("b", { title: "grep", at_ms: 200, duration_ms: 50, generation_id: "g1", tokens_in: 100, tokens_out: 5 }),
+];
+
+test("a live turn and the stored trace group the same calls the same way", () => {
+  const live = createReasoningPanel();
+  live.start();
+  for (const next of calls()) live.upsert(next);
+  live.finish(400);
+  const history = stored(calls());
+  assert.deepEqual(titles(topList(live)), ["Sequential calls"]);
+  assert.deepEqual(titles(topList(history)), ["Sequential calls"]);
+  assert.equal(rows(agentList(rows(topList(live))[0])).length, 2);
+  assert.equal(rows(agentList(rows(topList(history))[0])).length, 2);
+  assert.equal(rows(topList(history))[0].find("step__subtitle").textContent, "2 calls: read_file, grep");
+});
+
+test("a generation known late still groups its calls", () => {
+  const panel = createReasoningPanel();
+  panel.start();
+  const [a, b] = calls();
+  // The first call's row is written before the response confirms its id.
+  panel.upsert({ ...a, generation_id: null });
+  panel.upsert(b);
+  assert.deepEqual(titles(topList(panel)), ["read_file", "grep"]);
+  panel.upsert(a);
+  assert.deepEqual(titles(topList(panel)), ["Sequential calls"]);
+  assert.equal(rows(agentList(rows(topList(panel))[0])).length, 2);
+  panel.finish(400);
+});
+
+test("a call that ends lets the next one join the run", () => {
+  const panel = createReasoningPanel();
+  panel.start();
+  const [a, b] = calls();
+  panel.upsert({ ...a, status: "running", duration_ms: null });
+  panel.upsert({ ...b, status: "running", duration_ms: null });
+  // While the first runs, the second may be running beside it: no run yet.
+  assert.deepEqual(titles(topList(panel)), ["read_file", "grep"]);
+  panel.upsert(a);
+  assert.deepEqual(titles(topList(panel)), ["Sequential calls"]);
+  panel.upsert(b);
+  const run = rows(topList(panel))[0];
+  assert.equal(run.dataset.status, "done");
+  assert.equal(run.find("step__timing").textContent, "150ms");
+  panel.finish(400);
+});
+
+test("a run keeps what the reader opened while its calls change", () => {
+  const panel = createReasoningPanel();
+  panel.start();
+  const [a, b] = calls();
+  panel.upsert(a);
+  panel.upsert(b);
+  const run = rows(topList(panel))[0];
+  run.find("step__head").click();
+  assert.ok(run.classList.contains("is-open"));
+  panel.upsert({ ...b, status: "error", tone: "error" });
+  // The same run, the same block: still open, now saying what failed.
+  assert.equal(rows(topList(panel))[0], run);
+  assert.ok(run.classList.contains("is-open"));
+  assert.equal(run.dataset.status, "error");
+  panel.finish(400);
+});
+
+test("the plan parts the runs of a stored trace as it does live", () => {
+  const [a, b] = calls();
+  const plan = step("p", { kind: "plan", title: "Update plan", at_ms: 150, duration_ms: 10, plan: { tasks: [] } });
+  const history = stored([a, plan, b]);
+  assert.deepEqual(titles(topList(history)), ["read_file", "grep"]);
+  const live = createReasoningPanel();
+  live.start();
+  for (const next of [a, plan, b]) live.upsert(next);
+  assert.deepEqual(titles(topList(live)), ["read_file", "grep"]);
+  live.finish(400);
+});
+
+// -- the host's own calls (start-up) ---------------------------------------
+
+test("the host's set-up calls are a block of their own, apart from the model's", () => {
+  const setup = [
+    step("u1", { title: "Load workspace", at_ms: 10, duration_ms: 5, startup: true }),
+    step("u2", { title: "Warm agent", at_ms: 20, duration_ms: 5, startup: true }),
+  ];
+  const history = stored([...setup, ...calls()]);
+  const top = rows(topList(history));
+  assert.deepEqual(titles(topList(history)), ["Set-up calls", "Sequential calls"]);
+  assert.equal(top[0].dataset.tool, undefined);
+  assert.equal(top[0].find("step__icon").dataset.path, ICONS.prepare);
+  assert.deepEqual(titles(agentList(top[0])), ["Load workspace", "Warm agent"]);
+  assert.match(top[0].find("step__subtitle").textContent, /2 calls: Load workspace, Warm agent/);
+  // Only the model's response is usage; the block of set-up calls has none.
+  assert.equal(top[0].find("step__usage").textContent, "");
+  assert.equal(top[1].find("step__usage").textContent, "↑100 ↓5");
+  // No set-up call stands beside its block as well.
+  assert.equal(top.length, 2);
+  const live = createReasoningPanel();
+  live.start();
+  for (const next of [...setup, ...calls()]) live.upsert(next);
+  assert.deepEqual(titles(topList(live)), ["Set-up calls", "Sequential calls"]);
+  live.finish(400);
+});
+
+test("a lone set-up call is a row of its own until a second one comes", () => {
+  const panel = createReasoningPanel();
+  panel.start();
+  panel.upsert(step("u1", { title: "Warm agent", at_ms: 10, duration_ms: 5, startup: true }));
+  assert.deepEqual(titles(topList(panel)), ["Warm agent"]);
+  panel.upsert(step("u2", { title: "Load workspace", at_ms: 20, duration_ms: 5, startup: true }));
+  assert.deepEqual(titles(topList(panel)), ["Set-up calls"]);
+  panel.remove("u2");
+  assert.deepEqual(titles(topList(panel)), ["Warm agent"]);
   panel.finish(400);
 });

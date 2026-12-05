@@ -1380,6 +1380,11 @@ class AgentTurn:
     def _snapshot_frames(self) -> list[dict[str, Any]]:
         """What a socket attaching now needs: the state, not how it was reached."""
         frames = [dict(note) for note in self._notes]
+        # The chip of the answer, as the live "model" frames showed it: the
+        # state, not the switches that reached it.
+        answer_model = self._observer.answer_model()
+        if answer_model:
+            frames.append({"type": "model", **answer_model})
         for step in self._recorder.snapshot():
             frames.append({"type": "step", "step": slim_step(step)})
         if self._answer:
@@ -1513,6 +1518,7 @@ class AgentTurn:
                 when=lambda last: last.role == "user",
             )
         ui_blocks = self._observer.ui_blocks()
+        answer_model = self._observer.answer_model()
         # What the model saw in its last call of the turn - the context the
         # answer was written at; history shows it beside the message.
         context_tokens = self._recorder.last_input_tokens
@@ -1555,6 +1561,8 @@ class AgentTurn:
                 # hold (web_chat.ui_state): beside the answer, not in a tool
                 # payload compaction may drop, so a reload shows them again.
                 **({"ui": ui_blocks} if ui_blocks else {}),
+                # The model that answered, for the chip history shows.
+                **({"answer_model": answer_model} if answer_model else {}),
                 **({"context_tokens": context_tokens} if context_tokens > 0 else {}),
                 # The answering response's own boundary, stored beside the
                 # trace so a reload shows the same TTFT the live block did.

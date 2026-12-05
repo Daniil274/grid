@@ -522,7 +522,9 @@ function taskText(detail) {
  */
 const isParallelStep = (step) => step.tool === "parallel" || step.title === "Parallel calls";
 /** A run of calls the panel gathered itself, by the same rules a parallel batch is shown. */
-const isSequenceStep = (step) => step.tool === "sequence";
+const isSequenceStep = (step) => step.tool === "sequence" || step.tool === "startup";
+/** The block of calls the host ran before the model was asked (set-up). */
+const isStartupStep = (step) => step.tool === "startup";
 /** A block that holds calls and shows no task or report of its own. */
 const isBatchStep = (step) => isParallelStep(step) || isSequenceStep(step);
 
@@ -653,7 +655,7 @@ function createAgentRow(step, turnStart, load = null) {
   const renderBatch = () => {
     if (!isBatchStep(current)) return;
     timeline.order();
-    setGlyph(glyph, batchIcon(current, timeline.rows));
+    setGlyph(glyph, isStartupStep(current) ? ICONS.prepare : batchIcon(current, timeline.rows));
   };
 
   const update = (next) => {
@@ -847,31 +849,52 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
    * starts after the one before it ended - are the same thing to read: one
    * line that opens into its calls, not a list the reader scrolls past. The
    * response's id is the boundary: calls without one, or of another response,
-   * never join. The grouping is the panel's: it holds for a live turn and for
-   * a stored trace alike, and the wire stays flat.
+   * never join. The calls the host ran before the model was asked
+   * (`startup`) are set apart the same way: one block of their own, never
+   * among the model's calls, and never a share of the model's usage.
+   *
+   * The grouping is one calculation over a list's steps (`groupRuns`), made
+   * again whenever the list changes - a step added, updated or retracted, a
+   * late `generation_id`, a call that ended - so a live turn and a stored
+   * trace read the same. A run whose first call and kind are unchanged keeps
+   * its block, and with it what the reader opened; a call that leaves a run
+   * stands on its own again. The wire stays flat.
    */
-  const sequences = new Map();  // the open run per timeline
+  const runs = new Map();  // each list's runs, outermost order
+  // Steps the top list shows elsewhere (the plan card, a public message) and
+  // that still part the runs around them, as any other step does.
+  const planBarriers = new Map();
+  const hiddenBarriers = new Map();
   const CALL_KINDS = new Set(["tool", "agent", "mcp"]);
+  const STARTUP = "startup";
+  /** A call the host ran before the model was asked (``step.startup``, web_chat/trace.py). */
+  const isStartupCall = (step) => Boolean(step) && step.startup === true;
   /** The model response a call came from; a run holds only one response's calls. */
   const generationOf = (step) => {
+    if (isStartupCall(step)) return STARTUP;
     const id = step?.generation_id;
     return typeof id === "string" && id.trim() ? id : null;
   };
   /**
    * A call that may join a run: not a batch, not a thought or a message, and
-   * from a known model response. Two calls next to each other in time may be
-   * two responses; without a generation id nothing says they are one, so they
-   * stay rows of their own.
+   * from a known model response (or a marked set-up call). Two calls next to
+   * each other in time may be two responses; without a generation id nothing
+   * says they are one, so they stay rows of their own.
    */
   const isCall = (step) => Boolean(step) && CALL_KINDS.has(step.kind)
     && !isBatchStep(step) && Boolean(generationOf(step));
+  /** A call whose place in a run the trace states: one with a time. A set-up
+   *  call is known by its mark, so it needs no time. */
+  const timed = (call) => isStartupCall(call)
+    || (Number(call?.at_ms) > 0 || call?.duration_ms != null);
 
   /**
    * The usage a run reports: one generation counts once, however many of its
    * calls the run holds - every call of one model response carries that
    * response's usage, so adding the calls would count one answer twice. A
    * streaming call may carry an earlier, smaller reading of that usage; the
-   * latest one is the response's.
+   * latest one is the response's. A set-up call has no model usage of its
+   * own (the server gives it none), so its block reports none.
    */
   const runUsage = (calls) => {
     const byGeneration = new Map();
@@ -918,8 +941,8 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     return {
       id: open.id,
       kind: "agent",
-      title: "Sequential calls",
-      tool: "sequence",
+      title: open.startup ? "Set-up calls" : "Sequential calls",
+      tool: open.startup ? STARTUP : "sequence",
       status: running ? "running" : failed ? "error" : "done",
       subtitle: callSummary(calls),
       detail: "", body: "", refs: [],
@@ -933,7 +956,7 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     };
   };
 
-  /** Put a call inside the run's block, in place of its parent's list. */
+  /** Put a call inside the run's block, in place of its list. */
   const moveIntoRun = (open, id) => {
     const entry = index.get(id);
     if (!entry) return;
@@ -952,7 +975,7 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     first.row.root.replaceWith(row.root);
     open.origin.rows.delete(open.members[0]);
     open.origin.rows.set(open.id, row);
-    index.set(open.id, { row, timeline: open.origin, parentId: open.parentId });
+    index.set(open.id, { row, timeline: open.origin, home: open.origin, parentId: open.parentId, homeParent: open.parentId });
     open.container = row;
     for (const id of open.members) moveIntoRun(open, id);
     open.origin.order();
@@ -961,16 +984,19 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
   };
 
   const refreshRun = (open) => {
-    if (!open?.container) return;
     open.container.update(runStep(open));
     open.origin.order();
   };
 
-  /** The open run a call is part of, if any. */
-  const runOf = (id) => {
-    for (const open of sequences.values()) if (open.members.includes(id)) return open;
-    return null;
-  };
+  /** A run not yet shown. */
+  const newRun = (first, home) => ({
+    id: null,
+    parentId: first.step.parent_id ?? null,
+    startup: isStartupCall(first.step),
+    container: null,
+    members: [],
+    origin: home,
+  });
 
   /**
    * The overlap two calls of one run may still show, in milliseconds.
@@ -984,98 +1010,135 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
   const OVERLAP_SLACK_MS = 300;
 
   /**
-   * Whether another step of this list came or went between two calls.
+   * Whether another step came or went between two calls.
    *
-   * A run is one uninterrupted stretch of calls. A parallel batch that opens
-   * before a call and closes after it does not join the run (it is a batch),
-   * yet it sits across the list the whole time: when it ends between two
-   * calls, the work moved on and the next call is not their continuation.
+   * A run is one uninterrupted stretch of calls. Anything else of the list
+   * that started or ended between the previous call's end and the next one's
+   * start - a parallel batch, a sub-agent, a thought, a public message, the
+   * plan - says the work moved on, and the next call is not their continuation.
    */
-  const interruptedBetween = (list, members, from, to) => {
+  const interruptedBetween = (others, members, from, to) => {
     if (!(to > from)) return false;
-    for (const [id, row] of list.rows) {
-      if (members.includes(id)) continue;
-      const other = row.step();
-      // A plain call cannot come between two calls without starting or ending
-      // the run; what can is a block - a parallel batch, a sub-agent, the
-      // pre-model tree, the plan card.
-      if (!other || (!isContainerStep(other) && other.kind !== "plan")) continue;
-      const start = Number(other.at_ms);
+    for (const step of others) {
+      if (!step || members.includes(step.id)) continue;
+      // A call of a model response is read in its turn above: one that starts
+      // between two calls ends the run there. One that only ended between
+      // them ran beside the run's call, not between the two.
+      if (isCall(step) && !isStartupCall(step)) continue;
+      const start = Number(step.at_ms);
       if (!Number.isFinite(start)) continue;
       if (start > from && start < to) return true;
-      if (other.status === "running" || other.duration_ms == null) continue;
-      const ended = start + Number(other.duration_ms);
+      if (step.status === "running" || step.duration_ms == null) continue;
+      const ended = start + Number(step.duration_ms);
       if (ended > from && ended < to) return true;
     }
     return false;
   };
 
-  /**
-   * Where a call belongs: the open run, when it continues it, else a run of
-   * its own. A call that breaks the run (another kind of step, a batch, a
-   * call of another parent, a real overlap with the previous call, or work
-   * that ended between them) closes it.
-   */
-  const placeCall = (step, timeline) => {
-    const parent = step.parent_id ? index.get(step.parent_id)?.row.step() : null;
-    // A call with no time at all (an old trace) is left where it came: nothing
-    // says whether it ran before or after its neighbour.
-    const timed = (call) => Boolean(call) && (Number(call.at_ms) > 0 || call.duration_ms != null);
-    if (!isCall(step) || isBatchStep(parent ?? {}) || !timed(step)) {
-      closeRun(timeline);
-      return;
-    }
+  /** Whether `item` continues the open run: one kind, one response, no real overlap, nothing between. */
+  const continuesRun = (open, item, others) => {
+    const first = open[0].step;
+    const step = item.step;
+    if (isStartupCall(first) || isStartupCall(step)) return isStartupCall(first) && isStartupCall(step);
+    if (generationOf(first) !== generationOf(step)) return false;
+    const last = open.at(-1).step;
+    const endedAt = last.status !== "running" && last.duration_ms != null
+      ? (Number(last.at_ms) || 0) + Number(last.duration_ms)
+      : Infinity;
     const start = Number(step.at_ms) || 0;
-    const open = sequences.get(timeline);
-    if (open && open.parentId === (step.parent_id ?? null)
-      && open.generationId === generationOf(step)) {
-      const last = index.get(open.members.at(-1))?.row.step();
-      const endedAt = last && last.status !== "running" && last.duration_ms != null
-        ? (Number(last.at_ms) || 0) + Number(last.duration_ms)
-        : Infinity;
-      const from = Math.min(endedAt, start);
-      const to = Math.max(endedAt, start);
-      if (start + OVERLAP_SLACK_MS >= endedAt && !interruptedBetween(timeline, open.members, from, to)) {
-        open.members.push(step.id);
-        if (open.container) moveIntoRun(open, step.id);
-        else openRun(open);
-        refreshRun(open);
-        return;
+    if (!(start + OVERLAP_SLACK_MS >= endedAt)) return false;
+    return !interruptedBetween(others, [...open, item].map((member) => member.step.id), Math.min(endedAt, start), Math.max(endedAt, start));
+  };
+
+  /**
+   * The runs a list's steps make: `{step}` items in the order they started,
+   * and the steps the list shows elsewhere (`others`). Every call is read in
+   * turn: one that continues the open run joins it, anything else ends it. A
+   * run of one call is no run.
+   */
+  const groupRuns = (items, others = []) => {
+    // Not the panel's own clock of the same name: a call's place in time.
+    const callStart = (step) => Number(step.at_ms) || 0;
+    const sorted = [...items, ...others.map((step) => ({ step }))]
+      .sort((a, b) => callStart(a.step) - callStart(b.step));
+    const found = [];
+    let open = null;
+    const flush = () => {
+      if (open?.length > 1) found.push(open);
+      open = null;
+    };
+    for (const item of sorted) {
+      if (!isCall(item.step) || !timed(item.step)) {
+        flush();
+        continue;
+      }
+      if (open && continuesRun(open, item, sorted.map((other) => other.step))) {
+        open.push(item);
+        continue;
+      }
+      flush();
+      open = [item];
+    }
+    flush();
+    return found;
+  };
+
+  /**
+   * Show a list's runs as they are now. A run whose first call and kind did
+   * not change keeps its block (and the reader's folding of it) and takes or
+   * gives up calls in place; any other run is built anew, and a run with
+   * fewer than two calls left is gone, its call standing on its own again.
+   */
+  const regroup = (timeline) => {
+    if (!timeline) return;
+    const items = [];
+    for (const [id, entry] of index) {
+      if (entry.home !== timeline || isSequenceStep(entry.row.step())) continue;
+      items.push({ id, entry, step: entry.row.step() });
+    }
+    const others = timeline === top ? [...planBarriers.values(), ...hiddenBarriers.values()] : [];
+    const wanted = groupRuns(items, others);
+    const previous = runs.get(timeline) ?? [];
+    const placed = new Set(wanted.flat().map((member) => member.id));
+    const next = [];
+    const kept = new Set();
+    for (const members of wanted) {
+      const first = members[0];
+      const old = previous.find((run) => !kept.has(run) && run.members[0] === first.id
+        && Boolean(run.startup) === isStartupCall(first.step));
+      const run = old ?? newRun(first, timeline);
+      if (old) kept.add(old);
+      run.members = members.map((member) => member.id);
+      if (run.container) {
+        for (const id of run.members) moveIntoRun(run, id);
+        refreshRun(run);
+      } else {
+        openRun(run);
+      }
+      next.push(run);
+    }
+    // A call no run holds any more stands where it started.
+    for (const run of previous) {
+      for (const id of run.members) {
+        if (placed.has(id)) continue;
+        const entry = index.get(id);
+        if (!entry || entry.home !== timeline) continue;
+        entry.timeline.rows.delete(id);
+        timeline.rows.set(id, entry.row);
+        timeline.list.append(entry.row.root);
+        entry.timeline = timeline;
+        entry.parentId = entry.homeParent;
       }
     }
-    closeRun(timeline);
-    sequences.set(timeline, {
-      id: null,
-      parentId: step.parent_id ?? null,
-      generationId: generationOf(step),
-      container: null,
-      members: [step.id],
-      origin: timeline,
-    });
-  };
-
-  /** The run stops growing; a run that never reached two calls leaves none. */
-  const closeRun = (timeline) => {
-    const open = sequences.get(timeline);
-    if (open) sequences.delete(timeline);
-  };
-
-  /** A call left the run: with fewer than two it is a call again, not a group. */
-  const dissolveRun = (timeline) => {
-    const open = sequences.get(timeline);
-    if (!open?.container) return;
-    sequences.delete(timeline);
-    const rest = open.members[0] ? index.get(open.members[0]) : null;
-    if (rest) {
-      open.container.timeline.rows.delete(open.members[0]);
-      timeline.rows.set(open.members[0], rest.row);
-      timeline.list.append(rest.row.root);
-      rest.timeline = timeline;
-      rest.parentId = open.parentId;
+    for (const run of previous) {
+      if (kept.has(run)) continue;
+      run.container.root.remove();
+      run.origin.rows.delete(run.id);
+      index.delete(run.id);
     }
-    open.container.root.remove();
-    timeline.rows.delete(open.id);
-    index.delete(open.id);
+    if (next.length) runs.set(timeline, next); else runs.delete(timeline);
+    timeline.order();
+    for (const run of next) run.container.refresh();
   };
 
   return {
@@ -1155,8 +1218,9 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       if (step.kind === "plan") {
         // The plan is its own card, between what the agent did before it and
         // after: a run of calls never spans it.
-        closeRun(top);
         plan.update(step);
+        planBarriers.set(step.id, step);
+        regroup(top);
         return;
       }
       // A top-level message is public communication, not process: the message
@@ -1168,7 +1232,8 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       if (step.kind === "message" && !step.parent_id && !showPublicMessages) {
         // The sentence is shown elsewhere, but it still ends the run of calls
         // it was said between.
-        closeRun(top);
+        hiddenBarriers.set(step.id, step);
+        regroup(top);
         return;
       }
       root.hidden = false;
@@ -1183,16 +1248,13 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
         if (existing) existing.row.root.replaceWith(row.root);
         else timeline.list.append(row.root);
         timeline.rows.set(step.id, row);
-        index.set(step.id, { row, timeline, parentId: existing?.parentId ?? step.parent_id });
+        index.set(step.id, { row, timeline, home: existing?.home ?? timeline,
+          parentId: existing?.homeParent ?? step.parent_id, homeParent: existing?.homeParent ?? step.parent_id });
       }
-      // A new call joins the open run when it continues it; one that updates
-      // belongs to a run already, whose own line follows what its calls did.
-      if (existing) {
-        const run = runOf(step.id);
-        if (run) refreshRun(run);
-      } else {
-        placeCall(step, index.get(step.id).timeline);
-      }
+      // The list's runs are read again from its steps: a new call may join or
+      // end one, an updated one may have ended, changed its generation or
+      // its time - the run's own line follows what its calls did.
+      regroup(index.get(step.id).home);
       // Read in the order things ended: the call that finished last (or is
       // still running) is the last one, at every level of the panel.
       index.get(step.id).timeline.order();
@@ -1210,20 +1272,14 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       if (!entry) return;
       // A call inside a run takes its leave from the run's own line: with one
       // call left the group is gone and that call stands on its own again.
-      const run = entry.parentId ? index.get(entry.parentId) : null;
-      const runTimeline = run && isSequenceStep(run.row.step()) ? run.timeline : null;
+      const home = entry.home;
+      planBarriers.delete(id);
+      hiddenBarriers.delete(id);
       entry.row.root.remove();
       entry.timeline.rows.delete(id);
       const parents = [...ancestors(id)];
       index.delete(id);
-      if (runTimeline) {
-        const open = sequences.get(runTimeline);
-        if (open) {
-          open.members = open.members.filter((member) => member !== id);
-          if (open.members.length < 2) dissolveRun(runTimeline);
-          else refreshRun(open);
-        }
-      }
+      regroup(home);
       for (const block of parents) block.refresh();
       if (!index.size) root.hidden = true;
       renderHeadline();
@@ -1261,16 +1317,17 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
      */
     hydrate(steps, { loadStep = null, durationMs = null } = {}) {
       stepLoader = loadStep;
-      for (const step of steps ?? []) if (step.kind === "plan") plan.update(step);
       // A stored answer's plan starts folded; the transcript opens the newest.
       plan.setCollapsed(true);
-      steps = steps?.filter((step) => step.kind !== "plan");
-      if (!steps?.length) return;
+      steps = steps ?? [];
+      if (!steps.length) return;
+      // The plan is a step of the trace like any other: it is upserted (into
+      // its card) so that it still parts the runs around it, as it does live.
       for (const step of steps) this.upsert(step);
       // The last step listed may be a short one inside a block that ran on.
       // A block's children are counted inside it, not beside it.
       const ids = new Set(steps.map((step) => step.id));
-      const outermost = steps.filter((step) => !step.parent_id || !ids.has(step.parent_id));
+      const outermost = steps.filter((step) => step.kind !== "plan" && (!step.parent_id || !ids.has(step.parent_id)));
       const spent = (key) => outermost.reduce((total, step) => total + (Number(step[key]) || 0), 0);
       // Only the stored turn's own duration is a total: summing step intervals
       // is wrong (parallel calls overlap), and without a total the time stays

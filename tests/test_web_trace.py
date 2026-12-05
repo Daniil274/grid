@@ -1199,3 +1199,53 @@ def test_the_slim_wire_and_stored_copy_keep_a_steps_generation():
     light = slim_step(step)
     assert light["generation_id"] == "g2"
     assert light["lazy"] is True and "body" not in light
+
+
+# -- the host's own calls (start-up) ---------------------------------------
+
+
+def test_a_host_call_is_marked_startup_and_joins_no_generation_or_usage():
+    harness = Harness()
+    harness.feed(created(), completed(1200, 150))
+    harness.observer.tool_call_started("agent", "auto_run", {"tool": "ls"}, startup=True)
+    harness.observer.tool_call_finished("agent", "auto_run", "ok")
+    # A pending usage the next step under this parent would have claimed.
+    harness.recorder.record_usage({"input_tokens": 7, "output_tokens": 1})
+    harness.observer.tool_call_started("agent", "init", {"path": "."})
+    harness.observer.tool_call_finished("agent", "init", "ready")
+
+    auto_run, init = (slim_step(step) for step in harness.steps())
+    assert auto_run["tool"] == "auto_run" and init["tool"] == "init"
+    assert auto_run["startup"] is True and auto_run["generation_id"] is None
+    # Not the model's work: none of the model's usage, neither the
+    # generation's nor the pending bucket's.
+    assert (auto_run["tokens_in"], auto_run["tokens_out"]) == (0, 0)
+    # The caller's init_tools are an ordinary call: no mark, no legacy
+    # set-up subtitle, and it takes the pending usage like any other step.
+    assert init.get("startup") is not True and init["subtitle"] != "set-up step"
+    assert (init["tokens_in"], init["tokens_out"]) == (7, 1)
+    # The wire and the reload keep the mark where it was put.
+    wire = normalize_steps([slim_step(auto_run), slim_step(init)])
+    assert wire[0]["startup"] is True and wire[1].get("startup") is not True
+
+
+def test_a_step_opened_with_startup_keeps_the_mark_on_the_wire():
+    recorder = TraceRecorder(lambda event: None)
+    step = recorder.open(StepKind.TOOL, "Warm", startup=True, tool="warm")
+    assert slim_step(step.as_dict())["startup"] is True
+
+
+def test_an_old_stored_set_up_step_is_read_by_its_explicit_subtitle():
+    steps = normalize_steps([
+        {"id": "s1", "kind": "tool", "title": "Warm agent", "at_ms": 0,
+         "subtitle": "set-up step", "generation_id": "g1"},
+        {"id": "s2", "kind": "tool", "title": "Read file", "at_ms": 5,
+         "subtitle": "config.yaml", "generation_id": "g1"},
+        {"id": "s3", "kind": "message", "title": "Note", "at_ms": 5,
+         "subtitle": "set-up step"},
+    ])
+    assert steps[0]["startup"] is True and steps[0]["generation_id"] is None
+    assert "startup" not in steps[1] and steps[1]["generation_id"] == "g1"
+    # Only a tool row with exactly that subtitle: not a model's call that
+    # happens to say something similar, nor another kind of step.
+    assert "startup" not in steps[2]

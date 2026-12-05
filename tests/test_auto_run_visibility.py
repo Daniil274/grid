@@ -114,3 +114,34 @@ async def test_a_config_function_tool_the_agent_does_not_list_still_auto_runs():
     assert tools == []  # the agent's own tools are unchanged
     rows = {row["tool"]: row["status"] for row in recorder.snapshot()}
     assert rows == {"beads_init": "done", "helper": "error", "ghost": "error"}
+
+
+# -- the two real paths of the one hook -----------------------------------
+
+
+def startup_flags(recorder):
+    return {row["tool"]: bool(row.get("startup")) for row in recorder.snapshot()}
+
+
+async def test_a_configured_auto_run_tool_is_the_set_up_call():
+    recorder, observer = make_observer()
+    factory, tools = make_factory({"beads_init": "✅ Beads initialized."})
+    config = SimpleNamespace(auto_run_tools=[{"name": "beads_init", "parameters": {}}])
+    await factory._execute_auto_run_tools("a", config, tools, ".", run_context(observer))
+    assert startup_flags(recorder) == {"beads_init": True}
+
+
+async def test_init_tools_the_model_orchestrator_asked_for_are_not_set_up_calls():
+    """The caller's own calls (Agent/orchestrate init_tools) keep the usual
+    generation rules: no startup mark, no legacy set-up subtitle that the
+    reload would read as one."""
+    recorder, observer = make_observer()
+    factory, tools = make_factory({"beads_show": "issue text"})
+    factory.config = SimpleNamespace(get_working_directory=lambda: ".")
+    recorder._generation[observer._parent_id] = "g7"
+    await factory._execute_init_tools([{"name": "beads_show", "parameters": {"id": "bd-1"}}], tools, run_context(observer))
+    row = recorder.snapshot()[0]
+    assert row["tool"] == "beads_show" and row["status"] == "done"
+    assert not row.get("startup")
+    assert row.get("subtitle") != "set-up step"
+    assert row.get("generation_id") == "g7"

@@ -318,7 +318,7 @@ class AutoRunTools:
                 try:
                     if hasattr(observer, "tool_call_started"):
                         observer.tool_call_started(
-                            agent_key, tool_name, tool_params
+                            agent_key, tool_name, tool_params, startup=True
                         )
                     tool_ctx_wrapper = AutoRunToolContext(
                         run_context, tool_name=tool_name, operator_configured=True

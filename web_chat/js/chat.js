@@ -1433,7 +1433,7 @@ export class ChatController {
       // The model that actually answers this turn. A request the first model
       // cannot take (a picture it does not see, a route that fails) is served by
       // the next one: the switch is shown instead of leaving the answer's model
-      // a guess.
+      // a guess. Only the turn's own stream names it (web_chat/observer.py).
       .on("model", live(({ key, from }) => message.setModel(key, from ?? null)))
       // The server's own count of the running turn: a page that attaches
       // starts its clocks from this frame, not from the history it read first.

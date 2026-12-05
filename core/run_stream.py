@@ -353,6 +353,7 @@ class ConsoleStreamObserver:
         arguments: Any = None,
         *,
         call_id: Optional[str] = None,
+        startup: bool = False,
     ) -> None:
         self._remember_tool_call(
             agent_key, tool_display_name, arguments, call_id=call_id
