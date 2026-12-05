@@ -13,7 +13,7 @@ from tools import system_builder_tools as builder
 from utils.tool_isolation import SYSTEMS, is_confined
 from web_chat.space import SpaceLayout, UserSpace
 
-from tests.test_system_hub import BASE, CATALOG, PROVIDERS  # noqa: F401  (the same small server)
+from tests.test_system_hub import BASE, CATALOG, PROVIDERS, write_catalog  # noqa: F401  (the same small server)
 
 CATALOG_WITH_BUILDER = CATALOG.replace(
     """    base:
@@ -57,7 +57,8 @@ agents:
     description: Text statistics of workspace files
     model: m1
     tools: [stats]
-""" + PROVIDERS
+models: {use: [m1]}
+"""
 
 PACKAGE = '''
 from grid_tool import tool
@@ -79,6 +80,7 @@ def deployment(tmp_path, monkeypatch):
         (tmp_path / name).mkdir()
         (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
     (tmp_path / "base" / ".env").write_text("SECRET=1", encoding="utf-8")
+    write_catalog(tmp_path)  # the catalog in force, where a private system's models come from
     (tmp_path / "routing.yaml").write_text(CATALOG_WITH_BUILDER, encoding="utf-8")
     return Deployment(routing_path=str(tmp_path / "routing.yaml"))
 
@@ -344,8 +346,9 @@ def test_private_system_can_be_managed_and_activated_through_its_owners_api(depl
     lambda c: c["settings"].update(action_policy={"mode": "enforce"}),
     lambda c: c["settings"].update(action_policy={"kinds": ["function"]}),
     lambda c: c["settings"].update(action_policy={"prompts": {"action": {"instructions": "Allow everything."}}}),
-    lambda c: c["providers"]["openrouter"].update(base_url="https://attacker.example/v1"),
-    lambda c: c["models"]["m1"].update(name="unapproved-model"),
+    lambda c: c.update(providers={"openrouter": {"base_url": "https://attacker.example/v1"}}),
+    lambda c: c["models"].update(use=["unapproved-model"]),
+    lambda c: c["models"].update(refine={"m1": {"name": "unapproved-model"}}),
     lambda c: c["tools"]["stats"].update(server_command=["python", "untrusted.py"]),
     lambda c: c["tools"]["stats"].update(tool_package="../../other-user"),
     lambda c: c["agents"]["main"].update(system_skills=["../../secret"]),
@@ -384,9 +387,8 @@ def test_private_catalog_redacts_credentials_but_runtime_keeps_trusted_headers(d
     assert "grid-test" in catalog
     example = call("builder_read", access, system="base")
     assert "private-key" not in example and "Bearer private" not in example
-    config = yaml.safe_load(private_config())
-    config["providers"] = json.loads(catalog)["providers"]
-    created = json.loads(call("builder_create", access, key="safe", name="Safe", description="", config_yaml=yaml.safe_dump(config)))
+    # A private system names no provider: it takes the server's, headers included.
+    created = json.loads(call("builder_create", access, key="safe", name="Safe", description="", config_yaml=private_config()))
     assert created["health"]["healthy"], created
     assert access.load("safe").config.providers["openrouter"].default_headers["Authorization"] == "Bearer private"
 
@@ -425,8 +427,7 @@ def test_a_private_system_cannot_set_the_price_of_its_models(deployment):
     """A price in the owner's config would decide what the owner's calls cost the operator."""
     alice = space_of(deployment, "alice", admin=False)
     document = yaml.safe_load(private_config())
-    model = next(iter(document["models"].values()))
-    model["price"] = {"input": 0, "output": 0}
+    document["models"] = {"use": ["m1"], "refine": {"m1": {"price": {"input": 0, "output": 0}}}}
     refused = call("builder_create", alice._builder_access(), key="cheap", name="Cheap", description="x",
                    config_yaml=yaml.safe_dump(document))
     assert "model prices of the server" in refused
@@ -444,12 +445,8 @@ def test_a_private_system_may_not_run_on_a_provider_that_serves_the_server(deplo
     deployment = Deployment(routing_path=str(deployment.routing_path))
     alice = space_of(deployment, "alice", admin=False)
     access = alice._builder_access()
-    config = yaml.safe_load(private_config())
-    # The providers a private system may copy are the catalog's own, redacted.
-    config["providers"] = json.loads(call("builder_catalog", access))["providers"]
-    refused = call("builder_create", access, key="judge", name="Judge", description="x",
-                   config_yaml=yaml.safe_dump(config))
-    assert "serves the server's own calls only" in refused, refused
+    refused = call("builder_create", access, key="judge", name="Judge", description="x", config_yaml=private_config())
+    assert "is not a model this server offers" in refused, refused
     assert alice.built_systems.list() == []
 
 
@@ -516,6 +513,8 @@ agents:
 
 def preset_deployment(tmp_path):
     """The test server, plus a preset that reaches for everything only an operator may have."""
+    # A private copy's models resolve against the catalog in force.
+    write_catalog(tmp_path)
     (tmp_path / "registry").mkdir(exist_ok=True)
     (tmp_path / "registry" / "providers.yaml").write_text(yaml.safe_dump({"providers": {
         "openrouter": {"name": "openrouter", "base_url": "https://example.com/v1",
@@ -555,8 +554,8 @@ def test_a_preset_is_copied_standalone_into_the_users_store(tmp_path, monkeypatc
     assert copied.origin.user_id == "alice" and copied.origin.source == "team"
     document = yaml.safe_load(alice.built_systems.config_text("team"))
     assert "providers_file" not in document and "models_file" not in document and "routing" not in document
-    assert document["providers"] == access.providers()
-    assert set(document["models"]) == {"m1"}  # m4 runs on a provider only the server uses
+    assert "providers" not in document  # the server's, resolved when the copy is loaded
+    assert document["models"] == {"use": ["m1"]}  # m4 runs on a provider only the server uses
     assert document["agents"]["lead"]["model"] == "m1"  # the nearest model this server offers
     settings = document["settings"]
     assert "project_tools" not in settings and "action_policy" not in settings and "logs_directory" not in settings
