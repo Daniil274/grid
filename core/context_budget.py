@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 from core.compact.base import CompactMessage
 from core.context import COMPACTED_SUMMARY_NOTE, strip_service_context_footer
