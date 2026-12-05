@@ -75,12 +75,16 @@ def test_every_system_and_the_catalog_can_be_opened(catalog: Path) -> None:
 
     files = deployment.config_files()
 
-    assert [(file.key, file.kind) for file in files] == [
+    # The catalog, its systems, and the registry files a private system's
+    # models resolve against (the machine's catalog when the tree holds none).
+    assert [(file.key, file.kind) for file in files if file.kind not in ("models", "providers")] == [
         (CATALOG_TARGET, "catalog"),
         ("coder", "system"),
         ("writer", "system"),
     ]
-    assert files[2].path == (catalog.parent / "writer" / "config.yaml").resolve()
+    assert {file.key for file in files if file.kind in ("models", "providers")} == {"__models__", "__providers__"}
+    writer = next(file for file in files if file.key == "writer")
+    assert writer.path == (catalog.parent / "writer" / "config.yaml").resolve()
     # No target is the default system, as before files could be chosen.
     assert deployment.config_file(None).key == "coder"
     assert deployment.config_dict("writer")["settings"]["default_agent"] == "writer"
@@ -96,7 +100,10 @@ def test_a_single_system_is_the_only_file(tmp_path: Path, monkeypatch: pytest.Mo
 
     deployment = Deployment(config_path=str(config), routing_path=None)
 
-    assert [(file.key, file.kind) for file in deployment.config_files()] == [("coder", "system")]
+    files = deployment.config_files()
+    assert [(file.key, file.kind) for file in files if file.kind == "system"] == [("coder", "system")]
+    # With no routing file the registry is the machine's own; it is still edited here.
+    assert {file.key for file in files if file.kind in ("catalog", "models", "providers")} == {"__models__", "__providers__"}
     assert deployment.config_file(None).path == config.resolve()
 
 

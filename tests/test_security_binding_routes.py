@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from core.config.config import Config
 from core.routing import AutoRouter
@@ -373,9 +374,13 @@ personal_agents:
 """ + HUB_PROVIDERS
 
 
-def _private_system(bob: Path) -> str:
-    """A config a user built: it names bob's directory and may override paths."""
-    return f"""
+def _private_system(bob: Path, *, private: bool = False) -> str:
+    """A config a user built: it names bob's directory and may override paths.
+
+    In a user's own store it is a private system: it names no provider and
+    selects the server's models.
+    """
+    text = f"""
 settings:
   default_agent: main
   working_directory: {bob}
@@ -383,10 +388,20 @@ settings:
   mcp_enabled: false
 agents:
   main: {{name: Main, model: m1, tools: []}}
-""" + HUB_PROVIDERS
+"""
+    if private:
+        return text + "models: {use: [m1]}\n"
+    return text + HUB_PROVIDERS
 
 
 def _hub_deployment(tmp_path: Path) -> Deployment:
+    # The catalog in force, where a private system's models come from.
+    registry = yaml.safe_load(HUB_PROVIDERS)
+    (tmp_path / "catalog").mkdir(parents=True)
+    (tmp_path / "catalog" / "models.yaml").write_text(
+        yaml.safe_dump({"models": registry["models"]}), encoding="utf-8")
+    (tmp_path / "catalog" / "providers.yaml").write_text(
+        yaml.safe_dump({"providers": registry["providers"]}), encoding="utf-8")
     (tmp_path / "base").mkdir(parents=True)
     (tmp_path / "base" / "config.yaml").write_text(HUB_BASE, encoding="utf-8")
     (tmp_path / "routing.yaml").write_text(HUB_CATALOG, encoding="utf-8")
@@ -431,7 +446,7 @@ def test_every_extra_system_of_a_space_stays_inside_it(tmp_path):
         )
     )
     user.built_systems.create(
-        SystemManifest(key="stats", name="Stats", description="Built"), config
+        SystemManifest(key="stats", name="Stats", description="Built"), _private_system(bob, private=True)
     )
     user.registry.refresh_extras()
 

@@ -85,6 +85,13 @@ def deployment(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
     (tmp_path / "base").mkdir()
     (tmp_path / "base" / "config.yaml").write_text(BASE, encoding="utf-8")
+    # The catalog in force, where a private copy's models resolve.
+    registry = yaml.safe_load(PROVIDERS)
+    (tmp_path / "catalog").mkdir()
+    (tmp_path / "catalog" / "models.yaml").write_text(
+        yaml.safe_dump({"models": registry["models"]}), encoding="utf-8")
+    (tmp_path / "catalog" / "providers.yaml").write_text(
+        yaml.safe_dump({"providers": registry["providers"]}), encoding="utf-8")
     (tmp_path / "routing.yaml").write_text(CATALOG, encoding="utf-8")
     return Deployment(routing_path=str(tmp_path / "routing.yaml"))
 
@@ -177,7 +184,9 @@ def test_a_user_edit_becomes_its_own_version_of_the_preset(deployment, tmp_path)
     copy = yaml.safe_load(alice.built_systems.config_text("base"))
     assert copy["agents"]["helper"]["description"] == "Does the work my way"
     assert copy["agents"]["helper"]["model"] == ["m2", "m1"]
-    assert "openrouter" in copy["providers"]
+    # The copy names no provider; the one it runs on is the server's.
+    assert "providers" not in copy
+    assert "openrouter" in space_of(deployment, "alice")._builder_access().load("base").config.providers
 
     # Only alice's space routes it; the preset file and bob are untouched.
     assert "base" not in alice.registry.keys()
