@@ -342,9 +342,12 @@ async def evaluate(access, key: str) -> dict:
         health = inspect_system(lambda: access.load(key), confined=True)
         if not health["loaded"] or health["config"]:
             raise ValueError("Fix configuration before evaluation: " + health["error"] + "; ".join(health["config"]))
+        # The models as loaded: a private system's config selects them
+        # (``models: {use: [...]}``), the resolved config names them.
+        loaded_models = access.load(key).config.models or {}
         report = {"id": uuid.uuid4().hex, "revision": before, "at": time.time(), "passed": False,
                   "scope": "development and owner acceptance scenarios", "results": [], "tokens": 0, "tool_calls": 0,
-                  "runtime": {"image": access.image, "models": {k: v.get("name") for k, v in document.get("models", {}).items()}},
+                  "runtime": {"image": access.image, "models": {k: v.name for k, v in loaded_models.items()}},
                   "expected_runs": len(cases), "suite_digest": suite_digest, "acceptance_revision": acceptance_hash,
                   "budget_note": "Limits use observed agent response usage; in-flight requests may overshoot. Policy/compaction calls and provider retries can add unreported cost. Price is not inferred from tokens."}
         with tempfile.TemporaryDirectory(prefix="grid-eval-system-") as temp:
