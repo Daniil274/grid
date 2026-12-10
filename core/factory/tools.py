@@ -859,7 +859,12 @@ class ToolAssembly:
             nested_observer = hasattr(sub_observer, "nested")
             if nested_observer:
                 sub_observer = sub_observer.nested(
-                    agent_key, call_id=getattr(context, "tool_call_id", None)
+                    agent_key,
+                    call_id=getattr(context, "tool_call_id", None),
+                    # The configured agent is the identity kept across every
+                    # call to it; a freshly minted context id is an ephemeral
+                    # run, not an identity, so it must not colour the badge.
+                    author_key=agent_key,
                 )
             sub_run_ctx.stream_observer = sub_observer
 

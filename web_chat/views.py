@@ -145,11 +145,27 @@ def serialize_message(msg: Any, *, resumable: bool = False, versions: Optional[d
     ttft = metadata.get("ttft_ms")
     if isinstance(ttft, bool) or not isinstance(ttft, (int, float)) or ttft < 0:
         ttft = None
+    # Who answered, for the badge history shows beside the timestamp. Only an
+    # assistant bubble has an executor author: a user entry keeps its own
+    # "You", a marker its kind. The key is the stable executor identity the
+    # colour is hashed from; both stay empty when the turn stored neither,
+    # and the chat then shows an unknown author instead of inventing "Grid".
+    author = author_key = ""
+    if getattr(msg, "role", "") == "assistant" and kind is None:
+        author_key = str(metadata.get("author_key") or metadata.get("agent") or metadata.get("agent_key") or "")
+        _sys = str(metadata.get("agent_system") or "")
+        if author_key and "/" not in author_key and _sys:
+            author_key = f"{_sys}/{author_key}"
+        author = str(metadata.get("author_name") or metadata.get("agent_name") or "")
+        if not author and author_key:
+            author = author_key.rsplit("/", 1)[-1]
     return {
         "id": metadata.get("message_id"),
         "versions": versions,
         "role": getattr(msg, "role", "assistant"),
         "content": content,
+        "author": author or None,
+        "author_key": author_key,
         "timestamp": getattr(msg, "timestamp", None),
         "trace": trace,
         "duration_ms": duration,

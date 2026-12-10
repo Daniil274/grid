@@ -18,8 +18,11 @@ import { ICONS } from "./icons.js";
 import { createActivityView } from "./activity.js";
 import { renderUiBlock } from "./ui-block.js";
 import { copyText, toast } from "./toast.js";
+import { paintAuthorBadge } from "./author.js";
 
-const ROLE_LABEL = { assistant: "Grid", user: "You", system: "System" };
+// No assistant entry: an unnamed assistant replica is an unknown author,
+// never "Grid" (ui/author.js); user and system bubbles name their role.
+const ROLE_LABEL = { user: "You", system: "System" };
 
 /** Button title and glyph per speech state. */
 const SPEECH_UI = {
@@ -184,7 +187,7 @@ function contextSize(tokens) {
  *   answer (`message.answer_model`), the chip the live "model" frames showed
  */
 export function createMessage({
-  role, content = "", author = "", timestamp, onEdit, onSpeak, onReport, onContinue, onSwitchVersion, onDelete, onFork,
+  role, content = "", author = "", authorKey = "", timestamp, onEdit, onSpeak, onReport, onContinue, onSwitchVersion, onDelete, onFork,
   onRetry, onContinueInNewChat, onRestore, kind = null, compaction = null, context = null, images = [], messageId = null, versions = null,
   checkpoint = null, events = [], executionMode = "segmented", onExecutionModeToggle = null,
   ui = [], origin = null, onUiSave = null, onUiSubmit = null, contextTokens = null, readOnly = false,
@@ -205,7 +208,7 @@ export function createMessage({
   });
   // One chronological stream owns both halves of the turn: every public
   // message closes its execution panel, and the next step starts another.
-  const activity = isAssistant ? createActivityView({ mode: executionMode }).setAuthor(author) : null;
+  const activity = isAssistant ? createActivityView({ mode: executionMode }).setAuthor(author, authorKey) : null;
   const reasoning = activity;
   let currentExecutionMode = executionMode;
 
@@ -375,7 +378,14 @@ export function createMessage({
       })
     : null;
 
-  const authorNode = h("span.msg__author", { text: author || ROLE_LABEL[role] || role });
+  const authorNode = h("span.msg__author");
+  paintAuthorBadge(authorNode, author || ROLE_LABEL[role] || "", isAssistant ? authorKey : "");
+  // The same badge, repainted by routing (live) or by adopt (stored).
+  const applyAuthor = (name, key = "") => {
+    const resolved = paintAuthorBadge(authorNode, name, key);
+    activity?.setAuthor(resolved.name, resolved.key);
+    return resolved;
+  };
   // The model that answered this turn, once the server names one - including
   // one the chain fell back to (core.fallback_model). A switch is shown, not
   // hidden: the reader sees which model actually read their picture.
@@ -568,13 +578,16 @@ export function createMessage({
       showCheckpoint(next);
     },
 
-    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens, answerModel: nextAnswerModel }) {
+    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens, answerModel: nextAnswerModel, author: nextAuthor, authorKey: nextAuthorKey }) {
       storedId = nextId ?? storedId;
       // A block shown during the live turn could not reach the server yet;
       // now that the answer has an id its buttons and saves can work.
       for (const widget of uiWidgets.values()) widget.refresh();
       renderVersions(nextVersions);
       showCheckpoint(nextCheckpoint ?? null);
+      // The stored author replaces the live placeholder ("Routing…" or a
+      // pinned guess) once the turn's own record is on screen.
+      if (nextAuthor !== undefined || nextAuthorKey !== undefined) applyAuthor(nextAuthor ?? "", nextAuthorKey ?? "");
       // A reconnect redraws nothing twice: the activity view dedupes by step.
       if (nextEvents?.length) activity?.apply(nextEvents);
       if (nextContextTokens) setContextTokens(nextContextTokens);
@@ -629,9 +642,8 @@ export function createMessage({
     },
 
     /** Name the agent that took the turn, once routing has decided. */
-    setAuthor(name) {
-      authorNode.textContent = name;
-      activity?.setAuthor(name);
+    setAuthor(name, key = "") {
+      applyAuthor(name, key);
     },
 
     /** Name the model that answered the turn; *from* is set when it switched. */

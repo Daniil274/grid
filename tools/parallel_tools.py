@@ -115,7 +115,14 @@ async def run_parallel(
 
     parent_id = getattr(context, "tool_call_id", None) or "parallel"
     observer = getattr(raw_ctx, "stream_observer", None)
-    view = observer.nested("Parallel calls", call_id=parent_id) if hasattr(observer, "nested") else observer
+    # A container titles its block; it is nobody's author. A lane that speaks
+    # for itself nests again under its own identity, and a bare remark here
+    # stays unattributed instead of being named after the batch.
+    view = (
+        observer.nested("Parallel calls", call_id=parent_id, author_key="", author_label="")
+        if hasattr(observer, "nested")
+        else observer
+    )
     gate = asyncio.Semaphore(max(1, max_parallel))
     aborted = False
     invoked: set[int] = set()

@@ -769,7 +769,11 @@ async def orchestrate(
     observer = getattr(raw_ctx, "stream_observer", None)
     if hasattr(observer, "nested"):
         observer = observer.nested(
-            executor_title, call_id=getattr(context, "tool_call_id", None)
+            executor_title,
+            call_id=getattr(context, "tool_call_id", None),
+            # The executor's handle is its identity: kept when a caller
+            # continues it, so its badge colour survives a new title/run.
+            author_key=handle,
         )
     else:
         observer = None

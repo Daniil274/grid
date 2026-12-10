@@ -15,6 +15,7 @@
 import { h } from "../lib/dom.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { createReasoningPanel } from "./reasoning.js";
+import { knownEventAuthor, paintAuthorBadge, resolveAuthor } from "./author.js";
 
 /** The kinds a person may read. A report is internal by contract. */
 export const COMMUNICATION_KINDS = new Set(["message", "status"]);
@@ -22,8 +23,9 @@ export const COMMUNICATION_KINDS = new Set(["message", "status"]);
 /** Steps whose title is a status a person may read (`PUBLIC_STATUS_STEP_KINDS`). */
 export const STATUS_STEP_KINDS = new Set(["prepare", "routing", "tool", "compact", "plan", "handoff", "mcp"]);
 
-/** Authors that are roles, not names: the message itself already says them. */
-const ROLE_AUTHORS = new Set(["assistant", "system", "grid", "user"]);
+// Role words are filtered in ui/author.js (knownEventAuthor): an event whose
+// author is a role, or empty, is unattributed and takes the turn's fallback
+// author - or the unknown badge, never an invented "Grid"/"system".
 
 /** Whether an event is a public communication this view may draw. */
 export function isPublicCommunication(event) {
@@ -93,13 +95,6 @@ export function publicCommunications(events) {
   return list;
 }
 
-/** A name a person can read, or the message's own author as a fallback. */
-function authorOf(event, fallback) {
-  const author = String(event?.author ?? "");
-  if (author && !ROLE_AUTHORS.has(author.toLowerCase())) return author;
-  return fallback || "";
-}
-
 /** An old event-only history still opens in the full execution component. */
 function stepFromStatus(event) {
   return {
@@ -143,7 +138,9 @@ export function createActivityView({ mode = "segmented" } = {}) {
   const publicChildEvents = new Map();
   let currentExecution = null;
   let planExecution = null;
-  let fallbackAuthor = "";
+  // The turn's own {name, key} until routing names it; blocks without an
+  // author of their own repaint from it when it changes.
+  let fallbackAuthor = { name: "", key: "" };
   let replayEvents = [];
   let viewMode = mode === "combined" ? "combined" : "segmented";
   let liveRunning = false;
@@ -262,8 +259,9 @@ export function createActivityView({ mode = "segmented" } = {}) {
     const key = communicationKey(event);
     const content = String(event.content ?? "");
     if (!content) return false;
-    const own = authorOf(event, "");
-    const author = own || fallbackAuthor;
+    const ownAuthor = knownEventAuthor(event);
+    const own = ownAuthor ? ownAuthor.name : "";
+    const shown = ownAuthor || fallbackAuthor;
     const at = atKnown && !event.parent_id ? numberAt(event.at_ms) : null;
     const known = blocks.get(key);
     if (known) {
@@ -273,10 +271,11 @@ export function createActivityView({ mode = "segmented" } = {}) {
         known.text.innerHTML = renderMarkdown(content);
       }
       known.complete ||= Boolean(event._complete);
-      if (own && known.author !== own) {
+      if (ownAuthor && (known.author !== ownAuthor.name || known.ownKey !== ownAuthor.key)) {
         known.own = own;
-        known.author = own;
-        known.authorNode.textContent = own;
+        known.ownKey = ownAuthor.key;
+        known.author = ownAuthor.name;
+        paintAuthorBadge(known.authorNode, ownAuthor.name, ownAuthor.key);
         known.authorNode.hidden = false;
       }
       // The same message arrived earlier as a typed event; its step frame now
@@ -289,11 +288,12 @@ export function createActivityView({ mode = "segmented" } = {}) {
     // must not detach later child steps from their sub-agent's trace block.
     if (!event.parent_id) closeExecution({ endAt: at });
     if (at != null) boundaryAt = at;
-    const authorNode = h("span.msg__activityAuthor", { text: author });
-    authorNode.hidden = !author;
+    const authorNode = h("span.msg__activityAuthor");
+    paintAuthorBadge(authorNode, shown.name, shown.key);
+    authorNode.hidden = false;
     const text = h("div.msg__activityText", { html: renderMarkdown(content) });
     const node = h("div.msg__activityMessage", { dataset: { kind: "message" } }, authorNode, text);
-    blocks.set(key, { el: node, text, authorNode, content, author, own, complete: Boolean(event._complete) });
+    blocks.set(key, { el: node, text, authorNode, content, author: shown.name, own, ownKey: ownAuthor ? ownAuthor.key : "", complete: Boolean(event._complete) });
     timeline.append(node);
     refresh();
     return true;
@@ -575,13 +575,13 @@ export function createActivityView({ mode = "segmented" } = {}) {
       refresh();
     },
 
-    setAuthor(name) {
-      fallbackAuthor = String(name ?? "");
+    setAuthor(name, key = "") {
+      fallbackAuthor = resolveAuthor(name, key);
       for (const block of blocks.values()) {
         if (block.own) continue;
-        block.author = fallbackAuthor;
-        block.authorNode.textContent = fallbackAuthor;
-        block.authorNode.hidden = !fallbackAuthor;
+        block.author = fallbackAuthor.name;
+        paintAuthorBadge(block.authorNode, fallbackAuthor.name, fallbackAuthor.key);
+        block.authorNode.hidden = false;
       }
       return this;
     },

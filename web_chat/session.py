@@ -88,8 +88,10 @@ MAX_REPLAY_NOTES = 100
 #: Replayed frames that are never dropped when the cap trims the rest: the
 #: turn's own words to people - a public message (``say_public``) or an
 #: interface it presented - are the agent's speech, not bookkeeping, and a
-#: page that returns to a long turn replays every one of them.
-_REPLAY_PINNED_TYPES = frozenset({"event", "ui"})
+#: page that returns to a long turn replays every one of them. The ``routed``
+#: frame is pinned for the same reason: it is the only place a late attach
+#: learns who is speaking, and losing it named every replica "Grid".
+_REPLAY_PINNED_TYPES = frozenset({"event", "ui", "routed"})
 _DELTA_TYPES = frozenset({"token", "reasoning"})
 #: Frames rebuilt from accumulated state instead of being kept one by one.
 _STATEFUL_TYPES = frozenset({"token", "reasoning", "step", "step_removed", "answer_reset", "final_output", "done"})
@@ -1006,6 +1008,9 @@ class AgentTurn:
             resolution = self._resolution = await self._resolve()
             label = self._session.agent_label(resolution.system, resolution.agent)
             self._observer.agent_label = label
+            # The executor identity behind the label: events recorded from
+            # here on carry it, so the badge colour survives a rename.
+            self._observer.author_key = f"{resolution.system}/{resolution.agent}"
             self._warn_about_tools(resolution, label)
 
             # The pre-model tree: what happened before the model was asked,
@@ -1252,6 +1257,7 @@ class AgentTurn:
             "system": resolution.system,
             "agent": resolution.agent,
             "agent_name": self._session.agent_label(resolution.system, resolution.agent),
+            "author_key": f"{resolution.system}/{resolution.agent}",
             "routed": resolution.routed,
         })
         return resolution
@@ -1557,6 +1563,21 @@ class AgentTurn:
                 # instead of deriving them again from the trace, and the same
                 # event ids make a live frame and its stored twin one thing.
                 "events": self._observer.turn_events(public_only=True),
+                # Who answered, beside the words: the display label and the
+                # stable executor identity the badge colour is hashed from.
+                # Stored only when routing resolved one - an unresolved turn
+                # leaves both absent, and history shows an unknown author
+                # rather than inventing one.
+                **(
+                    {
+                        "author_name": self._observer.agent_label,
+                        "agent_name": self._observer.agent_label,
+                        "author_key": self._observer.author_key,
+                        "agent_system": self._resolution.system if self._resolution else "",
+                    }
+                    if self._observer.author_key
+                    else {}
+                ),
                 # The interfaces this turn presented, with the values they
                 # hold (web_chat.ui_state): beside the answer, not in a tool
                 # payload compaction may drop, so a reload shows them again.

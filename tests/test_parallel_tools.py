@@ -342,7 +342,7 @@ async def test_a_cancelled_batch_is_a_stop_not_an_error_of_the_batch(tmp_path):
         def __init__(self):
             self.view = View()
 
-        def nested(self, name, call_id=None):
+        def nested(self, name, call_id=None, **_author):
             return self.view
 
     observer = Observer()

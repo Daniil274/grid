@@ -214,8 +214,20 @@
 }
 
 .msg__author {
+  /* A coloured chip: the inline colours come from the executor identity
+     (ui/author.js); unkeyed and unknown badges keep this neutral chip. */
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--bg-3);
   color: var(--text-2);
   font-weight: 600;
+  line-height: 1.5;
+}
+.msg__author[data-author-state="unknown"] {
+  border: 1px dashed var(--line-strong, var(--text-3));
+  font-weight: 500;
 }
 
 /* The model that answered: quiet, beside the author, until it is the point. */
@@ -1788,10 +1800,16 @@
 .msg__activityExecution .reasoning { margin-bottom: 0; }
 .msg__activityMessage { overflow-wrap: anywhere; }
 .msg__activityAuthor {
-  display: block; margin-bottom: 1px; color: var(--text-3);
+  display: inline-flex; align-items: center; margin-bottom: 3px;
+  padding: 1px 8px; border-radius: 999px;
+  background: var(--bg-3); color: var(--text-2);
   font-size: 11.5px; font-weight: 600; letter-spacing: 0.02em;
 }
 .msg__activityAuthor[hidden] { display: none; }
+.msg__activityAuthor[data-author-state="unknown"] {
+  border: 1px dashed var(--line-strong, var(--text-3));
+  font-weight: 500;
+}
 .msg__activityText { color: var(--text); }
 .msg__activityText > * + * { margin-top: 0.7em; }
 .msg__activityText p { margin: 0; }

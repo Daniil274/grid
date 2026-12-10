@@ -425,6 +425,10 @@ export function createTranscript({
           const handle = this.add({
             role: message.role,
             content: message.content,
+            // Who answered and their stable identity, as the server stored
+            // them (views.serialize_message): the badge replays in colour.
+            author: message.author ?? "",
+            authorKey: message.author_key ?? "",
             timestamp: message.timestamp,
             kind: message.kind,
             compaction: message.compaction,
@@ -518,6 +522,9 @@ export function createTranscript({
       handles.forEach((handle, index) => handle.adopt({
         id: stored[index].id, versions: stored[index].versions, checkpoint: stored[index].checkpoint ?? null,
         events: stored[index].events ?? [], contextTokens: stored[index].context_tokens ?? null,
+        // Only a stored identity replaces the live one: a turn the server
+        // stored without one keeps the author routing already named for it.
+        author: stored[index].author ?? undefined, authorKey: stored[index].author_key || undefined,
         answerModel: stored[index].answer_model ?? null,
       }));
       return true;

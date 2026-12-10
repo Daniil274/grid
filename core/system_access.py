@@ -282,7 +282,9 @@ class SystemAccessBroker:
         )
         observer = parent.stream_observer
         if observer is not None and hasattr(observer, "nested"):
-            observer = observer.nested(f"{target_system}/{target}")
+            observer = observer.nested(
+                f"{target_system}/{target}", author_key=f"{target_system}/{target}"
+            )
         child.stream_observer = observer
         # The target system's tools act where the caller's do: a delegated step
         # of a chat that works on the user's device works on that device, in

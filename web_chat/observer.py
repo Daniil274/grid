@@ -308,7 +308,10 @@ class EventLog:
         event = CommunicationEvent(
             id=event_id,
             kind=kind,
-            author=author if author is not None else self._resolve(self._author) or SYSTEM_AUTHOR,
+            # Unknown stays unknown: attributing a replica to ``system`` (or,
+            # downstream, to the Grid label) when no run has named itself is
+            # exactly the misattribution the chat must not make.
+            author=author if author is not None else self._resolve(self._author),
             author_key=author_key if author_key is not None else self._resolve(self._author_key),
             content=bounded,
             visibility=visibility,
@@ -414,7 +417,7 @@ def event_from_step(
         return CommunicationEvent(
             id=stable_event_id(event_kind, origin, bounded),
             kind=event_kind,
-            author=author or SYSTEM_AUTHOR,
+            author=author or "",
             author_key=author_key,
             content=bounded,
             visibility=visibility,
@@ -629,8 +632,22 @@ def message_events(
     message_id = message_id if isinstance(message_id, str) else None
     turn_id = metadata.get("turn_id")
     turn_id = turn_id if isinstance(turn_id, str) else None
-    author_key = str(metadata.get("agent") or metadata.get("agent_key") or "")
-    author = author_label or str(metadata.get("agent_name") or "") or author_key or "assistant"
+    # The turn's own executor identity, as the turn stored it beside its
+    # answer (``author_key``/``author_name``), else the identity the factory
+    # always wrote (``agent``, with its system when a build stored one). No
+    # identity stays empty here: "assistant" was a role word downstream, and
+    # inventing one would name a replica nobody owned.
+    author_key = str(
+        metadata.get("author_key") or metadata.get("agent") or metadata.get("agent_key") or ""
+    )
+    _agent_system = str(metadata.get("agent_system") or "")
+    if author_key and "/" not in author_key and _agent_system:
+        author_key = f"{_agent_system}/{author_key}"
+    author = (
+        author_label
+        or str(metadata.get("author_name") or metadata.get("agent_name") or "")
+        or author_key
+    )
     at = getattr(message, "timestamp", None)
     at = at if isinstance(at, str) else None
 
@@ -648,6 +665,20 @@ def message_events(
                     at=at,
                 ),
             )
+            if author:
+                # A stored event recorded before the turn learned its author,
+                # or by a build that kept an empty/system fallback and no key,
+                # is still this turn's own words: backfill the identity the
+                # message itself carries. A child's public words keep the
+                # author they were recorded under - only unattributed events
+                # of this turn are touched.
+                events = [
+                    with_author(event, author, author_key)
+                    if not event.author_key
+                    and event.author in ("", "assistant", SYSTEM_AUTHOR)
+                    else event
+                    for event in events
+                ]
             return public_events(events) if public_only else events
 
     role = str(getattr(message, "role", "") or "")
@@ -822,12 +853,17 @@ class WebStreamObserver:
         reset_answer: Optional[Callable[[], None]] = None,
         emit_image: Optional[Callable[[str], None]] = None,
         agent_label: str = "",
+        author_key: str = "",
         plan: Optional[PlanBoard] = None,
         ui: Optional[UiSink] = None,
         emit_event: Optional[Callable[[dict[str, Any]], None]] = None,
         events: Optional[EventLog] = None,
         turn_id: Optional[str] = None,
     ) -> None:
+        #: Which executor's words these are, when the view is not the turn's own
+        #: - and, for the turn itself, the stable identity the badge colour is
+        #: hashed from (a ``system/agent`` pair, never the display name).
+        self._author_key = author_key or ""
         self._recorder = recorder
         self._emit_token = emit_token
         self._reset_answer = reset_answer
@@ -844,7 +880,8 @@ class WebStreamObserver:
             if events is not None
             else EventLog(
                 turn_id=turn_id,
-                author=lambda: self.agent_label or SYSTEM_AUTHOR,
+                author=lambda: self.agent_label or "",
+                author_key=lambda: self._author_key,
             )
         )
         # The turn's event log a *sub-agent* may speak into, and only through
@@ -853,8 +890,6 @@ class WebStreamObserver:
         # the provider explicitly marked as commentary still reaches people.
         # ``nested`` hands the child the turn's own log; None means no channel.
         self._commentary_log: Optional[EventLog] = None
-        #: Which agent's words these are, when the view is not the turn's own.
-        self._author_key = ""
         #: Commentary messages seen in this view, for an id that survives a replay.
         self._commentary_seq = 0
         self._calls_by_id: dict[str, Step] = {}
@@ -983,7 +1018,7 @@ class WebStreamObserver:
         text = text if isinstance(text, str) else ("" if text is None else str(text))
         if not text.strip():
             return None
-        author = self.agent_label or SYSTEM_AUTHOR
+        author = self.agent_label or ""
         key = self._author_key or author
         if origin is None:
             # A call the run made itself (``say_public``): the same words twice
@@ -1076,6 +1111,7 @@ class WebStreamObserver:
         call_id: Optional[str] = None,
         *,
         author_key: Optional[str] = None,
+        author_label: Optional[str] = None,
     ) -> "WebStreamObserver":
         """A view for a sub-agent run inside this turn.
 
@@ -1084,9 +1120,18 @@ class WebStreamObserver:
         nests under it. The call registry is shared, so policy verdicts for the
         sub-agent's actions find their rows. Its output text is the tool result
         the caller receives, never the user-facing answer.
+
+        ``agent_label`` titles the block. ``author_label`` is who speaks in
+        it, and stays unset unless the caller says: a container view (a
+        parallel batch) titles its block without becoming an author. The
+        ``author_key`` is the executor's stable identity - the colour the
+        badge is hashed from - never a title, a model, or a run id.
         """
         child = WebStreamObserver(
-            self._recorder, emit_token=lambda _text: None, agent_label=agent_label
+            self._recorder,
+            emit_token=lambda _text: None,
+            agent_label=agent_label if author_label is None else author_label,
+            author_key=author_key if author_key is not None else (agent_label or ""),
         )
         # A sub-agent narrates for its caller: its words become part of the
         # internal report, never a public message of this turn.
@@ -1099,7 +1144,6 @@ class WebStreamObserver:
         child._emit_event = self._emit_event
         child._nested = True
         child._answer_view = self._answer_view
-        child._author_key = author_key or agent_label or ""
         child._calls_by_id = self._calls_by_id
         child._calls_in_order = self._calls_in_order
         child._pending_by_call = self._pending_by_call
@@ -1365,6 +1409,20 @@ class WebStreamObserver:
             body=_failure_body(failures),
             tone="warn",
         )
+
+    @property
+    def author_key(self) -> str:
+        """The stable identity of whoever speaks through this view.
+
+        Set when routing learns it (``web_chat.session``), read by the event
+        log and by commentary: the badge colour is hashed from this, so it
+        must survive a renamed agent, a model switch and a new run.
+        """
+        return self._author_key
+
+    @author_key.setter
+    def author_key(self, value: str) -> None:
+        self._author_key = value or ""
 
     # -- entry point -------------------------------------------------------
     def handle_event(

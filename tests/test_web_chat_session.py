@@ -1508,3 +1508,25 @@ async def test_a_long_turn_never_loses_its_public_words():
     said = [frame["event"]["text"] for frame in frames if frame["type"] == "event"]
     assert said == ["said first", "said last"]
     assert len([frame for frame in frames if frame["type"] == "image"]) == MAX_REPLAY_NOTES
+
+
+@pytest.mark.asyncio
+async def test_a_long_turn_never_loses_who_is_speaking():
+    """The routed frame is pinned too: a late attach learns its author."""
+    space, socket = space_for(AsyncMock()), Socket()
+    session = ChatSession(space, socket, "ctx")
+    turn = AgentTurn(session, "hello", system_key=None, agent_key=None, images=(), images_saved=False)
+    turn._remember_replay({
+        "type": "routed",
+        "system": "grid",
+        "agent": "coder",
+        "agent_name": "Coder",
+        "author_key": "grid/coder",
+    })
+    for index in range(MAX_REPLAY_NOTES + 20):
+        turn._remember_replay({"type": "image", "content": f"image-{index}"})
+    frames = turn._snapshot_frames()
+    routed = [frame for frame in frames if frame["type"] == "routed"]
+    assert len(routed) == 1
+    assert routed[0]["agent_name"] == "Coder"
+    assert routed[0]["author_key"] == "grid/coder"

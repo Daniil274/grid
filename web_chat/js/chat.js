@@ -766,7 +766,7 @@ export class ChatController {
     else this._transcript.add({ role: "user", content: text || (audio ? "Голосовое сообщение" : ""), images, audio, timestamp: Date.now() });
     const message = this._transcript.add({
       role: "assistant",
-      author: this._pinnedAgentName(systemKey, agentKey) ?? (text === null ? "Grid" : "Routing…"),
+      ...this._initialAuthor(systemKey, agentKey),
       timestamp: Date.now(),
     });
     message.setWaiting(true);
@@ -833,7 +833,7 @@ export class ChatController {
    * @returns {Promise<boolean>} false when nothing was sent
    */
   async submitUiAction(fields) {
-    const { contextId, streaming } = this._store.get();
+    const { contextId, streaming, systemKey, agentKey } = this._store.get();
     if (!contextId || streaming || this._activeTurn) {
       toast("Wait for the current turn to finish.", { timeout: 4000 });
       return false;
@@ -843,7 +843,7 @@ export class ChatController {
     this._transcript.collapsePlans();
     const message = this._transcript.add({
       role: "assistant",
-      author: "Grid",
+      ...this._initialAuthor(systemKey, agentKey),
       timestamp: Date.now(),
     });
     message.setWaiting(true);
@@ -1337,7 +1337,7 @@ export class ChatController {
     }
     this._transcript.retireContinue();
     const message = rebuild
-      ?? this._transcript.add({ role: "assistant", author: "Grid", timestamp: Date.now() - elapsedMs }, { reveal });
+      ?? this._transcript.add({ role: "assistant", ...this._storeAuthor(), timestamp: Date.now() - elapsedMs }, { reveal });
     message.setWaiting(true);
     message.setStreaming(true);
     message.reasoning.start(elapsedMs);
@@ -1429,7 +1429,7 @@ export class ChatController {
         message.setText(content);
         this._transcript.follow();
       }))
-      .on("routed", live(({ agent_name: agentName }) => message.setAuthor(agentName)))
+      .on("routed", live(({ agent_name: agentName, author_key: authorKey, system, agent }) => message.setAuthor(agentName, authorKey || (system && agent ? system + "/" + agent : ""))))
       // The model that actually answers this turn. A request the first model
       // cannot take (a picture it does not see, a route that fails) is served by
       // the next one: the switch is shown instead of leaving the answer's model
@@ -1989,5 +1989,23 @@ export class ChatController {
     if (!agentKey) return null;
     const system = this._store.get().systems.find((item) => item.key === systemKey);
     return system?.agents.find((agent) => agent.key === agentKey)?.name ?? agentKey;
+  }
+
+  /**
+   * The author fields a fresh bubble starts with. A pinned agent is known
+   * at once, key included; otherwise the bubble waits as "Routing…" - it is
+   * never pre-named "Grid", because routing may pick somebody else and the
+   * routed frame (pinned in the server snapshot) renames it on arrival.
+   */
+  _initialAuthor(systemKey, agentKey) {
+    const pinned = this._pinnedAgentName(systemKey, agentKey);
+    if (pinned == null) return { author: "Routing…", authorKey: "" };
+    return { author: pinned, authorKey: systemKey && agentKey ? systemKey + "/" + agentKey : (agentKey || "") };
+  }
+
+  /** _initialAuthor for the store's current pin (a late attach). */
+  _storeAuthor() {
+    const { systemKey, agentKey } = this._store.get();
+    return this._initialAuthor(systemKey, agentKey);
   }
 }
