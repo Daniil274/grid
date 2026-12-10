@@ -487,7 +487,7 @@ def test_explicit_commentary_of_a_real_child_is_public_with_author_run_and_paren
             ),
         )
     )
-    child = harness.observer.nested("researcher", call_id="call-1")
+    child = harness.observer.nested("researcher", call_id="call-1", author_key="researcher")
     child.handle_event(commentary_message("I found the route through the router."))
 
     public = harness.observer.turn_events(public_only=True)

@@ -46,7 +46,7 @@ def call(view, text):
 
 def test_a_child_is_heard_through_the_tool_whatever_its_provider():
     harness = Harness()
-    child = harness.observer.nested("researcher", call_id="call-1")
+    child = harness.observer.nested("researcher", call_id="call-1", author_key="researcher")
 
     answer = call(child, "The router rejects the second route.")
 

@@ -382,6 +382,19 @@ class AgentFactory(
         self._agent_cache.clear()
         self._tool_cache.clear()
 
+    def agent_author_key(self, agent_key: str) -> str:
+        """The stable badge identity of one configured agent of this factory.
+
+        The system this factory was built for qualifies the agent key, so the
+        key is the same one routing writes for a direct answer from that
+        agent (``system/agent`` in ``web_chat.session``) and a different one
+        for a same-named agent of another system. A factory nobody bound to
+        a system (a headless run) keeps the bare configured key: it is still
+        the agent's own key, not a name derived from its display label.
+        """
+        system_key = self._system_access_key or ""
+        return f"{system_key}/{agent_key}" if system_key else agent_key
+
     def _system_access_tools(self, agent_key: str | None) -> list[Any]:
         if self._system_access_broker is None or agent_key is None:
             return []

@@ -1019,7 +1019,9 @@ class WebStreamObserver:
         if not text.strip():
             return None
         author = self.agent_label or ""
-        key = self._author_key or author
+        # Identity is never derived from the display name: without a key the
+        # badge stays neutral, however well the name reads.
+        key = self._author_key
         if origin is None:
             # A call the run made itself (``say_public``): the same words twice
             # are two messages, so the id is the call's own, not its text.
@@ -1125,13 +1127,15 @@ class WebStreamObserver:
         it, and stays unset unless the caller says: a container view (a
         parallel batch) titles its block without becoming an author. The
         ``author_key`` is the executor's stable identity - the colour the
-        badge is hashed from - never a title, a model, or a run id.
+        badge is hashed from - never a title, a model, or a run id. It is
+        not defaulted from ``agent_label``: a caller that does not know the
+        identity leaves it empty, and the badge shows no colour for it.
         """
         child = WebStreamObserver(
             self._recorder,
             emit_token=lambda _text: None,
             agent_label=agent_label if author_label is None else author_label,
-            author_key=author_key if author_key is not None else (agent_label or ""),
+            author_key=author_key if author_key is not None else "",
         )
         # A sub-agent narrates for its caller: its words become part of the
         # internal report, never a public message of this turn.

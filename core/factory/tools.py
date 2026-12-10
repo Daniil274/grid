@@ -861,10 +861,13 @@ class ToolAssembly:
                 sub_observer = sub_observer.nested(
                     agent_key,
                     call_id=getattr(context, "tool_call_id", None),
-                    # The configured agent is the identity kept across every
-                    # call to it; a freshly minted context id is an ephemeral
-                    # run, not an identity, so it must not colour the badge.
-                    author_key=agent_key,
+                    # The configured agent of this factory's system: the same
+                    # ``system/agent`` key routing writes when that agent
+                    # answers directly, so its badge keeps one colour across
+                    # both paths and never merges with a same-named agent of
+                    # another system. A freshly minted context id would be
+                    # an ephemeral run, not an identity, so it stays out.
+                    author_key=self.agent_author_key(agent_key),
                 )
             sub_run_ctx.stream_observer = sub_observer
 

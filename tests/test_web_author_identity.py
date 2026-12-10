@@ -188,3 +188,48 @@ def test_serialize_message_sends_the_stored_author_only_for_an_answer():
     view = serialize_message(asked)
     assert view["author"] is None
     assert view["author_key"] == ""
+
+
+def factory_for(system_key):
+    """A factory bound to one system, as the registry binds it on build."""
+    from core.agent_factory import AgentFactory
+
+    factory = AgentFactory.__new__(AgentFactory)
+    factory._system_access_key = system_key
+    return factory
+
+
+def test_delegate_and_direct_paths_share_the_configured_agents_key():
+    # Direct path: routing names the turn's executor ``system/agent``.
+    harness = Harness()
+    harness.observer.record_message("Answered directly.", step_id="m1")
+    direct_key = harness.observer.turn_events(public_only=True)[0]["author_key"]
+    assert direct_key == "grid/coder"
+    # Delegate path: the same configured agent of the same factory, reached
+    # through a nested view, must carry that very key.
+    harness.call_parent()
+    child = harness.observer.nested(
+        "coder", call_id="call-1", author_key=factory_for("grid").agent_author_key("coder")
+    )
+    child.handle_event(commentary("Answered as a delegate."))
+    keys = [e["author_key"] for e in harness.observer.turn_events(public_only=True)]
+    assert keys == ["grid/coder", "grid/coder"]
+
+
+def test_a_same_named_agent_of_another_system_gets_a_different_key():
+    assert factory_for("grid").agent_author_key("coder") == "grid/coder"
+    assert factory_for("other").agent_author_key("coder") == "other/coder"
+    assert factory_for("grid").agent_author_key("coder") != factory_for("other").agent_author_key("coder")
+    # An unbound factory keeps the bare configured key - still the agent's
+    # own key, and still distinct from any system-qualified one.
+    assert factory_for("").agent_author_key("coder") == "coder"
+
+
+def test_identity_is_never_derived_from_a_display_name():
+    harness = Harness()
+    harness.call_parent()
+    child = harness.observer.nested("researcher", call_id="call-1")
+    child.handle_event(commentary("Named, but keyless."))
+    events = harness.observer.turn_events(public_only=True)
+    assert events[0]["author"] == "researcher"
+    assert events[0]["author_key"] == ""
