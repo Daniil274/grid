@@ -11,6 +11,7 @@ import { api } from "./net/api.js";
 import { ChatConnection } from "./net/chat-socket.js";
 import { toast } from "./ui/toast.js";
 import { CLOUD, rememberedWorkdir, resolveWorkdir, withWorkdir } from "./lib/execution.js";
+import { splitFiles } from "./lib/files.js";
 
 /**
  * How long a burst of "the page is back" events - hidden to visible, the page
@@ -42,6 +43,16 @@ const isRevisionCode = (code) => typeof code === "string" && code.startsWith(REV
 /** How many compaction markers a stored thread carries (``kind`` "compaction"). */
 const countCompactions = (messages) =>
   (Array.isArray(messages) ? messages : []).filter((message) => message?.kind === "compaction").length;
+
+/**
+ * The words of a request as the reader sees them. A stored message with
+ * attachments closes with the "Attached files:" block that the message view
+ * hides (js/lib/files.js); the live request carries only what was typed.
+ * Matching one against the other by raw text never succeeds, so every place
+ * that identifies a request compares this visible text instead.
+ */
+const visibleRequestText = (content) =>
+  splitFiles(typeof content === "string" ? content : "").text;
 
 export class ChatController {
   /**
@@ -773,6 +784,7 @@ export class ChatController {
     // The answer is still growing: its read-aloud button unlocks on settle.
     message.setStreaming(true);
     message.reasoning.start();
+    message.startTurnTimer?.();
     message.reasoning.setStepSource(this._liveStepSource(contextId, message));
     this._transcript.follow();
     this._store.set({ streaming: true, stopping: false });
@@ -849,6 +861,7 @@ export class ChatController {
     message.setWaiting(true);
     message.setStreaming(true);
     message.reasoning.start();
+    message.startTurnTimer?.();
     message.reasoning.setStepSource(this._liveStepSource(contextId, message));
     this._transcript.follow();
     const turn = {
@@ -1310,7 +1323,7 @@ export class ChatController {
     if (!rebuild) {
       if (resumes) {
         if (last?.role !== "marker") this._transcript.add({ role: "user", kind: "continuation", timestamp: Date.now() - elapsedMs }, { reveal });
-      } else if (!(last?.role === "user" && last.text === userText)) {
+      } else if (!(last?.role === "user" && visibleRequestText(last.text) === visibleRequestText(userText))) {
         this._transcript.add({ role: "user", content: userText, timestamp: Date.now() - elapsedMs }, { reveal });
       }
     } else {
@@ -1324,7 +1337,9 @@ export class ChatController {
       // very attach.
       const request = this._transcript.requestOf(rebuild);
       const same = request
-        && (resumes ? request.kind === "continuation" : (request.text ?? "") === (userText ?? ""))
+        && (resumes
+          ? request.kind === "continuation"
+          : visibleRequestText(request.text) === visibleRequestText(userText))
         ? request : null;
       // Without the stored thread to ask, a stored request ahead of the
       // answer is the closest thing to one; with it, the thread decides.
@@ -1341,6 +1356,7 @@ export class ChatController {
     message.setWaiting(true);
     message.setStreaming(true);
     message.reasoning.start(elapsedMs);
+    message.startTurnTimer?.(elapsedMs);
     message.reasoning.setStepSource(this._liveStepSource(contextId, message));
     if (reveal) this._transcript.scrollToBottom(true);
     // A following reader lands at the end at once, without waiting a frame.
@@ -1437,7 +1453,11 @@ export class ChatController {
       .on("model", live(({ key, from }) => message.setModel(key, from ?? null)))
       // The server's own count of the running turn: a page that attaches
       // starts its clocks from this frame, not from the history it read first.
-      .on("attached", live(({ elapsed_ms: elapsedMs }) => message.reasoning.setElapsed(elapsedMs)))
+      .on("attached", live(({ elapsed_ms: elapsedMs }) => {
+        message.reasoning.setElapsed(elapsedMs);
+        // Re-anchor the turn clock to the server's count at this attach.
+        message.startTurnTimer?.(elapsedMs);
+      }))
       // The turn changed files: its request now offers Restore.
       .on("checkpoint", live(({ turn_id: turnId, files }) => {
         this._transcript.requestOf(message)?.setCheckpoint({ turn_id: turnId, files });
@@ -1551,7 +1571,10 @@ export class ChatController {
       .on("interrupted", live(({ content, interruption }) => {
         turn.spoken = false;
         turn.interrupted = true;
-        message.setInterrupted(interruption, { summary: content, resumable: interruption.resumable });
+        // The final failure's text rides along: the error frame that preceded
+        // this one carried it (redacted); outside the folded trace is where
+        // the reader looks for why the turn stopped.
+        message.setInterrupted(interruption, { summary: content, resumable: interruption.resumable, error: turn.errorText ?? "" });
       }))
       // The conversation was pinned to another Grid version, system
       // configuration or runtime and has been re-pinned to this one: the turn
@@ -1570,7 +1593,10 @@ export class ChatController {
             code,
             onContinue: () => void this.continueInNewChat("tail"),
           });
-        } else message.setFailed(content);
+        } else {
+          turn.errorText = content;
+          message.setFailed(content);
+        }
       }))
       .on("busy", live(({ content }) => {
         turn.failed = true;
@@ -1584,6 +1610,8 @@ export class ChatController {
         turn.stopped = Boolean(stopped);
         // The size of the context the turn ended with, beside its actions.
         message.setContextTokens(contextTokens ?? null);
+        // The turn clock stops here, at the server's total for the turn.
+        message.finishTurnTimer?.(durationMs);
         if (detached) {
           // The turn finished before we could attach: show what was stored.
           turn.detached = true;
@@ -1619,7 +1647,14 @@ export class ChatController {
     if (turn.done && !turn.finished) {
       turn.finished = true;
       turn.message.reasoning.finish(undefined, this._transcript.isFollowing());
+      // No server total reached this settle: freeze at the page's own count
+      // (a total from `done` above is kept, not overwritten).
+      turn.message.finishTurnTimer?.(undefined);
     }
+    // A turn that never got sent ends on screen here: freeze its clock too.
+    // A socket lost without `done` is not this case — the turn may still be
+    // running and the page attaches again, re-anchoring the same clock.
+    if (turn.failed && !turn.done) turn.message.finishTurnTimer?.(undefined);
     this._transcript.follow();
     this._connection?.close();
     this._connection = null;
@@ -1882,7 +1917,7 @@ export class ChatController {
       const resumes = payload.active_turn.resumes === true;
       const same = resumes
         ? kept.request.kind === "continuation"
-        : (kept.request.text ?? "") === (payload.active_turn.message ?? "");
+        : visibleRequestText(kept.request.text) === visibleRequestText(payload.active_turn.message);
       return same ? handle : null;
     }
     // No turn runs. The answer is stored once an assistant message follows the
@@ -1913,10 +1948,17 @@ export class ChatController {
    */
   _userTurnAlreadyStored(userText, stored) {
     const messages = Array.isArray(stored) ? stored : [];
+    // The page shows and sends what the reader wrote; the stored request also
+    // closes with the "Attached files:" block naming its uploads (lib/files.js
+    // hides that block). Compare the visible words on both sides - a raw text
+    // against a stored message with attachments is never equal, so the turn
+    // looked unsent and its live request and answer were kept beside the
+    // stored ones, drawing the pair twice.
+    const wanted = visibleRequestText(userText);
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];
       if (message?.role !== "user") continue; // the answers this turn may have stored
-      return (message.content ?? "") === (userText ?? "");
+      return visibleRequestText(message.content) === wanted;
     }
     return false;
   }

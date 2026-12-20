@@ -46,7 +46,7 @@ from core.memory import (
     MemoryScope,
 )
 from core.memory.distill import exchanges
-from core.memory.models import estimated_tokens
+from core.memory.models import estimated_tokens, stamp_shared, unstamp_shared, visible_at_level
 from core.interruption import is_legacy_project_context_seed
 from web_chat.space import UserSpace
 
@@ -121,11 +121,25 @@ class _Target:
             raise HTTPException(status_code=400, detail=f"This chat has no {name} memory")
         return managers[name]
 
+    @property
+    def has_project(self) -> bool:
+        """Whether this chat works in a project - the boundary for shared user memory."""
+        return any(name == "project" for name, _ in self.levels)
+
+    def visible(self, name: str, records: Any) -> list:
+        """Records of level *name* this chat may see: in a project, the user level
+        shows only verifiably shared records, never ambiguous legacy."""
+        return [r for r in records if visible_at_level(r, name, has_project=self.has_project)]
+
     def holder(self, record_id: str) -> tuple[str, MemoryManager, MemoryRecord]:
-        """The level holding record *record_id*; 404 when none does."""
+        """The level holding record *record_id*; 404 when none does.
+
+        In a project, an ambiguous legacy record in the user namespace is not
+        found by id either - CRUD must not become a way around the listing rule.
+        """
         for name, manager in self.levels:
             record = manager.get(record_id)
-            if record is not None:
+            if record is not None and visible_at_level(record, name, has_project=self.has_project):
                 return name, manager, record
         raise HTTPException(status_code=404, detail="Memory record not found")
 
@@ -134,17 +148,28 @@ _local: weakref.WeakKeyDictionary[Any, dict[tuple, MemoryManager]] = weakref.Wea
 _local_lock = threading.Lock()
 
 
-def _local_manager(space: Any, config: Any, settings: Any, tenant: str) -> MemoryManager:
+def _local_manager(space: Any, config: Any, settings: Any, tenant: str,
+                   root_override: Any = None, db_override: Any = None) -> MemoryManager:
     """A SQLite memory in the workspace for a system that left memory off.
 
     It sits where the system's own memory would (``memory.storage_path``) and
     under the identity the agents would use, so enabling memory later shows the
     same records. A storage path leaving the workspace falls back to the default.
+    A factory's own memory root/file (``root_override``/``db_override``), when it
+    has them, win over the config's working directory: the shared identity of a
+    user's memory must not change when a chat works in a chosen directory.
     """
-    root = Path(config.get_working_directory()).resolve(strict=True)
-    path = (root / settings.storage_path).resolve()
-    if not path.is_relative_to(root):
-        path = root / ".grid" / "memory.sqlite"
+    root = Path(root_override).resolve(strict=True) if root_override else Path(
+        config.get_working_directory()).resolve(strict=True)
+    if db_override:
+        path = Path(db_override)
+        if not path.is_absolute():
+            path = root / path
+        path = path.resolve()
+    else:
+        path = (root / settings.storage_path).resolve()
+        if not path.is_relative_to(root):
+            path = root / ".grid" / "memory.sqlite"
     key = (str(root), str(path), tenant)
     with _local_lock:
         managers = _local.setdefault(space, {})
@@ -176,7 +201,10 @@ def _resolve_sync(space: UserSpace, registry: Any, system: str, context_id: str 
         if manager is not None:
             return _Target(manager, settings, False, levels=levels, titles=titles)
     tenant = getattr(factory, "_memory_tenant", None) or settings.tenant_id
-    return _Target(_local_manager(space, config, settings, tenant), settings, False)
+    manager = _local_manager(space, config, settings, tenant,
+                             root_override=getattr(factory, "memory_root", None),
+                             db_override=getattr(factory, "memory_db", None))
+    return _Target(manager, settings, False)
 
 
 async def _target(space: UserSpace, context_id: str | None) -> _Target:
@@ -329,10 +357,17 @@ def register_memory_routes(router: APIRouter, current_space: Callable[..., Any])
                     layer=layer, scope=scope, category=category, stale_only=stale_only,
                     include_stale=include_stale, query=query, limit=limit,
                 ) if level in (None, name) else []
+                found = target.visible(name, found)
                 records.extend(serialize_record(r, name) for r in found)
-                counts = holder.stats().get("counts") or {}
-                levels.append({"level": name, "title": target.titles.get(name, name),
-                               "count": sum(int(v) for k, v in counts.items() if k != "L0" and isinstance(v, int))})
+                if name == "user" and target.has_project:
+                    # The count says what this chat can see: only shared records.
+                    count = sum(1 for r in target.visible(
+                        name, holder.list_records(include_stale=True, limit=1000))
+                        if r.layer != MemoryLayer.L0)
+                else:
+                    counts = holder.stats().get("counts") or {}
+                    count = sum(int(v) for k, v in counts.items() if k != "L0" and isinstance(v, int))
+                levels.append({"level": name, "title": target.titles.get(name, name), "count": count})
             if not query:
                 records.sort(key=lambda record: record["updated_at"] or "", reverse=True)
             return {"overview": overview, "records": records[:limit], "levels": levels}
@@ -363,6 +398,10 @@ def register_memory_routes(router: APIRouter, current_space: Callable[..., Any])
                 source_ref=body.source_ref or None, file_path=body.file_path or None,
                 confidence=body.confidence,
             )
+            if level == "user":
+                # Stored at the shared level on purpose: stamp it verifiably
+                # shared, distinct from ambiguous legacy in that namespace.
+                record = stamp_shared(record)
             return holder.remember(record)
 
         try:
@@ -385,6 +424,8 @@ def register_memory_routes(router: APIRouter, current_space: Callable[..., Any])
             if record is None or destination is None:
                 return record
             # Another level: the record moves there, whole, and leaves this one.
+            # Moving to the user level stamps it shared; moving away unstamps it.
+            record = stamp_shared(record) if body.level == "user" else unstamp_shared(record)
             moved = destination.remember(record)
             holder.forget(record_id)
             return moved
@@ -420,12 +461,25 @@ def register_memory_routes(router: APIRouter, current_space: Callable[..., Any])
         try:
             stored = await _sync_with_model(target, messages, f"chat:{body.context_id}")
             if stored is None:
-                stored = await asyncio.to_thread(
-                    lambda: target.manager.extract_and_store_from_messages(
-                        messages, source_ref=f"chat:{body.context_id}",
-                        snapshot=bool(getattr(target.settings, "snapshot_turns", True)),
+                snapshot = bool(getattr(target.settings, "snapshot_turns", True))
+                source_ref = f"chat:{body.context_id}"
+                if len(target.levels) > 1:
+                    # Heuristic fallback at the chat's levels, like the turn hook:
+                    # a project chat's facts never land in the shared memory.
+                    from core.factory.memory import store_distilled_records
+
+                    def distil() -> list:
+                        records = target.manager.extract_records_from_messages(
+                            messages, snapshot=snapshot)
+                        return store_distilled_records(target.levels, records, source_ref=source_ref)
+
+                    stored = await asyncio.to_thread(distil)
+                else:
+                    stored = await asyncio.to_thread(
+                        lambda: target.manager.extract_and_store_from_messages(
+                            messages, source_ref=source_ref, snapshot=snapshot,
+                        )
                     )
-                )
         except (ValueError, TypeError, OSError) as exc:
             raise _refused(exc) from None
         return JSONResponse({

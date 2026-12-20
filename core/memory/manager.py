@@ -212,9 +212,8 @@ class MemoryManager:
                 used += cost
         return PromptSection(key="memory_context", content=prefix + "\n".join(lines) + suffix, scope="dynamic")
 
-    def extract_and_store_from_messages(self, messages: Sequence[Message], *,
-                                        source_ref: str | None = None,
-                                        snapshot: bool = False) -> list[MemoryRecord]:
+    def extract_records_from_messages(self, messages: Sequence[Message], *,
+                                      snapshot: bool = False) -> list[MemoryRecord]:
         """Distil a real conversation (RU/EN prose, never tool output) into memory.
 
         Structured ``memory_facts`` and ``decision: ...`` style lines are kept, and
@@ -222,7 +221,9 @@ class MemoryManager:
         (L3/L1), decisions, bugs and architecture facts (L1) and one L2 scenario per
         exchange. ``snapshot=True`` also stores each recent exchange as L0. Storing is
         idempotent (content-hash deduplication). A host-owned summarizer replaces the
-        heuristic; its output passes through the same persistence contract.
+        heuristic; its output passes through the same persistence contract. The
+        records are returned unstored: a host with memory levels routes each one
+        to its level before storing (core.factory.memory).
         """
         records: list[MemoryRecord] = []
         if self.summarizer:
@@ -246,8 +247,15 @@ class MemoryManager:
                             except (ValueError, TypeError):
                                 continue
             records.extend(distill_messages(messages, snapshot=snapshot))
+        return records
+
+    def extract_and_store_from_messages(self, messages: Sequence[Message], *,
+                                        source_ref: str | None = None,
+                                        snapshot: bool = False) -> list[MemoryRecord]:
+        """Distil a conversation and store the records in this memory. See
+        :meth:`extract_records_from_messages` for what is distilled."""
         stored: dict[str, MemoryRecord] = {}
-        for record in records[:100]:
+        for record in self.extract_records_from_messages(messages, snapshot=snapshot)[:100]:
             result = self.remember(replace(record, source_ref=source_ref or record.source_ref))
             stored[result.id] = result
         return list(stored.values())

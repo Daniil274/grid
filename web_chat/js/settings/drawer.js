@@ -19,7 +19,7 @@ import { toast } from "../ui/toast.js";
 import { CollectionEditor } from "./collection.js";
 import { SchemaKit, blankOf, child, rootSlot } from "./schema-form.js";
 import { TelegramPanel } from "./telegram.js";
-import { selectedModelKeys, setModelSelected } from "./model-selection.js";
+import { invalidUse, modelOptionKeys, modelSources, selectedModelKeys, setModelSelected, wildcardKind } from "./model-selection.js";
 import { renderVoiceSettings } from "./voice.js";
 
 /** Settings shown on the General tab; the rest of `settings` is on Advanced. */
@@ -226,7 +226,13 @@ export class SettingsDrawer {
     replace(this.nodes.body, h("section.pane", {}, render()));
   }
 
+  /** A schema-form JSON area the reader could not parse (see schema-form.js). */
+  _invalidJsonControl() {
+    return this.nodes.body?.querySelector?.(".control.is-invalid") ?? null;
+  }
+
   _switchTab(id) {
+    if (id !== this.activeTab && this._invalidJsonControl() && !window.confirm("A field contains invalid JSON and will be discarded. Switch tab anyway?")) return;
     this.activeTab = id;
     this._renderTabs();
   }
@@ -252,6 +258,13 @@ export class SettingsDrawer {
   }
 
   async _save() {
+    // A JSON area holding broken JSON keeps the old value in the document;
+    // saving anyway would report success while silently dropping the edit.
+    if (this.activeTab !== "yaml" && this._invalidJsonControl()) {
+      this._status("Cannot save: a field contains invalid JSON. Fix the marked field and save again.", "error");
+      toast("Fix invalid JSON first", { tone: "error" });
+      return;
+    }
     try {
       this._status("Saving…");
       const payload =
@@ -310,7 +323,8 @@ export class SettingsDrawer {
       ["Config file", meta.config_path],
       ["Agents", Object.keys(this.config.agents ?? {}).length],
       ["Tools", Object.keys(this.config.tools ?? {}).length],
-      ["Models", Object.keys(this.config.models ?? {}).length],
+      ["Models", selectedModelKeys(this.config, this.payload?.model_catalog).length],
+      ["Models file", formatFileRef(this.config.models_file)],
       ["Your workspace", meta.workspace_path],
       ["Isolation", meta.isolation_enabled ? `on (${meta.container_id || "docker"})` : "off"],
     ];
@@ -359,18 +373,98 @@ export class SettingsDrawer {
 
   _modelSelectionPane() {
     const catalog = this.payload?.registry_models ?? {};
-    const selected = selectedModelKeys(this.config, catalog);
-    const controls = Object.keys(catalog).map((key) => {
-      const locked = key in (this.config.models?.refine ?? {}) || key in (this.config.models ?? {});
-      const input = h("input", { type: "checkbox", checked: selected.includes(key), disabled: locked });
-      input.addEventListener("change", () => {
-        setModelSelected(this.config, catalog, key, input.checked);
-      });
-      return h("label.field", {}, input, ` ${key}`);
-    });
-    const legacy = Object.entries(this.config.models ?? {}).filter(([key, value]) => !["use", "refine"].includes(key) && value && typeof value === "object");
-    const note = legacy.length ? h("p.card__hint", { text: `Legacy inline model definitions are preserved unchanged and are read-only here: ${legacy.map(([key]) => key).join(", ")}.` }) : null;
-    return this._card("Models available to this system", "Choose global models; selected keys are added to models.use.", h("div", {}, ...controls, note));
+    const keys = modelOptionKeys(this.config, catalog);
+    const list = h("div.modelSelectionGrid");
+    const count = h("span.modelSelection__count", {});
+    const invalidLine = h("p.field__error", { role: "alert", hidden: true });
+    const search = h("input.control.modelSelection__search", { type: "search", placeholder: "Search models…", "aria-label": "Search models" });
+    const badgeText = (source) => ({ refine: "refine", inline: "inline", unknown: "unknown", wildcard: "all" })[source] ?? "";
+    const lockedReason = (source) =>
+      source === "refine"
+        ? "Refined in this file (models.refine) — read-only here; change it in the YAML tab or the global models file."
+        : source === "inline"
+          ? "Defined inline in this file — read-only here; change it in the YAML tab or the global models file."
+          : null;
+    const updateCount = () => {
+      count.textContent = `${selectedModelKeys(this.config, catalog).length} selected`;
+    };
+    const renderRows = () => {
+      const query = search.value.trim().toLowerCase();
+      const visible = keys.filter((key) => !query || key.toLowerCase().includes(query));
+      if (!visible.length) {
+        replace(list, h("p.pane__empty", {}, keys.length ? `No models match “${search.value.trim()}”.` : "No models in the catalog yet."));
+        return;
+      }
+      replace(
+        list,
+        visible.map((key) => {
+          const source = modelSources(this.config, catalog)[key];
+          const reason = lockedReason(source);
+          const badge = h("span.modelRow__badge", { class: source ? `modelRow__badge--${source}` : "", hidden: !badgeText(source) || undefined, text: badgeText(source) });
+          const input = h("input", {
+            type: "checkbox",
+            checked: Boolean(source),
+            disabled: Boolean(reason),
+            title: reason ?? (source === "unknown" ? "Not in the catalog — untick to remove it from models.use." : ""),
+          });
+          input.addEventListener("change", () => {
+            const inherited = wildcardKind(this.config);
+            if (!input.checked && inherited && !reason) {
+              const what = inherited === "models_file" ? "the empty models section with models_file (every catalog model)" : `'${inherited}'`;
+              if (!window.confirm(`This replaces ${what} with an explicit list of the ticked models. Models added to the catalog later will not be included automatically. Continue?`)) {
+                input.checked = true;
+                return;
+              }
+              setModelSelected(this.config, catalog, key, false);
+              updateCount();
+              renderRows();
+              return;
+            }
+            setModelSelected(this.config, catalog, key, input.checked);
+            const next = modelSources(this.config, catalog)[key];
+            badge.textContent = badgeText(next);
+            badge.className = next ? `modelRow__badge modelRow__badge--${next}` : "modelRow__badge";
+            badge.hidden = !badgeText(next);
+            invalidLine.hidden = !invalidUse(this.config);
+            if (!invalidLine.hidden) invalidLine.textContent = invalidUse(this.config);
+            updateCount();
+          });
+          return h(
+            "label.modelRow",
+            { class: source === "unknown" ? "is-unknown" : "", title: reason ?? "" },
+            input,
+            h("span.modelRow__name", { text: key, title: key }),
+            badge,
+          );
+        }),
+      );
+    };
+    search.addEventListener("input", renderRows);
+    updateCount();
+    renderRows();
+    const inherited = wildcardKind(this.config);
+    const invalid = invalidUse(this.config);
+    const body = h(
+      "div.modelSelection",
+      {},
+      h("p.modelSelection__file", { text: `Model catalog (models_file): ${formatFileRef(this.config.models_file)}` }),
+      h("p.modelSelection__file", { text: `Provider catalog (providers_file): ${formatFileRef(this.config.providers_file)}` }),
+      inherited
+        ? h("p.card__hint", { text: inherited === "models_file" ? "Every model in the catalog is included while the models section stays empty. Unticking one switches to an explicit list." : `Every catalog model is included automatically while models.use is '${inherited}'. Unticking one switches to an explicit list.` })
+        : null,
+      invalidLine,
+      h("div.modelSelection__bar", {}, search, count),
+      list,
+    );
+    if (invalid) {
+      invalidLine.hidden = false;
+      invalidLine.textContent = invalid;
+    }
+    return this._card(
+      "Models available to this system",
+      "Choose global models; selected keys are added to models.use. Entries badged refine or inline are defined in this file and read-only here — name, provider and price always come from the catalog.",
+      body,
+    );
   }
 
   _sectionsPane(sections) {
@@ -466,11 +560,11 @@ export class SettingsDrawer {
   _blank(section, schema) {
     const record = blankOf(schema);
     if (section === "agents") {
-      Object.assign(record, { name: "New agent", model: Object.keys(this.config.models ?? {})[0] ?? "", tools: [], description: "" });
+      Object.assign(record, { name: "New agent", model: selectedModelKeys(this.config, this.payload?.model_catalog)[0] ?? "", tools: [], description: "" });
     } else if (section === "tools") {
       Object.assign(record, { type: "function", description: "" });
     } else if (section === "models") {
-      record.provider = Object.keys(this.config.providers ?? {})[0] ?? "";
+      record.provider = Object.keys(this.payload?.provider_catalog ?? this.config.providers ?? {})[0] ?? "";
     }
     return record;
   }
@@ -478,20 +572,47 @@ export class SettingsDrawer {
   /** Deleting a record takes its references with it, so the file stays valid. */
   _dropReferences(section, key) {
     if (section === "agents" && this.config.settings?.default_agent === key) delete this.config.settings.default_agent;
+    if (section === "agents") {
+      for (const tool of Object.values(this.config.tools ?? {})) {
+        if (tool?.target_agent === key) delete tool.target_agent;
+      }
+    }
     if (section === "tools") {
       for (const agent of Object.values(this.config.agents ?? {})) {
         agent.tools = (agent.tools ?? []).filter((tool) => tool !== key);
       }
     }
     if (section === "models") {
+      const remaining = selectedModelKeys(this.config, this.payload?.model_catalog).filter((model) => model !== key);
+      const dropFromList = (owner, field) => {
+        if (Array.isArray(owner?.[field])) owner[field] = owner[field].filter((model) => model !== key);
+      };
+      const dropString = (owner, field) => {
+        if (owner?.[field] === key) delete owner[field];
+      };
       for (const agent of Object.values(this.config.agents ?? {})) {
         if (Array.isArray(agent.model)) agent.model = agent.model.filter((model) => model !== key);
+        else if (agent.model === key) agent.model = remaining[0] ?? "";
       }
+      dropFromList(this.config.settings, "allowed_models");
+      const validator = this.config.settings?.action_policy?.validator;
+      if (Array.isArray(validator?.model)) validator.model = validator.model.filter((model) => model !== key);
+      else if (validator?.model === key) validator.model = remaining[0] ?? "";
+      dropString(this.config.routing, "model");
+      dropString(this.config.compact, "summary_model");
+      dropString(this.config.voice, "decision_model");
+      dropFromList(this.config.personal_agents, "models");
     }
   }
 }
 
 const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** A *_file reference (string or list) as one line, or the server's catalog. */
+function formatFileRef(ref) {
+  if (ref == null || ref === "") return "— (the server's catalog)";
+  return Array.isArray(ref) ? ref.join(", ") : String(ref);
+}
 
 function describeRecord(section, key, value) {
   switch (section) {

@@ -13,7 +13,7 @@ import { installFakeDom } from "./fake_dom.mjs";
 
 installFakeDom();
 
-const { TasksPage, sortTasks, matchesFilters, BOARD_ORDER } = await import("../web_chat/js/tasks/page.js");
+const { TasksPage, sortTasks, matchesFilters, BOARD_ORDER, withinPeriod, readUrlState, chatChip, chatLabel, taskChats, sourceChatTitle } = await import("../web_chat/js/tasks/page.js");
 const { api } = await import("../web_chat/js/net/api.js");
 
 const el = (tag) => document.createElement(tag);
@@ -40,6 +40,8 @@ function nodes() {
     type: el("select"),
     priority: el("select"),
     statusFilter: el("select"),
+    updatedFrom: el("input"),
+    updatedTo: el("input"),
     viewBoard: el("button"),
     viewList: el("button"),
     newTask: el("button"),
@@ -86,6 +88,79 @@ test("matchesFilters reads text, type and priority", () => {
   assert.equal(matchesFilters({ ...task, priority: 0 }, { priority: "0" }), true);
 });
 
+test("matchesFilters and withinPeriod read the half-open updated period [from, to)", () => {
+  const task = { title: "Alpha", status: "open", updated_at: "2026-10-02T23:59:00" };
+  assert.equal(withinPeriod(task.updated_at, {}), true);
+  assert.equal(withinPeriod(task.updated_at, { updated_from: "2026-10-02" }), true, "the from-day counts from its midnight");
+  assert.equal(withinPeriod(task.updated_at, { updated_to: "2026-10-03" }), true, "before the to-midnight is inside");
+  assert.equal(withinPeriod(task.updated_at, { updated_to: "2026-10-02" }), false, "the to bound is exclusive: its midnight is the end");
+  assert.equal(withinPeriod(task.updated_at, { updated_from: "2026-10-03" }), false);
+  assert.equal(withinPeriod(task.updated_at, { updated_to: "2026-10-01" }), false);
+  assert.equal(withinPeriod("2026-10-02T00:00:00", { updated_from: "2026-10-02" }), true, "exactly on from is inside");
+  assert.equal(withinPeriod("2026-10-02T00:00:00", { updated_to: "2026-10-02" }), false, "exactly on to is outside");
+  assert.equal(withinPeriod(null, { updated_from: "2026-10-01" }), false, "no stamp is outside a period");
+  assert.equal(matchesFilters(task, { updated_from: "2026-10-01", updated_to: "2026-11-01" }), true);
+  assert.equal(matchesFilters(task, { updated_from: "2026-11-01" }), false);
+  assert.equal(matchesFilters(task), true, "no period keeps the old behaviour");
+});
+
+test("readUrlState carries the period and nothing else changes", () => {
+  const state = readUrlState("?updated_from=2026-10-01&updated_to=2026-10-31&status=open");
+  assert.equal(state.updated_from, "2026-10-01");
+  assert.equal(state.updated_to, "2026-10-31");
+  assert.equal(state.status, "open");
+  assert.deepEqual(readUrlState(""), readUrlState("?view=board"));
+});
+
+test("source chat chips show the API name, else a short id", async () => {
+  assert.equal(chatLabel("ctx-0123456789abcdef", "  Build the thing "), "Build the thing");
+  assert.equal(chatLabel("ctx-0123456789abcdef"), "ctx-01234567");
+  assert.deepEqual(taskChats({ chats: [{ id: "c1", name: "One" }], chat_ids: ["c1", "c2"] }), [
+    { id: "c1", name: "One" },
+    { id: "c2", name: "" },
+  ]);
+  assert.equal(sourceChatTitle({ chats: [{ id: "c1", name: "One" }] }, "c1"), "One");
+  assert.equal(chatChip("c1", { title: "One" }).getAttribute("href"), "/?conversation=c1");
+
+  const tasks = TASKS().map((task, index) => index === 0
+    ? { ...task, chat_ids: ["ctx-0123456789abcdef"], chats: [{ id: "ctx-0123456789abcdef", name: "Build the thing" }] }
+    : { ...task, chat_ids: ["ctx-fedcba9876543210"] });
+  api.tasks = async () => report(tasks);
+  const page = new TasksPage(nodes());
+  await page.load();
+
+  // On the board the context name lives in the group header: a toggle button
+  // for the tracker filter, with the chat link only on the small open link
+  // beside it - the grouped cards themselves carry no primary chip.
+  assert.deepEqual(page.nodes.board.findAll("tasksChip"), []);
+  const toggles = page.nodes.board.findAll("tasksContextHead__toggle");
+  assert.deepEqual(toggles.map((toggle) => toggle.textContent.trim()), ["Build the thing", "ctx-fedcba98"]);
+  assert.ok(toggles.every((toggle) => toggle.tagName === "BUTTON" && toggle.getAttribute("href") === null));
+  assert.deepEqual(
+    page.nodes.board.findAll("tasksContextHead__open").map((link) => link.getAttribute("href")),
+    ["/?conversation=ctx-0123456789abcdef", "/?conversation=ctx-fedcba9876543210"],
+  );
+
+  page.setView("list");
+  const rowChips = page.nodes.listRows.findAll("tasksChip");
+  assert.deepEqual(rowChips.map((chip) => chip.textContent), ["Build the thing", "ctx-fedcba98"]);
+});
+
+test("the period is sent to the API and narrows what the page shows", async () => {
+  const seen = [];
+  api.tasks = async (status, opts) => { seen.push([status, opts]); return report(TASKS()); };
+  const page = new TasksPage(nodes());
+  page.nodes.updatedFrom.value = "2026-10-02";
+  page.nodes.updatedTo.value = "2026-10-03";
+  await page.load();
+
+  assert.deepEqual(seen, [["", { updated_from: "2026-10-02", updated_to: "2026-10-03" }]]);
+  assert.deepEqual(page.shown().map((task) => task.id), ["bd-2"]);
+  assert.equal(page.nodes.board.findAll("tasksCard").length, 1);
+  assert.equal(page._urlState().get("updated_from"), "2026-10-02");
+  assert.equal(page._urlState().get("updated_to"), "2026-10-03");
+});
+
 test("load renders one board/list without duplicated metric panels", async () => {
   api.tasks = async () => report(TASKS());
   const page = new TasksPage(nodes());
@@ -96,7 +171,10 @@ test("load renders one board/list without duplicated metric panels", async () =>
   assert.equal(page.nodes.board.findAll("tasksCard").length, 2);
   assert.equal(page.nodes.metrics.findAll("tasksMetric").length, 0);
   assert.equal(page.nodes.metrics.hidden, true);
-  assert.equal(page.nodes.listRows.querySelectorAll("tr").length, 2);
+  // Two task rows plus the shared header row of their one chat-less group:
+  // the group is headed by the no-context plate, never left blank.
+  assert.equal(page.nodes.listRows.querySelectorAll("tr").length, 3);
+  assert.match(page.nodes.listRows.textContent, /Без контекста/);
   assert.match(page.nodes.status.textContent, /2 of 2 tasks shown/);
 });
 

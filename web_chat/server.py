@@ -2116,6 +2116,8 @@ class WebChatServer:
                     "message": active[0].message,
                     "resumes": active[0].resumes,
                     "elapsed_ms": active[0].elapsed_ms,
+                    "started_at_ms": getattr(active[0], "started_at_ms", None),
+                    "run_id": getattr(active[0], "run_id", None),
                 }
                 if active is not None
                 else None

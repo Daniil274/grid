@@ -391,10 +391,15 @@ function enumSelect(slot, values, fallback, required) {
 function keySelect(slot, keys, fallback, required) {
   const current = slot.get();
   const known = current == null || keys.includes(current) ? keys : [...keys, current];
+  const placeholder = !known.length
+    ? h("option", { value: "", selected: true, disabled: required || undefined }, "Nothing to choose from yet.")
+    : required
+      ? null
+      : h("option", { value: "", selected: current == null }, fallback ? `Default (${fallback})` : "—");
   const node = h(
     "select.control",
     {},
-    required ? null : h("option", { value: "", selected: current == null }, fallback ? `Default (${fallback})` : "—"),
+    placeholder,
     known.map((key) =>
       h("option", { value: key, selected: key === current }, keys.includes(key) ? key : `${key} (not defined)`),
     ),
@@ -444,12 +449,17 @@ function orderedPicker(slot, options) {
       write(next);
       render();
     };
+    const missing = (item) => !options.includes(item);
     const rows = items.map((item, index) =>
       h(
         "div.ordered__row",
         {},
         h("span.ordered__rank", { text: String(index + 1) }),
-        h("span.ordered__name", { text: item, class: options.includes(item) ? "" : "is-missing" }),
+        h("span.ordered__name", {
+          text: missing(item) ? `${item} (not defined)` : item,
+          class: missing(item) ? "is-missing" : "",
+          title: missing(item) ? "Not defined in this file" : item,
+        }),
         h("button.iconBtn.iconBtn--small", { type: "button", title: "Up", disabled: index === 0, on: { click: () => move(index, index - 1) } }, "↑"),
         h(
           "button.iconBtn.iconBtn--small",
@@ -476,7 +486,7 @@ function orderedPicker(slot, options) {
     const add = h(
       "select.control.ordered__add",
       {},
-      h("option", { value: "" }, free.length ? "Add…" : "All added"),
+      h("option", { value: "" }, free.length ? "Add…" : options.length ? "All added" : "Nothing to choose from yet."),
       free.map((option) => h("option", { value: option }, option)),
     );
     add.disabled = !free.length;
@@ -529,20 +539,30 @@ function jsonArea(slot) {
   const value = slot.get();
   const area = h("textarea.control.control--area.control--code", { rows: value == null ? 2 : 6, spellcheck: "false", placeholder: "JSON" });
   area.value = value == null ? "" : JSON.stringify(value, null, 2);
+  const error = h("span.field__error", { hidden: true, role: "alert" });
+  const mark = (message) => {
+    const bad = Boolean(message);
+    area.classList.toggle("is-invalid", bad);
+    area.setAttribute("aria-invalid", bad ? "true" : "false");
+    error.hidden = !bad;
+    if (bad) error.textContent = `Invalid JSON: ${message}`;
+  };
   area.addEventListener("input", () => {
     if (!area.value.trim()) {
-      area.classList.remove("is-invalid");
+      mark(null);
       slot.set(undefined);
       return;
     }
     try {
       slot.set(JSON.parse(area.value));
-      area.classList.remove("is-invalid");
-    } catch {
-      area.classList.add("is-invalid");
+      mark(null);
+    } catch (parseError) {
+      // The slot keeps the last valid value; the drawer refuses to save
+      // while .is-invalid is present, so the edit is never silently lost.
+      mark(parseError.message);
     }
   });
-  return area;
+  return h("div.jsonArea", {}, area, error);
 }
 
 function group(label, hint, body, slot) {

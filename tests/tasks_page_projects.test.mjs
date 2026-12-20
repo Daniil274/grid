@@ -80,9 +80,17 @@ test("choosing a project loads its aggregated plan and writes the URL", async ()
   assert.equal(page.project, "p1");
   assert.equal(page.tasks.length, 2);
   assert.equal(page.nodes.board.findAll("tasksCard").length, 2);
-  // The source reader and a chip back to each chat.
-  const chips = page.nodes.board.findAll("tasksChip");
-  assert.deepEqual(chips.map((chip) => chip.getAttribute("href")), ["/?conversation=c1", "/?conversation=c2"]);
+  // The source reader is the group header: its name toggles this tracker's
+  // context filter (a button, never a link); the chat itself opens only
+  // from the small open link beside the name.
+  const toggles = page.nodes.board.findAll("tasksContextHead__toggle");
+  assert.deepEqual(toggles.map((toggle) => toggle.textContent.trim()), ["Chat one", "Chat two"]);
+  assert.ok(toggles.every((toggle) => toggle.tagName === "BUTTON" && toggle.getAttribute("href") === null));
+  assert.deepEqual(
+    page.nodes.board.findAll("tasksContextHead__open").map((link) => link.getAttribute("href")),
+    ["/?conversation=c1", "/?conversation=c2"],
+  );
+  assert.deepEqual(page.nodes.board.findAll("tasksChip"), [], "group headers carry no chip link");
   assert.deepEqual(urls, ["/tasks?project=p1"]);
 });
 
@@ -150,6 +158,55 @@ test("?conversation=<id> shows that chat's plan and keeps the URL", async () => 
     // Every task points back at the chat it came from, task included.
     assert.deepEqual(page.tasks[0].chat_ids, ["c9"]);
     assert.deepEqual(urls, ["/tasks?conversation=c9"]);
+  } finally {
+    delete globalThis.location;
+    delete globalThis.history;
+  }
+});
+
+test("?conversation=<id> with contexts names its group header from the plan answer", async () => {
+  const urls = [];
+  globalThis.location = { pathname: "/tasks", search: "?conversation=c9" };
+  globalThis.history = { replaceState: (_state, _title, url) => urls.push(url) };
+  api.tasks = async () => { throw new Error("the tracker must not be asked in conversation mode"); };
+  api.conversationPlan = async (id) => {
+    assert.equal(id, "c9");
+    return {
+      tasks: [{ id: "trace-2", title: "From a plan", state: "ready", status: "open", source: "trace" }],
+      chats: { c9: "Chat nine" },
+      contexts: [{ id: "c9", name: "Chat nine" }],
+      total: 1,
+    };
+  };
+  try {
+    const page = new TasksPage(nodes());
+    await page.load();
+    assert.deepEqual(
+      page.nodes.board.findAll("tasksContextHead__toggle").map((toggle) => toggle.textContent.trim()),
+      ["Chat nine"],
+    );
+    assert.deepEqual(urls, ["/tasks?conversation=c9"]);
+  } finally {
+    delete globalThis.location;
+    delete globalThis.history;
+  }
+});
+
+test("?conversation=<id> from an old server without contexts falls back to the short chat id", async () => {
+  globalThis.location = { pathname: "/tasks", search: "?conversation=c9" };
+  globalThis.history = { replaceState: () => {} };
+  api.tasks = async () => { throw new Error("the tracker must not be asked in conversation mode"); };
+  api.conversationPlan = async (id) => {
+    assert.equal(id, "c9");
+    return { tasks: [{ id: "trace-2", title: "From a plan", state: "ready", status: "open", source: "trace" }], total: 1 };
+  };
+  try {
+    const page = new TasksPage(nodes());
+    await page.load();
+    assert.deepEqual(
+      page.nodes.board.findAll("tasksContextHead__toggle").map((toggle) => toggle.textContent.trim()),
+      ["c9"],
+    );
   } finally {
     delete globalThis.location;
     delete globalThis.history;

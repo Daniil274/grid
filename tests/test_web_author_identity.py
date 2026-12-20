@@ -10,7 +10,14 @@ from types import SimpleNamespace
 
 from agents import RunItemStreamEvent
 
-from web_chat.observer import EVENTS_KEY, EventLog, WebStreamObserver, message_events
+from web_chat.observer import (
+    EVENTS_KEY,
+    EventLog,
+    WebStreamObserver,
+    message_events,
+    stamp_top_author,
+    turn_author,
+)
 from web_chat.trace import TraceRecorder
 from web_chat.views import serialize_message
 
@@ -233,3 +240,119 @@ def test_identity_is_never_derived_from_a_display_name():
     events = harness.observer.turn_events(public_only=True)
     assert events[0]["author"] == "researcher"
     assert events[0]["author_key"] == ""
+
+
+def _prepared_trace() -> list[dict]:
+    return [
+        {"id": "prep", "kind": "prepare", "title": "Prepared · Coder", "subtitle": "",
+         "body": "", "status": "done", "at_ms": 1, "parent_id": None},
+        {"id": "prep-ready", "kind": "prepare", "title": "Runtime ready · Coder",
+         "subtitle": "grid · coder", "body": "", "status": "done", "at_ms": 2, "parent_id": "prep"},
+        {"id": "m1", "kind": "message", "title": "", "subtitle": "", "body": "Working.",
+         "status": "done", "at_ms": 3, "parent_id": None},
+        {"id": "c1", "kind": "message", "title": "", "subtitle": "", "body": "Child words.",
+         "status": "done", "at_ms": 4, "parent_id": "call-1"},
+    ]
+
+
+def test_legacy_message_recovers_its_author_from_its_own_prepared_trace():
+    # A pre-stamp message: only the factory's bare agent and the trace the
+    # routing turn itself wrote. The prepared pair qualifies the bare key
+    # and supplies the name; a child step in the same trace gets nothing.
+    msg = stored_message({"agent": "coder", "trace": _prepared_trace()})
+    assert turn_author(msg) == ("Coder", "grid/coder")
+    view = serialize_message(msg)
+    assert (view["author"], view["author_key"]) == ("Coder", "grid/coder")
+    by_id = {e.step_id: e for e in message_events(msg, public_only=False)}
+    assert (by_id["m1"].author, by_id["m1"].author_key) == ("Coder", "grid/coder")
+    assert (by_id["c1"].author, by_id["c1"].author_key) == ("", "")
+
+
+def test_a_prepared_trace_that_disagrees_with_itself_names_nobody():
+    trace = _prepared_trace() + [
+        {"id": "prep2", "kind": "prepare", "title": "Prepared · Reviewer", "subtitle": "",
+         "body": "", "status": "done", "at_ms": 5, "parent_id": None},
+        {"id": "prep2-ready", "kind": "prepare", "title": "Runtime ready · Reviewer",
+         "subtitle": "grid · reviewer", "body": "", "status": "done", "at_ms": 6, "parent_id": "prep2"},
+    ]
+    msg = stored_message({"trace": trace})
+    view = serialize_message(msg)
+    assert view["author"] is None
+    assert view["author_key"] == ""
+
+
+def _stored_event(text, *, author="", author_key="", parent_id=None, step_id="s1"):
+    log = EventLog(turn_id="t1", author=author, author_key=author_key)
+    log.message(text, step_id=step_id)
+    event = dict(log.snapshot(public_only=True)[0])
+    event["parent_id"] = parent_id
+    return event
+
+
+def test_top_events_win_over_a_prepared_trace_that_disagrees():
+    msg = stored_message({
+        EVENTS_KEY: [_stored_event("Mine.", author="Reviewer", author_key="grid/reviewer")],
+        "trace": _prepared_trace(),
+    })
+    assert turn_author(msg) == ("Reviewer", "grid/reviewer")
+
+
+def test_two_top_events_with_different_keys_name_nobody():
+    msg = stored_message({
+        EVENTS_KEY: [
+            _stored_event("One.", author="Coder", author_key="grid/coder", step_id="s1"),
+            _stored_event("Two.", author="Reviewer", author_key="grid/reviewer", step_id="s2"),
+        ],
+        "trace": [],
+    })
+    assert turn_author(msg) == ("", "")
+    assert serialize_message(msg)["author"] is None
+
+
+def test_only_top_level_words_gain_the_turn_identity():
+    msg = stored_message({
+        EVENTS_KEY: [
+            _stored_event("Early top words."),
+            _stored_event("Child words.", parent_id="call-1", step_id="s2"),
+            _stored_event("Role fallback words.", author="assistant", author_key="assistant", step_id="s3"),
+        ],
+        "author_name": "Coder",
+        "author_key": "grid/coder",
+        "trace": [],
+    })
+    events = message_events(msg)
+    assert [(e.author, e.author_key) for e in events] == [
+        ("Coder", "grid/coder"),
+        ("", ""),
+        ("Coder", "grid/coder"),
+    ]
+
+
+def test_persist_time_stamp_round_trips_through_history():
+    stamped = stamp_top_author(
+        [_stored_event("Early top words."), _stored_event("Child words.", parent_id="call-1", step_id="s2")],
+        "Coder",
+        "grid/coder",
+    )
+    msg = stored_message({EVENTS_KEY: stamped, "trace": []})
+    assert turn_author(msg) == ("Coder", "grid/coder")
+    assert [(e.author, e.author_key) for e in message_events(msg)] == [
+        ("Coder", "grid/coder"),
+        ("", ""),
+    ]
+
+
+def test_a_block_title_carrying_the_task_is_not_the_badge_name():
+    # The orchestrator's block title says what the executor works on (task
+    # words, tier); the badge name is who it is, the colour is its handle.
+    harness = Harness()
+    harness.call_parent()
+    child = harness.observer.nested(
+        "Executor · prj-123 fix the badge [fast]",
+        call_id="call-1",
+        author_key="ctx-exec1",
+        author_label="Executor",
+    )
+    child.handle_event(commentary("On it."))
+    events = harness.observer.turn_events(public_only=True)
+    assert (events[0]["author"], events[0]["author_key"]) == ("Executor", "ctx-exec1")

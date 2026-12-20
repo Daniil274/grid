@@ -33,6 +33,11 @@
   --accent-2: #c084fc;
   --accent-line: rgb(139 140 255 / 40%);
 
+  /* The main agent's own name plates (header, stream comments, final
+     signature): project blue derived from --accent, in both themes. */
+  --author-main-bg: rgb(139 140 255 / 30%);
+  --author-main-ink: #c5c6ff;
+
   --bubble: #5146e0;
   --bubble-text: #f2f5ff;
 
@@ -108,6 +113,10 @@
     --accent-2: #9333ea;
     --accent-line: rgb(79 70 229 / 32%);
 
+    /* The main agent's own name plates: project blue, see the dark palette. */
+    --author-main-bg: rgb(79 70 229 / 14%);
+    --author-main-ink: #4338ca;
+
     --bubble: #4f46e5;
     --bubble-text: #ffffff;
 
@@ -166,6 +175,10 @@
   --accent-soft: rgb(79 70 229 / 9%);
     --accent-2: #9333ea;
   --accent-line: rgb(79 70 229 / 32%);
+
+  /* The main agent's own name plates: project blue, see the dark palette. */
+  --author-main-bg: rgb(79 70 229 / 14%);
+  --author-main-ink: #4338ca;
 
   --bubble: #4f46e5;
   --bubble-text: #ffffff;

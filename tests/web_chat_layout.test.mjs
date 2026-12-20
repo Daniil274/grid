@@ -318,3 +318,39 @@ test("the folder popover keeps every id the chat's code drives", async () => {
   assert.equal((popover.match(/<details/g) ?? []).length, 1);
   assert.equal((popover.match(/class="workdirForm"/g) ?? []).length, 2);
 });
+
+test("pressed message toggles rest without a fill or ring on hover and focus", async () => {
+  const css = await read("chat.css");
+  // Both settings (work mode and child messages outside) share the resting
+  // treatment: the on state is the icon tint only. A persistent accent
+  // background or inset ring reads as a stuck focus/hover remnant after a
+  // click, so pressed hover/focus must not paint the box either - the
+  // generic hover fill and the focus outline cover those states.
+  const pressed = rule(css, '.msgAction[aria-pressed="true"]');
+  assert.ok(has(pressed, "color: var(--accent)"), pressed);
+  assert.ok(!has(pressed, "background:"), pressed);
+  assert.ok(!has(pressed, "box-shadow:"), pressed);
+  assert.equal(rule(css, '.msgAction[aria-pressed="true"]:hover'), "");
+  assert.equal(rule(css, '.msgAction[aria-pressed="true"]:focus-visible'), "");
+  const focused = rule(css, ".msgAction:focus-visible");
+  assert.ok(has(focused, "outline: 2px solid var(--accent-line)"), focused);
+  assert.ok(!has(focused, "background:"), focused);
+});
+
+test("the main agent's plates are pinned to the project blue in both themes", async () => {
+  const css = await read("chat.css");
+  // Header/final signature (marked by ui/author.js) and stream comments
+  // (marked by the activity view on top-level badges only) share the blue.
+  for (const selector of [".msg__author[data-main-agent=\"true\"]", ".msg__activityAuthor[data-main-agent=\"true\"]"]) {
+    const body = rule(css, selector);
+    assert.ok(has(body, "background: var(--author-main-bg) !important"), `${selector}: ${body}`);
+    assert.ok(has(body, "color: var(--author-main-ink) !important"), `${selector}: ${body}`);
+  }
+  // The tokens exist in the dark palette and in both light palettes
+  // (system preference and the explicit light choice).
+  const tokens = await read("tokens.css");
+  assert.equal((tokens.match(/--author-main-bg:/g) ?? []).length, 3);
+  assert.equal((tokens.match(/--author-main-ink:/g) ?? []).length, 3);
+  assert.ok(tokens.includes("--author-main-bg: rgb(139 140 255 / 30%)"));
+  assert.equal((tokens.match(/--author-main-bg: rgb\(79 70 229 \/ 14%\)/g) ?? []).length, 2);
+});

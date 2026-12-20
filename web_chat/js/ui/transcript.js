@@ -7,6 +7,7 @@
  */
 
 import { onFrame } from "../lib/dom.js";
+import { splitFiles } from "../lib/files.js";
 import { createMessage } from "./message.js";
 
 const BOTTOM_TOLERANCE_PX = 4;
@@ -31,6 +32,33 @@ function makeAnswerLive(message) {
     body.setAttribute("aria-busy", String(Boolean(waiting)));
     setWaiting(waiting);
   };
+}
+
+/**
+ * The final failure's text from a stored trace: the "Execution failed" step
+ * the recorder writes when a turn dies (its body is prose the wire never
+ * trims - web_chat/trace.py PROSE_KINDS). An older row may carry the words
+ * in `detail` or a typed payload instead. The last such step wins; an
+ * intermediate failed attempt is a warn/done step and never matches.
+ */
+function finalErrorOf(trace) {
+  if (!Array.isArray(trace)) return "";
+  for (let index = trace.length - 1; index >= 0; index -= 1) {
+    const step = trace[index];
+    if (!step || step.title !== "Execution failed" || step.status !== "error") continue;
+    if (typeof step.body === "string" && step.body.trim()) return step.body;
+    if (typeof step.detail === "string" && step.detail.trim()) return step.detail;
+    const parts = step.result_payload?.parts;
+    if (Array.isArray(parts)) {
+      const text = parts
+        .map((part) => (typeof part?.data === "string" ? part.data : ""))
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      if (text) return text;
+    }
+  }
+  return "";
 }
 
 /** Only actual reader input can take scrolling away from the live stream. */
@@ -112,11 +140,13 @@ const RESTORE_FRAMES = 8;
 export function createTranscript({
   container, emptyState, jumpButton, onEditMessage, onSpeakMessage, onReportMessage, onContinue, onSwitchVersion,
   onDeleteMessage, onForkMessage, onRetryMessage, onContinueInNewChat, onRestoreCheckpoint, executionMode = "segmented", onExecutionModeToggle = null,
+  childMessagesOutside = true, onChildMessagesOutsideToggle = null,
   onUiSave = null, onUiSubmit = null, readOnly = false,
 }) {
   /** Live message handles by id - the speech player reports state by id. */
   const messages = new Map();
   let workMode = executionMode;
+  let showChildMessagesOutside = childMessagesOutside !== false;
   const scrollFollower = createScrollFollower(container);
   /** >0 while a whole conversation is being built: appending must not scroll. */
   let batching = 0;
@@ -125,6 +155,8 @@ export function createTranscript({
   /** Frames left in settling a reveal; zero when none is in flight. */
   let settling = 0;
   let lastHeight = -1;
+  /** scrollTop после нашей последней записи settle/reveal; сдвиг — вмешательство читателя. */
+  let lastSettleTop = null;
   /** The place being restored right now, and the frames it may take. */
   let restoring = null;
   let restoreFrames = 0;
@@ -134,6 +166,15 @@ export function createTranscript({
    * before it (a chat replaced while its frames were pending) stop there.
    */
   let landing = 0;
+  /**
+   * Generations of a deferred per-message pass (applyToAllMessages) and of
+   * its pending place restore. A newer press, a render/clear, or a chat
+   * switch bumps both: the stale pass stops at the next slice boundary and
+   * never restores. A user scroll bumps only the restore generation: the
+   * mode change itself still completes, the reader's place is left alone.
+   */
+  let passGeneration = 0;
+  let restoreGeneration = 0;
 
   /** The reader's place on screen right now, or null when it cannot be read. */
   const currentPlace = () => {
@@ -206,6 +247,47 @@ export function createTranscript({
     nextFrame(() => restoreStep(mine));
   };
 
+  /**
+   * Apply a per-message change to every handle without freezing the page or
+   * losing the reader's place: handles nearest the viewport first, in
+   * frame-budgeted slices (the first slice is immediate, so the message on
+   * screen reacts at once); the place captured beforehand is restored after
+   * the last slice, since rebuilds change heights around the anchor.
+   */
+  const applyToAllMessages = (fn, syncFn = null) => {
+    passGeneration += 1;
+    restoreGeneration += 1;
+    const mine = passGeneration;
+    const mineRestore = restoreGeneration;
+    const landingAtStart = landing;
+    const place = currentPlace();
+    const box = container.getBoundingClientRect?.();
+    const distance = (handle) => {
+      const rect = handle?.el?.getBoundingClientRect?.();
+      return box && rect ? Math.abs(rect.top - box.top) : 0;
+    };
+    const ordered = [...messages.values()]
+      .map((handle, index) => ({ handle, index, dist: distance(handle) }))
+      .sort((a, b) => (a.dist - b.dist) || (a.index - b.index))
+      .map(({ handle }) => handle);
+    // Buttons first, synchronously and cheaply: every handle shows the new
+    // settings before any heavy rebuild slice runs.
+    if (syncFn) for (const handle of ordered) syncFn(handle);
+    let index = 0;
+    const step = () => {
+      if (mine !== passGeneration) return;
+      const deadline = performance.now() + 12;
+      while (index < ordered.length && performance.now() < deadline) {
+        fn(ordered[index]);
+        index += 1;
+        if (mine !== passGeneration) return;
+      }
+      if (index < ordered.length) nextFrame(step);
+      else if (mineRestore === restoreGeneration && landing === landingAtStart) restorePlace(place);
+    };
+    step();
+  };
+
   /** Only the newest answer offers "Continue in new chat"; earlier ones hide it. */
   const offersContinue = () => {
     const last = [...messages.values()].reverse().find((handle) => handle.role === "assistant" && handle.text) ?? null;
@@ -237,6 +319,14 @@ export function createTranscript({
     if (!scrollFollower.following || settling <= 0) {
       settling = 0;
       lastHeight = -1;
+      lastSettleTop = null;
+      return;
+    }
+    // Читатель сдвинул позицию сам (в т.ч. без intent-события): settle уступает.
+    if (lastSettleTop != null && Math.abs(container.scrollTop - lastSettleTop) > 1) {
+      settling = 0;
+      lastHeight = -1;
+      lastSettleTop = null;
       return;
     }
     settling -= 1;
@@ -246,10 +336,12 @@ export function createTranscript({
     if (height === lastHeight && gap <= 1) {
       settling = 0;
       lastHeight = -1;
+      lastSettleTop = null;
       return;
     }
     lastHeight = height;
     scrollToBottom(true);
+    lastSettleTop = container.scrollTop;
     nextFrame(() => settleStep(mine));
   };
 
@@ -266,6 +358,7 @@ export function createTranscript({
   const revealEnd = () => {
     settling = 0;
     lastHeight = -1;
+    lastSettleTop = null;
     landing += 1;
     const mine = landing;
     if (!measurable()) {
@@ -274,6 +367,7 @@ export function createTranscript({
     }
     pendingReveal = false;
     scrollToBottom(true);
+    lastSettleTop = container.scrollTop;
     settling = SETTLE_FRAMES;
     nextFrame(() => settleStep(mine));
   };
@@ -301,16 +395,19 @@ export function createTranscript({
     syncJumpButton();
   }, { passive: true });
   container.addEventListener("wheel", (event) => {
+    restoreGeneration += 1;
     scrollFollower.onUserScrollIntent(event.deltaY < 0);
     syncJumpButton();
   }, { passive: true });
   let touchY = null;
   container.addEventListener("touchstart", (event) => {
     touchY = event.touches[0]?.clientY ?? null;
+    restoreGeneration += 1;
     scrollFollower.onUserScrollIntent();
   }, { passive: true });
   container.addEventListener("touchmove", (event) => {
     const nextY = event.touches[0]?.clientY ?? null;
+    restoreGeneration += 1;
     scrollFollower.onUserScrollIntent(touchY != null && nextY != null && nextY > touchY);
     touchY = nextY;
     syncJumpButton();
@@ -333,8 +430,8 @@ export function createTranscript({
   document.addEventListener("keydown", (event) => {
     if (event.target instanceof HTMLElement && event.target.closest("input, textarea, [contenteditable]")) return;
     if (!container.matches(":hover") && !container.contains(document.activeElement)) return;
-    if (["ArrowUp", "PageUp", "Home"].includes(event.key)) scrollFollower.onUserScrollIntent(true);
-    else if (["ArrowDown", "PageDown", "End", " "].includes(event.key)) scrollFollower.onUserScrollIntent();
+    if (["ArrowUp", "PageUp", "Home"].includes(event.key)) { restoreGeneration += 1; scrollFollower.onUserScrollIntent(true); }
+    else if (["ArrowDown", "PageDown", "End", " "].includes(event.key)) { restoreGeneration += 1; scrollFollower.onUserScrollIntent(); }
     syncJumpButton();
   });
   jumpButton.addEventListener("click", () => scrollToBottom(true));
@@ -366,7 +463,7 @@ export function createTranscript({
      */
     add(options, { reveal = true } = {}) {
       setEmpty(false);
-      const message = createMessage({ ...options, readOnly, executionMode: workMode, onExecutionModeToggle, onContinueInNewChat, onEdit: onEditMessage, onSpeak: onSpeakMessage, onReport: onReportMessage, onRetry: onRetryMessage, onContinue, onSwitchVersion, onDelete: onDeleteMessage, onFork: onForkMessage, onRestore: onRestoreCheckpoint, onUiSave, onUiSubmit });
+      const message = createMessage({ ...options, readOnly, executionMode: workMode, onExecutionModeToggle, childMessagesOutside: showChildMessagesOutside, onChildMessagesOutsideToggle, onContinueInNewChat, onEdit: onEditMessage, onSpeak: onSpeakMessage, onReport: onReportMessage, onRetry: onRetryMessage, onContinue, onSwitchVersion, onDelete: onDeleteMessage, onFork: onForkMessage, onRestore: onRestoreCheckpoint, onUiSave, onUiSubmit });
       messages.set(message.id, message);
       container.append(message.el);
       if (options.role === "assistant" && !options.content) makeAnswerLive(message);
@@ -390,7 +487,26 @@ export function createTranscript({
 
     setExecutionMode(mode) {
       workMode = mode;
-      for (const handle of messages.values()) handle.setExecutionMode?.(mode);
+      // Каждый проход применяет обе актуальные настройки: прерванный ранним
+      // нажатием проход не оставляет хвостов - следующий до-применяет всё.
+      applyToAllMessages(
+        (handle) => {
+          handle.setExecutionMode?.(workMode);
+          handle.setChildMessagesOutside?.(showChildMessagesOutside);
+        },
+        (handle) => handle.syncToggleButtons?.(workMode, showChildMessagesOutside),
+      );
+    },
+
+    setChildMessagesOutside(value) {
+      showChildMessagesOutside = Boolean(value);
+      applyToAllMessages(
+        (handle) => {
+          handle.setExecutionMode?.(workMode);
+          handle.setChildMessagesOutside?.(showChildMessagesOutside);
+        },
+        (handle) => handle.syncToggleButtons?.(workMode, showChildMessagesOutside),
+      );
     },
 
     /**
@@ -413,12 +529,22 @@ export function createTranscript({
      * render must not erase the reader's own message out of the thread.
      */
     render(stored, { loadStep = null, reveal = true, place = null, keep = null } = {}) {
+      // A deferred toggle pass from the previous screen stops here: no more
+      // slices, and above all no restore into the chat being rendered.
+      passGeneration += 1;
+      restoreGeneration += 1;
       // Where the reader is to end up: the place this chat was left at, else
       // the place of the chat on screen (a resync). A chat with neither - one
       // that was never read - opens at its newest message.
       const target = place ?? (reveal ? null : currentPlace());
       batching += 1;
       try {
+        // Handles this render discards stop their turn clocks; a kept live
+        // answer (still streaming) keeps ticking.
+        const keptIds = new Set((keep ? (Array.isArray(keep) ? keep : [keep]) : []).map((handle) => handle.id));
+        for (const handle of messages.values()) {
+          if (!keptIds.has(handle.id)) handle.stopTurnTimer?.();
+        }
         container.replaceChildren();
         messages.clear();
         for (const message of stored) {
@@ -446,6 +572,9 @@ export function createTranscript({
             // The turn's ending context size, stored with the answer: a
             // reload shows the same number the live "done" frame showed.
             contextTokens: message.context_tokens ?? null,
+            // The turn's recorded total time, stored with the answer: a
+            // reload shows the same final time the live timer froze at.
+            durationMs: message.duration_ms ?? null,
             // The model that answered, stored with the answer: the chip of
             // the live "model" frames, shown again after a reload.
             answerModel: message.answer_model ?? null,
@@ -457,7 +586,13 @@ export function createTranscript({
             durationMs: message.duration_ms ?? null,
           });
           if (message.interruption) {
-            handle.setInterrupted(message.interruption, { resumable: message.interruption.resumable });
+            // The cause from the trace's final step, so a reload shows it
+            // beside "Stopped on an error" even with the trace folded; a
+            // record without that step falls back to its stored detail.
+            handle.setInterrupted(message.interruption, {
+              resumable: message.interruption.resumable,
+              error: finalErrorOf(message.trace),
+            });
           }
         }
         for (const handle of keep ? (Array.isArray(keep) ? keep : [keep]) : []) {
@@ -490,10 +625,13 @@ export function createTranscript({
     clear() {
       // Nothing to land on any more: a landing still in flight stops here.
       landing += 1;
+      passGeneration += 1;
+      restoreGeneration += 1;
       restoring = null;
       settling = 0;
       pendingReveal = false;
       lastHeight = -1;
+      for (const handle of messages.values()) handle.stopTurnTimer?.();
       container.replaceChildren();
       messages.clear();
       setEmpty(true);
@@ -516,7 +654,12 @@ export function createTranscript({
         if (handle.role !== message.role) return false;
         if ((handle.kind ?? null) !== (message.kind ?? null)) return false;
         // Only a bubble shows the text it was built from; a marker's is derived.
-        if ((handle.role === "user" || handle.role === "assistant")
+        // A user's stored text may close with the "Attached files:" block the
+        // page hides: compare what the reader sees, or a request with an
+        // attachment would never adopt and every read would redraw the thread.
+        if (handle.role === "user") {
+          if (splitFiles(handle.text ?? "").text !== splitFiles(message.content ?? "").text) return false;
+        } else if (handle.role === "assistant"
           && (handle.text ?? "") !== (message.content ?? "")) return false;
       }
       handles.forEach((handle, index) => handle.adopt({
@@ -525,7 +668,7 @@ export function createTranscript({
         // Only a stored identity replaces the live one: a turn the server
         // stored without one keeps the author routing already named for it.
         author: stored[index].author ?? undefined, authorKey: stored[index].author_key || undefined,
-        answerModel: stored[index].answer_model ?? null,
+        answerModel: stored[index].answer_model ?? null, durationMs: stored[index].duration_ms ?? null,
       }));
       return true;
     },
@@ -555,6 +698,7 @@ export function createTranscript({
     /** Take a message off the screen (a submit the server already honoured). */
     drop(handle) {
       if (!handle) return;
+      handle.stopTurnTimer?.();
       messages.delete(handle.id);
       handle.el.remove();
       offersContinue();

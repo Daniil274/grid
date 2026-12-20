@@ -86,7 +86,25 @@ function setGlyph(glyph, path) {
 const endAt = (step) => (step.status === "running" ? Infinity : (Number(step.at_ms) || 0) + (Number(step.duration_ms) || 0));
 /** Two calls that never ended keep the order they started in. */
 const startedAt = (step) => Number(step.at_ms) || 0;
-const byEnd = (a, b) => endAt(a) - endAt(b) || startedAt(a) - startedAt(b);
+/** Creation counter of a native step id (`s<N>`, legacy `legacy-<N>`), or null. */
+const seqOf = (id) => {
+  const match = /^(?:s|legacy-)(\d+)$/.exec(String(id ?? ""));
+  return match ? Number(match[1]) : null;
+};
+/** Statuses a step never leaves: a stale running frame must not reopen it. */
+const TERMINAL_STATUSES = new Set(["done", "error"]);
+/**
+ * Order by ending, then starting; at equal stamps the creation counter in
+ * the id decides, so rows keep their chronological place however the frames
+ * were delivered (a stored trace lists them in creation order).
+ */
+const byEnd = (a, b) => {
+  const order = endAt(a) - endAt(b) || startedAt(a) - startedAt(b);
+  if (order) return order;
+  const seqA = seqOf(a.id);
+  const seqB = seqOf(b.id);
+  return seqA != null && seqB != null ? seqA - seqB : 0;
+};
 
 /** Steps that hold a timeline of their own: a sub-agent's run, or the
  * pre-model block (admission, history, routing, warm-up). */
@@ -737,6 +755,17 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
   const plan = createPlanCard();
   // Every row at any depth, by step id, with the timeline that holds it.
   const index = new Map();
+  // Parent id -> child step ids, so rehoming a subtree costs its own size,
+  // not a scan of the whole panel per upsert (entries are validated against
+  // the index on lookup, so stale registrations are harmless).
+  const childrenOf = new Map();
+  const registerChild = (id, parentId) => {
+    if (!parentId) return;
+    const key = String(parentId);
+    let set = childrenOf.get(key);
+    if (!set) childrenOf.set(key, (set = new Set()));
+    set.add(id);
+  };
   const headline = h("span.reasoning__headline", { text: "Thinking" });
   const timer = h("span.reasoning__timer");
 
@@ -861,6 +890,23 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
    * stands on its own again. The wire stays flat.
    */
   const runs = new Map();  // each list's runs, outermost order
+  // Rebuild batching: while deferDepth > 0, upsert/remove only place rows;
+  // regroup/order/headline run once at flush. Rebuilding a long turn then
+  // costs O(n) placements instead of an O(n) regroup per upsert.
+  let deferDepth = 0;
+  const deferredTimelines = new Set();
+  const regroupSoon = (timeline) => {
+    if (!timeline) return;
+    if (deferDepth > 0) deferredTimelines.add(timeline);
+    else regroup(timeline);
+  };
+  const flushDeferred = () => {
+    const timelines = [...deferredTimelines];
+    deferredTimelines.clear();
+    for (const timeline of timelines) regroup(timeline);
+    for (const { row } of index.values()) if (row.timeline) row.refresh?.();
+    renderHeadline();
+  };
   // Steps the top list shows elsewhere (the plan card, a public message) and
   // that still part the runs around them, as any other step does.
   const planBarriers = new Map();
@@ -1220,7 +1266,7 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
         // after: a run of calls never spans it.
         plan.update(step);
         planBarriers.set(step.id, step);
-        regroup(top);
+        regroupSoon(top);
         return;
       }
       // A top-level message is public communication, not process: the message
@@ -1233,11 +1279,14 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
         // The sentence is shown elsewhere, but it still ends the run of calls
         // it was said between.
         hiddenBarriers.set(step.id, step);
-        regroup(top);
+        regroupSoon(top);
         return;
       }
       root.hidden = false;
       const existing = index.get(step.id);
+      // A terminal row never regresses: a running frame odometered before the
+      // settled one (reordered delivery) must not reopen a finished step.
+      if (existing && TERMINAL_STATUSES.has(existing.row.step().status) && step.status === "running") return;
       if (existing && isContainerStep(existing.row.step()) === isContainerStep(step)) {
         existing.row.update(step);
       } else {
@@ -1250,20 +1299,68 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
         timeline.rows.set(step.id, row);
         index.set(step.id, { row, timeline, home: existing?.home ?? timeline,
           parentId: existing?.homeParent ?? step.parent_id, homeParent: existing?.homeParent ?? step.parent_id });
+        registerChild(step.id, index.get(step.id).parentId);
+      }
+      // A child drawn before its parent arrived stands in an outer list as an
+      // orphan; once the parent row (and the block timeline it holds) exists,
+      // move the orphan into the block it belongs to, descendants included.
+      {
+        const parentTimeline = index.get(step.id).row.timeline;
+        if (parentTimeline) {
+          const queue = [step.id];
+          const seen = new Set(queue);
+          while (queue.length) {
+            const parentId = queue.shift();
+            const target = parentId === step.id ? parentTimeline : index.get(parentId)?.row.timeline;
+            if (!target) continue;
+            for (const childId of [...(childrenOf.get(parentId) ?? [])]) {
+              if (seen.has(childId)) continue;
+              const childEntry = index.get(childId);
+              if (!childEntry || childEntry.parentId !== parentId) continue;
+              seen.add(childId);
+              queue.push(childId);
+              if (childEntry.timeline === target) continue;
+              const oldHome = childEntry.home;
+              childEntry.timeline.rows.delete(childId);
+              childEntry.timeline = target;
+              childEntry.home = target;
+              target.rows.set(childId, childEntry.row);
+              target.list.append(childEntry.row.root);
+              if (oldHome && oldHome !== target) {
+                oldHome.rows.delete(childId);
+                regroupSoon(oldHome);
+              }
+            }
+          }
+          regroupSoon(parentTimeline);
+        }
       }
       // The list's runs are read again from its steps: a new call may join or
       // end one, an updated one may have ended, changed its generation or
       // its time - the run's own line follows what its calls did.
-      regroup(index.get(step.id).home);
+      regroupSoon(index.get(step.id).home);
       // Read in the order things ended: the call that finished last (or is
       // still running) is the last one, at every level of the panel.
-      index.get(step.id).timeline.order();
+      if (deferDepth > 0) deferredTimelines.add(index.get(step.id).timeline);
+      else index.get(step.id).timeline.order();
       const held = index.get(step.id).row.attention() === "approval";
       for (const block of ancestors(step.id)) {
-        block.refresh();
+        if (deferDepth === 0) block.refresh();
         if (held) block.reveal();
       }
-      renderHeadline();
+      if (deferDepth === 0) renderHeadline();
+    },
+
+    /** Begin a rebuild batch: row placements only, regroup deferred to the flush. */
+    beginDefer() {
+      deferDepth += 1;
+    },
+
+    /** End a rebuild batch; at depth zero regroup/order/headline run once. */
+    endDefer() {
+      if (deferDepth <= 0) return;
+      deferDepth -= 1;
+      if (deferDepth === 0) flushDeferred();
     },
 
     /** Drop a step the server retracted (an empty reasoning block). */
@@ -1279,10 +1376,10 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       entry.timeline.rows.delete(id);
       const parents = [...ancestors(id)];
       index.delete(id);
-      regroup(home);
+      regroupSoon(home);
       for (const block of parents) block.refresh();
       if (!index.size) root.hidden = true;
-      renderHeadline();
+      if (deferDepth === 0) renderHeadline();
     },
 
     /** Stream a fragment into an open reasoning step, at any depth. */

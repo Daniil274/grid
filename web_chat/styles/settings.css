@@ -214,9 +214,12 @@
   gap: 4px;
   padding: 0 24px;
   border-bottom: 1px solid var(--line);
+  overflow-x: auto;
 }
 
 .tab {
+  flex: 0 0 auto;
+  white-space: nowrap;
   padding: 8px 12px;
   border: none;
   border-bottom: 2px solid transparent;
@@ -410,6 +413,7 @@
   font-family: var(--font-mono);
   font-size: 12.5px;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ordered__name.is-missing {
@@ -461,6 +465,120 @@
 .field__hint {
   color: var(--text-3);
   font-size: 11.5px;
+}
+
+.field__error {
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.jsonArea {
+  display: grid;
+  gap: 5px;
+}
+
+/* -- the models pane: catalog ∪ selected, searchable, in columns ---------- */
+.modelSelection {
+  display: grid;
+  gap: 12px;
+}
+
+.modelSelection__file {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.modelSelection__bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.modelSelection__search {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.modelSelection__count {
+  color: var(--text-3);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.modelSelectionGrid {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+  max-height: 46vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.modelRow {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-2);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.modelRow input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.modelRow:has(input:checked) {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.modelRow:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.75;
+}
+
+.modelRow.is-unknown {
+  border-color: var(--danger);
+}
+
+.modelRow__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelRow__badge {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.modelRow__badge--unknown {
+  border-color: var(--danger);
+  color: var(--danger);
 }
 
 .factGrid {
@@ -552,6 +670,7 @@
   display: inline-flex;
   gap: 6px;
   align-items: center;
+  max-width: 100%;
   padding: 5px 11px;
   border: 1px solid var(--line);
   border-radius: var(--radius-pill);
@@ -560,6 +679,11 @@
   font-size: 12.5px;
   cursor: pointer;
   transition: border-color 120ms var(--ease), background 120ms var(--ease);
+}
+
+.chipToggle > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .chipToggle:hover {

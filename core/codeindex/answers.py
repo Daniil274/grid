@@ -33,8 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from . import query as index_query
-from . import store
-from .indexer import build as build_index
+from . import shared, store
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +89,11 @@ class Graph:
                         if not self.build:
                             scope.missing.append(root)
                             continue
-                        build_index(root)
+                        # The build running here for this index, if any: a
+                        # question asked while an auto-run prepares the same
+                        # space waits for that build instead of writing a
+                        # second one.
+                        shared.result(shared.start(root))
                     scope.opened.append((root, store.open_for(root)))
                 except Exception as exc:  # noqa: BLE001 - one busy root must not fail the answer
                     scope.busy.append(root)
@@ -116,10 +119,15 @@ class Graph:
                 skipped.append(self.shown(root))
                 continue
             try:
-                report = build_index(root, force=force)
+                report, _status = shared.result(shared.start(root, force=force))
             except Exception as exc:  # noqa: BLE001 - one busy root must not fail the answer
                 busy.append(self.shown(root))
                 logger.warning("Reindexing %s failed: %s", root, exc)
+                continue
+            if report is None:
+                # Another process holds the index's write lock: its build is
+                # not this process's to join, and this answer says so.
+                busy.append(self.shown(root))
                 continue
             spaces.append({"root": self.shown(root), **dict(report.__dict__)})
         answer: Dict[str, Any] = {"spaces": spaces}

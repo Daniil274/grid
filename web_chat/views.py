@@ -148,17 +148,26 @@ def serialize_message(msg: Any, *, resumable: bool = False, versions: Optional[d
     # Who answered, for the badge history shows beside the timestamp. Only an
     # assistant bubble has an executor author: a user entry keeps its own
     # "You", a marker its kind. The key is the stable executor identity the
-    # colour is hashed from; both stay empty when the turn stored neither,
-    # and the chat then shows an unknown author instead of inventing "Grid".
+    # colour is hashed from. One derivation with the replayed events
+    # (observer.turn_author), from this message alone; both stay empty when
+    # the message stored nothing attributable, never an invented "Grid".
     author = author_key = ""
     if getattr(msg, "role", "") == "assistant" and kind is None:
-        author_key = str(metadata.get("author_key") or metadata.get("agent") or metadata.get("agent_key") or "")
-        _sys = str(metadata.get("agent_system") or "")
-        if author_key and "/" not in author_key and _sys:
-            author_key = f"{_sys}/{author_key}"
-        author = str(metadata.get("author_name") or metadata.get("agent_name") or "")
-        if not author and author_key:
-            author = author_key.rsplit("/", 1)[-1]
+        from web_chat.observer import turn_author
+
+        author, author_key = turn_author(msg, trace=trace)
+    # When the turn was accepted (epoch ms, web_chat.session.AgentTurn),
+    # stored beside its duration: the start the live timer counted from.
+    started_at = metadata.get("started_at_ms")
+    if (
+        isinstance(started_at, bool)
+        or not isinstance(started_at, (int, float))
+        or not math.isfinite(started_at)
+        or started_at < 0
+    ):
+        started_at = None
+    else:
+        started_at = int(started_at)
     return {
         "id": metadata.get("message_id"),
         "versions": versions,
@@ -169,6 +178,7 @@ def serialize_message(msg: Any, *, resumable: bool = False, versions: Optional[d
         "timestamp": getattr(msg, "timestamp", None),
         "trace": trace,
         "duration_ms": duration,
+        "started_at_ms": started_at,
         "context_tokens": context_tokens,
         "ttft_ms": ttft,
         "kind": kind,

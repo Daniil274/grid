@@ -170,6 +170,27 @@ test("a background refresh shows what changed elsewhere on the board", async () 
   assert.ok(page.nodes.board.textContent.includes("Delta"));
 });
 
+test("a background refresh never overlaps a load in flight, but a manual load still runs", async () => {
+  const pending = [];
+  let calls = 0;
+  api.tasks = () => {
+    calls += 1;
+    return new Promise((resolve) => pending.push(() => resolve(report(TASKS()))));
+  };
+  const page = new TasksPage(nodes());
+  const first = page.load();
+  // The poll fires while the first load is still out: it is skipped, not queued.
+  await page.load({ background: true });
+  assert.equal(calls, 1);
+  // An explicit load is not refused: it runs and supersedes the first.
+  const manual = page.load();
+  assert.equal(calls, 2);
+  for (const release of pending) release();
+  await Promise.all([first, manual]);
+  assert.equal(page.tasks.length, 3);
+  assert.equal(page.loading, false);
+});
+
 test("a failed background refresh keeps the last known board and offers a retry", async () => {
   api.tasks = async () => report(TASKS());
   const page = new TasksPage(nodes());

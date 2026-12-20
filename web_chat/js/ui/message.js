@@ -8,7 +8,7 @@
 
 import { $$, h, icon, onFrame } from "../lib/dom.js";
 import { splitFiles, withFiles, withoutPreviews } from "../lib/files.js";
-import { clock } from "../lib/format.js";
+import { clock, duration } from "../lib/format.js";
 import { decorateDiagrams } from "../lib/diagrams.js";
 import { renderMarkdown, renderMarkdownBlocks } from "../lib/markdown.js";
 import { decorateMath } from "../lib/math.js";
@@ -185,13 +185,18 @@ function contextSize(tokens) {
  * @param {?{key: string, from: ?string}} [options.answerModel] assistant messages
  *   only: the model that answered the turn as the server stored it with the
  *   answer (`message.answer_model`), the chip the live "model" frames showed
+ * @param {boolean} [options.childMessagesOutside] assistant messages only:
+ *   draw a sub-agent's explicit public messages as prose outside its work
+ *   block (the default) instead of as lines inside that block
+ * @param {() => void} [options.onChildMessagesOutsideToggle] assistant
+ *   messages only: flip `childMessagesOutside` for every message on screen
  */
 export function createMessage({
   role, content = "", author = "", authorKey = "", timestamp, onEdit, onSpeak, onReport, onContinue, onSwitchVersion, onDelete, onFork,
   onRetry, onContinueInNewChat, onRestore, kind = null, compaction = null, context = null, images = [], messageId = null, versions = null,
   checkpoint = null, events = [], executionMode = "segmented", onExecutionModeToggle = null,
   ui = [], origin = null, onUiSave = null, onUiSubmit = null, contextTokens = null, readOnly = false,
-  answerModel = null,
+  answerModel = null, durationMs = null, childMessagesOutside = true, onChildMessagesOutsideToggle = null,
 }) {
   if (kind === "continuation") return createContinuationMarker({ timestamp });
   if (kind === "compaction") return createCompactionMarker({ timestamp, compaction });
@@ -208,15 +213,23 @@ export function createMessage({
   });
   // One chronological stream owns both halves of the turn: every public
   // message closes its execution panel, and the next step starts another.
-  const activity = isAssistant ? createActivityView({ mode: executionMode }).setAuthor(author, authorKey) : null;
+  // The current turn's plan card lives here, at the bottom of the message
+  // after the answer - never inside an execution segment.
+  const planSlot = isAssistant ? h("div.msg__planSlot", { hidden: true }) : null;
+  const activity = isAssistant ? createActivityView({ mode: executionMode, childMessagesOutside: childMessagesOutside !== false, planSlot }).setAuthor(author, authorKey) : null;
   const reasoning = activity;
   let currentExecutionMode = executionMode;
+  let currentChildMessagesOutside = childMessagesOutside !== false;
 
   let text = content;
   // A user's uploaded files close their text (lib/files.js): shown as files,
   // kept in the text the agent reads, and put back when the text is edited.
   const ownWords = () => (role === "user" ? splitFiles(text) : { text, files: [] });
   let interruptBox = null;
+  // The final failure's own words, once known: the live error frame and the
+  // "Execution failed" step carry the same redacted sentence. Kept here so
+  // setInterrupted can show it outside the folded trace, once.
+  let failureText = "";
   // Revision notices, one line per machine code: a re-pin is not an error.
   const revisionNotes = new Map();
   // Under the author line, above the trace and the answer: a notice describes
@@ -282,15 +295,60 @@ export function createMessage({
     )
     : null;
 
+  // Клик указателем (мышь/тач: detail > 0) снимает фокус с кнопки режима:
+  // иначе браузер оставляет на ней обводку :focus-visible, пока не кликнут
+  // куда-то ещё. Клавиатурная активация (Enter/Space: detail === 0) фокус и
+  // обводку сохраняет — там они показывают, где находится читатель.
+  const toggleClick = (handler) => (event) => {
+    handler(event);
+    if ((event?.detail ?? 0) > 0) event?.currentTarget?.blur?.();
+  };
+
   const executionModeButton = isAssistant && onExecutionModeToggle
     ? h("button.msgAction.msgAction--executionMode", {
         type: "button",
         title: currentExecutionMode === "combined" ? "Show work by messages" : "Show work as one block",
         "aria-label": currentExecutionMode === "combined" ? "Show work by messages" : "Show work as one block",
         "aria-pressed": String(currentExecutionMode === "combined"),
-        on: { click: onExecutionModeToggle },
+        on: { click: toggleClick(onExecutionModeToggle) },
       }, icon(ICONS.panel, { size: 14 }))
     : null;
+
+  // The same kind of switch for a sub-agent's own public messages: beside the
+  // execution-mode button, it says where those sentences belong - as prose
+  // in the conversation, or as lines inside the sub-agent's work block.
+  // In the combined mode every message already sits inside the one panel,
+  // so the switch only records the preference for the segmented stream.
+  const childMessagesOutsideLabel = () => (currentChildMessagesOutside
+    ? "Keep sub-agent messages in the work block"
+    : "Show sub-agent messages outside the work block");
+  const childMessagesOutsideButton = isAssistant && onChildMessagesOutsideToggle
+    ? h("button.msgAction.msgAction--childMessagesOutside", {
+        type: "button",
+        title: childMessagesOutsideLabel(),
+        "aria-label": childMessagesOutsideLabel(),
+        "aria-pressed": String(currentChildMessagesOutside),
+        on: { click: toggleClick(onChildMessagesOutsideToggle) },
+      }, icon(ICONS.message, { size: 14 }))
+    : null;
+
+  // Кнопки обоих переключателей обновляются мгновенно и отдельно от тяжёлой
+  // перестройки хода (транскрипт зовёт syncToggleButtons до срезов rebuild).
+  const syncExecutionModeButton = () => {
+    if (!executionModeButton) return;
+    const combined = currentExecutionMode === "combined";
+    const label = combined ? "Show work by messages" : "Show work as one block";
+    executionModeButton.title = label;
+    executionModeButton.setAttribute("aria-label", label);
+    executionModeButton.setAttribute("aria-pressed", String(combined));
+  };
+  const syncChildMessagesOutsideButton = () => {
+    if (!childMessagesOutsideButton) return;
+    const label = childMessagesOutsideLabel();
+    childMessagesOutsideButton.title = label;
+    childMessagesOutsideButton.setAttribute("aria-label", label);
+    childMessagesOutsideButton.setAttribute("aria-pressed", String(currentChildMessagesOutside));
+  };
 
   // The turn's ending context size, beside the actions: a number, not a
   // button, and absent until the turn reports one.
@@ -310,6 +368,7 @@ export function createMessage({
     restoreButton,
     speakButton,
     executionModeButton,
+    childMessagesOutsideButton,
     isAssistant && onReport
       ? actionButton("Сообщить о баге или проблеме с ответом", ICONS.bug, () => startReport(), "msgAction--report")
       : null,
@@ -337,6 +396,73 @@ export function createMessage({
       : "Context tokens after this message";
   }
   setContextTokens(contextTokens);
+
+  // The turn's own time — from the user's send to the final answer — beside
+  // the timestamp. It ticks from an anchor the server set (the send here, or
+  // the server's elapsed when this page attaches mid-turn, so a reload or a
+  // reopened page resumes the same count instead of restarting it), and it
+  // freezes only when the turn ends: never at an intermediate message, step
+  // or token. A stored turn shows the total recorded with it.
+  const turnTimerNode = isAssistant
+    ? h("span.msg__duration", { hidden: true, title: "Turn time: from your message to the final answer" })
+    : null;
+  let timerAnchor = null;
+  let timerFinal = null;
+  let timerTick = null;
+  const knownDuration = (value) => {
+    if (value == null || value === "" || typeof value === "boolean") return null;
+    const count = Number(value);
+    return Number.isFinite(count) && count >= 0 ? count : null;
+  };
+  const paintDuration = (ms) => {
+    if (!turnTimerNode) return;
+    const known = knownDuration(ms);
+    turnTimerNode.hidden = known == null;
+    turnTimerNode.textContent = known == null ? "" : duration(known);
+  };
+  const stopTicking = () => {
+    if (timerTick != null) {
+      clearInterval(timerTick);
+      timerTick = null;
+    }
+  };
+  /** Anchor the running timer `elapsedMs` into the turn (0 at the send). */
+  function startTurnTimer(elapsedMs = 0) {
+    if (!turnTimerNode || timerFinal != null) return;
+    const elapsed = knownDuration(elapsedMs) ?? 0;
+    timerAnchor = Date.now() - elapsed;
+    paintDuration(elapsed);
+    if (timerTick == null && typeof globalThis.setInterval === "function") {
+      timerTick = globalThis.setInterval(() => {
+        if (timerAnchor == null || timerFinal != null) return;
+        paintDuration(Date.now() - timerAnchor);
+      }, 250);
+      timerTick.unref?.();
+    }
+  }
+  /**
+   * Freeze the timer at the turn's end. `finalMs` is the server's total from
+   * its done frame (or the stored record); without one — a socket settled
+   * without done — the page's own count from the send freezes instead, and a
+   * later attach or stored read replaces it with the real total.
+   */
+  function finishTurnTimer(finalMs) {
+    if (!turnTimerNode) return;
+    const known = knownDuration(finalMs);
+    if (known != null) timerFinal = known;
+    else if (timerFinal == null) {
+      timerFinal = timerAnchor == null ? null : Math.max(Date.now() - timerAnchor, 0);
+    }
+    stopTicking();
+    paintDuration(timerFinal);
+  }
+  /** Stop the ticker without settling the value (the handle leaves the screen). */
+  function stopTurnTimer() {
+    stopTicking();
+    timerAnchor = null;
+  }
+  timerFinal = knownDuration(durationMs);
+  paintDuration(timerFinal);
 
   /** Run *action* once the message is stored; a message in flight has no id yet. */
   function stored(action) {
@@ -380,9 +506,30 @@ export function createMessage({
 
   const authorNode = h("span.msg__author");
   paintAuthorBadge(authorNode, author || ROLE_LABEL[role] || "", isAssistant ? authorKey : "");
+  // The signature at the final text: the main agent's own badge again,
+  // directly above the answer, so external replicas streamed into the
+  // activity above cannot leave the closing text looking like theirs.
+  // Painted only ever from the turn's own author, never from an event.
+  const finalAuthorNode = isAssistant ? h("span.msg__author.msg__finalAuthor") : null;
+  // The signature shows only directly above an actual final text: while the
+  // turn is still waiting (or the answer came back empty) there is no text
+  // for it to sign, so it stays hidden instead of floating orphaned.
+  let finalAuthorResolved = { name: "", key: "" };
+  const refreshFinalAuthor = () => {
+    if (!finalAuthorNode) return;
+    finalAuthorNode.hidden = !(finalAuthorResolved.name && text.trim());
+  };
+  if (finalAuthorNode) {
+    finalAuthorResolved = paintAuthorBadge(finalAuthorNode, author || ROLE_LABEL[role] || "", authorKey);
+    refreshFinalAuthor();
+  }
   // The same badge, repainted by routing (live) or by adopt (stored).
   const applyAuthor = (name, key = "") => {
     const resolved = paintAuthorBadge(authorNode, name, key);
+    if (finalAuthorNode) {
+      finalAuthorResolved = paintAuthorBadge(finalAuthorNode, resolved.name, resolved.key);
+      refreshFinalAuthor();
+    }
     activity?.setAuthor(resolved.name, resolved.key);
     return resolved;
   };
@@ -454,15 +601,17 @@ export function createMessage({
   const root = h(
     "article.msg",
     { id, dataset: { role } },
-    h("div.msg__meta", {}, authorNode, modelNode, timestamp ? h("span.msg__time", { text: clock(timestamp) }) : null, switcher),
+    h("div.msg__meta", {}, authorNode, modelNode, timestamp ? h("span.msg__time", { text: clock(timestamp) }) : null, turnTimerNode, switcher),
     revisionLines,
     originLine,
     activity?.el,
+    finalAuthorNode,
     isAssistant ? null : gallery,
     isAssistant ? null : fileList,
     body,
     isAssistant ? uiSlot : null,
     isAssistant ? gallery : null,
+    planSlot,
     actions,
     continueInNewChat,
   );
@@ -578,7 +727,7 @@ export function createMessage({
       showCheckpoint(next);
     },
 
-    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens, answerModel: nextAnswerModel, author: nextAuthor, authorKey: nextAuthorKey }) {
+    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens, answerModel: nextAnswerModel, author: nextAuthor, authorKey: nextAuthorKey, durationMs: nextDurationMs }) {
       storedId = nextId ?? storedId;
       // A block shown during the live turn could not reach the server yet;
       // now that the answer has an id its buttons and saves can work.
@@ -592,11 +741,23 @@ export function createMessage({
       if (nextEvents?.length) activity?.apply(nextEvents);
       if (nextContextTokens) setContextTokens(nextContextTokens);
       if (nextAnswerModel?.key) setModel(nextAnswerModel.key, nextAnswerModel.from ?? null);
+      // The stored total replaces the frozen page count of a settled turn.
+      const storedDuration = knownDuration(nextDurationMs);
+      if (storedDuration != null) finishTurnTimer(storedDuration);
       refreshSpeak();
     },
 
     /** The prompt size of the turn's last model call, beside the actions. */
     setContextTokens,
+
+    /** The turn clock: anchor it at the send (or at the server's elapsed). */
+    startTurnTimer,
+
+    /** Freeze the turn clock at its final total; nothing intermediate does. */
+    finishTurnTimer,
+
+    /** Stop the turn clock ticking (this handle is leaving the screen). */
+    stopTurnTimer,
 
     /**
      * An answer is still streaming. Its speak button is disabled until the
@@ -652,18 +813,38 @@ export function createMessage({
     /** Show this turn as one timeline or split it at public messages. */
     setExecutionMode(mode) {
       currentExecutionMode = mode;
+      syncExecutionModeButton();
       activity?.setMode(mode);
-      if (executionModeButton) {
-        const combined = mode === "combined";
-        const label = combined ? "Show work by messages" : "Show work as one block";
-        executionModeButton.title = label;
-        executionModeButton.setAttribute("aria-label", label);
-        executionModeButton.setAttribute("aria-pressed", String(combined));
-      }
+    },
+
+    /** Draw sub-agent messages outside their work block, or inside it. */
+    setChildMessagesOutside(value) {
+      currentChildMessagesOutside = Boolean(value);
+      syncChildMessagesOutsideButton();
+      activity?.setChildMessagesOutside(currentChildMessagesOutside);
+    },
+
+    /** Только кнопки обоих режимов — мгновенно, без перестройки хода. */
+    syncToggleButtons(mode, outside) {
+      if (mode != null) currentExecutionMode = mode;
+      if (outside != null) currentChildMessagesOutside = Boolean(outside);
+      syncExecutionModeButton();
+      syncChildMessagesOutsideButton();
     },
 
     /** One live step frame: a top-level message joins the public stream. */
     observeStep(step) {
+      // Only the step that ended the turn counts: an intermediate failed
+      // attempt (warn, done) is diagnostics inside the trace, not the cause.
+      if (
+        step?.kind === "error" &&
+        step.title === "Execution failed" &&
+        step.status === "error" &&
+        typeof step.body === "string" &&
+        step.body.trim()
+      ) {
+        failureText = step.body;
+      }
       activity?.observeStep(step);
     },
 
@@ -675,6 +856,7 @@ export function createMessage({
     /** Replace the answer (final output, or a restored message). */
     setText(next) {
       text = next ?? "";
+      refreshFinalAuthor();
       paint();
       refreshSpeak();
     },
@@ -682,6 +864,7 @@ export function createMessage({
     /** Append a streamed token; repainting is coalesced into one frame. */
     appendText(delta) {
       text += delta;
+      refreshFinalAuthor();
       root.classList.remove("is-waiting");
       paintSoon();
     },
@@ -706,6 +889,7 @@ export function createMessage({
 
     /** Mark a turn that ended badly, so the message reads as incomplete. */
     setFailed(message) {
+      if (typeof message === "string" && message.trim()) failureText = message;
       root.classList.add("is-failed");
       root.classList.remove("is-waiting");
       const notice = h("div.msg__error", { role: "alert" }, h("strong", { text: "Error" }), h("p", { text: message }));
@@ -719,14 +903,40 @@ export function createMessage({
      * Mark a turn that stopped before its answer: why, and - while it can still
      * be resumed - a Continue that picks it up with everything it had done.
      * @param {{reason: string}} interruption the stored record
-     * @param {{summary?: string, resumable?: boolean}} [options]
+     * @param {{summary?: string, resumable?: boolean, error?: string}} [options]
+     *   `error` is the final failure's text (the "Execution failed" step's
+     *   body, redacted server-side); shown only for reason "error".
      */
-    setInterrupted(interruption, { summary = "", resumable: canResume = false } = {}) {
+    setInterrupted(interruption, { summary = "", resumable: canResume = false, error = "" } = {}) {
       resumable = Boolean(canResume && onContinue);
       root.classList.add("is-interrupted");
       root.classList.remove("is-waiting");
       body.querySelector(".typing")?.remove();
       if (!text && summary) this.setText(summary);
+      // The cause belongs beside this box, not only inside the folded trace.
+      // Sources in trust order: the caller's final text (trace body or the
+      // live error frame, both redacted upstream), the final step / failed
+      // notice this bubble already saw, then the stored record's detail -
+      // the only words an older record may have.
+      let errorText = "";
+      if (interruption?.reason === "error") {
+        const found = [error, failureText, interruption?.detail, body.querySelector(".msg__error p")?.textContent].find(
+          (value) => typeof value === "string" && value.trim(),
+        );
+        errorText = found ? found.trim() : "";
+      }
+      // No second copy: a summary body already states the detail, and a
+      // No second copy only when the words are actually on screen: this
+      // very text is already in the body (a complete summary quoting the
+      // failure, or a partial answer that quoted it). A summary prefix
+      // alone proves nothing - an old or clipped summary can state a
+      // different, shorter detail while the final cause stays hidden in
+      // the folded trace, and that cause must still reach this box.
+      if (errorText && text.includes(errorText)) {
+        errorText = "";
+      }
+      // Shown here now: the body's own error notice would repeat it.
+      if (errorText) body.querySelector(".msg__error")?.remove();
       interruptBox?.remove();
       interruptBox = h(
         "div.msg__interrupt",
@@ -740,6 +950,9 @@ export function createMessage({
               "Continue",
             )
           : null,
+        // Plain text by construction (`text` is a text node, never HTML):
+        // provider words may quote anything, the phone wraps them.
+        errorText ? h("p.msg__interruptError", { text: errorText }) : null,
       );
       root.insertBefore(interruptBox, actions);
     },

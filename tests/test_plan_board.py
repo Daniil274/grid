@@ -3,7 +3,7 @@
 import json
 
 from tests.test_web_trace import Harness, tool_called, tool_output
-from web_chat.plan_board import PlanBoard, latest_plan
+from web_chat.plan_board import PlanBoard, all_plans, latest_plan, plan_task_ids
 from web_chat.trace import StepKind, TraceRecorder
 
 PLAN_ARGS = {
@@ -429,6 +429,24 @@ def test_latest_plan_is_the_newest_plan_a_trace_holds():
     assert latest_plan([two])["tasks"] == [{"id": "second"}]
     # A plan step without a plan body is nothing to continue.
     assert latest_plan([{"role": "assistant", "metadata": {"trace": [{"kind": "plan"}]}}]) is None
+
+
+def test_all_plans_and_plan_task_ids_union_every_round():
+    # Every snapshot, oldest first - not only the newest a turn continues.
+    older = {"role": "assistant", "metadata": {"trace": [
+        {"kind": "plan", "plan": {"tasks": [{"id": "old"}, {"id": "kept"}]}},
+    ]}}
+    newer = {"role": "assistant", "metadata": {"trace": [
+        {"kind": "plan", "plan": {"tasks": [{"id": "kept"}, {"id": "new"}]}},
+        {"kind": "message", "text": "x"},
+    ]}}
+    plain = {"role": "user", "metadata": {}}
+    assert [plan["tasks"][0]["id"] for plan in all_plans([older, plain, newer])] == ["old", "kept"]
+    # The union: a task an earlier round named keeps its chat even when a
+    # later round no longer carries it; duplicates appear once.
+    assert plan_task_ids([older, plain, newer]) == ("old", "kept", "new")
+    assert plan_task_ids([]) == ()
+    assert all_plans([plain]) == []
 
 
 def test_a_plan_keeps_each_tasks_priority_in_the_snapshot():

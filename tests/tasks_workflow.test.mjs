@@ -80,9 +80,9 @@ test("the search finds a task by its acceptance and by why it was closed", () =>
 });
 
 test("readUrlState reads view/status/type/priority/q/task, defaulting to the board", () => {
-  assert.deepEqual(readUrlState(""), { project: "", status: "", type: "", priority: "", q: "", view: "board", task: "", conversation: "" });
-  assert.deepEqual(readUrlState("?view=list&status=blocked&type=bug&priority=0&q=fix&task=bd-3"), {
-    project: "", status: "blocked", type: "bug", priority: "0", q: "fix", view: "list", task: "bd-3", conversation: "",
+  assert.deepEqual(readUrlState(""), { project: "", status: "", type: "", updated_from: "", updated_to: "", priority: "", q: "", view: "board", task: "", conversation: "", context: "", period: "" });
+  assert.deepEqual(readUrlState("?view=list&status=blocked&type=bug&priority=0&q=fix&task=bd-3&updated_from=2026-10-01&updated_to=2026-10-31&context=ctx-9&period=all"), {
+    project: "", status: "blocked", type: "bug", updated_from: "2026-10-01", updated_to: "2026-10-31", priority: "0", q: "fix", view: "list", task: "bd-3", conversation: "", context: "ctx-9", period: "all",
   });
 });
 

@@ -9,6 +9,7 @@ chats each project holds.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -17,7 +18,7 @@ from core.interruption import CONTEXT_SEED_TYPE, is_legacy_project_context_seed
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
-from web_chat.plan_board import STATES, latest_plan
+from web_chat.plan_board import STATES, all_plans, latest_plan
 from web_chat.project_shares import ProjectShareError
 from web_chat.projects import Project, ProjectError
 from web_chat.schemas import (
@@ -26,7 +27,20 @@ from web_chat.schemas import (
     ProjectCreateRequest,
     ProjectUpdateRequest,
 )
-from web_chat.tasks_api import _bd_for, _counts, _issues, _project_trackers, _task
+from web_chat.tasks_api import (
+    _UNTITLED_CHAT_TITLE,
+    _bd_for,
+    _chat_sources,
+    _counts,
+    _issues,
+    _period_bounds,
+    _project_trackers,
+    _short_chat_id,
+    _source_name,
+    _source_rows,
+    _task,
+    _within_period,
+)
 
 logger = logging.getLogger("grid.web_chat.projects_api")
 
@@ -148,8 +162,22 @@ def register_project_routes(
         )
 
     @api.get("/api/projects/{project_id}/plan")
-    async def project_plan(project_id: str, space: Any = Depends(current_space)) -> JSONResponse:
-        """Every task the project's chats planned, with the tracker's statuses."""
+    async def project_plan(
+        project_id: str,
+        updated_from: Optional[str] = None,
+        updated_to: Optional[str] = None,
+        space: Any = Depends(current_space),
+    ) -> JSONResponse:
+        """Every task the project's chats planned, with the tracker's statuses.
+
+        Under a period (``updated_from``/``updated_to``, half-open as on
+        ``/api/tasks``) only the tasks updated inside it are answered, and
+        ``contexts`` names exactly the chats that planned one of those
+        tasks - never every chat the project ever had. The full ``chats``
+        title map still rides along so a chip can name its chat; the
+        tracker's context tags render ``contexts``, not that map.
+        """
+        period = _period_bounds(updated_from, updated_to)
         if not space.project_exists(project_id):
             raise HTTPException(status_code=404, detail="Project not found") from None
         manager = space.context_manager()
@@ -159,21 +187,27 @@ def register_project_routes(
             view = manager.conversation_view(context_id)
             if view is None:
                 continue
-            chats[context_id] = view["metadata"].get("title") or context_id
-            for task in (latest_plan(_plan_messages(manager, context_id)) or {}).get("tasks") or []:
-                task_id = task.get("id")
-                if not isinstance(task_id, str):
-                    continue
-                entry = merged.get(task_id)
-                if entry is None:
-                    # Which turn touched a task is one chat's story, not the project's.
-                    merged[task_id] = {
-                        **{name: value for name, value in task.items() if name != "turn"},
-                        "chat_ids": [context_id],
-                        "source": "trace",
-                    }
-                elif context_id not in entry["chat_ids"]:
-                    entry["chat_ids"].append(context_id)
+            chats[context_id] = _chat_display_name(view, context_id)
+            # Every plan round of the chat, not only the newest snapshot: a
+            # task an earlier round planned was still planned here. The
+            # newest snapshot of a task is the entry the board shows.
+            for plan in all_plans(_all_plan_messages(manager, context_id)):
+                for task in plan.get("tasks") or []:
+                    task_id = task.get("id")
+                    if not isinstance(task_id, str):
+                        continue
+                    entry = merged.get(task_id)
+                    if entry is None:
+                        # Which turn touched a task is one chat's story, not the project's.
+                        merged[task_id] = {
+                            **{name: value for name, value in task.items() if name != "turn"},
+                            "chat_ids": [context_id],
+                            "source": "trace",
+                        }
+                    else:
+                        entry.update({name: value for name, value in task.items() if name != "turn"})
+                        if context_id not in entry["chat_ids"]:
+                            entry["chat_ids"].append(context_id)
         tasks = list(merged.values())
         statuses = {task["id"]: task.get("status") for task in tasks}
         for task in tasks:
@@ -195,7 +229,35 @@ def register_project_routes(
         for task in tasks:
             if task["id"] in own:
                 task["project_id"] = project_id
-        return JSONResponse({"tasks": tasks, "counts": _counts(tasks), "chats": chats, "total": len(tasks)})
+        tasks = [task for task in tasks if _within_period(task.get("updated_at"), period)]
+        # A chat that planned a task of this project's tracker need not carry
+        # the project's id itself (a chat made before the assignment, or in
+        # the user's space): the project's chats above never saw it, so its
+        # tasks would fall into "no context" here. Resolve those chats the
+        # same way the global board does - every conversation's plans,
+        # scoped to the period's own task ids still missing a chat.
+        missing = {task["id"] for task in tasks if not task.get("chat_ids")}
+        if missing:
+            resolved = await asyncio.to_thread(_chat_sources, space, period, missing)
+            for task in tasks:
+                for chat in resolved.get(task["id"]) or []:
+                    task.setdefault("chat_ids", [])
+                    if chat["id"] not in task["chat_ids"]:
+                        task["chat_ids"].append(chat["id"])
+                    chats.setdefault(chat["id"], chat.get("name") or _short_chat_id(chat["id"]))
+        contexts: List[Dict[str, Any]] = []
+        seen_contexts = set()
+        for task in tasks:
+            for context_id in task.get("chat_ids") or []:
+                if context_id not in seen_contexts:
+                    seen_contexts.add(context_id)
+                    # Every period context names its chat: the title map's
+                    # name, else the preview the view already carries, else
+                    # a short id - never an empty tag.
+                    contexts.append({"id": context_id, "name": chats.get(context_id) or _short_chat_id(context_id)})
+        return JSONResponse(
+            {"tasks": tasks, "counts": _counts(tasks), "chats": chats, "total": len(tasks), "contexts": contexts}
+        )
 
     @api.get("/api/chat/conversations/{context_id}/plan")
     async def conversation_plan(context_id: str, space: Any = Depends(current_space)) -> JSONResponse:
@@ -204,7 +266,42 @@ def register_project_routes(
         if not manager.has_context(context_id):
             raise HTTPException(status_code=404, detail="Conversation not found") from None
         plan = latest_plan(_plan_messages(manager, context_id))
-        return JSONResponse(plan or {"tasks": [], "counts": {state: 0 for state in STATES}, "total": 0})
+        body = plan or {"tasks": [], "counts": {state: 0 for state in STATES}, "total": 0}
+        # The one chat behind these tasks, named from its catalog row (a
+        # title, else the first-message preview, else a short id): the
+        # tracker page's conversation mode groups the plan's tasks under
+        # it, and a group header must never be blank. No tasks, no facet.
+        if body.get("tasks"):
+            name = _source_name(_source_rows(manager).get(context_id)) or _short_chat_id(context_id)
+            body = {
+                **body,
+                "contexts": [{"id": context_id, "name": name}],
+                "chats": {context_id: name},
+            }
+        return JSONResponse(body)
+
+
+def _chat_display_name(view: Dict[str, Any], context_id: str) -> str:
+    """A chat's display name from its loaded view: title, else first user words, else a short id.
+
+    The view is already loaded for its plan, so its first user message
+    names an untitled chat for free - the same preview a catalog row
+    carries, without reading any further into the chat.
+    """
+    metadata = view.get("metadata") if isinstance(view.get("metadata"), dict) else {}
+    title = metadata.get("title") or metadata.get("name")
+    if isinstance(title, str) and title.strip() and " ".join(title.split()) != _UNTITLED_CHAT_TITLE:
+        # A fresh chat's placeholder title names no chat in particular:
+        # fall through to its first user words, as the chat list does.
+        return " ".join(title.split())[:120]
+    for message in view.get("messages") or []:
+        role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
+        if role != "user":
+            continue
+        if is_legacy_project_context_seed(message):
+            continue
+        return _source_name({"messages": [message]}) or _short_chat_id(context_id)
+    return _short_chat_id(context_id)
 
 
 def _trace_state(task: Dict[str, Any], statuses: Dict[str, Any]) -> str:
@@ -220,6 +317,21 @@ def _plan_messages(manager: Any, context_id: str) -> List[Dict[str, Any]]:
     """The same recent slice a turn reads its plan from (plan_board.latest_plan)."""
     try:
         snapshot = manager.get_context_messages(context_id, limit=40)
+    except Exception:  # noqa: BLE001 - a plan is best-effort, never a hard failure
+        return []
+    return list((snapshot or {}).get("messages") or [])
+
+
+def _all_plan_messages(manager: Any, context_id: str) -> List[Dict[str, Any]]:
+    """Every message of a chat, for the union of all its plan rounds.
+
+    Unlike :func:`_plan_messages` (the slice a turn continues its plan
+    from), naming which chats planned a project's tasks takes every
+    snapshot the chat ever recorded - an earlier round's task must not
+    lose its chat when a newer round drops it.
+    """
+    try:
+        snapshot = manager.get_context_messages(context_id)
     except Exception:  # noqa: BLE001 - a plan is best-effort, never a hard failure
         return []
     return list((snapshot or {}).get("messages") or [])

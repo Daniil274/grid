@@ -14,7 +14,7 @@ from agents import RunContextWrapper, function_tool
 
 from core.memory import MemoryLayer, MemoryManager, MemoryQuery
 from core.memory.manager import MemoryConfig
-from core.memory.models import record_from_dict, record_to_dict
+from core.memory.models import is_explicitly_shared, record_from_dict, record_to_dict, stamp_shared
 from utils import tool_effects as effects
 from utils.path_utils import get_current_factory, resolve_agent_path_from_ctx
 from utils.tool_isolation import WORKSPACE
@@ -142,6 +142,10 @@ async def memory_remember(
                 raise ValueError("Memory source escapes workspace")
         record = record_from_dict({"content": content, "layer": layer, "category": category,
                                    "scope": scope, "source_ref": source_ref})
+        if chosen == "user":
+            # Deliberately the user's everywhere: stamp it, so project chats can
+            # tell it from ambiguous legacy sitting in the user namespace.
+            record = stamp_shared(record)
         return {**record_to_dict(manager.remember(record)), "level": chosen if levels else "user"}
     return await asyncio.to_thread(_invoke, context, store)
 
@@ -151,10 +155,14 @@ async def memory_overview(context: RunContextWrapper, limit: int = 100) -> str:
     """List this workspace's current memories, bounded by limit (not a total count)."""
     levels = _levels(context)
     if len(levels) > 1:
+        # In a project, the user level shows only verifiably shared records -
+        # ambiguous legacy there is not listed to a project (see core.memory.models).
+        project = any(level == "project" for level, _ in levels)
         def overview(_manager):
             records = [
                 {**record_to_dict(hit.record), "level": level}
                 for level, manager in levels for hit in manager.search(MemoryQuery(limit=limit))
+                if level != "user" or not project or is_explicitly_shared(hit.record)
             ]
             return {"records": records[:limit], "limit": limit}
         return await asyncio.to_thread(_invoke, context, overview)
@@ -168,10 +176,14 @@ async def memory_overview(context: RunContextWrapper, limit: int = 100) -> str:
 async def memory_forget(context: RunContextWrapper, record_id: str) -> str:
     """Delete a memory by id in this namespace; remote outages never confirm deletion."""
     levels = _levels(context)
+    # A project chat cannot reach ambiguous legacy in the user namespace by id:
+    # it is treated as not found there, exactly as in recall and listing.
+    project = any(level == "project" for level, _ in levels)
 
     def forget(manager):
-        for _level, holder in levels or [("user", manager)]:
-            if holder.get(record_id) is not None:
+        for level, holder in levels or [("user", manager)]:
+            record = holder.get(record_id)
+            if record is not None and (level != "user" or not project or is_explicitly_shared(record)):
                 return {"forgotten": holder.forget(record_id)}
         return {"forgotten": False}
     return await asyncio.to_thread(_invoke, context, forget)

@@ -2,8 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { installFakeDom } from './fake_dom.mjs';
-import { selectedModelKeys, setModelSelected } from '../web_chat/js/settings/model-selection.js';
+import { invalidUse, modelOptionKeys, modelSources, selectedModelKeys, setModelSelected, wildcardKind } from '../web_chat/js/settings/model-selection.js';
 const drawer = await readFile(new URL('../web_chat/js/settings/drawer.js', import.meta.url), 'utf8');
+const schemaForm = await readFile(new URL('../web_chat/js/settings/schema-form.js', import.meta.url), 'utf8');
+const settingsCss = await readFile(new URL('../web_chat/styles/settings.css', import.meta.url), 'utf8');
+const modelPaneStart = drawer.indexOf('\n  _modelSelectionPane()');
+const modelPane = drawer.slice(modelPaneStart, drawer.indexOf('\n  _sectionsPane(', modelPaneStart));
 
 test('directives are not model records; selected and refined entries are offered', () => {
   assert.deepEqual(selectedModelKeys({models: {use: ['m'], refine: {r: {temperature: 0.2}}}}), ['m', 'r']);
@@ -20,6 +24,59 @@ test('selection preserves legacy records and refinements', () => {
   assert.deepEqual(config.models.legacy, before.models.legacy);
   assert.deepEqual(config.models.refine, before.models.refine);
   assert.deepEqual(selectedModelKeys(config), ['legacy', 'b', 'a']);
+});
+test('sources name where each selected key comes from, unknown included', () => {
+  const catalog = {a: {}, b: {}, c: {}};
+  const config = {models: {use: ['a', 'ghost'], refine: {b: {temperature: 0.2}}, old: {name: 'x', provider: 'p'}}};
+  assert.deepEqual(modelSources(config, catalog), {a: 'use', ghost: 'unknown', b: 'refine', old: 'inline'});
+  assert.deepEqual(modelOptionKeys(config, catalog), ['a', 'b', 'c', 'old', 'ghost']);
+});
+test('an unknown selected key can be removed from the pane', () => {
+  const config = {models: {use: ['ghost', 'a']}};
+  setModelSelected(config, {a: {}}, 'ghost', false);
+  assert.deepEqual(config.models.use, ['a']);
+  assert.equal(modelSources(config, {a: {}}).ghost, undefined);
+});
+test('wildcard kinds and a malformed use are named, not silent', () => {
+  assert.equal(wildcardKind({models: {use: '*'}}), '*');
+  assert.equal(wildcardKind({models: {use: 'all'}}), 'all');
+  assert.equal(wildcardKind({models_file: 'catalog/models.yaml', models: {}}), 'models_file');
+  assert.equal(wildcardKind({models: {use: ['a']}}), null);
+  assert.match(invalidUse({models: {use: 'glm-latest'}}), /models\.use/);
+  assert.equal(invalidUse({models: {use: ['a']}}), null);
+  assert.equal(invalidUse({models: {use: '*'}}), null);
+});
+test('a new agent starts from a real selected model, never a directive', () => {
+  assert.match(drawer, /model: selectedModelKeys\(this\.config, this\.payload\?\.model_catalog\)\[0\]/);
+  assert.doesNotMatch(drawer, /Object\.keys\(this\.config\.models/);
+});
+test('the models pane shows catalog plus selected, with badges, search and count', () => {
+  const pane = modelPane;
+  assert.match(pane, /modelOptionKeys\(this\.config, catalog\)/);
+  assert.match(pane, /modelRow__badge/);
+  assert.match(pane, /Search models/);
+  assert.match(pane, /selected`/);
+  assert.match(pane, /No models in the catalog yet\./);
+  assert.match(pane, /models_file/);
+  assert.match(pane, /invalidUse\(this\.config\)/);
+  assert.doesNotMatch(pane, /label\.field/);
+});
+test('unticking a wildcard selection asks before freezing the list', () => {
+  const pane = modelPane;
+  assert.match(pane, /wildcardKind\(this\.config\)/);
+  assert.match(pane, /window\.confirm/);
+  assert.match(pane, /will not be included automatically/);
+});
+test('broken JSON is marked in its field and blocks the save', () => {
+  assert.match(schemaForm, /Invalid JSON:/);
+  assert.match(schemaForm, /field__error/);
+  assert.match(drawer, /_invalidJsonControl\(\)/);
+  assert.match(drawer, /Cannot save: a field contains invalid JSON/);
+});
+test('empty pickers say so instead of claiming everything was added', () => {
+  assert.match(schemaForm, /options\.length \? "All added" : "Nothing to choose from yet\."/);
+  assert.match(schemaForm, /\$\{item\} \(not defined\)/);
+  assert.match(settingsCss, /\.ordered__name \{[^}]*white-space: nowrap;/s);
 });
 test('only global targets expose definition editors', () => {
   assert.match(drawer, /\["models", "providers"\]\.includes\(this\.payload\.kind\)/);

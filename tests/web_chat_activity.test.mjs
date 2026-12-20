@@ -6,6 +6,7 @@
  * Run with the rest of the UI tests: `node --test tests/*.test.mjs`.
  */
 
+import { readFileSync } from "node:fs";
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -180,22 +181,22 @@ test("each live message closes its execution panel and the next step opens anoth
   assert.equal(second.find("reasoning__toggle").getAttribute("aria-expanded"), "false");
 });
 
-test("a sub-agent's work after a message is drawn after it, not in the block before", () => {
+test("a sub-agent's work after a message stays in its block, the sentence stands after it", () => {
   const view = createView();
   view.start();
   view.upsert(step("a1", { kind: "agent", title: "coder", status: "running" }));
   view.upsert(step("c1", { title: "Read app.py", parent_id: "a1" }));
   view.upsert(step("m1", { kind: "message", body: "The sub-agent is reading the code." }));
 
-  // The sub-agent keeps working after the main agent has spoken. Its new steps
-  // belong after that message: appending them to the closed block above it
-  // showed work that had not happened yet before the message announcing it.
+  // The sub-agent keeps working after the main agent has spoken. By parentage
+  // its new steps belong to its own block, which stays whole above the
+  // sentence; a fragment of orphan rows after the message is the bug this
+  // ownership rule replaced.
   view.upsert(step("c2", { title: "Grep symbols", parent_id: "a1", status: "running" }));
 
-  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
-  const [first, second] = view.el.findAll("msg__activityExecution");
-  assert.deepEqual(stepTitles(first), ["coder", "Read app.py"]);
-  assert.deepEqual(stepTitles(second), ["Grep symbols"]);
+  assert.deepEqual(timelineKinds(view), ["execution", "message"]);
+  const [first] = view.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(first), ["coder", "Read app.py", "Grep symbols"]);
 
   // The same trace reloaded lays the stream out exactly the same way.
   const stored = createView();
@@ -205,10 +206,9 @@ test("a sub-agent's work after a message is drawn after it, not in the block bef
     step("m1", { kind: "message", body: "The sub-agent is reading the code.", at_ms: 20 }),
     step("c2", { title: "Grep symbols", parent_id: "a1", at_ms: 30, status: "running" }),
   ]);
-  assert.deepEqual(timelineKinds(stored), ["execution", "message", "execution"]);
+  assert.deepEqual(timelineKinds(stored), ["execution", "message"]);
   const storedExecutions = stored.el.findAll("msg__activityExecution");
-  assert.deepEqual(stepTitles(storedExecutions[0]), ["coder", "Read app.py"]);
-  assert.deepEqual(stepTitles(storedExecutions[1]), ["Grep symbols"]);
+  assert.deepEqual(stepTitles(storedExecutions[0]), ["coder", "Read app.py", "Grep symbols"]);
 });
 
 test("a message before a call survives the answer, final output and reconnect", () => {
@@ -679,4 +679,619 @@ test("a stopped segment keeps the interval it ran and its failure", () => {
   const row = view.el.find("step");
   assert.equal(row.dataset.status, "error");
   assert.match(row.find("step__foldLabel").textContent, /^Failed after 1\.0s/);
+});
+
+test("a sub-agent's public message stays in its block when child messages are kept inside, event first", () => {
+  const view = createView({ childMessagesOutside: false });
+  view.start();
+  view.upsert(step("a1", { kind: "agent", title: "researcher", status: "running", at_ms: 0 }));
+  view.upsert(step("c1", { title: "Read app.py", parent_id: "a1", at_ms: 1 }));
+  // The typed event lands before its trace frame.
+  view.add(event("child-1", {
+    step_id: "m-child", parent_id: "a1", author: "researcher", content: "Checking the router.", at_ms: 2,
+  }));
+  assert.equal(view.el.findAll("msg__activityMessage").length, 0);
+  assert.equal(view.size, 0);
+  assert.deepEqual(stepTitles(view.el), ["researcher", "Read app.py", "Checking the router."]);
+
+  // The real frame then patches the same row instead of adding a second one.
+  view.upsert(step("m-child", {
+    kind: "message", title: "Message", subtitle: "Checking the router.", body: "Checking the router.", parent_id: "a1", at_ms: 2,
+  }));
+  assert.equal(view.el.findAll("msg__activityMessage").length, 0);
+  assert.equal(view.el.findAll("step").length, 3);
+  assert.deepEqual(stepTitles(view.el), ["researcher", "Read app.py", "Message"]);
+  assert.ok(view.el.findAll("step__subtitle").some((node) => node.textContent === "Checking the router."));
+  assert.deepEqual(timelineKinds(view), ["execution"]);
+  view.finish();
+});
+
+test("a sub-agent's public message stays in its block when child messages are kept inside, step first", () => {
+  const view = createView({ childMessagesOutside: false });
+  view.start();
+  view.upsert(step("a1", { kind: "agent", title: "researcher", status: "running", at_ms: 0 }));
+  view.upsert(step("m-child", {
+    kind: "message", title: "Message", subtitle: "Checking the router.", body: "Checking the router.", parent_id: "a1", at_ms: 1,
+  }));
+  // The typed event for a step already drawn is not a second copy of it, and
+  // the child's sentence does not close the segment the way top prose does.
+  view.add(event("child-1", {
+    step_id: "m-child", parent_id: "a1", author: "researcher", content: "Checking the router.", at_ms: 1,
+  }));
+  assert.equal(view.el.findAll("msg__activityMessage").length, 0);
+  assert.equal(view.size, 0);
+  assert.deepEqual(stepTitles(view.el), ["researcher", "Message"]);
+  assert.ok(view.el.findAll("step__subtitle").some((node) => node.textContent === "Checking the router."));
+
+  view.upsert(step("m-top", { kind: "message", title: "Message", body: "Main narration.", at_ms: 2 }));
+  assert.equal(view.el.findAll("msg__activityMessage").length, 1, "top-level narration still draws as prose");
+  assert.match(view.el.find("msg__activityText").innerHTML, /Main narration/);
+  view.finish();
+});
+
+test("stored history keeps a sub-agent's public message inside its block when kept inside", () => {
+  const commentary = event("child-1", {
+    step_id: "m-child", parent_id: "a1", author: "researcher", content: "Checking the router.", at_ms: 2,
+  });
+  const view = createView({ childMessagesOutside: false });
+  view.apply([commentary]);
+  view.hydrate([
+    step("a1", { kind: "agent", title: "researcher", at_ms: 0 }),
+    step("c1", { title: "Read app.py", parent_id: "a1", at_ms: 1 }),
+    step("m-child", {
+      kind: "message", title: "Message", subtitle: "Checking the router.", body: "Checking the router.", parent_id: "a1", at_ms: 2,
+    }),
+  ]);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 0);
+  assert.deepEqual(stepTitles(view.el), ["researcher", "Read app.py", "Message"]);
+  assert.equal(view.el.findAll("step").length, 3);
+  assert.deepEqual(timelineKinds(view), ["execution"]);
+
+  // An event-only history has no trace step to draw: the event itself is the row.
+  const eventOnly = createView({ childMessagesOutside: false });
+  eventOnly.apply([commentary]);
+  eventOnly.hydrate([]);
+  assert.equal(eventOnly.el.findAll("msg__activityMessage").length, 0);
+  assert.deepEqual(stepTitles(eventOnly.el), ["Checking the router."]);
+  assert.equal(eventOnly.el.findAll("step").length, 1);
+});
+
+test("switching child messages outside off and on reprojects without duplicates", () => {
+  const view = createView();
+  assert.equal(view.childMessagesOutside, true);
+  view.start();
+  view.upsert(step("a1", { kind: "agent", title: "researcher", status: "running", at_ms: 0 }));
+  view.upsert(step("c1", { title: "Read app.py", parent_id: "a1", at_ms: 1 }));
+  view.add(event("child-1", {
+    step_id: "m-child", parent_id: "a1", author: "researcher", content: "Checking the router.", at_ms: 2,
+  }));
+  view.upsert(step("m-child", {
+    kind: "message", title: "Message", subtitle: "Checking the router.", body: "Checking the router.", parent_id: "a1", at_ms: 2,
+  }));
+  assert.equal(view.el.findAll("msg__activityMessage").length, 1);
+  assert.equal(view.el.findAll("step").length, 2);
+
+  view.setChildMessagesOutside(false);
+  assert.equal(view.childMessagesOutside, false);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 0);
+  assert.equal(view.el.findAll("step").length, 3);
+  assert.deepEqual(stepTitles(view.el), ["researcher", "Read app.py", "Message"]);
+  assert.equal(view.el.findAll("reasoning").length, 1);
+  assert.equal(view.el.find("reasoning").dataset.state, "running");
+
+  view.setChildMessagesOutside(true);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 1);
+  assert.equal(view.el.findAll("step").length, 2);
+  assert.deepEqual(stepTitles(view.el), ["researcher", "Read app.py"]);
+  assert.deepEqual(timelineKinds(view), ["execution", "message"]);
+
+  view.setChildMessagesOutside(false);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 0);
+  assert.equal(view.el.findAll("step").length, 3);
+  // Re-applying the same value is a no-op, not another rebuild.
+  view.setChildMessagesOutside(false);
+  assert.equal(view.el.findAll("step").length, 3);
+  view.finish();
+});
+
+test("the combined mode is unchanged by the child-messages preference", () => {
+  for (const outside of [true, false]) {
+    const view = createView({ mode: "combined", childMessagesOutside: outside });
+    view.start();
+    view.upsert(step("a1", { kind: "agent", title: "researcher", status: "running", at_ms: 0 }));
+    view.upsert(step("m-child", {
+      kind: "message", title: "Message", body: "Checking the router.", parent_id: "a1", at_ms: 1,
+    }));
+    view.add(event("child-1", {
+      step_id: "m-child", parent_id: "a1", author: "researcher", content: "Checking the router.", at_ms: 1,
+    }));
+    assert.equal(view.el.findAll("reasoning").length, 1);
+    assert.equal(view.el.findAll("msg__activityMessage").length, 0);
+    assert.equal(view.el.findAll("step").length, 2);
+    assert.deepEqual(view.el.findAll("step__messageText").map((node) => node.textContent), ["Checking the router."]);
+    view.setChildMessagesOutside(!outside);
+    assert.equal(view.el.findAll("msg__activityMessage").length, 0);
+    assert.equal(view.el.findAll("step").length, 2);
+    assert.deepEqual(view.el.findAll("step__messageText").map((node) => node.textContent), ["Checking the router."]);
+    view.finish();
+  }
+});
+
+test("child-messages control lives in the assistant actions and switches every handle", () => {
+  let toggled = 0;
+  const message = createMessage({
+    role: "assistant",
+    content: "Done.",
+    onChildMessagesOutsideToggle: () => { toggled += 1; },
+  });
+  const button = message.el.find("msgAction--childMessagesOutside");
+  assert.ok(button);
+  assert.equal(button.getAttribute("aria-label"), "Keep sub-agent messages in the work block");
+  assert.equal(button.getAttribute("aria-pressed"), "true");
+  assert.equal(message.activity.childMessagesOutside, true);
+  button.click();
+  assert.equal(toggled, 1);
+
+  message.setChildMessagesOutside(false);
+  assert.equal(button.getAttribute("aria-label"), "Show sub-agent messages outside the work block");
+  assert.equal(button.getAttribute("aria-pressed"), "false");
+  assert.equal(message.activity.childMessagesOutside, false);
+
+  // No control without the callback, and never on a user message.
+  assert.equal(createMessage({ role: "assistant", content: "x" }).el.find("msgAction--childMessagesOutside"), null);
+  assert.equal(
+    createMessage({ role: "user", content: "hi", onChildMessagesOutsideToggle: () => {} }).el.find("msgAction--childMessagesOutside"),
+    null,
+  );
+
+  const t = createTranscript({
+    container: document.createElement("div"),
+    emptyState: document.createElement("div"),
+    jumpButton: document.createElement("button"),
+    childMessagesOutside: false,
+    onChildMessagesOutsideToggle: () => { toggled += 1; },
+  });
+  const first = t.add({ role: "assistant", content: "Done." });
+  const second = t.add({ role: "assistant", content: "Later." });
+  assert.equal(first.activity.childMessagesOutside, false);
+  assert.equal(first.el.find("msgAction--childMessagesOutside").getAttribute("aria-pressed"), "false");
+  t.setChildMessagesOutside(true);
+  for (const handle of [first, second]) {
+    assert.equal(handle.activity.childMessagesOutside, true);
+    assert.equal(handle.el.find("msgAction--childMessagesOutside").getAttribute("aria-pressed"), "true");
+    assert.equal(handle.el.find("msgAction--childMessagesOutside").getAttribute("aria-label"), "Keep sub-agent messages in the work block");
+  }
+  // A message created after the switch starts from the switched preference.
+  const third = t.add({ role: "assistant", content: "Newest." });
+  assert.equal(third.activity.childMessagesOutside, true);
+});
+
+test("the child-messages choice is remembered in localStorage by both entry points", () => {
+  for (const file of ["../web_chat/js/main.js", "../web_chat/js/share.js"]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.match(source, /grid\.chat\.child-messages-outside/, `${file} names the preference key`);
+    assert.match(source, /getItem\(CHILD_MESSAGES_OUTSIDE_KEY\) !== "0"/, `${file} reads it at startup, default on`);
+    assert.match(source, /setItem\(CHILD_MESSAGES_OUTSIDE_KEY, childMessagesOutside \? "1" : "0"\)/, `${file} writes it on toggle`);
+    assert.match(source, /setChildMessagesOutside\(childMessagesOutside\)/, `${file} applies it to the transcript`);
+  }
+
+  const stored = new Map();
+  const KEY = "grid.chat.child-messages-outside";
+  globalThis.localStorage = {
+    getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+    setItem: (key, value) => stored.set(key, String(value)),
+  };
+  try {
+    // Wired the way main.js wires it: the button flips the preference, the
+    // callback remembers it and applies it to every handle.
+    let pref = globalThis.localStorage.getItem(KEY) !== "0";
+    assert.equal(pref, true, "no remembered choice means outside, as before");
+    const t = createTranscript({
+      container: document.createElement("div"),
+      emptyState: document.createElement("div"),
+      jumpButton: document.createElement("button"),
+      childMessagesOutside: pref,
+      onChildMessagesOutsideToggle: () => {
+        pref = !pref;
+        globalThis.localStorage.setItem(KEY, pref ? "1" : "0");
+        t.setChildMessagesOutside(pref);
+      },
+    });
+    const handle = t.add({ role: "assistant", content: "Done." });
+    handle.el.find("msgAction--childMessagesOutside").click();
+    assert.equal(globalThis.localStorage.getItem(KEY), "0");
+    assert.equal(handle.activity.childMessagesOutside, false);
+
+    // A reload reads the same key back and starts from the remembered choice.
+    const restored = globalThis.localStorage.getItem(KEY) !== "0";
+    assert.equal(restored, false);
+    const reopened = createTranscript({
+      container: document.createElement("div"),
+      emptyState: document.createElement("div"),
+      jumpButton: document.createElement("button"),
+      childMessagesOutside: restored,
+      onChildMessagesOutsideToggle: () => {},
+    });
+    const again = reopened.add({ role: "assistant", content: "Again." });
+    assert.equal(again.activity.childMessagesOutside, false);
+    assert.equal(again.el.find("msgAction--childMessagesOutside").getAttribute("aria-pressed"), "false");
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
+
+test("launching and ending silent sub-agent calls never cuts the panel", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("t0", { title: "Read config", at_ms: 0 }));
+  view.upsert(step("a1", { kind: "agent", title: "first", status: "running", at_ms: 1 }));
+  view.upsert(step("c1", { title: "Read a.py", parent_id: "a1", at_ms: 2 }));
+  view.upsert(step("a1", { kind: "agent", title: "first", status: "done", at_ms: 1 }));
+  // A second call that never speaks, and the main agent's own step after it
+  // returns, all stay in the one panel: only an outside public message cuts.
+  view.upsert(step("a2", { kind: "agent", title: "second", status: "running", at_ms: 3 }));
+  view.upsert(step("c2", { title: "Read b.py", parent_id: "a2", at_ms: 4 }));
+  view.upsert(step("a2", { kind: "agent", title: "second", status: "done", at_ms: 3 }));
+  view.upsert(step("t1", { title: "Ran tests", at_ms: 5 }));
+  view.finish();
+
+  assert.deepEqual(timelineKinds(view), ["execution"]);
+  const panels = view.el.findAll("reasoning");
+  assert.equal(panels.length, 1);
+  assert.deepEqual(stepTitles(panels[0]),
+    ["Read config", "first", "Read a.py", "second", "Read b.py", "Ran tests"]);
+});
+
+test("a sub-agent's public message stands after its block, and its later work stays inside it", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("a1", { kind: "agent", title: "researcher", status: "running", at_ms: 0 }));
+  view.upsert(step("c1", { title: "Read app.py", parent_id: "a1", at_ms: 1 }));
+  view.add(event("child-1", {
+    step_id: "m-child", parent_id: "a1", author: "researcher", content: "Checking the router.", at_ms: 2,
+  }));
+  view.upsert(step("c2", { title: "Read routes.py", parent_id: "a1", at_ms: 3 }));
+  view.upsert(step("a1", { kind: "agent", title: "researcher", status: "done", at_ms: 0 }));
+  view.upsert(step("t1", { title: "Ran tests", at_ms: 4 }));
+  // A late step of the earlier call, stamped after the sentence (at_ms 3 > 2)
+  // and arriving after the main agent resumed, still belongs to its parent
+  // block by ownership: it patches the researcher's panel, never the newer
+  // main-agent block, and never an orphan segment of its own.
+  view.upsert(step("c-late", { title: "Late grep", parent_id: "a1", at_ms: 3 }));
+  view.finish();
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const panels = view.el.findAll("reasoning");
+  assert.equal(panels.length, 2);
+  assert.deepEqual(stepTitles(panels[0]), ["researcher", "Read app.py", "Read routes.py", "Late grep"]);
+  assert.deepEqual(stepTitles(panels[1]), ["Ran tests"]);
+  // The block's headline counts only its own top-level rows.
+  assert.match(panels[0].find("reasoning__headline").textContent, /Worked for/);
+  assert.doesNotMatch(panels[0].find("reasoning__headline").textContent, /2 steps/);
+  assert.match(view.el.find("msg__activityText").innerHTML, /Checking the router/);
+});
+
+test("stored history cuts at the same replicas as the live stream, and silent calls stay whole", () => {
+  const commentary = event("child-1", {
+    step_id: "m-child", parent_id: "a1", author: "researcher", content: "Checking the router.", at_ms: 2,
+  });
+  const view = createView();
+  view.apply([commentary]);
+  view.hydrate([
+    step("a1", { kind: "agent", title: "researcher", at_ms: 0 }),
+    step("c1", { title: "Read app.py", parent_id: "a1", at_ms: 1 }),
+    step("m-child", {
+      kind: "message", title: "Message", subtitle: "Checking the router.", body: "Checking the router.", parent_id: "a1", at_ms: 2,
+    }),
+    step("c2", { title: "Read routes.py", parent_id: "a1", at_ms: 3 }),
+    step("t1", { title: "Ran tests", at_ms: 4 }),
+  ]);
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  assert.equal(view.el.findAll("reasoning").length, 2);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 1);
+});
+
+test("a visible batch sibling replica separates the main agent's next steps, while siblings keep their panel", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("b1", { kind: "agent", tool: "parallel", title: "Parallel calls", status: "running", at_ms: 0 }));
+  view.upsert(step("x1", { kind: "agent", title: "one", status: "running", parent_id: "b1", at_ms: 1 }));
+  view.upsert(step("x2", { kind: "agent", title: "two", status: "running", parent_id: "b1", at_ms: 2 }));
+  // One sibling speaks while the other still runs: the batch block stays
+  // open for both, the sentence lands after it, nothing is split apart.
+  view.add(event("child-x", {
+    step_id: "m-x", parent_id: "x1", author: "one", content: "First route checked.", at_ms: 3,
+  }));
+  view.upsert(step("cx", { title: "Read x.py", parent_id: "x1", at_ms: 4 }));
+  view.upsert(step("cy", { title: "Read y.py", parent_id: "x2", at_ms: 5 }));
+  view.upsert(step("b1", { kind: "agent", tool: "parallel", title: "Parallel calls", status: "done", at_ms: 0 }));
+  // The main agent's next top-level step after the visible replica opens the
+  // segment after the sentence - it is not drawn inside the batch panel.
+  view.upsert(step("t1", { title: "Ran tests", at_ms: 6 }));
+  // A late step of a batch sibling, whenever its frame arrives, belongs to
+  // the batch panel through its parent chain - never to the main agent's
+  // newer block. (Stored replay sorts it the same way: after the pending
+  // cut at t1 the sibling step still patches its own panel.)
+  view.upsert(step("cy2", { title: "Late grep y.py", parent_id: "x2", at_ms: 7 }));
+  view.finish();
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const panels = view.el.findAll("reasoning");
+  assert.equal(panels.length, 2);
+  assert.deepEqual(stepTitles(panels[1]), ["Ran tests"]);
+  assert.ok(stepTitles(panels[0]).includes("Read x.py"));
+  assert.ok(stepTitles(panels[0]).includes("Read y.py"));
+  assert.ok(stepTitles(panels[0]).includes("Late grep y.py"));
+  assert.match(view.el.find("msg__activityText").innerHTML, /First route checked/);
+});
+
+test("a silent parallel batch creates no boundary at all", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("b1", { kind: "agent", tool: "parallel", title: "Parallel calls", status: "running", at_ms: 0 }));
+  view.upsert(step("x1", { kind: "agent", title: "one", status: "running", parent_id: "b1", at_ms: 1 }));
+  view.upsert(step("x2", { kind: "agent", title: "two", status: "running", parent_id: "b1", at_ms: 2 }));
+  view.upsert(step("cx", { title: "Read x.py", parent_id: "x1", at_ms: 3 }));
+  view.upsert(step("cy", { title: "Read y.py", parent_id: "x2", at_ms: 4 }));
+  view.upsert(step("b1", { kind: "agent", tool: "parallel", title: "Parallel calls", status: "done", at_ms: 0 }));
+  view.upsert(step("t1", { title: "Ran tests", at_ms: 5 }));
+  view.finish();
+
+  assert.deepEqual(timelineKinds(view), ["execution"]);
+  assert.equal(view.el.findAll("reasoning").length, 1);
+});
+
+test("keeping child messages inside never cuts between calls", () => {
+  const view = createView({ childMessagesOutside: false });
+  view.start();
+  view.upsert(step("t0", { title: "Read config", at_ms: 0 }));
+  view.upsert(step("a1", { kind: "agent", title: "first", status: "running", at_ms: 1 }));
+  view.upsert(step("c1", { title: "Read a.py", parent_id: "a1", at_ms: 2 }));
+  view.add(event("child-1", {
+    step_id: "m-child", parent_id: "a1", author: "first", content: "Halfway.", at_ms: 3,
+  }));
+  view.upsert(step("c2", { title: "Read b.py", parent_id: "a1", at_ms: 4 }));
+  view.upsert(step("a2", { kind: "agent", title: "second", status: "running", at_ms: 5 }));
+  view.finish();
+
+  assert.deepEqual(timelineKinds(view), ["execution"]);
+  assert.equal(view.el.findAll("reasoning").length, 1);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 0);
+});
+
+test("stored history separates the main agent's steps after a visible batch replica, as live does", () => {
+  const view = createView();
+  view.apply([event("child-x", {
+    step_id: "m-x", parent_id: "x1", author: "one", content: "First route checked.", at_ms: 3,
+  })]);
+  view.hydrate([
+    step("b1", { kind: "agent", tool: "parallel", title: "Parallel calls", at_ms: 0 }),
+    step("x1", { kind: "agent", title: "one", parent_id: "b1", at_ms: 1 }),
+    step("x2", { kind: "agent", title: "two", parent_id: "b1", at_ms: 2 }),
+    step("m-x", {
+      kind: "message", title: "Message", subtitle: "First route checked.", body: "First route checked.", parent_id: "x1", at_ms: 3,
+    }),
+    step("cx", { title: "Read x.py", parent_id: "x1", at_ms: 4 }),
+    step("t1", { title: "Ran tests", at_ms: 6 }),
+  ]);
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const panels = view.el.findAll("reasoning");
+  assert.equal(panels.length, 2);
+  assert.deepEqual(stepTitles(panels[1]), ["Ran tests"]);
+  assert.ok(stepTitles(panels[0]).includes("Read x.py"));
+  assert.equal(view.el.findAll("msg__activityMessage").length, 1);
+});
+
+/** A batch/sub-agent replica as the wire carries it: step frames, then the typed event. */
+const replicaFrames = (view, id, parentId, author, text, atMs) => {
+  const fields = { kind: "message", title: "Message", subtitle: text, body: text, parent_id: parentId, at_ms: atMs };
+  view.upsert(step(id, { ...fields, status: "running" }));
+  view.upsert(step(id, { ...fields, status: "done" }));
+  view.add(event(`e-${id}`, { step_id: id, parent_id: parentId, author, content: text, at_ms: atMs }));
+};
+const replicaStep = (id, parentId, text, atMs) => step(id, {
+  kind: "message", title: "Message", subtitle: text, body: text, parent_id: parentId, at_ms: atMs,
+});
+const replicaEvent = (id, parentId, author, text, atMs) => event(`e-${id}`, {
+  step_id: id, parent_id: parentId, author, content: text, at_ms: atMs,
+});
+
+test("a sub-agent step stamped after the main message stays in its block, live and stored alike", () => {
+  const live = createView();
+  live.start();
+  live.upsert(step("a1", { kind: "agent", title: "Kid", status: "running", at_ms: 0 }));
+  live.upsert(step("c1", { title: "read", parent_id: "a1", at_ms: 10 }));
+  replicaFrames(live, "mc1", "a1", "kid", "kid-1", 20);
+  live.upsert(step("c2", { title: "more", parent_id: "a1", at_ms: 30 }));
+  replicaFrames(live, "mt1", null, "main", "main-1", 40);
+  live.upsert(step("s2", { title: "after", at_ms: 50 }));
+  live.upsert(step("c3", { title: "kid-late", parent_id: "a1", at_ms: 60 }));
+  live.upsert(step("a1", { kind: "agent", title: "Kid", status: "done", at_ms: 0 }));
+  live.finish();
+
+  const stored = createView();
+  stored.apply([replicaEvent("mc1", "a1", "kid", "kid-1", 20), replicaEvent("mt1", null, "main", "main-1", 40)]);
+  stored.hydrate([
+    step("a1", { kind: "agent", title: "Kid", at_ms: 0 }),
+    step("c1", { title: "read", parent_id: "a1", at_ms: 10 }),
+    replicaStep("mc1", "a1", "kid-1", 20),
+    step("c2", { title: "more", parent_id: "a1", at_ms: 30 }),
+    replicaStep("mt1", null, "main-1", 40),
+    step("s2", { title: "after", at_ms: 50 }),
+    step("c3", { title: "kid-late", parent_id: "a1", at_ms: 60 }),
+  ]);
+
+  for (const view of [live, stored]) {
+    assert.deepEqual(timelineKinds(view), ["execution", "message", "message", "execution"]);
+    const executions = view.el.findAll("msg__activityExecution");
+    assert.deepEqual(stepTitles(executions[0]), ["Kid", "read", "more", "kid-late"]);
+    assert.deepEqual(stepTitles(executions[1]), ["after"]);
+  }
+});
+
+test("a genuinely early sub-agent step arriving late still patches its own panel", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("a1", { kind: "agent", title: "Kid", status: "running", at_ms: 0 }));
+  view.upsert(step("c1", { title: "read", parent_id: "a1", at_ms: 10 }));
+  replicaFrames(view, "mc1", "a1", "kid", "kid-1", 20);
+  view.upsert(step("c2", { title: "more", parent_id: "a1", at_ms: 30 }));
+  replicaFrames(view, "mt1", null, "main", "main-1", 40);
+  view.upsert(step("s2", { title: "after", at_ms: 50 }));
+  // Stamped before the sentence that closed the Kid block (15 < 20): the step
+  // happened before the announcement, so its row belongs in that panel.
+  view.upsert(step("c0", { title: "kid-early", parent_id: "a1", at_ms: 15 }));
+  view.finish();
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "message", "execution"]);
+  const executions = view.el.findAll("msg__activityExecution");
+  assert.ok(stepTitles(executions[0]).includes("kid-early"));
+  assert.ok(stepTitles(executions[0]).includes("more"));
+  assert.deepEqual(stepTitles(executions[1]), ["after"]);
+});
+
+test("several public replicas of a finished sub-agent precede the main agent's steps, live and stored alike", () => {
+  const live = createView();
+  live.start();
+  live.upsert(step("a1", { kind: "agent", title: "Kid", status: "running", at_ms: 0 }));
+  live.upsert(step("c1", { title: "read", parent_id: "a1", at_ms: 10 }));
+  replicaFrames(live, "mc1", "a1", "kid", "kid-1", 20);
+  replicaFrames(live, "mc2", "a1", "kid", "kid-2", 30);
+  replicaFrames(live, "mc3", "a1", "kid", "kid-3", 40);
+  live.upsert(step("a1", { kind: "agent", title: "Kid", status: "done", at_ms: 0 }));
+  live.upsert(step("t1", { title: "main-1", at_ms: 50 }));
+  live.finish();
+
+  const stored = createView();
+  stored.apply([
+    replicaEvent("mc1", "a1", "kid", "kid-1", 20),
+    replicaEvent("mc2", "a1", "kid", "kid-2", 30),
+    replicaEvent("mc3", "a1", "kid", "kid-3", 40),
+  ]);
+  stored.hydrate([
+    step("a1", { kind: "agent", title: "Kid", at_ms: 0 }),
+    step("c1", { title: "read", parent_id: "a1", at_ms: 10 }),
+    replicaStep("mc1", "a1", "kid-1", 20),
+    replicaStep("mc2", "a1", "kid-2", 30),
+    replicaStep("mc3", "a1", "kid-3", 40),
+    step("t1", { title: "main-1", at_ms: 50 }),
+  ]);
+
+  for (const view of [live, stored]) {
+    assert.deepEqual(timelineKinds(view), ["execution", "message", "message", "message", "execution"]);
+    const executions = view.el.findAll("msg__activityExecution");
+    assert.deepEqual(stepTitles(executions[0]), ["Kid", "read"]);
+    assert.deepEqual(stepTitles(executions[1]), ["main-1"]);
+  }
+});
+
+test("several public replicas of a finished batch executor precede the main agent's steps, live and stored alike", () => {
+  const live = createView();
+  live.start();
+  live.upsert(step("b1", { kind: "agent", tool: "parallel", title: "Batch", status: "running", at_ms: 0 }));
+  live.upsert(step("x1", { kind: "agent", title: "one", status: "running", parent_id: "b1", at_ms: 10 }));
+  live.upsert(step("x2", { kind: "agent", title: "two", status: "running", parent_id: "b1", at_ms: 20 }));
+  live.upsert(step("cx1", { title: "read-x", parent_id: "x1", at_ms: 30 }));
+  live.upsert(step("cy1", { title: "read-y", parent_id: "x2", at_ms: 40 }));
+  live.upsert(step("x1", { kind: "agent", title: "one", status: "done", parent_id: "b1", at_ms: 10 }));
+  replicaFrames(live, "mc1", "x1", "one", "one-1", 50);
+  replicaFrames(live, "mc2", "x1", "one", "one-2", 60);
+  replicaFrames(live, "mc3", "x1", "one", "one-3", 70);
+  live.upsert(step("cy2", { title: "read-y2", parent_id: "x2", at_ms: 80 }));
+  live.upsert(step("x2", { kind: "agent", title: "two", status: "done", parent_id: "b1", at_ms: 20 }));
+  live.upsert(step("b1", { kind: "agent", tool: "parallel", title: "Batch", status: "done", at_ms: 0 }));
+  live.upsert(step("t1", { title: "main-1", at_ms: 90 }));
+  live.upsert(step("t2", { title: "main-2", at_ms: 100 }));
+  live.finish();
+
+  const stored = createView();
+  stored.apply([
+    replicaEvent("mc1", "x1", "one", "one-1", 50),
+    replicaEvent("mc2", "x1", "one", "one-2", 60),
+    replicaEvent("mc3", "x1", "one", "one-3", 70),
+  ]);
+  stored.hydrate([
+    step("b1", { kind: "agent", tool: "parallel", title: "Batch", at_ms: 0 }),
+    step("x1", { kind: "agent", title: "one", parent_id: "b1", at_ms: 10 }),
+    step("x2", { kind: "agent", title: "two", parent_id: "b1", at_ms: 20 }),
+    step("cx1", { title: "read-x", parent_id: "x1", at_ms: 30 }),
+    step("cy1", { title: "read-y", parent_id: "x2", at_ms: 40 }),
+    replicaStep("mc1", "x1", "one-1", 50),
+    replicaStep("mc2", "x1", "one-2", 60),
+    replicaStep("mc3", "x1", "one-3", 70),
+    step("cy2", { title: "read-y2", parent_id: "x2", at_ms: 80 }),
+    step("t1", { title: "main-1", at_ms: 90 }),
+    step("t2", { title: "main-2", at_ms: 100 }),
+  ]);
+
+  for (const view of [live, stored]) {
+    assert.deepEqual(timelineKinds(view), ["execution", "message", "message", "message", "execution"]);
+    const executions = view.el.findAll("msg__activityExecution");
+    assert.ok(stepTitles(executions[0]).includes("read-x"));
+    assert.ok(stepTitles(executions[0]).includes("read-y2"));
+    assert.ok(!stepTitles(executions[0]).includes("main-1"));
+    assert.deepEqual(stepTitles(executions[1]), ["main-1", "main-2"]);
+  }
+});
+
+test("batch replicas whose events arrive after the main step still land before it", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("b1", { kind: "agent", tool: "parallel", title: "Batch", status: "running", at_ms: 0 }));
+  view.upsert(step("x1", { kind: "agent", title: "one", status: "running", parent_id: "b1", at_ms: 10 }));
+  view.upsert(step("x2", { kind: "agent", title: "two", status: "running", parent_id: "b1", at_ms: 20 }));
+  // The replica step frames arrive on time; their typed events lag behind the
+  // main agent's next step (a reconnect replaying the turn log, say).
+  view.upsert(replicaStep("mc1", "x1", "one-1", 30));
+  view.upsert(replicaStep("mc2", "x1", "one-2", 40));
+  view.upsert(step("b1", { kind: "agent", tool: "parallel", title: "Batch", status: "done", at_ms: 0 }));
+  view.upsert(step("t1", { title: "main-1", at_ms: 50 }));
+  view.add(replicaEvent("mc1", "x1", "one", "one-1", 30));
+  view.add(replicaEvent("mc2", "x1", "one", "one-2", 40));
+  view.finish();
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "message", "execution"]);
+  const executions = view.el.findAll("msg__activityExecution");
+  assert.ok(!stepTitles(executions[0]).includes("main-1"));
+  assert.deepEqual(stepTitles(executions[1]), ["main-1"]);
+});
+
+test("a main status event ahead of its step frame opens the segment after batch replicas", () => {
+  const live = createView();
+  live.start();
+  live.upsert(step("b1", { kind: "agent", tool: "parallel", title: "Batch", status: "running", at_ms: 0 }));
+  live.upsert(step("x1", { kind: "agent", title: "one", status: "running", parent_id: "b1", at_ms: 10 }));
+  live.upsert(step("x2", { kind: "agent", title: "two", status: "running", parent_id: "b1", at_ms: 20 }));
+  replicaFrames(live, "mc1", "x1", "one", "one-1", 30);
+  replicaFrames(live, "mc2", "x1", "one", "one-2", 40);
+  // The event-only status reaches the page before the step frame it names.
+  live.add(event("e-t1", { kind: "status", step_id: "t1", content: "main-1", at_ms: 50 }));
+  live.upsert(step("t1", { title: "main-1", at_ms: 50 }));
+  live.upsert(step("t2", { title: "main-2", at_ms: 60 }));
+  live.finish();
+
+  const stored = createView();
+  stored.apply([
+    replicaEvent("mc1", "x1", "one", "one-1", 30),
+    replicaEvent("mc2", "x1", "one", "one-2", 40),
+    event("e-t1", { kind: "status", step_id: "t1", content: "main-1", at_ms: 50 }),
+  ]);
+  stored.hydrate([
+    step("b1", { kind: "agent", tool: "parallel", title: "Batch", at_ms: 0 }),
+    step("x1", { kind: "agent", title: "one", parent_id: "b1", at_ms: 10 }),
+    step("x2", { kind: "agent", title: "two", parent_id: "b1", at_ms: 20 }),
+    replicaStep("mc1", "x1", "one-1", 30),
+    replicaStep("mc2", "x1", "one-2", 40),
+    step("t1", { title: "main-1", at_ms: 50 }),
+    step("t2", { title: "main-2", at_ms: 60 }),
+  ]);
+
+  for (const view of [live, stored]) {
+    assert.deepEqual(timelineKinds(view), ["execution", "message", "message", "execution"]);
+    const executions = view.el.findAll("msg__activityExecution");
+    assert.ok(!stepTitles(executions[0]).includes("main-1"));
+    assert.deepEqual(stepTitles(executions[1]), ["main-1", "main-2"]);
+  }
 });

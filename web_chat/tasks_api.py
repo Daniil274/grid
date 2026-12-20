@@ -28,9 +28,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
+import weakref
 import uuid
 import logging
 from pathlib import Path
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional
 
@@ -41,7 +44,7 @@ from pydantic import BaseModel, Field
 from core import tracker_lifecycle, tracker_service
 from core.tracker import selection as tracker_selection
 from tools.beads_tools import BEAD_ID as _ID, _init_args, run_tracker
-from web_chat.plan_board import latest_plan
+from web_chat.plan_board import plan_task_ids as _all_plan_task_ids
 
 #: Why no tracker can run at all. The tracker is built in (core.tracker), so
 #: this never means "a program is missing": it reports a broken installation.
@@ -342,38 +345,381 @@ def _project_trackers(space: Any) -> Dict[str, Path]:
     return dict(of_projects()) if of_projects is not None else {}
 
 
-def _chat_sources(space: Any) -> Dict[str, List[str]]:
-    """The chats whose plans named each task id, by id.
+# -- the chats' latest plans, without re-reading every chat -------------------
+#
+# Where a chat's newest plan lives: nowhere cheaper than the chat itself. The
+# catalog rows a space keeps for every conversation (core.context
+# ``conversation_rows``) hold metadata, counts and the first words - no plan
+# task ids; the tracker journal names no conversation; the lazy store maps
+# its own tasks, not tracker ids; and the trace step store keeps only the
+# steps too heavy to ride along, which a plan step is not. The newest plan is
+# a step in a message's trace (web_chat.plan_board.latest_plan), so naming a
+# task's source chats means reading each chat - once.
+#
+# What repeats is the reading, not the plans: a board poll every few seconds
+# asked for the same chats' plans again and again, each time parsing cold
+# conversations (decrypt, decompress, build every message) only to slice the
+# newest forty. So a cold chat's plan task ids are cached against its catalog
+# row's fingerprint - ``updated_at`` and the message counts, which any change
+# to the stored chat moves - and an unchanged cold chat is never parsed
+# again. A chat already parsed in memory (a hot row) is read live from memory
+# every time, where reading costs no parse and a running turn's newest plan
+# shows at once; its cache entry is dropped, so a chat let go of memory is
+# scanned once more before its row can answer for it. A manager with no rows
+# to fingerprint (a stub, an older server) is simply scanned as before.
+#
+# Keyed by the space's own data path, not by the manager object: a space is
+# rebuilt whole when it goes stale or idle (web_chat.spaces.SpacePool), and a
+# cache keyed weakly by the manager died with every rebuild - the next poll
+# then re-parsed every cold chat as if it were the first. The conversations
+# path (space.conversations_path, else the store's directory, else the
+# manager's persist path) is the same identity across rebuilds, and the
+# fingerprint below is what tells a changed chat from an unchanged one, so a
+# rebuilt manager answers from the cache exactly when the files say nothing
+# moved. A manager with neither path (a stub in a test) keeps the old weak
+# keying. One lock guards the caches and single-flights concurrent scans, so
+# a poll overlapping a poll pays for one scan, not two.
+_source_cache_lock = threading.Lock()
+_source_cache: "weakref.WeakKeyDictionary[Any, Dict[str, Any]]" = weakref.WeakKeyDictionary()
+_source_caches_by_path: Dict[str, Dict[str, Any]] = {}
+
+
+def _source_cache_key(space: Any, contexts: Any) -> Optional[str]:
+    """A space's stable cache identity: where its conversations live.
+
+    The space's conversations path first (the same across the rebuilds of
+    web_chat.spaces), then the manager's store directory, then its persist
+    path. None when the space names no path (a stub): the caller falls back
+    to keying weakly by the manager itself.
+    """
+    candidates = [getattr(space, "conversations_path", None)]
+    store = getattr(contexts, "store", None)
+    candidates.append(getattr(store, "directory", None))
+    candidates.append(getattr(contexts, "persist_path", None))
+    for candidate in candidates:
+        if candidate is None or candidate == "":
+            continue
+        try:
+            return str(Path(candidate))
+        except Exception:  # noqa: BLE001 - an unusable path is no identity, never a failure
+            continue
+    return None
+
+
+def _source_cache_for(space: Any, contexts: Any) -> Optional[Dict[str, Any]]:
+    """The plan-id cache of one conversation manager, or None when it cannot hold one."""
+    key = _source_cache_key(space, contexts)
+    if key is not None:
+        return _source_caches_by_path.setdefault(key, {})
+    try:
+        cache = _source_cache.get(contexts)
+        if cache is None:
+            cache = {}
+            _source_cache[contexts] = cache
+        return cache
+    except Exception:  # noqa: BLE001 - an uncacheable manager is scanned, never a failure
+        return None
+
+
+def _source_rows(contexts: Any) -> Dict[str, Dict[str, Any]]:
+    """Every conversation's catalog row by id, without parsing any chat.
+
+    Empty when the manager answers none: the scan then has no fingerprint to
+    trust and reads each chat live, as it always did.
+    """
+    rows_of = getattr(contexts, "conversation_rows", None)
+    if not callable(rows_of):
+        return {}
+    try:
+        rows = rows_of() or []
+    except Exception:  # noqa: BLE001 - rows are an optimisation, never a failure
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            out[row["id"]] = row
+    return out
+
+
+def _source_fingerprint(
+    row: Optional[Dict[str, Any]], contexts: Any = None, context_id: Optional[str] = None
+) -> Optional[tuple]:
+    """What a stored chat's change moves - and what its own scan does not.
+
+    A store-backed chat is fingerprinted by its file's ``(size, mtime_ns)``
+    (core.conversation_store.ConversationStore.stat): rewriting the chat
+    moves them, parsing or evicting it does not, and the answer is the same
+    whoever indexes the catalog - unlike the row's counts, which the
+    document indexer (``_record_from_document``) and a parsed bucket
+    (``_catalog_record``) can count differently, so a rebuilt manager could
+    miss on every chat its predecessor had just scanned. Without a store the
+    row's ``updated_at`` and counts are the fingerprint, as before.
+
+    None when the row says nothing - a fingerprint that cannot change would
+    answer for a chat forever, so such a row is never trusted.
+    """
+    store = getattr(contexts, "store", None) if contexts is not None else None
+    stat = getattr(store, "stat", None)
+    if callable(stat) and isinstance(context_id, str) and context_id:
+        try:
+            measured = stat(context_id)
+        except Exception:  # noqa: BLE001 - a stat that fails falls back to the row
+            measured = None
+        if measured is not None:
+            try:
+                return ("file", measured[0], measured[1])
+            except Exception:  # noqa: BLE001 - an unusable stat falls back to the row
+                pass
+    if row is None:
+        return None
+    fields = (row.get("updated_at"), row.get("message_count"), row.get("visible_count"))
+    if all(value is None for value in fields):
+        return None
+    fingerprint = ("row", *fields)
+    try:
+        hash(fingerprint)
+    except TypeError:
+        return None
+    return fingerprint
+
+
+def _parse_stamp(value: Any) -> Optional[datetime]:
+    """A stored stamp as an aware datetime; None when it says nothing readable.
+
+    Accepts the tracker's ``...T...Z`` stamps, ISO dates and datetimes (a
+    naive one read as UTC), and epoch seconds. A date alone is its midnight.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+                parsed = datetime.strptime(text, "%Y-%m-%d")
+            else:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00") if text.endswith("Z") else text)
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _period_bounds(updated_from: Optional[str], updated_to: Optional[str]) -> tuple:
+    """The ``(from, to)`` period as half-open aware bounds ``[from, to)``.
+
+    No bound given: the open period, today's behaviour of answering every
+    task. ``from`` is inclusive and ``to`` is exclusive, so a bare-date
+    ``to`` is midnight at the start of that day (a "today" range is
+    therefore today to tomorrow) and a stamp exactly on ``to`` is outside.
+    An unreadable bound, or a ``from`` after its ``to``, is the caller's
+    400 - never a quietly empty board.
+    """
+    def bound(value: Optional[str], *, _is_to: bool) -> Optional[datetime]:
+        if value is None or not str(value).strip():
+            return None
+        parsed = _parse_stamp(str(value).strip())
+        if parsed is None:
+            raise HTTPException(status_code=400, detail=f"Not a date: {value}")
+        return parsed
+
+    low = bound(updated_from, _is_to=False)
+    high = bound(updated_to, _is_to=True)
+    if low is not None and high is not None and low > high:
+        raise HTTPException(status_code=400, detail="updated_from must be on or before updated_to")
+    return (low, high)
+
+
+def _within_period(stamp: Any, bounds: tuple) -> bool:
+    """Whether *stamp* falls in the period; with no period everything does.
+
+    Under a period an unreadable stamp is outside it: it cannot be shown to
+    belong to the days asked for, so the task (or the chat scan) is left out.
+    The period is half-open: ``from`` counts, ``to`` does not.
+    """
+    low, high = bounds
+    if low is None and high is None:
+        return True
+    parsed = _parse_stamp(stamp)
+    if parsed is None:
+        return False
+    if low is not None and parsed < low:
+        return False
+    return high is None or parsed < high
+
+
+def _short_chat_id(context_id: str) -> str:
+    text = str(context_id)
+    return text[:12] if len(text) > 12 else text
+
+
+#: The placeholder title a fresh chat carries (web_chat.views.UNTITLED): it
+#: names no chat in particular - every new chat wears it - so as a task's
+#: source name it is skipped for the preview below, and a chat with neither
+#: is identified by its short id instead of by a shared placeholder.
+_UNTITLED_CHAT_TITLE = "New chat"
+
+
+def _source_name(row: Optional[Dict[str, Any]]) -> Optional[str]:
+    """A source chat's readable name from its catalog row, never its body.
+
+    The row's title (metadata.title) first, then the preview of its first
+    message that the row already carries. None when the row names neither:
+    the caller falls back to a short id. The placeholder title of a fresh
+    chat counts as no title (see ``_UNTITLED_CHAT_TITLE``).
+    """
+    if not isinstance(row, dict):
+        return None
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    for candidate in (metadata.get("title"), metadata.get("name"), row.get("title"), row.get("name")):
+        if isinstance(candidate, str) and candidate.strip():
+            cleaned = " ".join(candidate.split())
+            if cleaned != _UNTITLED_CHAT_TITLE:
+                return cleaned[:120]
+    messages = row.get("messages") or row.get("first_messages") or row.get("first_user")
+    if isinstance(messages, dict) or not isinstance(messages, (list, tuple)):
+        messages = [messages]
+    if messages:
+        first = messages[0]
+        content = first.get("content") if isinstance(first, dict) else getattr(first, "content", None)
+        if isinstance(content, list):
+            content = " ".join(str(part.get("text") or "") if isinstance(part, dict) else '' for part in content)
+        elif content is not None and not isinstance(content, str):
+            content = str(content)
+        if isinstance(content, str) and content.strip():
+            return " ".join(content.split())[:120] or None
+    return None
+
+
+def _plan_task_ids(contexts: Any, context_id: str) -> tuple:
+    """The task ids every plan of one chat ever named, from all its messages; empty on any failure.
+
+    A chat plans in rounds and keeps talking after a plan: a task of an
+    earlier round, or of a plan message long past the newest forty, was
+    still planned by this chat - so the scan takes every plan snapshot in
+    every message, not the newest slice a plan card reads. On a chat
+    already in memory this touches no file; on a cold one it parses that
+    one chat - the caller decides when that is worth paying, and never
+    asks twice for an unchanged cold chat (the fingerprint cache above).
+    """
+    try:
+        snapshot = contexts.get_context_messages(context_id)
+        return _all_plan_task_ids(list((snapshot or {}).get("messages") or []))
+    except Exception:  # noqa: BLE001 - sources are a convenience, never a failure
+        return ()
+
+
+def _chat_sources(space: Any, period: tuple = (None, None), only_task_ids: Any = None) -> Dict[str, List[Dict[str, Any]]]:
+    """The chats whose plans named each task id, as ``{"id", "name"}`` entries.
 
     Best-effort and read-only: the global tracker has no project to group by,
-    so a task's source chats come from scanning the conversations' newest
-    plans (the same slice a plan card reads). A space without the routes -
+    so a task's source chats come from scanning every plan of every
+    conversation (all rounds, all messages - see :func:`_plan_task_ids`).
+    A space without the routes -
     a stub in a test, an older server - simply answers none.
+
+    A chat's name comes from its catalog row alone (its title, else the
+    preview of its first message, else a short id) - never from loading the
+    chat. Under a *period* (half-open ``updated_at`` bounds) a chat whose
+    catalog row falls outside it is skipped before any read or cache use -
+    unless the caller names the task ids it is answering for
+    (``only_task_ids``, the tasks inside the period). A task updated inside
+    the period can still have been planned by a chat last touched outside
+    it, and the catalog row holds no plan ids, so that link cannot be had
+    for free: an out-of-period chat then answers from its cached plan
+    first (no body read) and is parsed once on a cache miss, with only the
+    wanted ids kept in the answer. That is the minimal expansion - the
+    scan is scoped to the period's own tasks, and the cache above makes a
+    repeat poll read none of those chats again. With no period every chat
+    is scanned, as before.
+
+    Only the chats' ids are gathered up front: loading every conversation
+    view would parse each cold chat once before the per-chat slice below
+    parses it again (and a populated space evicts between the two passes).
+    A cold chat whose catalog row has not moved since it was last scanned
+    answers from the cache above without being parsed at all; the first scan
+    of a changed chat is still paid. The scan itself is synchronous and slow
+    on a large space, so async callers run it in a thread and never on the
+    event loop.
     """
-    out: Dict[str, List[str]] = {}
+    out: Dict[str, List[Dict[str, Any]]] = {}
     manager = getattr(space, "context_manager", None)
     if not callable(manager):
         return out
-    try:
-        views = manager().conversation_views()
-    except Exception:  # noqa: BLE001 - sources are a convenience, never a failure
-        return out
-    for view in views or []:
-        context_id = view.get("id") if isinstance(view, dict) else None
-        if not context_id:
-            continue
+    # One scan at a time: a poll that arrives while a scan runs waits for it
+    # and then reads the cache it filled, instead of parsing every chat again.
+    with _source_cache_lock:
         try:
-            snapshot = manager().get_context_messages(context_id, limit=40)
-        except Exception:  # noqa: BLE001
-            continue
-        plan = latest_plan(list((snapshot or {}).get("messages") or []))
-        for task in (plan or {}).get("tasks") or []:
-            task_id = task.get("id") if isinstance(task, dict) else None
-            if not isinstance(task_id, str):
+            contexts = manager()
+            list_ids = getattr(contexts, "list_context_ids", None)
+            view_rows: Dict[str, Dict[str, Any]] = {}
+            if callable(list_ids):
+                context_ids = list(list_ids() or [])
+            else:
+                views = contexts.conversation_views()
+                context_ids = [
+                    view.get("id") if isinstance(view, dict) else None for view in views or []
+                ]
+                # The views were already loaded on this fallback path: their
+                # metadata/message previews name the chats for free.
+                view_rows = {
+                    view["id"]: view for view in views or []
+                    if isinstance(view, dict) and isinstance(view.get("id"), str)
+                }
+        except Exception:  # noqa: BLE001 - sources are a convenience, never a failure
+            return out
+        rows = _source_rows(contexts)
+        for view_id, view in view_rows.items():
+            rows.setdefault(view_id, view)
+        cache = _source_cache_for(space, contexts)
+        seen = set()
+        for context_id in context_ids:
+            if not context_id or context_id in seen:
                 continue
-            ids = out.setdefault(task_id, [])
-            if context_id not in ids:
-                ids.append(context_id)
+            seen.add(context_id)
+            row = rows.get(context_id)
+            # Outside the asked period: never read, never answered from the
+            # cache - unless the caller is answering for named tasks (the
+            # period's own tasks): such a chat may have planned one of them,
+            # and only the wanted ids are kept below, so no out-of-period
+            # task gains a source chat from this scan. ``seen`` already
+            # holds it, so its cache entry survives either way.
+            wanted = set(only_task_ids) if only_task_ids is not None else None
+            if wanted is not None and not wanted:
+                continue
+            if wanted is None and not _within_period(row.get("updated_at") if row else None, period):
+                continue
+            name = _source_name(row) or _short_chat_id(context_id)
+            fingerprint = _source_fingerprint(row, contexts, context_id)
+            # Only a cold row may answer from the cache: a hot chat is already
+            # parsed, so reading it live is free and always current.
+            cold = bool(row is not None and row.get("cold"))
+            cached = cache.get(context_id) if cache is not None else None
+            if cold and fingerprint is not None and cached is not None and cached[0] == fingerprint:
+                task_ids = cached[1]
+            else:
+                task_ids = _plan_task_ids(contexts, context_id)
+                if cache is not None and cold and fingerprint is not None:
+                    cache[context_id] = (fingerprint, task_ids)
+                elif cache is not None:
+                    # Answered live from memory (or unfingerprintable): never
+                    # let this reading answer later for a stored chat.
+                    cache.pop(context_id, None)
+            if wanted is not None:
+                task_ids = tuple(task_id for task_id in task_ids if task_id in wanted)
+            for task_id in task_ids:
+                entries = out.setdefault(task_id, [])
+                if all(entry["id"] != context_id for entry in entries):
+                    entries.append({"id": context_id, "name": name})
+        if cache is not None:
+            # Chats that went away take their cache entries with them.
+            for stale in [known for known in cache if known not in seen]:
+                del cache[stale]
     return out
 
 
@@ -507,11 +853,18 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
     async def list_tasks(
         status: Optional[Literal["open", "in_progress", "blocked", "deferred", "closed"]] = None,
         project: Optional[str] = None,
+        updated_from: Optional[str] = None,
+        updated_to: Optional[str] = None,
         space: Any = Depends(current_space),
     ) -> JSONResponse:
+        # The period is read before bd runs: an unreadable one is a 400, and
+        # no tasks at all when neither bound is given (the board as before).
+        period = _period_bounds(updated_from, updated_to)
+        # No status filter reaches bd: ``contexts`` is a facet of the whole
+        # period, so every status must be read first and the asked status
+        # applied afterwards - filtering at bd would take the other
+        # statuses' chats out of the context tags with their tasks.
         args = ["list", "--limit", "0", "--all", "--json", "--sort", "updated", "--reverse"]
-        if status:
-            args += ["--status", status]
         # One tracker when a project is named; else the user's and every project's.
         sources: Dict[Optional[str], Any] = {project: None} if project else {None: None, **{
             project_id: None for project_id in _project_trackers(space)}}
@@ -520,7 +873,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         if not any(answer.get("success") for answer in answers):
             # No tracker in this workspace yet, or the tracker refused to read it: the
             # page still opens, with the reason and a way to start one.
-            return JSONResponse({"available": False, "reason": _reason(res), "tasks": [], "total": 0})
+            return JSONResponse({"available": False, "reason": _reason(res), "tasks": [], "total": 0, "contexts": []})
         tasks = []
         for source, answer in zip(sources, answers):
             if not answer.get("success"):
@@ -529,24 +882,57 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
             statuses = {issue.get("id"): issue.get("status") for issue in issues}
             for issue in issues:
                 task = _task(issue, statuses)
+                if not _within_period(task.get("updated_at"), period):
+                    continue
                 if source is not None:
                     task["project_id"] = source
                 tasks.append(task)
         # The chats that planned a task, so a board without plan snapshots still points back.
-        sources = _chat_sources(space)
+        # The scan is scoped to this period's own task ids: a chat last
+        # touched outside the period may still have planned one of them, so
+        # it is not skipped on its catalog date alone (see _chat_sources) -
+        # and its name still comes from that catalog row, never its body.
+        chat_sources = await asyncio.to_thread(
+            _chat_sources, space, period, {task["id"] for task in tasks}
+        )
+        contexts: List[Dict[str, Any]] = []
+        seen_contexts = set()
         for task in tasks:
-            chat_ids = sources.get(task["id"])
-            if chat_ids:
-                task["chat_ids"] = chat_ids
-        return JSONResponse({"available": True, "reason": None, "tasks": tasks, "total": len(tasks), "counts": _counts(tasks)})
+            chats = chat_sources.get(task["id"]) or []
+            task["chat_ids"] = [chat["id"] for chat in chats]
+            task["chats"] = chats
+            for chat in chats:
+                if chat["id"] not in seen_contexts:
+                    seen_contexts.add(chat["id"])
+                    contexts.append({"id": chat["id"], "name": chat.get("name", "") or _short_chat_id(chat["id"])})
+        # The period's contexts, from the very chats just attached - built
+        # before the asked status narrows the tasks below, so the tags list
+        # every context of the period whatever status (or client-side
+        # context filter) is in force: the page's context tags render this
+        # list, so changing the period asks the server again and the tags
+        # follow - no second scan, no client guess.
+        shown = [task for task in tasks if status is None or task.get("status") == status]
+        return JSONResponse({"available": True, "reason": None, "tasks": shown, "total": len(shown), "counts": _counts(shown), "contexts": contexts})
 
     @api.get("/api/tasks/{bead_id}")
-    async def show_task(bead_id: str, space: Any = Depends(current_space)) -> JSONResponse:
+    async def show_task(
+        bead_id: str,
+        updated_from: Optional[str] = None,
+        updated_to: Optional[str] = None,
+        space: Any = Depends(current_space),
+    ) -> JSONResponse:
+        # A direct fetch stays a direct fetch under a period: the period
+        # bounds only which source chats are scanned to name it - the scan
+        # is scoped to this one task, so a source chat last touched outside
+        # the period still names it (see _chat_sources).
+        period = _period_bounds(updated_from, updated_to)
         res = await _bd_for(space, ["show", _issue_id(bead_id)], task_id=bead_id)
         if not res.get("success"):
             raise HTTPException(status_code=404 if "not found" in _reason(res).lower() else 400, detail=_reason(res))
         task = _task(_one(res))
-        task["chat_ids"] = _chat_sources(space).get(task["id"], [])
+        chats = (await asyncio.to_thread(_chat_sources, space, period, {task["id"]})).get(task["id"], [])
+        task["chat_ids"] = [chat["id"] for chat in chats]
+        task["chats"] = chats
         match = PROJECT_TASK.match(task["id"])
         if match:
             task["project_id"] = match.group(1)

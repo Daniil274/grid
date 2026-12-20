@@ -248,16 +248,198 @@ def test_the_projects_plan_falls_back_to_trace_when_bd_is_missing(client, space)
     assert task["source"] == "trace" and task["state"] == "ready" and task["chat_ids"] == [chat]
 
 
+def test_the_projects_plan_keeps_tasks_of_earlier_plan_rounds(client, space):
+    """A task an earlier round of a project chat planned stays on the board.
+
+    The newest snapshot need not carry it - later rounds continue the
+    plan, they do not erase its history - so the board takes every plan
+    round of the chat, not only the latest.
+    """
+    project = client.post("/api/projects", json={"title": "Grid"}).json()
+    chat = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
+    manager = space.context_manager()
+    manager.update_context_metadata(chat, {"title": "Round chat"})
+    manager.append_message_to(chat, "assistant", "first round", **{"metadata": {"trace": [{"kind": "plan", "plan": _plan_with("p-old")}]}})
+    manager.append_message_to(chat, "assistant", "second round", **{"metadata": {"trace": [{"kind": "plan", "plan": _plan_with("p-new")}]}})
+
+    async def unavailable(_space, _args, **_kwargs):
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=503, detail="The tracker is unavailable")
+
+    with patch("web_chat.projects_api._bd_for", new=unavailable):
+        plan = client.get(f"/api/projects/{project['id']}/plan").json()
+
+    by_id = {task["id"]: task for task in plan["tasks"]}
+    assert set(by_id) == {"p-old", "p-new"}
+    assert by_id["p-old"]["chat_ids"] == [chat]
+    assert by_id["p-new"]["chat_ids"] == [chat]
+    assert plan["contexts"] == [{"id": chat, "name": "Round chat"}]
+
+
+def test_the_projects_plan_names_the_chat_that_planned_an_own_tracker_task(client, space, tmp_path):
+    """A chat outside the project's grouping still names its planned tasks.
+
+    The chat that planned the task need not carry the project's id (it may
+    predate the assignment): the project's own tracker task alone must
+    not fall into "no context" - the board resolves its chat the same way
+    the global tracker does, and the facet follows.
+    """
+    project = client.post("/api/projects", json={"title": "Grid"}).json()
+    chat = client.post("/api/chat/conversations", json={}).json()["id"]
+    manager = space.context_manager()
+    manager.update_context_metadata(chat, {"title": "Outside chat"})
+    manager.append_message_to(chat, "assistant", "planned", **{"metadata": {"trace": [{"kind": "plan", "plan": _plan_with("p-x")}]}})
+
+    async def bd_for(_space, _args, project=None):
+        if project:
+            return {"success": True, "data": [{**ISSUE, "id": "p-x"}]}
+        return {"success": True, "data": []}
+
+    with patch("web_chat.projects_api._bd_for", new=bd_for), patch(
+        "web_chat.projects_api._project_trackers", return_value={project["id"]: tmp_path}
+    ):
+        plan = client.get(f"/api/projects/{project['id']}/plan").json()
+
+    assert [task["id"] for task in plan["tasks"]] == ["p-x"]
+    assert plan["tasks"][0]["chat_ids"] == [chat]
+    assert plan["contexts"] == [{"id": chat, "name": "Outside chat"}]
+
+
 def test_the_projects_plan_of_an_unknown_project_is_404(client):
     assert client.get("/api/projects/prj-ghost/plan").status_code == 404
+
+
+def _plan_with(task_id):
+    return {"tasks": [{"id": task_id, "key": task_id, "title": f"Do {task_id}", "status": "open", "depends_on": []}],
+            "counts": {"ready": 1, "waiting": 0, "in_progress": 0, "blocked": 0, "closed": 0}, "total": 1}
+
+
+def test_the_projects_plan_period_answers_only_its_tasks_and_their_contexts(client, space):
+    """A period bounds the plan's tasks and its ``contexts`` field alike.
+
+    Only the chats that planned a task updated inside [from, to) are
+    contexts of the period: a chat whose only task is older, and a chat
+    with no tasks at all, stay out - the whole-history chats map that used
+    to feed the tracker's tags is not the tags' source. The title map
+    itself still answers every chat, for naming chips. No period answers
+    everything again, and an unreadable one is a 400.
+    """
+    project = client.post("/api/projects", json={"title": "Grid"}).json()
+    in_period = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
+    out_period = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
+    idle = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
+    manager = space.context_manager()
+    manager.update_context_metadata(in_period, {"title": "October chat"})
+    manager.update_context_metadata(out_period, {"title": "September chat"})
+    manager.update_context_metadata(idle, {"title": "Idle chat"})
+    manager.append_message_to(in_period, "assistant", "planned", **{"metadata": {"trace": [{"kind": "plan", "plan": _plan_with("p-in")}]}})
+    manager.append_message_to(out_period, "assistant", "planned", **{"metadata": {"trace": [{"kind": "plan", "plan": _plan_with("p-out")}]}})
+
+    issues = [
+        {**ISSUE, "id": "p-in", "updated_at": "2026-10-05T12:00:00Z"},
+        {**ISSUE, "id": "p-out", "updated_at": "2026-09-02T12:00:00Z"},
+    ]
+    with patch("web_chat.projects_api._bd_for", new=AsyncMock(return_value={"success": True, "data": issues})):
+        plan = client.get(
+            f"/api/projects/{project['id']}/plan?updated_from=2026-10-01&updated_to=2026-11-01"
+        ).json()
+        everything = client.get(f"/api/projects/{project['id']}/plan").json()
+        refused = client.get(f"/api/projects/{project['id']}/plan?updated_from=not-a-date")
+
+    assert [task["id"] for task in plan["tasks"]] == ["p-in"]
+    assert plan["total"] == 1
+    assert plan["contexts"] == [{"id": in_period, "name": "October chat"}]
+    assert plan["chats"] == {in_period: "October chat", out_period: "September chat", idle: "Idle chat"}
+
+    assert [task["id"] for task in everything["tasks"]] == ["p-in", "p-out"]
+    assert everything["contexts"] == [
+        {"id": in_period, "name": "October chat"},
+        {"id": out_period, "name": "September chat"},
+    ]
+    assert refused.status_code == 400
+
+
+def _plan_with_ids(*task_ids):
+    return {"tasks": [{"id": task_id, "key": task_id, "title": f"Do {task_id}", "status": "open", "depends_on": []} for task_id in task_ids],
+            "counts": {"ready": len(task_ids), "waiting": 0, "in_progress": 0, "blocked": 0, "closed": 0}, "total": len(task_ids)}
+
+
+def test_the_projects_plan_names_untitled_chats_by_their_first_words(client, space):
+    """Every period context in project mode names its chat - never an empty tag.
+
+    A titled chat answers its title; an untitled one answers the preview of
+    its first user message (the view is already loaded for its plan) and
+    only a chat with neither falls back to a short id. The project's own
+    tracker task, which no chat planned, answers with empty chat lists and
+    no facet entry: the page heads that group explicitly instead.
+    """
+    project = client.post("/api/projects", json={"title": "Grid"}).json()
+    titled = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
+    untitled = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
+    bare = client.post("/api/chat/conversations", json={"project_id": project["id"]}).json()["id"]
+    manager = space.context_manager()
+    manager.update_context_metadata(titled, {"title": "October chat"})
+    manager.append_message_to(titled, "assistant", "planned", **{"metadata": {"trace": [{"kind": "plan", "plan": _plan_with_ids("p-titled")}]}})
+    manager.append_message_to(untitled, "user", "Refactor   the cache layer please")
+    manager.append_message_to(untitled, "assistant", "planned", **{"metadata": {"trace": [{"kind": "plan", "plan": _plan_with_ids("p-untitled")}]}})
+    manager.append_message_to(bare, "assistant", "planned", **{"metadata": {"trace": [{"kind": "plan", "plan": _plan_with_ids("p-bare")}]}})
+
+    own_id = f"{project['id']}-x1"
+    issues = [
+        {**ISSUE, "id": "p-titled", "updated_at": "2026-10-05T12:00:00Z"},
+        {**ISSUE, "id": "p-untitled", "updated_at": "2026-10-06T12:00:00Z"},
+        {**ISSUE, "id": "p-bare", "updated_at": "2026-10-07T12:00:00Z"},
+    ]
+
+    async def bd_for(_space, _args, project=None, **_kwargs):
+        if project is not None:
+            return {"success": True, "data": [{**ISSUE, "id": own_id, "updated_at": "2026-10-08T12:00:00Z"}]}
+        return {"success": True, "data": issues}
+
+    space.project_trackers = lambda: {project["id"]: object()}
+    with patch("web_chat.projects_api._bd_for", new=bd_for):
+        plan = client.get(
+            f"/api/projects/{project['id']}/plan?updated_from=2026-10-01&updated_to=2026-11-01"
+        ).json()
+
+    by_id = {task["id"]: task for task in plan["tasks"]}
+    assert set(by_id) == {"p-titled", "p-untitled", "p-bare", own_id}
+    assert by_id[own_id]["chat_ids"] == []
+    assert plan["chats"][titled] == "October chat"
+    assert plan["chats"][untitled] == "Refactor the cache layer please"
+    assert plan["chats"][bare] == bare[:12]
+    assert plan["contexts"] == [
+        {"id": titled, "name": "October chat"},
+        {"id": untitled, "name": "Refactor the cache layer please"},
+        {"id": bare, "name": bare[:12]},
+    ]
+    assert all(context["name"] for context in plan["contexts"])
 
 
 def test_a_conversations_plan_is_its_newest_snapshot(client, space):
     context_id = client.post("/api/chat/conversations", json={}).json()["id"]
     manager = space.context_manager()
-    assert client.get(f"/api/chat/conversations/{context_id}/plan").json()["total"] == 0
+    empty = client.get(f"/api/chat/conversations/{context_id}/plan").json()
+    assert empty["total"] == 0
+    assert not empty.get("contexts")
     manager.append_message_to(context_id, "assistant", "planned", **_plan_message())
 
     plan = client.get(f"/api/chat/conversations/{context_id}/plan").json()
     assert plan["total"] == 1 and plan["tasks"][0]["id"] == "grid-a1" and plan["counts"]["ready"] == 1
+    # The one chat behind the plan facets it, named by short id when the
+    # chat has neither a title nor a first user message.
+    assert plan["contexts"] == [{"id": context_id, "name": context_id[:12]}]
+    assert plan["chats"] == {context_id: context_id[:12]}
     assert client.get("/api/chat/conversations/ctx-ghost/plan").status_code == 404
+
+
+def test_a_conversations_plan_names_an_untitled_chat_by_its_first_words(client, space):
+    context_id = client.post("/api/chat/conversations", json={}).json()["id"]
+    manager = space.context_manager()
+    manager.append_message_to(context_id, "user", "Fix the   login redirect")
+    manager.append_message_to(context_id, "assistant", "planned", **_plan_message())
+
+    plan = client.get(f"/api/chat/conversations/{context_id}/plan").json()
+    assert plan["contexts"] == [{"id": context_id, "name": "Fix the login redirect"}]
+    assert plan["chats"] == {context_id: "Fix the login redirect"}

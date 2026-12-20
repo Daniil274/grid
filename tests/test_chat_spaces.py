@@ -711,3 +711,35 @@ def _native(directory):
     from core.tracker import store
 
     store.open_for(directory).close()
+
+
+@pytest.mark.asyncio
+async def test_choosing_a_directory_does_not_change_the_shared_memory_identity(tmp_path, monkeypatch):
+    """A chat working in a chosen catalog still remembers as the user's: the
+    shared (user) level keeps the space's stable root, file and namespace."""
+    monkeypatch.setenv("TEST_OPENROUTER_KEY", "test-key")
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(MINIMAL_CONFIG, encoding="utf-8")
+    workdir = tmp_path / "workspace"
+    workdir.mkdir()
+    space = UserSpace(
+        Deployment(config_path=str(config_file), working_directory=str(workdir)),
+        user_id="test",
+    )
+    context_id = space.context_manager().create_context()
+    chosen = tmp_path / "catalog"
+    chosen.mkdir()
+    space.choose_workspace(context_id, str(chosen))
+
+    registry = await space.registry_for(context_id)
+    factory = registry.factory(registry.default_key())
+    stable_root = space.workspace_path.resolve()
+    assert Path(factory.memory_root).resolve() == stable_root
+    assert Path(factory.memory_db).resolve() == stable_root / ".grid" / "memory.sqlite"
+
+    manager = factory.get_workspace_memory_manager()
+    record = manager.remember(MemoryRecord("Общая память пользователя, каталог не важен"))
+    assert Path(manager.backend.db_path) == stable_root / ".grid" / "memory.sqlite"
+    # The space's own default factory reads the very same shared record.
+    default_factory = space.registry.factory(space.registry.default_key())
+    assert default_factory.get_workspace_memory_manager().get(record.id) is not None

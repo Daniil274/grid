@@ -61,7 +61,7 @@ from web_chat.audio_ingress import AudioAttachment, parse_audio_data_url, runtim
 from web_chat.accounts.service import SessionRevoked
 from web_chat.delivery import DELIVERIES, MessageQueue, decide_delivery
 from web_chat.errors import error_text
-from web_chat.observer import WebStreamObserver
+from web_chat.observer import EVENTS_KEY, WebStreamObserver, stamp_top_author
 from web_chat.plan_board import PlanBoard
 from web_chat.spend import TurnSpend, tracking
 from web_chat.systems import Resolution
@@ -601,6 +601,12 @@ class AgentTurn:
         self._answer_tail = ""  # the agent's latest words, for delivery decisions
         self.run_id = uuid.uuid4().hex
         self._started = time.monotonic()
+        # The same start on the wall clock: the durable identity of this
+        # turn's start. A page that reloads or reopens mid-turn reads it from
+        # the server (active_turn / the attached frame) instead of counting
+        # from its own reload, and it is stored beside the answer's duration
+        # when the turn ends.
+        self._started_wall_ms = int(time.time() * 1000)
         #: The answer so far, rebuilt as one ``token`` frame on attach.
         self._answer = ""
         #: One-shot frames a late socket still needs (routing, issues, images, ...).
@@ -811,6 +817,11 @@ class AgentTurn:
     def elapsed_ms(self) -> int:
         return int((time.monotonic() - self._started) * 1000)
 
+    @property
+    def started_at_ms(self) -> int:
+        """When this turn was accepted, epoch milliseconds (wall clock)."""
+        return self._started_wall_ms
+
     async def attach(self, session: "ChatSession") -> None:
         """Replay the turn's state to *session*, then stream to it live.
 
@@ -828,6 +839,7 @@ class AgentTurn:
                 "message": self.message,
                 "resumes": self.resumes,
                 "elapsed_ms": self.elapsed_ms,
+                "started_at_ms": self.started_at_ms,
                 "run_id": self.run_id,
             }
             for event in (header, *replay):
@@ -986,6 +998,7 @@ class AgentTurn:
                     "type": "done",
                     "stopped": stopped,
                     "duration_ms": self._recorder.elapsed_ms,
+                    "started_at_ms": self.started_at_ms,
                     "tokens_in": self._recorder.tokens_in,
                     "tokens_out": self._recorder.tokens_out,
                 }
@@ -1252,6 +1265,11 @@ class AgentTurn:
                 subtitle=resolution.warning or self._session.agent_label(resolution.system, resolution.agent),
                 body=resolution.warning,
             )
+        # From here on everything the turn records is this executor's:
+        # name the observer now, before the routed frame leaves, so no
+        # event of the run is frozen with the pre-routing empty author.
+        self._observer.agent_label = self._session.agent_label(resolution.system, resolution.agent)
+        self._observer.author_key = f"{resolution.system}/{resolution.agent}"
         self._queue.put_nowait({
             "type": "routed",
             "system": resolution.system,
@@ -1531,6 +1549,19 @@ class AgentTurn:
         # The turn's own record, its intervals settled: what the chat shows and
         # what the step store is filled from.
         trace = self._recorder.snapshot(final=True)
+        # The turn's identity is its resolution's, whether or not the
+        # observer picked it up: derive it once here and stamp the answer
+        # and its top-level events with the same pair, so the persisted
+        # turn reads back exactly as the live page saw it.
+        author_key = self._observer.author_key or ""
+        agent_name = self._observer.agent_label or ""
+        if self._resolution is not None:
+            if not author_key:
+                author_key = f"{self._resolution.system}/{self._resolution.agent}"
+            if not agent_name:
+                agent_name = self._session.agent_label(
+                    self._resolution.system, self._resolution.agent
+                )
 
         def turn_answer(message: Any) -> bool:
             """The message this turn's record belongs on - an answer, not a report."""
@@ -1558,11 +1589,17 @@ class AgentTurn:
                 # same numbers the live "done" frame showed, not re-derive them.
                 "trace": trace,
                 "duration_ms": self._recorder.elapsed_ms,
+                # When the turn was accepted, beside its duration: the pair
+                # is the turn's whole timing, stored so a later read shows
+                # the same start the live "done" frame reported.
+                "started_at_ms": self.started_at_ms,
                 # The turn's public communication, durable with the message: a
                 # reconnect (or a reload) replays the sentences and statuses
                 # instead of deriving them again from the trace, and the same
                 # event ids make a live frame and its stored twin one thing.
-                "events": self._observer.turn_events(public_only=True),
+                EVENTS_KEY: stamp_top_author(
+                    self._observer.turn_events(public_only=True), agent_name, author_key
+                ),
                 # Who answered, beside the words: the display label and the
                 # stable executor identity the badge colour is hashed from.
                 # Stored only when routing resolved one - an unresolved turn
@@ -1570,12 +1607,12 @@ class AgentTurn:
                 # rather than inventing one.
                 **(
                     {
-                        "author_name": self._observer.agent_label,
-                        "agent_name": self._observer.agent_label,
-                        "author_key": self._observer.author_key,
-                        "agent_system": self._resolution.system if self._resolution else "",
+                        "author_name": agent_name,
+                        "agent_name": agent_name,
+                        "author_key": author_key,
+                        "agent_system": author_key.split("/", 1)[0],
                     }
-                    if self._observer.author_key
+                    if author_key
                     else {}
                 ),
                 # The interfaces this turn presented, with the values they

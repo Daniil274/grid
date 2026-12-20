@@ -208,6 +208,40 @@ def latest_plan(stored_messages: Iterable[dict[str, Any]]) -> Optional[dict[str,
     return None
 
 
+def all_plans(stored_messages: Iterable[dict[str, Any]]) -> List[dict[str, Any]]:
+    """Every plan snapshot among *stored_messages*, oldest first.
+
+    A chat plans in rounds: a later snapshot continues the earlier ones but a
+    task dropped from the newest snapshot was still planned by this chat.
+    Naming a task's source chat therefore takes every snapshot, not just the
+    newest (:func:`latest_plan` stays the board a new turn continues).
+    """
+    plans: List[dict[str, Any]] = []
+    for message in stored_messages:
+        if not isinstance(message, dict):
+            continue
+        trace = (message.get("metadata") or {}).get("trace") or []
+        for step in trace:
+            if isinstance(step, dict) and step.get("kind") == StepKind.PLAN.value:
+                plan = step.get("plan") or {}
+                if isinstance(plan, dict) and plan.get("tasks"):
+                    plans.append(plan)
+    return plans
+
+
+def plan_task_ids(stored_messages: Iterable[dict[str, Any]]) -> tuple:
+    """The ids every plan snapshot among *stored_messages* ever named, first-seen order."""
+    seen: set[str] = set()
+    task_ids: List[str] = []
+    for plan in all_plans(stored_messages):
+        for task in plan.get("tasks") or []:
+            task_id = task.get("id") if isinstance(task, dict) else None
+            if isinstance(task_id, str) and task_id not in seen:
+                seen.add(task_id)
+                task_ids.append(task_id)
+    return tuple(task_ids)
+
+
 class PlanBoard:
     """The tasks a conversation planned, kept as the turn's ``plan`` step."""
 

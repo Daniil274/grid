@@ -857,6 +857,24 @@ class UserSpace:
         factory.memory_scopes = self.memory_scopes
         if self.layout is not None and self.layout.memory is not None:
             factory.memory_db = str(self.layout.memory)
+            if roots is None:
+                # The space's own root: the shared user identity is this space's,
+                # never the directory a particular system config resolved to.
+                factory.memory_root = str(self.layout.workspace)
+        elif roots is None:
+            # No layout (one-user server): a factory built for a directory chosen
+            # for a chat must still remember in the space's own memory - root,
+            # file and namespace of the shared user level do not change when the
+            # user picks a catalog to work in. Project/chat levels key off the
+            # server-owned scope keys (project.id, the chat space) inside the
+            # same stable file.
+            try:
+                root, path, _identity = self.config.memory_location()
+            except Exception:  # noqa: BLE001 - a config memory cannot be located in: its own rules at build time
+                logger.warning("Stable memory location of %s unavailable", self.user_id, exc_info=True)
+            else:
+                factory.memory_root = str(root)
+                factory.memory_db = str(path)
         # Every agent in the space learns the workspace-file link convention.
         sections = [FILE_LINKS_SECTION]
         if roots is not None:

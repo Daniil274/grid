@@ -8,14 +8,14 @@
  * or a new turn keeps the same executor the same colour, and two executors
  * sharing a name do not share one.
  *
- * No identity is shown as an unknown author, never as "Grid": "Grid" was
- * the fallback label for a replica nobody had named, which credited the
- * platform with words an executor (or nobody recorded) actually wrote. A
- * genuine system bubble still says "System" - that is a role, set by the
- * caller, not a guess at an author.
+ * No identity at all hides the badge, never as "Grid" and never as an
+ * "unknown author" label: "Grid" was the fallback label for a replica
+ * nobody had named, which credited the platform with words an executor
+ * (or nobody recorded) actually wrote. A genuine system bubble still
+ * says "System" - that is a role, set by the caller, not a guess at an
+ * author. A real name without a key still paints, unkeyed and neutral:
+ * hiding is only for the truly unattributed case.
  */
-
-export const UNKNOWN_AUTHOR = "Unknown author";
 
 /** Role words the server once used as author fallbacks: not a person's name. */
 const ROLE_WORDS = new Set(["assistant", "grid", "user"]);
@@ -76,17 +76,43 @@ export function authorColors(key) {
 /**
  * Paint a badge node for a name/identity pair and return the resolved pair.
  * A keyed badge carries its pastel colours inline; without a key the CSS
- * neutral chip shows, and without a name the badge says it is unknown.
+ * neutral chip shows. Without a name (and therefore without a key) there
+ * is no identity behind the badge, so it hides instead of labelling the
+ * replica with a guessed or placeholder author.
+ *
+ * The message badges (`.msg__author`: the header plate and the final
+ * signature) carry the turn's own - main - agent. A keyed one is marked
+ * `data-main-agent="true"` so CSS can pin it to the project blue
+ * (`--author-main-*` tokens) in both themes, whatever the agent is named;
+ * unkeyed role plates ("You"/"System") and absent ones stay unmarked.
+ * Activity badges (`.msg__activityAuthor`) are not managed here: the
+ * activity view marks only its top-level ones, and their inline identity
+ * colours are left untouched by this function.
  */
 export function paintAuthorBadge(node, name, key = "") {
   const resolved = name && typeof name === "object" ? resolveAuthor(name.name, name.key) : resolveAuthor(name, key);
-  node.textContent = resolved.name || UNKNOWN_AUTHOR;
+  const isMessageBadge = node.classList?.contains?.("msg__author");
+  if (!resolved.name) {
+    node.textContent = "";
+    node.hidden = true;
+    node.style.backgroundColor = "";
+    node.style.color = "";
+    delete node.dataset.authorKey;
+    if (isMessageBadge) delete node.dataset.mainAgent;
+    node.dataset.authorState = "absent";
+    node.classList?.remove?.("is-colored", "is-unknown");
+    return resolved;
+  }
+  node.hidden = false;
+  node.textContent = resolved.name;
   const colors = authorColors(resolved.key);
   node.style.backgroundColor = colors ? colors.background : "";
   node.style.color = colors ? colors.color : "";
   node.dataset.authorKey = resolved.key;
-  node.dataset.authorState = resolved.name ? (resolved.key ? "known" : "unkeyed") : "unknown";
+  if (isMessageBadge && resolved.key) node.dataset.mainAgent = "true";
+  else if (isMessageBadge) delete node.dataset.mainAgent;
+  node.dataset.authorState = resolved.key ? "known" : "unkeyed";
   node.classList?.toggle?.("is-colored", Boolean(resolved.key));
-  node.classList?.toggle?.("is-unknown", !resolved.name);
+  node.classList?.remove?.("is-unknown");
   return resolved;
 }

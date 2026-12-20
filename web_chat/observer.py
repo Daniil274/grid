@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, replace
@@ -403,6 +404,11 @@ def event_from_step(
     title = str(_step_field(step, "title") or "")
     subtitle = str(_step_field(step, "subtitle") or "")
     nested = bool(parent_id)
+    if nested:
+        # A step inside a sub-agent block is that sub-agent's words, never
+        # the main agent's: trace derivation must not lend it the turn
+        # author merely for sharing the turn.
+        author, author_key = "", ""
 
     def make(
         event_kind: EventKind,
@@ -611,6 +617,167 @@ def _message_event(
     )
 
 
+_ROLE_AUTHOR_WORDS = frozenset({"assistant", "system", "user", "grid"})
+_TRUE_ROLE_WORDS = frozenset({"assistant", "system", "user"})
+_PREPARED_TITLE = re.compile(r"^(?:Prepared|Runtime ready|Runtime warmed) · (.+)$")
+_PREPARED_STEP_PREFIXES = (
+    "Preparing the runtime",
+    "Warming the runtime",
+    "Runtime ready",
+    "Runtime warmed",
+    "Prepared",
+)
+_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _role_word(value: str) -> bool:
+    return (value or "").strip().lower() in _TRUE_ROLE_WORDS
+
+
+def _author_unattributed(author: str, author_key: str) -> bool:
+    """Whether an (author, author_key) pair names nobody.
+
+    A role word with no key, or with the very same word as its key, is the
+    old fallback ("assistant"/"system"), not an executor: the turn that
+    wrote it was still unrouted. A real name without a key is attributed
+    (the badge simply has no colour), and a role word paired with its real
+    ``system/agent`` key calls the identity, just not the display name,
+    into question.
+    """
+    word = (author or "").strip().lower()
+    key = (author_key or "").strip()
+    if not key:
+        return not word or word in _ROLE_AUTHOR_WORDS
+    return key.lower() == word and word in _ROLE_AUTHOR_WORDS
+
+
+def stamp_top_author(
+    events: Iterable[dict[str, Any]], author: str, author_key: str
+) -> list[dict[str, Any]]:
+    """Repair unattributed top-level events at persist time.
+
+    Events recorded before the turn learned its executor keep the empty
+    author they were frozen with. The turn's own identity belongs on its
+    top-level words only: a child's replica is never re-attributed to the
+    main agent, however empty its author is.
+    """
+    stamped: list[dict[str, Any]] = []
+    for event in events:
+        event = dict(event)
+        if (
+            event.get("kind") == "message"
+            and event.get("parent_id") is None
+            and _author_unattributed(str(event.get("author") or ""), str(event.get("author_key") or ""))
+        ):
+            if author:
+                event["author"] = author
+            if author_key:
+                event["author_key"] = author_key
+        elif (
+            author
+            and author_key
+            and str(event.get("author_key") or "") == author_key
+            and _role_word(str(event.get("author") or ""))
+        ):
+            event["author"] = author
+        stamped.append(event)
+    return stamped
+
+
+def _prepared_identity(trace: Any) -> tuple[str, str]:
+    """The (label, system/agent) the turn's own trace says it prepared.
+
+    The prepare steps are written by the routing turn itself onto the very
+    message being read, with the label in the title and the pair in a
+    child subtitle. Both halves must be unambiguous in that trace.
+    """
+    labels: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    pending = list(trace or [])
+    while pending:
+        step = pending.pop()
+        if not isinstance(step, dict):
+            continue
+        pending.extend(step.get("children") or ())
+        title = str(step.get("title") or "")
+        match = _PREPARED_TITLE.match(title)
+        if match and match.group(1).strip():
+            labels.add(match.group(1).strip())
+        if title.startswith(_PREPARED_STEP_PREFIXES):
+            parts = str(step.get("subtitle") or "").split(" · ")
+            if len(parts) == 2:
+                system, agent = (part.strip() for part in parts)
+                if _SLUG.fullmatch(system) and _SLUG.fullmatch(agent):
+                    pairs.add((system, agent))
+    if len(labels) != 1 or len(pairs) != 1:
+        return "", ""
+    system, agent = next(iter(pairs))
+    return next(iter(labels)), f"{system}/{agent}"
+
+
+def turn_author(message: Any, trace: Any = None) -> tuple[str, str]:
+    """The (display name, stable key) of the executor that wrote a message.
+
+    One derivation for live replay and history, from data stored on this
+    very message, strongest first: the identity stamped at persist time;
+    the legacy factory stamp, qualified by ``agent_system`` or by the
+    same-message prepared pair; the message's own stored top-level events
+    when they agree on one key (a prepared label only where it agrees
+    with that key); finally the unique prepared identity in its trace.
+
+    A child's words never supply the turn author, and the conversation's
+    last routed pair is never consulted: it names the most recent turn,
+    a different turn's author for every older message.
+    """
+    metadata = getattr(message, "metadata", None) or {}
+    system = str(metadata.get("agent_system") or "").strip()
+    key = str(
+        metadata.get("author_key") or metadata.get("agent") or metadata.get("agent_key") or ""
+    ).strip()
+    name = str(metadata.get("author_name") or metadata.get("agent_name") or "").strip()
+    if trace is None:
+        trace = normalize_steps(metadata.get("trace") or metadata.get("trace_events"))
+    prepared_name, prepared_key = _prepared_identity(trace)
+    if key:
+        if "/" not in key:
+            if prepared_key and prepared_key.rsplit("/", 1)[-1] == key:
+                key = prepared_key
+            elif system:
+                key = f"{system}/{key}"
+        if (not name or _role_word(name)) and prepared_key == key and prepared_name:
+            name = prepared_name
+        if not name or _role_word(name):
+            name = key.rsplit("/", 1)[-1]
+        return name, key
+    if name and not _role_word(name):
+        if prepared_key and prepared_name == name:
+            return name, prepared_key
+        return name, ""
+    stored = deserialize_events(metadata.get(EVENTS_KEY))
+    keyed = {
+        (str(event.author or "").strip(), str(event.author_key or "").strip())
+        for event in stored
+        if event.parent_id is None
+        and str(event.author_key or "").strip()
+        and not _author_unattributed(str(event.author or ""), str(event.author_key or ""))
+    }
+    keys = {item_key for _, item_key in keyed}
+    if len(keys) == 1:
+        event_key = next(iter(keys))
+        if prepared_key == event_key and prepared_name:
+            return prepared_name, event_key
+        names = {
+            item_author
+            for item_author, item_key in keyed
+            if item_key == event_key and item_author and not _role_word(item_author)
+        }
+        if len(names) == 1:
+            return next(iter(names)), event_key
+        return event_key.rsplit("/", 1)[-1], event_key
+    if prepared_name and prepared_key:
+        return prepared_name, prepared_key
+    return "", ""
+
 def message_events(
     message: Any,
     *,
@@ -632,22 +799,13 @@ def message_events(
     message_id = message_id if isinstance(message_id, str) else None
     turn_id = metadata.get("turn_id")
     turn_id = turn_id if isinstance(turn_id, str) else None
-    # The turn's own executor identity, as the turn stored it beside its
-    # answer (``author_key``/``author_name``), else the identity the factory
-    # always wrote (``agent``, with its system when a build stored one). No
-    # identity stays empty here: "assistant" was a role word downstream, and
-    # inventing one would name a replica nobody owned.
-    author_key = str(
-        metadata.get("author_key") or metadata.get("agent") or metadata.get("agent_key") or ""
-    )
-    _agent_system = str(metadata.get("agent_system") or "")
-    if author_key and "/" not in author_key and _agent_system:
-        author_key = f"{_agent_system}/{author_key}"
-    author = (
-        author_label
-        or str(metadata.get("author_name") or metadata.get("agent_name") or "")
-        or author_key
-    )
+    # The turn's own executor identity, derived from this message alone
+    # (see turn_author): stamped identity, legacy factory stamp, its own
+    # top-level events, its prepared trace. No identity stays empty here:
+    # "assistant" was a role word downstream, and inventing one would name
+    # a replica nobody owned.
+    derived_author, author_key = turn_author(message)
+    author = author_label or derived_author
     at = getattr(message, "timestamp", None)
     at = at if isinstance(at, str) else None
 
@@ -666,19 +824,26 @@ def message_events(
                 ),
             )
             if author:
-                # A stored event recorded before the turn learned its author,
-                # or by a build that kept an empty/system fallback and no key,
-                # is still this turn's own words: backfill the identity the
-                # message itself carries. A child's public words keep the
-                # author they were recorded under - only unattributed events
-                # of this turn are touched.
-                events = [
-                    with_author(event, author, author_key)
-                    if not event.author_key
-                    and event.author in ("", "assistant", SYSTEM_AUTHOR)
-                    else event
-                    for event in events
-                ]
+                # A stored event recorded before the turn learned its
+                # author, or by a build that kept a role fallback and no
+                # key, is still this turn's own words when it is top-level:
+                # backfill the identity the message itself carries. A
+                # child's words are never re-attributed to the main agent.
+                def _backfilled(event: CommunicationEvent) -> CommunicationEvent:
+                    unattributed = _author_unattributed(event.author, event.author_key)
+                    if unattributed:
+                        if event.parent_id is None:
+                            return with_author(event, author, author_key)
+                        return event
+                    if (
+                        author_key
+                        and event.author_key == author_key
+                        and _role_word(event.author)
+                    ):
+                        return replace(event, author=author)
+                    return event
+
+                events = [_backfilled(event) for event in events]
             return public_events(events) if public_only else events
 
     role = str(getattr(message, "role", "") or "")
@@ -1114,6 +1279,7 @@ class WebStreamObserver:
         *,
         author_key: Optional[str] = None,
         author_label: Optional[str] = None,
+        tool_name: Optional[str] = None,
     ) -> "WebStreamObserver":
         """A view for a sub-agent run inside this turn.
 
@@ -1130,6 +1296,12 @@ class WebStreamObserver:
         badge is hashed from - never a title, a model, or a run id. It is
         not defaulted from ``agent_label``: a caller that does not know the
         identity leaves it empty, and the badge shows no colour for it.
+
+        Execution can hand the tool a different call id than the one the
+        stream showed for the call. When ``call_id`` finds no row, the sole
+        running tool row of the same ``tool_name`` under the same parent is
+        adopted instead (see below); without that, the streamed row would
+        stay running forever beside a second, orphan block.
         """
         child = WebStreamObserver(
             self._recorder,
@@ -1158,8 +1330,12 @@ class WebStreamObserver:
         child._plan_calls = self._plan_calls
         child._ui = self._ui
         block = self._calls_by_id.get(call_id) if call_id else None
-        if block is None and call_id is None:
-            # Without an id, adopt the caller's call only when it is unambiguous.
+        if block is None:
+            # Adopt the caller's call row only when it is unambiguous. Without
+            # an id, any sole running tool row under this parent qualifies.
+            # With an id the stream never registered, only the sole running
+            # row of the same tool under this parent does: adopting any other
+            # single row could steal a different call's block.
             candidates = [
                 step
                 for step in self._calls_in_order
@@ -1167,9 +1343,22 @@ class WebStreamObserver:
                 and step.kind is StepKind.TOOL
                 and step.parent_id == self._parent_id
             ]
-            block = candidates[0] if len(candidates) == 1 else None
+            if tool_name:
+                candidates = [
+                    step
+                    for step in candidates
+                    if self._tool_names.get(step.id) == tool_name
+                    or getattr(step, "tool", None) == tool_name
+                ]
+                block = candidates[0] if len(candidates) == 1 else None
+            elif call_id is None:
+                block = candidates[0] if len(candidates) == 1 else None
         if block is not None:
             self._recorder.update(block, kind=StepKind.AGENT, title=agent_label)
+            if call_id and self._calls_by_id.get(call_id) is not block:
+                # The execution id now meets this row too, so the call's
+                # output closes the block instead of opening a new row.
+                self._calls_by_id[call_id] = block
         else:
             # The call can start before the SDK streams its ``tool_called``
             # item; the block opens now and that item fills it in later.

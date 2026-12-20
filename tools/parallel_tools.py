@@ -119,7 +119,7 @@ async def run_parallel(
     # for itself nests again under its own identity, and a bare remark here
     # stays unattributed instead of being named after the batch.
     view = (
-        observer.nested("Parallel calls", call_id=parent_id, author_key="", author_label="")
+        observer.nested("Parallel calls", call_id=parent_id, author_key="", author_label="", tool_name=PARALLEL)
         if hasattr(observer, "nested")
         else observer
     )

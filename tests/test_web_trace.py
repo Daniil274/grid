@@ -460,6 +460,78 @@ def test_subagent_block_opened_before_its_call_is_streamed_is_not_duplicated():
     assert nested["parent_id"] == block["id"]
 
 
+def test_subagent_with_mismatched_execution_id_adopts_its_streamed_call_row():
+    # The stream showed the Agent call under one id; execution runs it under
+    # another. The sub-agent must take over the streamed row as its block, not
+    # open a second one beside a tool row that stays running forever.
+    harness = Harness()
+    harness.feed(tool_called("Agent", "streamed-1", '{"input": "analyze"}'))
+    child = harness.observer.nested(
+        "general-purpose", call_id="exec-1", tool_name="Agent"
+    )
+    child.handle_event(tool_called("bash_tool", "call-2", '{"command": "ls"}'))
+    child.handle_event(tool_output("call-2", "files"))
+    child.finish()
+    harness.feed(tool_output("exec-1", "sub-agent report"))
+
+    steps = harness.steps()
+    agents = [step for step in steps if step["kind"] == StepKind.AGENT.value]
+    assert len(agents) == 1
+    block = agents[0]
+    assert block["title"] == "general-purpose"
+    assert block["tool"] == "Agent"  # the call keeps its name for scenario checks
+    assert block["body"] == "sub-agent report"
+    assert block["status"] == StepStatus.DONE.value
+    assert block["parent_id"] is None
+    nested = next(step for step in steps if step["kind"] == StepKind.TOOL.value)
+    assert nested["parent_id"] == block["id"]
+    assert [step for step in steps if step["status"] == StepStatus.RUNNING.value] == []
+
+
+def test_parallel_block_with_mismatched_outer_id_adopts_its_streamed_row():
+    # The parallel call itself was streamed under one id and executed under
+    # another; its inner Agent call arrives under the synthetic batch id.
+    harness = Harness()
+    harness.feed(tool_called("parallel", "streamed-p", '{"calls": []}'))
+    view = harness.observer.nested(
+        "Parallel calls", call_id="exec-p", tool_name="parallel"
+    )
+    view.handle_event(tool_called("Agent", "exec-p:0", '{"input": "a"}'))
+    child = view.nested("general-purpose", call_id="exec-p:0", tool_name="Agent")
+    child.handle_event(tool_called("bash_tool", "call-9", '{"command": "ls"}'))
+    child.handle_event(tool_output("call-9", "files"))
+    child.finish()
+    view.handle_event(tool_output("exec-p:0", "inner report"))
+    harness.feed(tool_output("exec-p", "batch report"))
+
+    steps = harness.steps()
+    by_title = {step["title"]: step for step in steps if step["kind"] == StepKind.AGENT.value}
+    assert set(by_title) == {"Parallel calls", "general-purpose"}
+    parallel_block = by_title["Parallel calls"]
+    assert parallel_block["body"] == "batch report"
+    assert parallel_block["status"] == StepStatus.DONE.value
+    assert by_title["general-purpose"]["parent_id"] == parallel_block["id"]
+    assert [step for step in steps if step["status"] == StepStatus.RUNNING.value] == []
+
+
+def test_mismatched_execution_id_adopts_nothing_when_the_tool_row_is_ambiguous():
+    # Two Agent calls of one response are both still running: adopting either
+    # row for a mismatched execution id could steal the other call's block.
+    harness = Harness()
+    harness.feed(
+        tool_called("Agent", "streamed-a", '{"input": "a"}'),
+        tool_called("Agent", "streamed-b", '{"input": "b"}'),
+    )
+    harness.observer.nested("general-purpose", call_id="exec-x", tool_name="Agent")
+
+    steps = harness.steps()
+    tools = [step for step in steps if step["kind"] == StepKind.TOOL.value]
+    assert len(tools) == 2
+    assert all(step["status"] == StepStatus.RUNNING.value for step in tools)
+    agents = [step for step in steps if step["kind"] == StepKind.AGENT.value]
+    assert len(agents) == 1 and agents[0]["parent_id"] is None
+
+
 def test_parallel_subagents_think_in_their_own_steps():
     harness = Harness()
     harness.feed(

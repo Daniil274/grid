@@ -765,7 +765,10 @@ async def orchestrate(
         run_input = _CONTINUED.format(summarized=", summarized" if compacted else "") + task
 
     # The executor reports into the caller's view (the web trace, not the
-    # console) as a block of its own under this orchestrate call.
+    # console) as a block of its own under this orchestrate call. The block
+    # title carries what it works on (task words, bead, tier); the badge
+    # name is only who it is - an executor is a role, not a task - and the
+    # badge colour comes from its handle alone.
     observer = getattr(raw_ctx, "stream_observer", None)
     if hasattr(observer, "nested"):
         observer = observer.nested(
@@ -774,6 +777,8 @@ async def orchestrate(
             # The executor's handle is its identity: kept when a caller
             # continues it, so its badge colour survives a new title/run.
             author_key=handle,
+            author_label="Executor",
+            tool_name="orchestrate",
         )
     else:
         observer = None

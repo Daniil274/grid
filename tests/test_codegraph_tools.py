@@ -8,7 +8,9 @@ process, no container.
 
 import asyncio
 import json
+import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -171,7 +173,7 @@ def test_an_empty_run_names_the_spaces_it_searched(tmp_path):
 
 
 def test_a_space_still_being_written_is_named_not_failed(tmp_path, monkeypatch):
-    """Another run may still hold an index's write; the answer says so instead
+    """Another writer may hold an index's write lock; the answer says so instead
     of calling the space empty or failed."""
     import sqlite3
 
@@ -193,7 +195,7 @@ def test_a_space_still_being_written_is_named_not_failed(tmp_path, monkeypatch):
     result = _invoke(context)
 
     assert result.startswith("✅") and "1 files (1 parsed, 0 scanned)" in result
-    assert "still being written" in result and "/project" in result
+    assert "locked by another writer" in result and "/project" in result
 
 
 def test_a_scan_only_project_carries_the_approximate_mark(tmp_path):
@@ -251,6 +253,266 @@ def test_operator_startup_has_a_short_budget(tmp_path, monkeypatch):
 
     assert "did not finish within" in result and "explicitly" in result
     assert "grep_tool" in result
+
+
+# -- one build per index, however many callers -------------------------------------------
+def _invoke_together(contexts, directory: str = "."):
+    """Every call at once, as two chats' preparations really arrive: one loop."""
+    payload = json.dumps({"directory": directory})
+
+    async def run():
+        return await asyncio.gather(
+            *(
+                codegraph_tools.init_codegraph.on_invoke_tool(context, payload)
+                for context in contexts
+            )
+        )
+
+    return asyncio.run(run())
+
+
+def _slow_build(monkeypatch, calls, slow_for=None, seconds=0.3):
+    """The real build, recorded, and slow for *slow_for* (else everywhere)."""
+    real = codeindex.build
+    slow_for = slow_for.resolve() if slow_for is not None else None
+
+    def build(project, **_kwargs):
+        calls.append(Path(project).resolve())
+        if slow_for is None or Path(project).resolve() == slow_for:
+            time.sleep(seconds)
+        return real(project)
+
+    monkeypatch.setattr(codeindex, "build", build)
+
+
+def test_two_callers_of_one_index_share_its_build(tmp_path, monkeypatch):
+    """An auto-run and a person's call preparing the same space at the same
+    moment write the index once: the second caller joins the running build."""
+    (tmp_path / "app.py").write_text(PYTHON)
+    calls = []
+    _slow_build(monkeypatch, calls)
+    monkeypatch.setattr(codegraph_tools, "CODEGRAPH_STARTUP_TIMEOUT_SECONDS", 0.05)
+    startup = _context(tmp_path)
+    startup.operator_configured = True
+
+    early, later = _invoke_together([startup, _context(tmp_path)])
+
+    assert "did not finish within" in early
+    assert later.startswith("✅") and "1 files (1 parsed" in later
+    assert calls == [tmp_path.resolve()]
+
+
+class _FinishedAtOnce:
+    """An executor whose build is already finished when ``start`` sees its future."""
+
+    def submit(self, function, *args, **kwargs):
+        future = Future()
+        future.set_result(function(*args, **kwargs))
+        return future
+
+
+def test_a_build_finished_before_the_callback_is_registered_does_not_deadlock(
+    tmp_path, monkeypatch
+):
+    """Forgetting a finished build takes the registry lock. A future finished
+    before ``add_done_callback`` runs that callback at once, in the caller's own
+    thread: registering it under the same non-reentrant lock deadlocks there."""
+    from core.codeindex import shared
+
+    monkeypatch.setattr(shared, "_run", lambda job: ("report", "status"))
+    monkeypatch.setattr(shared, "_pool", lambda: _FinishedAtOnce())
+    outcome = {}
+    caller = threading.Thread(target=lambda: outcome.update(job=shared.start(tmp_path)))
+    caller.daemon = True
+    caller.start()
+    caller.join(10)
+
+    assert not caller.is_alive(), "shared.start deadlocked on a build finished at once"
+    assert outcome["job"].future.done()
+    assert outcome["job"].future.result() == ("report", "status")
+    # The finished build was forgotten, so the registry is clean for the next call.
+    assert outcome["job"].key not in dict(shared.in_flight())
+
+
+def test_a_budget_that_ends_leaves_the_build_running_and_the_next_call_joins_it(tmp_path, monkeypatch):
+    (tmp_path / "app.py").write_text(PYTHON)
+    calls = []
+    _slow_build(monkeypatch, calls)
+    monkeypatch.setattr(codegraph_tools, "CODEGRAPH_STARTUP_TIMEOUT_SECONDS", 0.05)
+    startup = _context(tmp_path)
+    startup.operator_configured = True
+
+    assert "did not finish within" in _invoke(startup)
+    # The worker thread was never stopped: the repeat call reads its result.
+    assert _invoke(_context(tmp_path)).startswith("✅")
+    assert calls == [tmp_path.resolve()]
+
+
+def test_a_space_shared_by_two_root_sets_is_built_once(tmp_path, monkeypatch):
+    """Callers name different sets of spaces and still share the space they
+    have in common: the index is keyed by itself, not by the call."""
+    workspace, project = tmp_path / "workspace", tmp_path / "project"
+    for space in (workspace, project):
+        space.mkdir()
+        (space / "app.py").write_text(PYTHON)
+    calls = []
+    _slow_build(monkeypatch, calls, slow_for=project, seconds=0.3)
+    monkeypatch.setattr(codegraph_tools, "CODEGRAPH_STARTUP_TIMEOUT_SECONDS", 0.15)
+    first = _context(workspace, extra_roots={"/project": str(project)})
+    first.operator_configured = True
+
+    # The wide call gives up while the project is being built; a call that
+    # names that one space alone joins the very same build.
+    assert "did not finish within" in _invoke(first)
+    assert _invoke(_context(project)).startswith("✅")
+
+    assert calls == [workspace.resolve(), project.resolve()]
+
+
+def test_different_indexes_are_built_independently(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for space in (first, second):
+        space.mkdir()
+        (space / "app.py").write_text(PYTHON)
+    calls = []
+    _slow_build(monkeypatch, calls)
+
+    answers = _invoke_together([_context(first), _context(second)])
+
+    assert all(answer.startswith("✅") for answer in answers)
+    assert sorted(calls) == [first.resolve(), second.resolve()]
+
+
+def _left_running(tmp_path, monkeypatch):
+    """A build started by a preparation that ran out of budget, still running."""
+    (tmp_path / "app.py").write_text(CHAIN)
+    calls = []
+    _slow_build(monkeypatch, calls, seconds=0.5)
+    monkeypatch.setattr(codegraph_tools, "CODEGRAPH_STARTUP_TIMEOUT_SECONDS", 0.05)
+    startup = _context(tmp_path)
+    startup.operator_configured = True
+    assert "did not finish within" in _invoke(startup)
+    return calls
+
+
+def test_a_question_joins_the_build_a_preparation_left_running(tmp_path, monkeypatch):
+    """The first question of a run must not write the index a preparation is
+    already writing: it waits for that build and reads it."""
+    calls = _left_running(tmp_path, monkeypatch)
+
+    found = _call(_context(tmp_path), codegraph_tools.codegraph_search, query="helper")
+
+    assert [item["path"] for item in found] == ["app.py"]
+    assert calls == [tmp_path.resolve()]
+
+
+def test_a_reindex_joins_the_build_already_running(tmp_path, monkeypatch):
+    calls = _left_running(tmp_path, monkeypatch)
+
+    answer = _call(_context(tmp_path), codegraph_tools.codegraph_reindex)
+
+    assert answer["spaces"][0]["parsed"] == 1
+    assert calls == [tmp_path.resolve()]
+
+
+def test_a_timeout_names_the_space_and_the_stage_it_waited_in(tmp_path, monkeypatch):
+    """The first line is what an auto-run's failure report and its log carry:
+    it says which space and what the build was doing."""
+    from core.factory.auto_run import failure_reason
+
+    workspace, project = tmp_path / "workspace", tmp_path / "project"
+    for space in (workspace, project):
+        space.mkdir()
+        (space / "app.py").write_text(PYTHON)
+    calls = []
+    _slow_build(monkeypatch, calls, slow_for=project)
+    monkeypatch.setattr(codegraph_tools, "CODEGRAPH_STARTUP_TIMEOUT_SECONDS", 0.15)
+    context = _context(workspace, extra_roots={"/project": str(project)})
+    context.operator_configured = True
+
+    result = _invoke(context)
+
+    reason = failure_reason(result)
+    assert reason, result
+    # The space as the agent knows it, and the stage - not just "it ended".
+    assert "/project" in reason
+    assert "reading source files" in reason
+    # No lock is held here, so no word about one is claimed.
+    assert "write lock" not in reason
+    assert "1 of 2 spaces finished first" in reason
+    assert "continues in the background" in result
+
+
+def test_an_index_locked_by_another_process_is_named_as_waiting_not_as_a_failure(
+    tmp_path, monkeypatch
+):
+    """Another process cannot be joined: its build is only its write lock. The
+    tool says it waits for that lock, and never claims to break or take it."""
+    import sqlite3
+
+    from core.codeindex import shared
+
+    (tmp_path / "app.py").write_text(PYTHON)
+    store.open_for(tmp_path).close()
+    calls = []
+    _slow_build(monkeypatch, calls, seconds=0.4)
+    monkeypatch.setattr(codegraph_tools, "CODEGRAPH_STARTUP_TIMEOUT_SECONDS", 0.1)
+    path = store.index_path(tmp_path)
+    writer = sqlite3.connect(str(path), timeout=0, isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        # The probe sees the real lock another connection holds.
+        assert shared.write_locked(tmp_path) is True
+        context = _context(tmp_path)
+        context.operator_configured = True
+        result = _invoke(context)
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+    assert shared.write_locked(tmp_path) is False
+    assert result.startswith("❌") and "did not finish within" in result
+    assert shared.BUSY in result
+    # Named as what was seen, never as proof of who holds it.
+    assert "The index's write lock was held by another writer" in result
+    assert "cannot join, take over or break that build" in result
+    # One build of this process was started, and no second writer was begun.
+    assert calls == [tmp_path.resolve()]
+
+
+def test_a_write_lock_seen_as_a_build_starts_does_not_become_its_stage(
+    tmp_path, monkeypatch
+):
+    """A probe is a look at one instant, not the stage of the build that
+    follows: a lock another connection held then (this module's own
+    ``open_for`` does the same for a moment) cannot label the whole build."""
+    import sqlite3
+
+    from core.codeindex import shared
+
+    (tmp_path / "app.py").write_text(PYTHON)
+    calls = []
+    _slow_build(monkeypatch, calls, seconds=0.4)
+    store.open_for(tmp_path).close()
+    writer = sqlite3.connect(
+        str(store.index_path(tmp_path)), timeout=0, isolation_level=None
+    )
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        assert shared.write_locked(tmp_path) is True
+        job = shared.start(tmp_path)
+        stage = dict(shared.in_flight()).get(job.key)
+        deadline = time.monotonic() + 5
+        while stage == shared.QUEUED and time.monotonic() < deadline:
+            time.sleep(0.01)
+            stage = dict(shared.in_flight()).get(job.key)
+        assert stage == shared.READING
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+    report, _status = shared.result(job, timeout=10)
+    assert report is not None
+    assert calls == [tmp_path.resolve()]
 
 
 def test_the_public_tool_name_and_schema_are_unchanged():

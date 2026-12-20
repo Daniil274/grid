@@ -215,7 +215,8 @@
 
 .msg__author {
   /* A coloured chip: the inline colours come from the executor identity
-     (ui/author.js); unkeyed and unknown badges keep this neutral chip. */
+     (ui/author.js); unkeyed badges keep this neutral chip, and a badge
+     with no identity at all is hidden rather than labelled. */
   display: inline-flex;
   align-items: center;
   padding: 1px 8px;
@@ -225,9 +226,27 @@
   font-weight: 600;
   line-height: 1.5;
 }
-.msg__author[data-author-state="unknown"] {
-  border: 1px dashed var(--line-strong, var(--text-3));
-  font-weight: 500;
+.msg__author[hidden] {
+  display: none;
+}
+/* The main agent's own plate (marked by ui/author.js for a keyed turn
+   author): pinned to the project blue in both themes, whatever the agent
+   is named. The !important beats the inline identity colour, which stays
+   exactly as painted for every child badge. */
+.msg__author[data-main-agent="true"] {
+  background: var(--author-main-bg) !important;
+  color: var(--author-main-ink) !important;
+}
+/* The main agent's signature directly above its final text, after any
+   activity streamed above the answer. */
+.msg__finalAuthor {
+  /* A signature, not a banner: hug the name instead of stretching the
+     full message width (the message grid stretches items by default). */
+  justify-self: start;
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  margin: 2px 0 4px;
 }
 
 /* The model that answered: quiet, beside the author, until it is the point. */
@@ -246,6 +265,13 @@
   color: var(--accent, var(--text-2));
   text-decoration: underline dotted;
   text-underline-offset: 2px;
+}
+
+/* The turn's own time, from the send to the final answer: it ticks beside
+   the timestamp while the turn runs and keeps the total afterwards. */
+.msg__duration {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .msg__body {
@@ -292,6 +318,19 @@
 .msgAction--delete:hover {
   background: var(--danger-soft);
   color: var(--danger);
+}
+
+/* Toggle actions (work mode, sub-agent messages outside): the on state
+   (aria-pressed) rests on the icon tint alone - no fill, no ring. A
+   persistent accent background reads as a stuck focus/hover remnant once
+   the pointer leaves, so the box stays transparent at rest; hover paints
+   it, keyboard focus outlines it, for pressed and not alike. */
+.msgAction[aria-pressed="true"] {
+  color: var(--accent);
+}
+.msgAction:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 1px;
 }
 
 /* The turn's ending context size, beside the actions: a quiet number, not a
@@ -967,6 +1006,18 @@
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+}
+
+/* The final failure's text, beside the stop label and Continue: a full-width
+   line under them, wrapped anywhere so a long provider sentence fits a phone. */
+.msg__interruptError {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .msg__continue {
@@ -1806,6 +1857,13 @@
   font-size: 11.5px; font-weight: 600; letter-spacing: 0.02em;
 }
 .msg__activityAuthor[hidden] { display: none; }
+/* The main agent's own stream plate: the activity view marks only
+   top-level badges data-main-agent; child badges keep the inline identity
+   colour from ui/author.js untouched. */
+.msg__activityAuthor[data-main-agent="true"] {
+  background: var(--author-main-bg) !important;
+  color: var(--author-main-ink) !important;
+}
 .msg__activityAuthor[data-author-state="unknown"] {
   border: 1px dashed var(--line-strong, var(--text-3));
   font-weight: 500;

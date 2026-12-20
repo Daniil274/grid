@@ -53,18 +53,72 @@ export const PRESETS = [
   { key: "closed", label: "Closed", status: "closed" },
 ];
 
-/** The URL's view/status/type/priority/q/task/project/conversation, read back exactly as they were written. */
+/**
+ * Period presets as tags by the search row. Every range is computed from
+ * the browser's current local day at runtime - never a fixed calendar
+ * date - and is a half-open ``[from, to)`` pair of dates: "Today" is
+ * today to tomorrow, "Last 7 days" the last seven days including today.
+ * "All time" is the empty period.
+ */
+export const PERIOD_PRESETS = [
+  { key: "today", label: "Today" },
+  { key: "yesterday", label: "Yesterday" },
+  { key: "last7", label: "Last 7 days" },
+  { key: "last30", label: "Last 30 days" },
+  { key: "all", label: "All time" },
+];
+
+/** A date as a local ``YYYY-MM-DD`` string, from the date's local calendar day. */
+export function localDateString(date = new Date()) {
+  const day = date instanceof Date ? date : new Date(date);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}`;
+}
+
+/** The half-open ``[from, to)`` date range of a period preset, from *now*'s local day. */
+export function periodRange(key, now = new Date()) {
+  const shift = (days) => localDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() + days));
+  switch (key) {
+    case "yesterday":
+      return { updated_from: shift(-1), updated_to: shift(0) };
+    case "last7":
+      return { updated_from: shift(-6), updated_to: shift(1) };
+    case "last30":
+      return { updated_from: shift(-29), updated_to: shift(1) };
+    case "all":
+      return { updated_from: "", updated_to: "" };
+    default:
+      return { updated_from: shift(0), updated_to: shift(1) };
+  }
+}
+
+/** The period preset a ``from``/``to`` pair is, or null for a hand-made period. */
+export function periodPresetKey(updated_from = "", updated_to = "", now = new Date(), allTime = false) {
+  if (allTime) return "all";
+  for (const preset of PERIOD_PRESETS) {
+    if (preset.key === "all") continue;
+    const range = periodRange(preset.key, now);
+    if (range.updated_from === updated_from && range.updated_to === updated_to) return preset.key;
+  }
+  return null;
+}
+
+/** The URL's view/status/type/priority/q/task/project/conversation/context/period, read back exactly as they were written. */
 export function readUrlState(search) {
   const params = new URLSearchParams(search ?? "");
   return {
     project: params.get("project") ?? "",
     status: params.get("status") ?? "",
     type: params.get("type") ?? "",
+    updated_from: params.get("updated_from") ?? "",
+    updated_to: params.get("updated_to") ?? "",
     priority: params.get("priority") ?? "",
     q: params.get("q") ?? "",
     view: params.get("view") === "list" ? "list" : "board",
     task: params.get("task") ?? "",
     conversation: params.get("conversation") ?? "",
+    context: params.get("context") ?? "",
+    period: params.get("period") ?? "",
   };
 }
 
@@ -80,8 +134,38 @@ export function sortTasks(tasks) {
   );
 }
 
-/** Whether a task passes the page's text, type and priority filters. */
-export function matchesFilters(task, { search = "", type = "", priority = "", status = "" } = {}) {
+/**
+ * Whether a stamp falls in the half-open ``[from, to)`` period the API
+ * uses; no period lets everything through. A bare-date bound is local
+ * midnight at the start of that day on both sides, so "today to tomorrow"
+ * is exactly today, and a stamp exactly on ``to`` is outside.
+ */
+export function withinPeriod(stamp, { updated_from = "", updated_to = "" } = {}) {
+  if (!updated_from && !updated_to) return true;
+  if (!stamp) return false;
+  const stampMs = Date.parse(String(stamp));
+  if (Number.isNaN(stampMs)) return false;
+  const dateOnly = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value ?? ""));
+  const boundMs = (value) => {
+    if (!dateOnly(value)) return Date.parse(value);
+    const [year, month, day] = String(value).split("-").map(Number);
+    return new Date(year, month - 1, day).getTime();
+  };
+  if (updated_from) {
+    const low = boundMs(updated_from);
+    if (!Number.isNaN(low) && stampMs < low) return false;
+  }
+  if (updated_to) {
+    const high = boundMs(updated_to);
+    if (!Number.isNaN(high) && stampMs >= high) return false;
+  }
+  return true;
+}
+
+/** Whether a task passes the page's text, type, priority and period filters. */
+export function matchesFilters(task, { search = "", type = "", priority = "", status = "", updated_from = "", updated_to = "", context = "" } = {}) {
+  if (!withinPeriod(task.updated_at, { updated_from, updated_to })) return false;
+  if (context && !taskChats(task).some((chat) => chat.id === String(context))) return false;
   if (status && task.status !== status) return false;
   if (type && (task.type ?? "") !== type) return false;
   if (priority !== "" && priority != null && String(task.priority ?? "") !== String(priority)) return false;
@@ -149,13 +233,108 @@ export function notesWithAddition(existing, addition) {
  * given the link also positions the chat's plan card on that task, so the
  * reader lands where they left off rather than at the top of the plan.
  */
+/** A chat id short enough to read at a glance, when no name is known. */
+export function shortChatId(chatId) {
+  const text = String(chatId ?? "");
+  return text.length > 12 ? text.slice(0, 12) : text;
+}
+
+/**
+ * The plate a group of tasks no chat planned is headed by. Every group on
+ * the board and in the list carries a visible identifier - a context name,
+ * else a short chat id, else this - so no group is ever headed by nothing.
+ */
+export const NO_CONTEXT_LABEL = "Без контекста";
+
+/** What a source-chat chip shows: its name, else a short id. */
+export function chatLabel(chatId, title = "") {
+  const clean = String(title ?? "").trim();
+  return clean || shortChatId(chatId);
+}
+
+/**
+ * A task's source chats as ``{id, name}``: from the API's ``chats`` entries
+ * when it sent them, else from ``chat_ids`` alone (name filled in by the
+ * caller, e.g. a project's chats map).
+ */
+export function taskChats(task) {
+  const entries = Array.isArray(task?.chats) ? task.chats : [];
+  const byId = new Map();
+  for (const entry of entries) {
+    if (typeof entry === "string" && entry) byId.set(entry, { id: entry, name: "" });
+    else if (entry && typeof entry === "object" && entry.id) {
+      byId.set(String(entry.id), { id: String(entry.id), name: String(entry.name || entry.title || "") });
+    }
+  }
+  for (const id of task?.chat_ids ?? []) {
+    if (id && !byId.has(String(id))) byId.set(String(id), { id: String(id), name: "" });
+  }
+  return [...byId.values()];
+}
+
+/** The name the API sent for one source chat of *task*, or "" when it sent none. */
+export function sourceChatTitle(task, chatId) {
+  return taskChats(task).find((chat) => chat.id === String(chatId))?.name ?? "";
+}
+
+/** One source chat with its name resolved (a caller's title wins) and its display label: never empty. */
+export function resolveTaskChat(chat, titleOf = () => "") {
+  const name = titleOf(chat.id) || chat.name || "";
+  return { id: chat.id, name, label: chatLabel(chat.id, name) || NO_CONTEXT_LABEL };
+}
+
+/** A task's primary source chat (the first it names), resolved, or null when it has none. */
+export function primaryTaskChat(task, titleOf = () => "") {
+  const [chat] = taskChats(task);
+  return chat ? resolveTaskChat(chat, titleOf) : null;
+}
+
+/**
+ * The unique source chats of *tasks*, in first-seen order, names resolved
+ * through *titleOf* (the project's chats map) over the API's own names.
+ */
+export function uniqueTaskChats(tasks, titleOf = () => "") {
+  const byId = new Map();
+  for (const task of tasks ?? []) {
+    for (const chat of taskChats(task)) {
+      const resolved = resolveTaskChat(chat, titleOf);
+      const seen = byId.get(chat.id);
+      if (!seen) byId.set(chat.id, resolved);
+      else if (!seen.name && resolved.name) byId.set(chat.id, resolved);
+    }
+  }
+  return [...byId.values()];
+}
+
+/**
+ * *tasks* grouped by their primary source chat, in first-seen order; the
+ * group with ``chat: null`` holds the tasks no chat planned.
+ */
+export function groupTasksByChat(tasks, titleOf = () => "") {
+  const groups = [];
+  const byId = new Map();
+  for (const task of tasks ?? []) {
+    const chat = primaryTaskChat(task, titleOf);
+    const key = chat ? chat.id : "";
+    let group = byId.get(key);
+    if (!group) {
+      group = { chat, tasks: [] };
+      byId.set(key, group);
+      groups.push(group);
+    }
+    group.tasks.push(task);
+  }
+  return groups;
+}
+
 export function chatChip(chatId, { title = "", task = "" } = {}) {
   const query = `conversation=${encodeURIComponent(chatId)}${task ? `&task=${encodeURIComponent(task)}` : ""}`;
+  const label = chatLabel(chatId, title);
   return h(
     "a.tasksChip",
-    { href: `/?${query}`, title: title || `Open chat ${chatId}` },
+    { href: `/?${query}`, title: label !== String(chatId) ? label : `Open chat ${chatId}` },
     icon(ICONS.message, { size: 12 }),
-    h("span", { text: title || chatId }),
+    h("span", { text: label }),
   );
 }
 
@@ -163,7 +342,7 @@ export function chatChip(chatId, { title = "", task = "" } = {}) {
  * The task's card on the board: everything at a glance, a way to open it, and
  * the quick actions that need no dialog - take it, close it, reopen it.
  */
-function taskCard(task, onOpen, onQuick, selected = false) {
+function taskCard(task, onOpen, onQuick, selected = false, chatTitle = () => "", groupedChatId = "") {
   const closed = task.status === "closed" || task.state === "closed";
   const readonly = task.source === "trace" || task.readonly === true;
   const quick = (action, label) =>
@@ -212,14 +391,14 @@ function taskCard(task, onOpen, onQuick, selected = false) {
           quick("take", "Take"),
           closed ? quick("reopen", "Reopen") : quick("close", "Close"),
         ),
-    (task.chat_ids ?? []).length
-      ? h("div.tasksCard__chats", {}, (task.chat_ids ?? []).map((chatId) => chatChip(chatId)))
+    taskChats(task).filter((chat) => chat.id !== groupedChatId).length
+      ? h("div.tasksCard__chats", {}, taskChats(task).filter((chat) => chat.id !== groupedChatId).map((chat) => chatChip(chat.id, { title: chatTitle(chat.id) || chat.name })))
       : null,
   );
 }
 
 /** One row of the list view; a click opens the same dialog the card does. */
-function taskRow(task, onOpen, selected = false) {
+function taskRow(task, onOpen, selected = false, chatTitle = () => "") {
   const state = STATES[task.state] ?? STATES.ready;
   return h(
     "tr",
@@ -234,6 +413,9 @@ function taskRow(task, onOpen, selected = false) {
         h("span.tasksRow__title", { text: task.title }),
         h("span.tasksRow__id", { text: task.id }),
       ),
+      taskChats(task).length
+        ? h("div.tasksCard__chats", {}, taskChats(task).map((chat) => chatChip(chat.id, { title: chatTitle(chat.id) || chat.name })))
+        : null,
     ),
     h("td", {}, task.type ?? "—"),
     h("td", {}, priorityTag(task.priority) || "—"),
@@ -248,7 +430,7 @@ function taskRow(task, onOpen, selected = false) {
  * pass their own, the same way the account drawer's tests do.
  */
 export class TasksPage {
-  /** @param {object} nodes status, presets, activeFilters, undo, metrics, board, listWrap, listRows, search, type, priority, statusFilter, project, viewBoard, viewList, newTask, refresh */
+  /** @param {object} nodes status, presets, activeFilters, undo, metrics, board, listWrap, listRows, search, type, priority, statusFilter, updatedFrom, updatedTo, contextTags, contextTagsWrap, contextTagsCount, periodTags, project, viewBoard, viewList, newTask, refresh */
   constructor(nodes) {
     this.nodes = nodes;
     // Every write goes through one keyed action (./mutations.js): a repeated
@@ -257,6 +439,10 @@ export class TasksPage {
     this.mutations = new TrackerMutations();
     this.tasks = [];
     this.available = null;
+    // The source contexts of the loaded period, as the server answered them
+    // (`contexts` of /api/tasks): the context tags render this list, so a
+    // period change re-asks the server and the tags follow it.
+    this.contexts = [];
     this.reason = "";
     // The chats of the project in view (id → title), empty in the global mode.
     this.chats = {};
@@ -264,6 +450,11 @@ export class TasksPage {
     this.project = null;
     // The chat whose plan is shown (`?conversation=<id>`), or "" for the tracker.
     this._conversation = "";
+    // The source-chat (context) tag in force (`?context=<id>`), and whether
+    // the period was explicitly cleared ("All time", `?period=all`) rather
+    // than merely absent from the URL - the latter defaults to Today.
+    this._context = "";
+    this._periodAll = false;
     this.view = "board";
     // URL state: a task id waiting to be opened once the list is loaded, the
     // last action that can still be undone, and the signed-in user (lazily).
@@ -288,6 +479,15 @@ export class TasksPage {
     // A status change and a view switch are history entries of their own, so
     // Back returns through the filters the user moved through.
     nodes.statusFilter?.addEventListener?.("change", () => { this._updateUrl({ push: true }); void this.load(); });
+    const periodChanged = () => {
+      // Clearing both manual bounds by hand is "All time", kept explicit in
+      // the URL so a reload does not silently fall back to Today.
+      this._periodAll = !this.nodes.updatedFrom?.value && !this.nodes.updatedTo?.value;
+      this._updateUrl({ push: true });
+      void this.load();
+    };
+    nodes.updatedFrom?.addEventListener?.("change", periodChanged);
+    nodes.updatedTo?.addEventListener?.("change", periodChanged);
     nodes.project?.addEventListener?.("change", () => void this.load());
     nodes.viewBoard?.addEventListener?.("click", () => this.setView("board", { push: true }));
     nodes.viewList?.addEventListener?.("click", () => this.setView("list", { push: true }));
@@ -325,10 +525,19 @@ export class TasksPage {
     if (type) params.set("type", type);
     const priority = this.nodes.priority?.value ?? "";
     if (priority !== "") params.set("priority", priority);
+    const period = this._periodAll ? this._periodInForce() : null;
+    if (period?.all) params.set("period", "all");
+    else {
+      const updatedFrom = this.nodes.updatedFrom?.value || "";
+      if (updatedFrom) params.set("updated_from", updatedFrom);
+      const updatedTo = this.nodes.updatedTo?.value || "";
+      if (updatedTo) params.set("updated_to", updatedTo);
+    }
     const q = String(this.nodes.search?.value ?? "").trim();
     if (q) params.set("q", q);
     if (this.view !== "board") params.set("view", this.view);
     if (this._conversation) params.set("conversation", this._conversation);
+    if (this._context) params.set("context", this._context);
     const taskId = this.dialog?.showing?.()?.id;
     if (taskId) params.set("task", taskId);
     return params;
@@ -362,9 +571,26 @@ export class TasksPage {
     this._applying = true;
     try {
       this._conversation = state.conversation || "";
+      this._context = state.context || "";
       if (this.nodes.statusFilter) this.nodes.statusFilter.value = state.status;
       if (this.nodes.type) this.nodes.type.value = state.type ?? "";
       if (this.nodes.priority) this.nodes.priority.value = state.priority ?? "";
+      if (state.period === "all") {
+        this._periodAll = true;
+        if (this.nodes.updatedFrom) this.nodes.updatedFrom.value = "";
+        if (this.nodes.updatedTo) this.nodes.updatedTo.value = "";
+      } else if (state.updated_from || state.updated_to) {
+        this._periodAll = false;
+        if (this.nodes.updatedFrom) this.nodes.updatedFrom.value = state.updated_from ?? "";
+        if (this.nodes.updatedTo) this.nodes.updatedTo.value = state.updated_to ?? "";
+      } else {
+        // No period in the URL: the default period is Today, the half-open
+        // [today, tomorrow) in the browser's local days, computed now.
+        this._periodAll = false;
+        const today = periodRange("today");
+        if (this.nodes.updatedFrom) this.nodes.updatedFrom.value = today.updated_from;
+        if (this.nodes.updatedTo) this.nodes.updatedTo.value = today.updated_to;
+      }
       if (this.nodes.search) this.nodes.search.value = state.q;
       if (this.nodes.project && state.project) this.nodes.project.value = state.project;
       this.setView(state.view);
@@ -411,12 +637,23 @@ export class TasksPage {
     if (id) void this.openTaskById(id);
   }
 
+  /** The period in force: the manual bounds, or nothing when "All time" was chosen and both bounds are empty. */
+  _periodInForce() {
+    const from = this.nodes.updatedFrom?.value ?? "";
+    const to = this.nodes.updatedTo?.value ?? "";
+    const all = this._periodAll && !from && !to;
+    return { updated_from: all ? "" : from, updated_to: all ? "" : to, all };
+  }
+
   filters() {
     return {
       search: this.nodes.search?.value ?? "",
       type: this.nodes.type?.value ?? "",
       priority: this.nodes.priority?.value ?? "",
       status: this.nodes.statusFilter?.value ?? "",
+      updated_from: this._periodInForce().updated_from,
+      updated_to: this._periodInForce().updated_to,
+      context: this._context || "",
     };
   }
 
@@ -424,7 +661,42 @@ export class TasksPage {
     return sortTasks(this.tasks.filter((task) => matchesFilters(task, this.filters())));
   }
 
+  /**
+   * The context tags' list for the loaded tasks: the server's per-period
+   * ``contexts`` field whenever it answered one (even an empty list - that
+   * is the period's answer, not a missing one). Only a server that never
+   * sent the field falls back, and then only to the chats of the loaded
+   * tasks inside the period in force - never to every chat a project ever
+   * had, which is how the tags once showed the whole history.
+   */
+  _serverContexts(serverContexts) {
+    if (Array.isArray(serverContexts)) {
+      // A facet by chat id: the same chat repeated (or two different chats
+      // sharing a name) is one tag - deduplication is by id, never by name.
+      const byId = new Map();
+      for (const chat of serverContexts) {
+        if (!chat || !chat.id) continue;
+        const id = String(chat.id);
+        const name = chat.name || chat.title || "";
+        const seen = byId.get(id);
+        if (!seen) byId.set(id, { id, name });
+        else if (!seen.name && name) byId.set(id, { id, name });
+      }
+      return [...byId.values()];
+    }
+    const { updated_from, updated_to } = this._periodInForce();
+    const inPeriod = (this.tasks ?? []).filter((task) => withinPeriod(task.updated_at, { updated_from, updated_to }));
+    return uniqueTaskChats(inPeriod, (chatId) => this.chatTitle(chatId))
+      .map(({ id, name }) => ({ id, name }));
+  }
+
   async load({ background = false } = {}) {
+    // A background poll must not pile a second slow request on one already
+    // in flight - its answer can take longer than the poll interval - so it
+    // is skipped outright (before the request counter moves, which would
+    // stale the load in flight). An explicit load (refresh, a filter, a
+    // post-write reload) still runs and supersedes through that counter.
+    if (background && this.loading) return;
     const request = this.request = (this.request ?? 0) + 1;
     this.loading = true;
     this.nodes.board?.setAttribute("aria-busy", "true");
@@ -436,12 +708,19 @@ export class TasksPage {
         this._conversation = "";
         // The project's aggregated plan: the tasks its chats planned, merged -
         // bd's statuses win, a task only a chat's trace knows is marked "trace".
-        const report = await api.projectPlan(projectId);
+        // The period in force goes with the first request, so the server
+        // answers only its tasks - and only their contexts.
+        const period = this.filters();
+        const report = await api.projectPlan(projectId, {
+          updated_from: period.updated_from,
+          updated_to: period.updated_to,
+        });
         if (request !== this.request) return;
         this.available = true;
         this.reason = "";
         this.tasks = report.tasks ?? [];
         this.chats = report.chats ?? {};
+        this.contexts = this._serverContexts(report.contexts);
         this._updateUrl();
         this.render();
         this._openPendingTask();
@@ -455,12 +734,18 @@ export class TasksPage {
         if (request !== this.request) return;
         this.available = true;
         this.reason = "";
-        this.chats = {};
+        // The chat's own name rides along in its plan answer (``chats`` /
+        // ``contexts``): group headers and tags resolve through it instead
+        // of falling back to a short id alone.
+        this.chats = plan.chats ?? Object.fromEntries(
+          (plan.contexts ?? []).filter((chat) => chat?.id).map((chat) => [String(chat.id), chat.name || chat.title || ""]),
+        );
         this.tasks = (plan.tasks ?? []).map((task) => ({
           ...task,
           chat_ids: task.chat_ids ?? [this._conversation],
           source: task.source ?? "trace",
         }));
+        this.contexts = this._serverContexts(plan.contexts);
         this._updateUrl();
         this.render();
         this._openPendingTask();
@@ -468,11 +753,16 @@ export class TasksPage {
       }
       this.chats = {};
       this._updateUrl();
-      const report = await api.tasks(this.nodes.statusFilter?.value || "");
+      const period = this.filters();
+      const report = await api.tasks(this.nodes.statusFilter?.value || "", {
+        updated_from: period.updated_from,
+        updated_to: period.updated_to,
+      });
       if (request !== this.request) return;
       this.available = Boolean(report.available);
       this.reason = report.reason || "";
       this.tasks = report.tasks ?? [];
+      this.contexts = this._serverContexts(report.contexts);
       if (!this.available) this._unavailable();
       else {
         this.render();
@@ -560,12 +850,14 @@ export class TasksPage {
     });
     replace(node, h("span", { text: `${this.reason} ` }), init);
     this.tasks = [];
+    this.contexts = [];
     this.render();
   }
 
   _failed(message) {
     this.available = false;
     this.tasks = [];
+    this.contexts = [];
     for (const node of [this.nodes.board, this.nodes.listRows, this.nodes.metrics]) {
       if (node) replace(node);
     }
@@ -579,6 +871,8 @@ export class TasksPage {
       this.nodes.metrics.hidden = true;
     }
     this._renderPresets();
+    this._renderContextTags();
+    this._renderPeriodTags();
     this._renderActiveFilters();
     this._renderUndo();
     const shown = this.shown();
@@ -596,12 +890,24 @@ export class TasksPage {
             "section.tasksColumn",
             { dataset: { state, empty: String(!column.length) } },
             h("div.tasksColumnHead", {}, h("h2", { text: STATES[state].label }), h("span", { text: String(column.length) })),
-            h("ul", {}, column.map((task) => taskCard(
-              task,
-              (chosen) => this.dialog.openTask(chosen, this.tasks),
-              (action, chosen) => void this.quickAction(action, chosen),
-              task.id === this.selectedId,
-            ))),
+            // Each context's tasks sit in their own boxed group under a
+            // header plate naming the context; the plate's tag toggles this
+            // tracker's context filter and never walks into the chat. The
+            // group no chat planned is headed by its own plate too, so
+            // every group carries a visible identifier.
+            ...groupTasksByChat(column, (chatId) => this.chatTitle(chatId)).map((group) =>
+              h("div.tasksContextGroup", { dataset: { chat: group.chat?.id ?? "" } },
+                this._contextHead(group),
+                h("ul", {}, group.tasks.map((task) => taskCard(
+                  task,
+                  (chosen) => this.dialog.openTask(chosen, this.tasks),
+                  (action, chosen) => void this.quickAction(action, chosen),
+                  task.id === this.selectedId,
+                  (chatId) => this.chatTitle(chatId),
+                  group.chat?.id ?? "",
+                ))),
+              ),
+            ),
             column.length ? null : h("p.tasksColumnEmpty", { text: "No tasks in this state" }),
           );
         }),
@@ -611,7 +917,17 @@ export class TasksPage {
       replace(
         this.nodes.listRows,
         shown.length
-          ? shown.map((task) => taskRow(task, (chosen) => this.dialog.openTask(chosen, this.tasks), task.id === this.selectedId))
+          ? groupTasksByChat(shown, (chatId) => this.chatTitle(chatId)).flatMap((group) => [
+              h("tr.tasksContextRow", { dataset: { chat: group.chat?.id ?? "" } },
+                h("td", { colspan: 7 },
+                  group.chat
+                    ? h("div.tasksContextHead.tasksContextHead--row", {}, this._contextToggle(group.chat),
+                        h("span.tasksContextHead__count", { text: String(group.tasks.length) }),
+                        this._contextOpen(group.chat))
+                    : h("div.tasksContextHead.tasksContextHead--row", {}, this._noContextLabel(),
+                        h("span.tasksContextHead__count", { text: String(group.tasks.length) })))),
+              ...group.tasks.map((task) => taskRow(task, (chosen) => this.dialog.openTask(chosen, this.tasks), task.id === this.selectedId, (chatId) => this.chatTitle(chatId))),
+            ])
           : [h("tr", {}, h("td", { colspan: 7 }, h("p.tasksEmpty", { text: "No tasks." })))],
       );
     }
@@ -619,13 +935,22 @@ export class TasksPage {
 
   // -- presets, active-filter chips and undo -----------------------------------
 
+  /** Whether the period in force is the default Today (a shell without period inputs is neutral). */
+  _todayPeriodActive() {
+    const { updated_from: from, updated_to: to, all } = this._periodInForce();
+    if (all) return false;
+    if (!from && !to) return true;
+    const today = periodRange("today");
+    return from === today.updated_from && to === today.updated_to;
+  }
+
   /** The preset whose controls match what is set now, if any. */
   _currentPreset() {
     const status = this.nodes.statusFilter?.value ?? "";
     const priority = this.nodes.priority?.value ?? "";
     const type = this.nodes.type?.value ?? "";
     const q = String(this.nodes.search?.value ?? "").trim();
-    if (type || q) return null;
+    if (type || q || this._context || !this._todayPeriodActive()) return null;
     return PRESETS.find((preset) =>
       (preset.status ?? "") === status && (preset.priority ?? "") === priority)?.key ?? null;
   }
@@ -650,9 +975,144 @@ export class TasksPage {
     set(this.nodes.priority, preset.priority ?? "");
     set(this.nodes.type, "");
     set(this.nodes.search, "");
+    this._context = "";
+    // A status preset resets the period to the default Today, not to nothing.
+    this._periodAll = false;
+    const today = periodRange("today");
+    set(this.nodes.updatedFrom, today.updated_from);
+    set(this.nodes.updatedTo, today.updated_to);
     this._updateUrl({ push: true });
     if (preset.status !== undefined) void this.load();
     else this.render();
+  }
+
+  /** The period preset in force now: "all", a preset key, or null for a hand-made period. */
+  _activePeriodKey() {
+    const { updated_from: from, updated_to: to, all } = this._periodInForce();
+    if (all) return "all";
+    if (!from && !to) return null;
+    return periodPresetKey(from, to);
+  }
+
+  /** Apply a period tag through the same controls a hand-made period uses. */
+  applyPeriodPreset(key) {
+    const range = periodRange(key);
+    this._periodAll = key === "all";
+    if (this.nodes.updatedFrom) this.nodes.updatedFrom.value = range.updated_from;
+    if (this.nodes.updatedTo) this.nodes.updatedTo.value = range.updated_to;
+    this._updateUrl({ push: true });
+    void this.load();
+  }
+
+  _renderPeriodTags() {
+    const host = this.nodes.periodTags;
+    if (!host) return;
+    const active = this._activePeriodKey();
+    replace(host, PERIOD_PRESETS.map((preset) => h("button.tasksPeriodTag", {
+      type: "button",
+      dataset: { period: preset.key },
+      "aria-pressed": String(active === preset.key),
+      text: preset.label,
+      on: { click: () => this.applyPeriodPreset(preset.key) },
+    })));
+  }
+
+  /** A context's display label over the loaded tasks, else its short id. */
+  _contextLabel(chatId) {
+    const found = this.contexts.find((chat) => chat.id === chatId);
+    const resolved = found ? resolveTaskChat(found, (id) => this.chatTitle(id)) : null;
+    return resolved ? resolved.label : chatLabel(chatId, this.chatTitle(chatId));
+  }
+
+  _renderContextTags() {
+    const host = this.nodes.contextTags;
+    if (!host) return;
+    // The server's contexts of the loaded period (this.contexts), names
+    // resolved through the project's chats map where one is in view - never
+    // re-derived from the client-side task list, so the tags always match
+    // the period the server was asked for.
+    const contexts = this.contexts.map((chat) => resolveTaskChat(chat, (id) => this.chatTitle(id)));
+    if (this._context && !contexts.some((chat) => chat.id === this._context)) {
+      contexts.push(resolveTaskChat({ id: this._context, name: "" }, (id) => this.chatTitle(id)));
+    }
+    // The tags live in a collapsed-by-default block under the search field
+    // (nodes.contextTagsWrap, a details element the shell owns): no contexts
+    // hides the whole block; a shell without the wrap hides the list itself.
+    const wrap = this.nodes.contextTagsWrap;
+    if (wrap) wrap.hidden = !contexts.length;
+    host.hidden = wrap ? false : !contexts.length;
+    const count = this.nodes.contextTagsCount;
+    if (count) {
+      count.hidden = !contexts.length;
+      replace(count, h("span", { text: String(contexts.length) }));
+    }
+    replace(host, contexts.map((chat) => h("button.tasksContextTag", {
+      type: "button",
+      dataset: { context: chat.id },
+      "aria-pressed": String(this._context === chat.id),
+      title: chat.id,
+      text: chat.label,
+      on: { click: () => this._toggleContext(chat.id) },
+    })));
+  }
+
+  /** Pick a context tag (pick it again to remove it): a client filter over the loaded tasks, kept in URL state. */
+  _toggleContext(chatId) {
+    this._context = this._context === chatId ? "" : chatId;
+    this._updateUrl({ push: true });
+    this.render();
+  }
+
+  /**
+   * A group header's context tag: clicking its name includes or drops exactly
+   * that context filter in the tracker (the same toggle as the tags under
+   * the search field) - it never navigates anywhere.
+   */
+  _contextToggle(chat) {
+    return h("button.tasksContextHead__toggle", {
+      type: "button",
+      dataset: { context: chat.id },
+      "aria-pressed": String(this._context === chat.id),
+      title: `Filter by ${chat.label}`,
+      on: { click: () => this._toggleContext(chat.id) },
+    }, h("span", { text: chat.label }));
+  }
+
+  /** The one way from a group header into its chat: a small explicit link beside the tag. */
+  _contextOpen(chat) {
+    return h("a.tasksContextHead__open", {
+      href: `/?conversation=${encodeURIComponent(chat.id)}`,
+      title: `Open chat ${chat.label}`,
+      "aria-label": `Open chat ${chat.label}`,
+    }, icon(ICONS.message, { size: 12 }));
+  }
+
+  /** The plate naming the group no chat planned: explicit, never a toggle (there is no chat to filter by). */
+  _noContextLabel() {
+    return h("span.tasksContextHead__label", { text: NO_CONTEXT_LABEL });
+  }
+
+  /**
+   * A context group's header plate: its tag (the filter), its count, and
+   * the chat link beside them. A group with no chat is headed by the
+   * no-context plate instead - every group carries an identifier.
+   */
+  _contextHead(group) {
+    if (!group.chat) {
+      return h(
+        "h3.tasksContextHead",
+        { dataset: { chat: "" } },
+        this._noContextLabel(),
+        h("span.tasksContextHead__count", { text: String(group.tasks.length) }),
+      );
+    }
+    return h(
+      "h3.tasksContextHead",
+      { dataset: { chat: group.chat.id }, title: group.chat.id },
+      this._contextToggle(group.chat),
+      h("span.tasksContextHead__count", { text: String(group.tasks.length) }),
+      this._contextOpen(group.chat),
+    );
   }
 
   _renderActiveFilters() {
@@ -665,6 +1125,19 @@ export class TasksPage {
     if (type) chips.push(this._filterChip("type", `Type: ${type}`, () => { this.nodes.type.value = ""; }));
     const priority = this.nodes.priority?.value;
     if (priority !== "" && priority != null) chips.push(this._filterChip("priority", `Priority: P${priority}`, () => { this.nodes.priority.value = ""; }));
+    const periodFrom = this.nodes.updatedFrom?.value || "";
+    const periodTo = this.nodes.updatedTo?.value || "";
+    if (periodFrom || periodTo) {
+      const label = periodFrom && periodTo ? `Updated: ${periodFrom} … ${periodTo}` : periodFrom ? `Updated from: ${periodFrom}` : `Updated to: ${periodTo}`;
+      chips.push(this._filterChip("updated", label, () => {
+        this._periodAll = true;
+        if (this.nodes.updatedFrom) this.nodes.updatedFrom.value = "";
+        if (this.nodes.updatedTo) this.nodes.updatedTo.value = "";
+      }, true));
+    }
+    if (this._context) {
+      chips.push(this._filterChip("context", `Context: ${this._contextLabel(this._context)}`, () => { this._context = ""; }));
+    }
     const q = String(this.nodes.search?.value ?? "").trim();
     if (q) chips.push(this._filterChip("q", `“${q}”`, () => { this.nodes.search.value = ""; }));
     host.hidden = !chips.length;
@@ -1240,7 +1713,7 @@ export class TasksPage {
         replace(
           sourceList,
           chatIds.length
-            ? chatIds.map((chatId) => chatChip(chatId, { title: page.chatTitle(chatId), task: chosen.id }))
+            ? chatIds.map((chatId) => chatChip(chatId, { title: page.chatTitle(chatId) || sourceChatTitle(chosen, chatId), task: chosen.id }))
             : h("p.taskDialog__missing", { text: "No chat recorded this task." }),
         );
       }
@@ -1269,7 +1742,7 @@ export class TasksPage {
             on: { click: () => { fill(target, tasks); title.focus?.(); el.scrollTop = 0; } } }) : h("span", { text: `${id} (not in this view)` }));
         }) : h("li.taskDialog__missing", { text: "No dependencies." }))),
         section("Source chats", h("div.taskDialog__sources", {}, (chosen.chat_ids ?? []).length
-          ? chosen.chat_ids.map(id => chatChip(id, { title: page.chatTitle(id), task: chosen.id })) : h("p.taskDialog__missing", { text: "No chat recorded this task." }))),
+          ? taskChats(chosen).map(chat => chatChip(chat.id, { title: page.chatTitle(chat.id) || chat.name, task: chosen.id })) : h("p.taskDialog__missing", { text: "No chat recorded this task." }))),
       );
       replace(closeSection, h("h3", { text: "Close task" }),
         h("label", {}, h("span", { text: "Close reason" }), reasonInput), closeTask);
@@ -1468,6 +1941,12 @@ if (shell) {
     type: $("type"),
     priority: $("priority"),
     statusFilter: $("status-filter"),
+    updatedFrom: $("updated-from"),
+    updatedTo: $("updated-to"),
+    contextTags: $("context-tags"),
+    contextTagsWrap: $("context-tags-wrap"),
+    contextTagsCount: $("context-tags-count"),
+    periodTags: $("period-tags"),
     project: $("project-filter"),
     viewBoard: $("view-board"),
     viewList: $("view-list"),

@@ -1177,32 +1177,26 @@ class BuilderAccess:
         independent of whatever happens to sit on the machine, and keeps the
         server's own catalog the one authority.
         """
-        from core.model_registry import _deep_merge
+        from core.model_registry import _resolve_section
+        from utils.exceptions import ConfigError
 
         resolved = copy.deepcopy(dict(document))
         offered_providers = self.providers()
         offered_models = self.allowed_models()
         section = document.get("models")
-        selected: Dict[str, Any] = {}
-        if isinstance(section, Mapping):
-            refine = section.get("refine") if isinstance(section.get("refine"), Mapping) else {}
-            for key in section.get("use") or []:
-                trusted = offered_models.get(key)
-                if trusted is None:
-                    raise StoreError(
-                        f"'{key}' is not a model this server offers to accounts; "
-                        "pick one from builder_catalog."
-                    )
-                spec = trusted.model_dump(exclude_none=True)
-                if isinstance(refine.get(key), Mapping):
-                    spec = _deep_merge(spec, refine[key])
-                selected[key] = spec
-            # A definition written inline stays the system's own; the loop below
-            # compares it with what the server offers.
-            for key, spec in section.items():
-                if key in ("use", "refine") or not isinstance(spec, Mapping):
-                    continue
-                selected[key] = _deep_merge(selected.get(key, {}), spec)
+        # The deployment path's own resolver, against what this server offers:
+        # '*'/'all', refine-only pulls and partial inline specs mean the same
+        # here as in a catalog file, and a malformed 'use' is refused here
+        # instead of iterating its characters. validate() above still holds
+        # every resolved name/provider/price to the offered entry.
+        registry = {key: model.model_dump(exclude_none=True) for key, model in offered_models.items()}
+        try:
+            selected = _resolve_section("models", section or {}, registry, has_explicit_file=False)
+        except ConfigError as exc:
+            raise StoreError(
+                f"{exc} A key that is not a model this server offers to accounts "
+                "cannot be selected; pick one from builder_catalog."
+            ) from exc
         resolved["providers"] = copy.deepcopy(offered_providers)
         resolved["models"] = selected
         return resolved

@@ -24,12 +24,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from typing import Any
 
 from core.compact import CompactMessage
 from core.compact.compact_conversation import _call_llm_for_summary
 from core.interruption import is_legacy_project_context_seed
-from core.memory import MemoryCategory, MemoryLayer, MemoryRecord, MemoryScope
+from core.memory import (
+    MemoryCategory,
+    MemoryLayer,
+    MemoryRecord,
+    MemoryScope,
+    is_explicitly_shared,
+    stamp_shared,
+    visible_at_level,
+)
 from core.memory.embeddings import DEFAULT_QUERY_INSTRUCTION, Embedder
 from core.memory.llm_extract import EPISODE_KEY
 
@@ -193,14 +202,14 @@ class MemoryUpkeep:
                         manager.nearest, embedder.model, vector, layers=layers, limit=limit, min_similarity=floor)
                     found.extend((level, record, score) for record, score in hits)
                 found.sort(key=lambda item: item[2] + LEVEL_BONUS.get(item[0], 0.0), reverse=True)
-                return _distinct(found)[:limit]
+                return _distinct(_visible_found(found, levels))[:limit]
             except Exception:
                 logger.warning("Semantic memory search failed; using keywords", exc_info=True)
         found = []
         for level, manager in levels:
             records = await asyncio.to_thread(manager.keyword_hits, query, limit, tuple(layers))
             found.extend((level, record, None) for record in records)
-        return _distinct(found)[:limit]
+        return _distinct(_visible_found(found, levels))[:limit]
 
     def memory_query(self, context_id: str | None, request: str) -> str:
         """What to search memory for: the request, with earlier ones when it is short."""
@@ -239,6 +248,10 @@ class MemoryUpkeep:
             user = levels[-1][1]
             query = self.memory_query(context_id, request if isinstance(request, str) else "")
             profile = await asyncio.to_thread(user.profile)
+            if _has_project(levels):
+                # The profile is L3 - explicitly the user's - but keep the rule
+                # in one place: in a project, only verifiably shared records show.
+                profile = [r for r in profile if is_explicitly_shared(r)]
             topical = await self.memory_search_levels(levels, query, limit=settings.embeddings.max_records)
             # Whose each record is, said only where a chat has more than the user's.
             named = None
@@ -257,20 +270,25 @@ class MemoryUpkeep:
         """Heuristic distillation of a turn (core.memory.distill), for setups without a model.
 
         Runs when ``memory.enabled`` and ``extract_on_turn`` are on. Storing is
-        idempotent, so nothing is saved twice. Never raises.
+        idempotent, so nothing is saved twice. Each record goes to its level
+        (:func:`store_distilled_records`): a chat with a project never gains a
+        project fact in the shared user memory by heuristic accident. Never raises.
         """
         try:
             settings = self._turn_memory_settings(request, answer)
             if settings is None:
                 return []
-            manager = self.get_memory_manager()
-            if manager is None:
+            levels = self.memory_levels(context_id)
+            if not levels:
                 return []
-            return manager.extract_and_store_from_messages(
+            user = levels[-1][1]
+            records = user.extract_records_from_messages(
                 [{"role": "user", "content": request}, {"role": "assistant", "content": answer}],
-                source_ref=f"chat:{context_id}" if context_id else None,
                 snapshot=bool(settings.snapshot_turns),
             )
+            return store_distilled_records(
+                levels, records,
+                source_ref=f"chat:{context_id}" if context_id else None)
         except Exception:
             logger.warning("Memory extraction after the turn failed; the turn is unaffected", exc_info=True)
             return []
@@ -411,7 +429,11 @@ class MemoryUpkeep:
         if source_ref:
             for level, manager in levels:
                 records = await asyncio.to_thread(manager.live_records, layers)
-                recent.extend((level, record) for record in records if record.source_ref == source_ref)
+                # Records this chat extracted itself are known to it; in a project
+                # they still pass the shared-provenance rule at the user level.
+                recent.extend((level, record) for record in records
+                              if record.source_ref == source_ref
+                              and visible_at_level(record, level, has_project=_has_project(levels)))
         own_episode = f"{EPISODE_KEY}{source_ref[5:]}" if source_ref and source_ref.startswith("chat:") else None
         known: dict[str, tuple[str, MemoryRecord]] = {}
         for level, record in (*similar, *recent[:5]):
@@ -439,16 +461,17 @@ def store_episode(levels: list[tuple[str, Any]], context_id: str | None, text: s
     """Keep chat *context_id*'s episode as *text* says it now: one L2 record per chat.
 
     It lives with the project when the chat has one (other chats of the project
-    find it), else with the user - never in the chat's own level, which only that
-    chat reads. The previous version is replaced, not kept beside it. None: no
-    episode (the model gave none, or the text did not change).
+    find it), else in the chat's own level when it has one, else with the user:
+    an episode is about one chat, so it never widens to the shared memory while
+    a narrower level exists. The previous version is replaced, not kept beside
+    it. None: no episode (the model gave none, or the text did not change).
     """
     if not context_id or not text or not levels:
         return None
     if current is not None and " ".join(current[1].content.split()) == text:
         return None
     have = dict(levels)
-    level = "project" if "project" in have else "user"
+    level = "project" if "project" in have else "chat" if "chat" in have else "user"
     if level not in have:
         level = levels[-1][0]
     record = MemoryRecord(content=text, layer=MemoryLayer.L2, scope=MemoryScope.PROJECT,
@@ -458,6 +481,18 @@ def store_episode(levels: list[tuple[str, Any]], context_id: str | None, text: s
     if current is not None and current[1].id != stored.id:
         dict(levels)[current[0]].forget(current[1].id)
     return stored
+
+
+def _has_project(levels: list[tuple[str, Any]]) -> bool:
+    """Whether a chat with *levels* works in a project (the shared-memory boundary)."""
+    return any(level == "project" for level, _ in levels)
+
+
+def _visible_found(found: list, levels: list[tuple[str, Any]]) -> list:
+    """(level, record, score) hits a project chat may see: at the user level only
+    verifiably shared records (core.memory.models.is_explicitly_shared)."""
+    project = _has_project(levels)
+    return [item for item in found if visible_at_level(item[1], item[0], has_project=project)]
 
 
 def _distinct(found: list) -> list:
@@ -473,15 +508,65 @@ def _distinct(found: list) -> list:
     return out
 
 
+def _distilled_level(record: MemoryRecord, levels: list[tuple[str, Any]]) -> str:
+    """Where a heuristically distilled record goes among *levels*.
+
+    A preference/profile record is the user's everywhere, by definition. A raw
+    L0 snapshot belongs to the nearest level. Everything else is a fact of the
+    work at hand: the project when there is one, else this chat - never the
+    shared user memory while a narrower level exists. Only a chat with no
+    level besides the user's keeps the old behaviour of storing there.
+    """
+    have = {level for level, _ in levels}
+    if record.layer == MemoryLayer.L3 or record.scope == MemoryScope.USER:
+        return "user" if "user" in have else levels[0][0]
+    if record.layer == MemoryLayer.L0:
+        return levels[0][0]
+    if "project" in have:
+        return "project"
+    if "chat" in have:
+        return "chat"
+    return "user" if "user" in have else levels[0][0]
+
+
+def store_distilled_records(levels: list[tuple[str, Any]], records: Any, *,
+                            source_ref: str | None = None) -> list:
+    """Store heuristically distilled *records*, each in its level; the records stored.
+
+    A record filed at the user level because it verifiably belongs there (an L3
+    profile record, or one already scoped to the user) is stamped shared, so
+    projects can tell it from ambiguous legacy. A record that lands in the user
+    memory only because a chat has no narrower level gets no stamp.
+    """
+    by_level = dict(levels)
+    stored: dict[str, MemoryRecord] = {}
+    for record in list(records)[:100]:
+        level = _distilled_level(record, levels)
+        if level == "user" and (record.layer == MemoryLayer.L3 or record.scope == MemoryScope.USER):
+            record = stamp_shared(record)
+        result = by_level[level].remember(replace(record, source_ref=source_ref or record.source_ref))
+        stored[result.id] = result
+    return list(stored.values())
+
+
 def level_for(extracted: Any, levels: list[tuple[str, Any]]) -> str:
     """Where an extracted memory goes: the level it was given, if the chat has
-    it; otherwise the user's for a preference, else the project's, else the user's."""
+    it and it is not the shared user level; otherwise the project's, else this
+    chat's, else the user's. The extraction model's classification - a proposed
+    "user" level, or an L3 label - is not a permission to publish a fact to the
+    shared memory: while a project or chat level exists, the host confines it
+    there. Only a chat with no narrower level files at the user's, as before.
+    (Records a person stored at the user level on purpose never pass through
+    here; storing them stamps them shared - see store_by_level's callers in
+    tools.memory_tools and web_chat.memory_api.)"""
     have = {level for level, _ in levels}
-    if extracted.level in have:
+    if extracted.level in have and extracted.level != "user":
         return extracted.level
-    if extracted.record.layer == MemoryLayer.L3:
-        return "user"
-    return "project" if "project" in have else "user"
+    if "project" in have:
+        return "project"
+    if "chat" in have:
+        return "chat"
+    return "user" if "user" in have else levels[0][0]
 
 
 def store_by_level(levels: list[tuple[str, Any]], extraction: Any, *, source_ref: str | None = None,
@@ -496,11 +581,18 @@ def store_by_level(levels: list[tuple[str, Any]], extraction: Any, *, source_ref
 
     by_level: dict[str, list] = {level: [] for level, _ in levels}
     for item in extraction.memories:
-        by_level[level_for(item, levels)].append(item)
+        level = level_for(item, levels)
+        if level == "user" and (item.record.layer == MemoryLayer.L3
+                                or item.record.scope == MemoryScope.USER):
+            # The user's is the only level this chat has: stamp an L3/user-scoped
+            # record shared, as a chat with no narrower level always could.
+            item = replace(item, record=stamp_shared(item.record))
+        by_level[level].append(item)
     obsolete: dict[str, list] = {level: [] for level, _ in levels}
     for record_id in extraction.obsolete:
         for level, manager in levels:
-            if manager.get(record_id) is not None:
+            held = manager.get(record_id)
+            if held is not None and visible_at_level(held, level, has_project=_has_project(levels)):
                 obsolete[level].append(record_id)
                 break
     nearest = levels[0][0]

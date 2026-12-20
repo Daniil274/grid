@@ -87,7 +87,7 @@ with at most MAX_ITEMS memories.""".replace("MAX_ITEMS", str(MAX_ITEMS))
 _LEVELS = """
 Every memory also has a "level" - whose it is. This chat has these levels:
 LEVEL_LINES
-- "user": holds for this user whatever they work on - their preferences (every L3 is "user"),
+- "user": holds for this user whatever they work on - their preferences,
   how their environment works.
 - "project": a rule, decision, root cause or workflow of the project this chat works on.
 - "chat": what the rest of THIS chat will need after its history is summarized - a decision
@@ -180,7 +180,11 @@ def parse_extraction(text: str, known_ids: Sequence[str] = (), levels: Sequence[
     Only L1 and L3 are accepted. A "preference" that names files is a project
     rule, not a profile entry: L3 reaches every prompt, so it is filed as an L1
     constraint instead. With *levels*, each record keeps the level the model
-    gave it when it is one of them (an L3 is always the user's).
+    gave it when it is one of them - but a model classification is not a
+    permission to widen: a proposed "user" level (and an L3 label, which
+    parse used to force to "user") is confined to the project's or chat's
+    level whenever the chat has one. Only a chat with no narrower level is
+    filed at the user's, as before.
     """
     payload = _payload(text)
     items = payload.get("memories") if isinstance(payload, dict) else payload
@@ -210,13 +214,19 @@ def parse_extraction(text: str, known_ids: Sequence[str] = (), levels: Sequence[
                 layer, category = MemoryLayer.L1, MemoryCategory.CONSTRAINT
             else:
                 layer, category = MemoryLayer.L3, MemoryCategory.PREFERENCE
-        scope = MemoryScope.USER if layer == MemoryLayer.L3 else MemoryScope.PROJECT
         tags = tuple(str(tag)[:40] for tag in item.get("tags") or () if isinstance(tag, str) and tag.strip())[:8]
         level = str(item.get("level") or "").strip().lower() or None
-        if layer == MemoryLayer.L3:
-            level = "user" if "user" in levels else None
-        elif level not in levels:
+        if level not in levels:
             level = None
+        narrower = "project" if "project" in levels else "chat" if "chat" in levels else None
+        if level == "user" and narrower is not None:
+            # The model proposed the shared user memory; the host does not take
+            # that as permission while a project/chat level exists.
+            level = narrower
+        # Scope says where the record was filed: user only when it really lands
+        # at the user level (or there is no narrower level to confine it to).
+        scope = (MemoryScope.USER if level == "user" or (layer == MemoryLayer.L3 and narrower is None)
+                 else MemoryScope.PROJECT)
         result.append(Extracted(
             MemoryRecord(content=content, layer=layer, scope=scope, category=category, tags=tags, confidence=0.8),
             level=level))

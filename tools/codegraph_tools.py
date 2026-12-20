@@ -51,7 +51,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from agents import RunContextWrapper, function_tool
 
-from core.codeindex import answers, native
+from core.codeindex import answers, native, shared
 from core.tool_backends import Backend
 from core.tool_backends import register as _register_backend
 from utils import tool_effects as _effects
@@ -122,7 +122,7 @@ def _report(
     entries: List[Tuple[Path, Any, Any]], context: Any, seconds: float, scope: Optional[str] = None
 ) -> str:
     """What the agent is told about every indexed space, and about the ones
-    another run is still writing.
+    whose index's write lock another writer holds.
 
     *scope* names the space in the report instead of its host path - a device's
     working folder is named as the device's, never as a server directory."""
@@ -131,15 +131,18 @@ def _report(
         project, report, status = entries[0]
         if report is None:
             return (
-                f"ℹ Local code index of {where[0]} is still being written by an earlier run; "
-                "call init_codegraph again in a moment."
+                f"ℹ Local code index of {where[0]} is locked by another writer (another run "
+                "here, or another process); call init_codegraph again in a moment."
             )
         return _one(where[0], report, status, seconds)
 
     lines = []
     for name, (_project, report, status) in zip(where, entries):
         if status is None:
-            lines.append(f"  {name} — still being written by an earlier run, call init_codegraph again")
+            lines.append(
+                f"  {name} — locked by another writer (another run here, or another "
+                "process), call init_codegraph again"
+            )
         elif status["files"]:
             lines.append(
                 f"  {name} — {status['files']} files ({status['exact_files']} parsed, "
@@ -152,8 +155,8 @@ def _report(
     if not ready:
         names = ", ".join(where)
         return (
-            f"ℹ Local code index of {names} is still being written by an earlier run; "
-            "call init_codegraph again in a moment."
+            f"ℹ Local code index of {names} is locked by another writer (another run "
+            "here, or another process); call init_codegraph again in a moment."
         )
     total, languages = _totals([status for _report_, status in ready])
     if not total["files"]:
@@ -182,11 +185,34 @@ def _report(
     return text
 
 
-def _timed_out(budget: float, startup: bool) -> str:
-    message = (
-        f"❌ Local code indexing did not finish within {budget:g} s, so the index is still "
-        "incomplete. Continue with grep_tool/glob_tool/file_read."
-    )
+def _timed_out(
+    budget: float,
+    startup: bool,
+    where: Optional[str] = None,
+    stage: Optional[str] = None,
+    finished: int = 0,
+    total: int = 1,
+) -> str:
+    """What a budget that ended says: which space, what it was doing, what is next.
+
+    The first line is the one an auto-run's failure report and its log line
+    carry, so it names the space and the stage on its own; the rest explains
+    what still works and what to call.
+    """
+    first = f"❌ Local code indexing did not finish within {budget:g} s"
+    if where:
+        first += f" — {where} was {stage or 'still being built'}"
+        if total > 1:
+            first += f" ({finished} of {total} spaces finished first)"
+    first += ", so the index is still incomplete."
+    message = f"{first} Continue with grep_tool/glob_tool/file_read."
+    if stage == shared.BUSY:
+        message += (
+            " The index's write lock was held by another writer - another process or another"
+            " connection; that is what SQLite reported or a probe saw at that moment. This"
+            " run waits no longer than SQLite's own timeout and cannot join, take over or"
+            " break that build."
+        )
     if startup:
         message += (
             " The build continues in the background and the next call resumes it;"
@@ -336,43 +362,51 @@ async def _build(
     startup: bool,
     scope: Optional[str] = None,
 ) -> str:
-    """Build every space's index in a worker thread and describe what they hold."""
+    """Build every space's index and describe what they hold.
 
-    def work():
-        import sqlite3
-
-        from core.codeindex import build as build_index
-        from core.codeindex import query, store
-
-        done = []
-        for project in projects:
-            try:
-                report = build_index(project)
-                with store.open_for(project) as connection:
-                    status = query.status(connection)
-            except sqlite3.OperationalError as exc:
-                if "locked" not in str(exc).lower():
-                    raise
-                # Another run is still writing this space's index, and it keeps
-                # building there. Answering "empty" or "failed" would both be
-                # a lie; the next call says what it holds by then.
-                report = status = None
-            done.append((project, report, status))
-        return done
-
-    try:
-        # A thread cannot be stopped, so a timeout says the truth - the index is
-        # incomplete - instead of pretending the build failed: the next call
-        # resumes from what this one wrote.
-        started = time.monotonic()
-        entries = await asyncio.wait_for(asyncio.to_thread(work), budget)
-        seconds = time.monotonic() - started
-    except TimeoutError:
-        return _timed_out(budget, startup)
-    except Exception as exc:  # the tool answers, it does not raise
-        logger.warning("The built-in code index failed", exc_info=True)
-        return f"❌ Local code indexing is not available: {exc}"
-    return _report(entries, context, seconds, scope)
+    One build per index (``core.codeindex.shared``): a caller whose spaces
+    overlap another caller's joins the builds already running here and starts
+    only the rest, so two runs preparing at the same time do not write the same
+    index twice. The budget covers this whole call; a build it waited for is
+    not cancelled by it - the thread runs to the end, and the next call reads
+    what it wrote. A build held by *another process* cannot be joined at all:
+    its write lock is all this process sees, and SQLite either refuses at once
+    or makes the build wait; the answer says which of the two happened.
+    """
+    started = time.monotonic()
+    deadline = started + budget
+    entries = []
+    for project in projects:
+        try:
+            job = shared.start(project)
+        except Exception as exc:  # the tool answers, it does not raise
+            logger.warning("The built-in code index could not be started", exc_info=True)
+            return f"❌ Local code indexing is not available: {exc}"
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            report, status = await shared.result_within(job, remaining)
+        except TimeoutError:
+            # The index is incomplete, not failed: the thread cannot be stopped
+            # and keeps building, so the next call resumes from what it wrote.
+            logger.warning(
+                "CodeGraph: the index of %s did not finish within %g s (%s); it continues in "
+                "the background", project, budget, job.describe(),
+            )
+            # Where the time went, as the last observation there is: the stage
+            # the build reported, or - a probe at this instant - a write lock
+            # some connection holds. The probe is named as what was seen; it
+            # proves neither who holds the lock nor that a build is running.
+            stage = shared.BUSY if shared.write_locked(project) else job.stage
+            return _timed_out(
+                budget, startup,
+                where=_where(project, context), stage=stage,
+                finished=len(entries), total=len(projects),
+            )
+        except Exception as exc:  # the tool answers, it does not raise
+            logger.warning("The built-in code index failed", exc_info=True)
+            return f"❌ Local code indexing is not available: {exc}"
+        entries.append((project, report, status))
+    return _report(entries, context, time.monotonic() - started, scope)
 
 
 @function_tool

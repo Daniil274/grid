@@ -31,6 +31,11 @@
     </header>
     <form id="filters" class="tasksFilters">
       <label class="tasksSearch">Search<input id="search" type="search" placeholder="Title, id, notes, acceptance or close reason"></label>
+      <details id="context-tags-wrap" class="tasksContextTagsWrap" hidden>
+        <summary class="tasksContextTagsWrap__summary">Contexts <span id="context-tags-count" class="tasksContextTagsWrap__count" hidden></span></summary>
+        <div id="context-tags" class="tasksContextTags" role="group" aria-label="Context filters" hidden></div>
+      </details>
+      <div id="period-tags" class="tasksPeriodTags" role="group" aria-label="Period filters"></div>
       <label>Status<select id="status-filter">
         <option value="" selected>All tasks</option>
         <option value="open">Open</option>
@@ -46,6 +51,8 @@
         <option value="0">P0</option><option value="1">P1</option><option value="2">P2</option>
         <option value="3">P3</option><option value="4">P4</option>
       </select></label>
+      <label>Updated from<input id="updated-from" type="date"></label>
+      <label>Updated to<input id="updated-to" type="date"></label>
       <div class="tasksViews" role="group" aria-label="View">
         <button id="view-board" class="btn btn--ghost" type="button" aria-pressed="true">Board</button>
         <button id="view-list" class="btn btn--ghost" type="button" aria-pressed="false">Table</button>

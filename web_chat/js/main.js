@@ -120,6 +120,15 @@ const readWorkMode = () => {
   }
 };
 
+const CHILD_MESSAGES_OUTSIDE_KEY = "grid.chat.child-messages-outside";
+const readChildMessagesOutside = () => {
+  try {
+    return globalThis.localStorage?.getItem(CHILD_MESSAGES_OUTSIDE_KEY) !== "0";
+  } catch {
+    return true;
+  }
+};
+
 /** Icon-only buttons declare their glyph in markup; fill them in one pass. */
 function paintIcons(scope = document) {
   for (const node of $$("[data-icon]", scope)) {
@@ -225,6 +234,7 @@ async function boot() {
   globalThis.GridSpeech = speech;
 
   let workMode = readWorkMode();
+  let childMessagesOutside = readChildMessagesOutside();
   const transcript = createTranscript({
     container: $("#chat-scroll"),
     emptyState: $("#welcome"),
@@ -234,6 +244,12 @@ async function boot() {
       workMode = workMode === "combined" ? "segmented" : "combined";
       try { globalThis.localStorage?.setItem(WORK_MODE_KEY, workMode); } catch { /* Storage is optional. */ }
       transcript.setExecutionMode(workMode);
+    },
+    childMessagesOutside,
+    onChildMessagesOutsideToggle: () => {
+      childMessagesOutside = !childMessagesOutside;
+      try { globalThis.localStorage?.setItem(CHILD_MESSAGES_OUTSIDE_KEY, childMessagesOutside ? "1" : "0"); } catch { /* Storage is optional. */ }
+      transcript.setChildMessagesOutside(childMessagesOutside);
     },
     onEditMessage: (edited) => void chat.editMessage(edited),
     onRetryMessage: (target) => void chat.retryMessage(target),

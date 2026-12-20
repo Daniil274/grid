@@ -17,12 +17,21 @@ import { createTranscript } from "./ui/transcript.js";
 import { applyStoredTheme, createThemeToggle } from "./ui/theme.js";
 
 const WORK_MODE_KEY = "grid.chat.work-mode";
+const CHILD_MESSAGES_OUTSIDE_KEY = "grid.chat.child-messages-outside";
 
 function readWorkMode() {
   try {
     return globalThis.localStorage?.getItem(WORK_MODE_KEY) === "combined" ? "combined" : "segmented";
   } catch {
     return "segmented";
+  }
+}
+
+function readChildMessagesOutside() {
+  try {
+    return globalThis.localStorage?.getItem(CHILD_MESSAGES_OUTSIDE_KEY) !== "0";
+  } catch {
+    return true;
   }
 }
 
@@ -70,6 +79,7 @@ async function main() {
   }
 
   let workMode = readWorkMode();
+  let childMessagesOutside = readChildMessagesOutside();
   const transcript = createTranscript({
     container: $("#chat-scroll"),
     emptyState: $("#share-welcome"),
@@ -82,6 +92,13 @@ async function main() {
       workMode = workMode === "combined" ? "segmented" : "combined";
       writeWorkMode(workMode);
       transcript.setExecutionMode(workMode);
+    },
+    childMessagesOutside,
+    // The same remembered choice as in the conversation.
+    onChildMessagesOutsideToggle: () => {
+      childMessagesOutside = !childMessagesOutside;
+      try { globalThis.localStorage?.setItem(CHILD_MESSAGES_OUTSIDE_KEY, childMessagesOutside ? "1" : "0"); } catch { /* Storage is optional. */ }
+      transcript.setChildMessagesOutside(childMessagesOutside);
     },
   });
 

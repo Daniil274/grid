@@ -229,7 +229,7 @@ def test_a_workspace_without_a_tracker_still_answers_the_page():
     bd = Bd({"success": False, "output": "no beads database", "error": ""})
     client = TestClient(make_app(bd))
     body = client.get("/api/tasks").json()
-    assert body == {"available": False, "reason": "no beads database", "tasks": [], "total": 0}
+    assert body == {"available": False, "reason": "no beads database", "tasks": [], "total": 0, "contexts": []}
 
 
 def test_show_answers_404_when_bd_does_not_find_the_task():
@@ -292,6 +292,465 @@ def test_list_names_the_chats_whose_plans_hold_each_task():
     bd = Bd({"success": True, "data": [issue("p-1")]})
     body = TestClient(make_app(bd, space=space)).get("/api/tasks").json()
     assert body["tasks"][0]["chat_ids"] == ["c-1"]
+
+
+def test_list_names_source_chats_from_ids_without_loading_every_view():
+    """Naming the source chats takes the ids alone, never a parse of every chat.
+
+    ``conversation_views`` loads (parses) each cold conversation; the scan
+    needs only the ids, then the same recent slice per chat as before.
+    """
+    plan_task = {"id": "p-1", "key": "k", "title": "Task p-1"}
+
+    class Manager:
+        def list_context_ids(self):
+            return ["c-1", "c-2"]
+
+        def conversation_views(self):
+            raise AssertionError("every view must not be loaded to name the source chats")
+
+        def get_context_messages(self, context_id, limit=40):
+            if context_id == "c-1":
+                return {"messages": [{"metadata": {"trace": [{"kind": "plan", "plan": {"tasks": [plan_task]}}]}}]}
+            return {"messages": []}
+
+    space = SimpleNamespace(workspace_path="/tmp/anon", context_manager=lambda: Manager())
+    bd = Bd({"success": True, "data": [issue("p-1")]})
+    body = TestClient(make_app(bd, space=space)).get("/api/tasks").json()
+    assert body["tasks"][0]["chat_ids"] == ["c-1"]
+
+
+def _plan_message(*task_ids):
+    tasks = [{"id": task_id, "key": "k", "title": f"Task {task_id}"} for task_id in task_ids]
+    return {"metadata": {"trace": [{"kind": "plan", "plan": {"tasks": tasks}}]}}
+
+
+def test_list_names_the_chat_of_a_task_from_an_earlier_plan_round():
+    """A task dropped from a chat's newest plan was still planned by that chat.
+
+    Chats plan in rounds and a later snapshot need not carry an earlier
+    round's tasks: naming the source chat takes every plan the chat ever
+    recorded, so the older task keeps its chat (and the contexts facet).
+    """
+
+    class Manager:
+        def list_context_ids(self):
+            return ["c-1"]
+
+        def get_context_messages(self, context_id, limit=None):
+            return {"messages": [_plan_message("p-old"), _plan_message("p-new")]}
+
+    space = SimpleNamespace(workspace_path="/tmp/anon", context_manager=lambda: Manager())
+    bd = Bd({"success": True, "data": [issue("p-old"), issue("p-new")]})
+    body = TestClient(make_app(bd, space=space)).get("/api/tasks").json()
+    by_id = {task["id"]: task for task in body["tasks"]}
+    assert by_id["p-old"]["chat_ids"] == ["c-1"]
+    assert by_id["p-new"]["chat_ids"] == ["c-1"]
+    assert [chat["id"] for chat in body["contexts"]] == ["c-1"]
+
+
+def test_list_names_the_chat_of_a_task_whose_plan_left_the_recent_slice():
+    """A plan older than the newest messages still names its chat.
+
+    The scan reads the whole chat (through the fingerprint cache), not the
+    recent slice a plan card reads: fifty later messages must not orphan
+    the task the first message planned.
+    """
+    messages = [_plan_message("p-1")] + [{"metadata": {"trace": []}} for _ in range(50)]
+
+    class Manager:
+        def list_context_ids(self):
+            return ["c-1"]
+
+        def get_context_messages(self, context_id, limit=None):
+            return {"messages": messages[-limit:] if limit else messages}
+
+    space = SimpleNamespace(workspace_path="/tmp/anon", context_manager=lambda: Manager())
+    bd = Bd({"success": True, "data": [issue("p-1")]})
+    body = TestClient(make_app(bd, space=space)).get("/api/tasks").json()
+    assert body["tasks"][0]["chat_ids"] == ["c-1"]
+    assert [chat["id"] for chat in body["contexts"]] == ["c-1"]
+
+
+def test_a_task_no_chat_planned_has_no_context():
+    """No plan anywhere named it: "no context" is the honest answer."""
+
+    class Manager:
+        def list_context_ids(self):
+            return ["c-1"]
+
+        def get_context_messages(self, context_id, limit=None):
+            return {"messages": [{"metadata": {"trace": []}}]}
+
+    space = SimpleNamespace(workspace_path="/tmp/anon", context_manager=lambda: Manager())
+    bd = Bd({"success": True, "data": [issue("p-1")]})
+    body = TestClient(make_app(bd, space=space)).get("/api/tasks").json()
+    assert body["tasks"][0]["chat_ids"] == []
+    assert body["contexts"] == []
+
+
+class CachedManager:
+    """Chats with catalog rows, counting every read of a chat's messages.
+
+    ``rows`` and ``messages`` are the test's to move: a row's fingerprint
+    (updated_at, counts) is what a stored chat's change moves, and ``cold``
+    says whether the chat is still only a row.
+    """
+
+    def __init__(self, rows, messages):
+        self.rows = rows
+        self.messages = messages
+        self.reads = []
+
+    def list_context_ids(self):
+        return [row["id"] for row in self.rows]
+
+    def conversation_rows(self):
+        return list(self.rows)
+
+    def get_context_messages(self, context_id, limit=40):
+        self.reads.append(context_id)
+        return {"messages": self.messages.get(context_id, [])}
+
+
+def _cached_space(manager):
+    return SimpleNamespace(workspace_path="/tmp/anon", context_manager=lambda: manager)
+
+
+def test_unchanged_cold_chats_are_not_read_again_to_name_the_sources():
+    """A poll repeats the board, not the parse: an unchanged cold chat's plan
+    answers from the cache its first scan filled, so the second listing reads
+    no chat at all and names the same source."""
+    rows = [
+        {"id": "c-1", "updated_at": "t1", "message_count": 3, "visible_count": 3, "cold": True},
+        {"id": "c-2", "updated_at": "t1", "message_count": 5, "visible_count": 5, "cold": True},
+    ]
+    manager = CachedManager(rows, {"c-1": [_plan_message("p-1")], "c-2": []})
+    bd = Bd({"success": True, "data": [issue("p-1")]})
+    client = TestClient(make_app(bd, space=_cached_space(manager)))
+
+    first = client.get("/api/tasks").json()
+    assert first["tasks"][0]["chat_ids"] == ["c-1"]
+    assert manager.reads == ["c-1", "c-2"]  # the first scan reads each chat once
+
+    second = client.get("/api/tasks").json()
+    assert second["tasks"][0]["chat_ids"] == ["c-1"]
+    assert manager.reads == ["c-1", "c-2"]  # the repeat poll reads none of them
+
+
+def test_a_cold_chat_whose_row_moved_is_read_again_and_only_that_one():
+    """The cache trusts a row's fingerprint: once it moves, that chat - and
+    only that chat - is read again, and its new plan is what answers."""
+    rows = [
+        {"id": "c-1", "updated_at": "t1", "message_count": 3, "visible_count": 3, "cold": True},
+        {"id": "c-2", "updated_at": "t1", "message_count": 5, "visible_count": 5, "cold": True},
+    ]
+    manager = CachedManager(rows, {"c-1": [_plan_message("p-1")], "c-2": []})
+    bd = Bd({"success": True, "data": [issue("p-1")]})
+    client = TestClient(make_app(bd, space=_cached_space(manager)))
+    assert client.get("/api/tasks").json()["tasks"][0]["chat_ids"] == ["c-1"]
+
+    # The stored chat changed: its plan is gone and its row says so.
+    manager.messages["c-1"] = []
+    rows[0].update({"updated_at": "t2", "message_count": 4, "visible_count": 4})
+    body = client.get("/api/tasks").json()
+    assert not body["tasks"][0].get("chat_ids")
+    assert manager.reads == ["c-1", "c-2", "c-1"]  # c-2 answered from the cache
+
+
+def test_a_rebuilt_manager_answers_unchanged_chats_from_the_path_cache():
+    """A rebuilt space must not re-parse every cold chat on the next poll.
+
+    The server rebuilds a space (and with it its conversation manager) when
+    it goes stale or idle, so identity cannot be the manager object: the
+    cache is keyed by the space's conversations path, the same across
+    rebuilds. Each request below therefore runs over a brand-new manager
+    (the factory proves they are distinct objects) - the second request
+    reads no unchanged chat, and once one chat's row moves, exactly that
+    chat - and only that chat - is read again through the new manager.
+    """
+    rows = [
+        {"id": "c-1", "updated_at": "t1", "message_count": 3, "visible_count": 3, "cold": True},
+        {"id": "c-2", "updated_at": "t1", "message_count": 5, "visible_count": 5, "cold": True},
+    ]
+    messages = {"c-1": [_plan_message("p-1")], "c-2": []}
+    managers = []
+
+    def rebuild_manager():
+        manager = CachedManager(rows, messages)
+        managers.append(manager)
+        return manager
+
+    space = SimpleNamespace(
+        workspace_path="/tmp/anon",
+        conversations_path="/tmp/grid-tasks-rebuilt-manager-cache",
+        context_manager=rebuild_manager,
+    )
+    bd = Bd({"success": True, "data": [issue("p-1")]})
+    client = TestClient(make_app(bd, space=space))
+
+    first = client.get("/api/tasks").json()
+    assert first["tasks"][0]["chat_ids"] == ["c-1"]
+    assert first["contexts"] == [{"id": "c-1", "name": "c-1"}]
+    assert managers[-1].reads == ["c-1", "c-2"]
+
+    second = client.get("/api/tasks").json()
+    assert len(managers) >= 2 and managers[-1] is not managers[0]
+    assert second["tasks"][0]["chat_ids"] == ["c-1"]
+    assert second["contexts"] == [{"id": "c-1", "name": "c-1"}]
+    assert managers[-1].reads == []  # a new manager, the path cache answers
+
+    # One stored chat changed under the rebuilt manager: it alone is read.
+    messages["c-1"] = []
+    rows[0].update({"updated_at": "t2", "message_count": 4, "visible_count": 4})
+    third = client.get("/api/tasks").json()
+    assert all(managers[-1] is not earlier for earlier in managers[:-1])
+    assert managers[-1].reads == ["c-1"]
+    assert not third["tasks"][0].get("chat_ids")
+    assert third["contexts"] == []
+
+
+def test_a_chat_in_memory_is_read_live_not_from_the_cache():
+    """A parsed chat costs no parse to read, so it is never answered for from
+    the cache: a plan that changed under a running turn shows at once, even
+    though its catalog row has not moved."""
+    rows = [{"id": "c-1", "updated_at": "t1", "message_count": 3, "visible_count": 3, "cold": False}]
+    manager = CachedManager(rows, {"c-1": [_plan_message("p-1")]})
+    bd = Bd({"success": True, "data": [issue("p-1")]})
+    client = TestClient(make_app(bd, space=_cached_space(manager)))
+    assert client.get("/api/tasks").json()["tasks"][0]["chat_ids"] == ["c-1"]
+
+    manager.messages["c-1"] = []
+    assert not client.get("/api/tasks").json()["tasks"][0].get("chat_ids")
+    assert manager.reads == ["c-1", "c-1"]
+
+
+def test_list_names_source_chats_with_catalog_titles_and_id_fallback():
+    """A task's chats carry readable names from the catalog rows alone.
+
+    The title wins, then the first-message preview the row already holds;
+    a row naming neither falls back to a short id - and ``chat_ids`` keeps
+    its old shape beside the new ``chats`` entries.
+    """
+    rows = [
+        {"id": "c-1", "updated_at": "2026-10-05T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {"title": "Build the thing"}},
+        {"id": "c-2", "updated_at": "2026-10-06T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {}, "messages": [{"role": "user", "content": "Fix the   login redirect please"}]},
+        {"id": "c-3", "updated_at": "2026-10-07T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {}},
+    ]
+    messages = {"c-1": [_plan_message("p-1")], "c-2": [_plan_message("p-2")], "c-3": [_plan_message("p-3")]}
+    manager = CachedManager(rows, messages)
+    bd = Bd({"success": True, "data": [issue("p-1"), issue("p-2"), issue("p-3")]})
+    body = TestClient(make_app(bd, space=_cached_space(manager))).get("/api/tasks").json()
+
+    by_id = {task["id"]: task for task in body["tasks"]}
+    assert by_id["p-1"]["chat_ids"] == ["c-1"]
+    assert by_id["p-1"]["chats"] == [{"id": "c-1", "name": "Build the thing"}]
+    assert by_id["p-2"]["chats"] == [{"id": "c-2", "name": "Fix the login redirect please"}]
+    assert by_id["p-3"]["chats"] == [{"id": "c-3", "name": "c-3"}]
+
+
+def test_period_filters_tasks_and_scans_out_of_period_chats_only_for_period_tasks():
+    """updated_from/updated_to bound tasks by updated_at; the chat scan follows the tasks.
+
+    The period is half-open ``[from, to)``: a task stamped exactly on
+    ``from`` is inside, one stamped late on the day before ``to`` is inside,
+    one exactly on ``to`` is outside. A chat whose catalog row falls
+    outside the period is still read once on a cold cache - the row holds
+    no plan ids, so nothing cheaper can tell whether it planned a period
+    task - but only the period's own task ids are kept from it: September's
+    chat contributes no context here because its only task is September's.
+    The repeat poll then reads neither chat (both answered from the cache
+    the first scan filled), and with no period the same listing answers
+    every task and context again.
+    """
+    rows = [
+        {"id": "c-in", "updated_at": "2026-10-05T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {"title": "October chat"}},
+        {"id": "c-out", "updated_at": "2026-09-01T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {"title": "September chat"}},
+    ]
+    messages = {"c-in": [_plan_message("p-in")], "c-out": [_plan_message("p-out")]}
+    manager = CachedManager(rows, messages)
+    bd = Bd({"success": True, "data": [
+        issue("p-in", updated_at="2026-10-05T12:00:00Z"),
+        issue("p-out", updated_at="2026-09-02T12:00:00Z"),
+        issue("p-edge", updated_at="2026-10-31T23:59:00Z"),
+        issue("p-start", updated_at="2026-10-01T00:00:00Z"),
+        issue("p-to", updated_at="2026-11-01T00:00:00Z"),
+    ]})
+    client = TestClient(make_app(bd, space=_cached_space(manager)))
+
+    body = client.get("/api/tasks?updated_from=2026-10-01&updated_to=2026-11-01").json()
+    assert [task["id"] for task in body["tasks"]] == ["p-in", "p-edge", "p-start"]
+    assert body["total"] == 3
+    assert body["tasks"][0]["chats"] == [{"id": "c-in", "name": "October chat"}]
+    assert not body["tasks"][1].get("chats")
+    # The period's contexts ride along in the same answer, built from the
+    # very chats just attached - no second scan of the chats.
+    assert body["contexts"] == [{"id": "c-in", "name": "October chat"}]
+    # September's chat was read once (a cold cache cannot know it plans no
+    # October task) and discarded; both chats are cached now.
+    assert manager.reads == ["c-in", "c-out"]
+
+    again = client.get("/api/tasks?updated_from=2026-10-01&updated_to=2026-11-01").json()
+    assert again["contexts"] == [{"id": "c-in", "name": "October chat"}]
+    assert manager.reads == ["c-in", "c-out"]  # the repeat poll reads neither chat
+
+    everything = client.get("/api/tasks").json()
+    assert [task["id"] for task in everything["tasks"]] == ["p-in", "p-out", "p-edge", "p-start", "p-to"]
+    assert everything["contexts"] == [
+        {"id": "c-in", "name": "October chat"},
+        {"id": "c-out", "name": "September chat"},
+    ]
+    # Both chats answered from their caches; nothing was paid for now.
+    assert manager.reads == ["c-in", "c-out"]
+    out_task = next(task for task in everything["tasks"] if task["id"] == "p-out")
+    assert out_task["chats"] == [{"id": "c-out", "name": "September chat"}]
+
+
+def test_a_period_task_keeps_the_chat_it_came_from_outside_the_period():
+    """A task updated inside the period keeps a source chat last touched outside it.
+
+    The chat's catalog row is September's, the task it planned is October's:
+    skipping the chat on its row date (the old scan) dropped the task's only
+    link back and took the chat out of the period's contexts. The name
+    still comes from the catalog row alone, and a chat planning only an
+    out-of-period task stays out of the facet.
+    """
+    rows = [
+        {"id": "c-old", "updated_at": "2026-09-01T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {"title": "September chat"}},
+        {"id": "c-noise", "updated_at": "2026-09-15T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {"title": "Noise chat"}},
+    ]
+    messages = {"c-old": [_plan_message("p-in")], "c-noise": [_plan_message("p-out")]}
+    manager = CachedManager(rows, messages)
+    bd = Bd({"success": True, "data": [
+        issue("p-in", updated_at="2026-10-05T12:00:00Z"),
+        issue("p-out", updated_at="2026-09-02T12:00:00Z"),
+    ]})
+    client = TestClient(make_app(bd, space=_cached_space(manager)))
+
+    body = client.get("/api/tasks?updated_from=2026-10-01&updated_to=2026-11-01").json()
+    assert [task["id"] for task in body["tasks"]] == ["p-in"]
+    assert body["tasks"][0]["chat_ids"] == ["c-old"]
+    assert body["tasks"][0]["chats"] == [{"id": "c-old", "name": "September chat"}]
+    assert body["contexts"] == [{"id": "c-old", "name": "September chat"}]
+
+    # The out-of-period chats were cached by that scan: a repeat poll for
+    # the same period reads no chat body again.
+    reads = list(manager.reads)
+    again = client.get("/api/tasks?updated_from=2026-10-01&updated_to=2026-11-01").json()
+    assert again["tasks"][0]["chats"] == [{"id": "c-old", "name": "September chat"}]
+    assert manager.reads == reads
+
+
+def test_contexts_are_the_periods_facets_before_the_asked_status():
+    """``contexts`` lists every period task's chats whatever status is asked.
+
+    The asked status still narrows the answered tasks (and bd is no longer
+    asked to filter, which would have taken the other statuses' chats out
+    of the facet with their tasks), but the context tags are built from
+    the whole period first. A task no chat planned answers with empty
+    chat lists, so the page can head its group explicitly.
+    """
+    rows = [
+        {"id": "c-open", "updated_at": "2026-10-05T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {"title": "Open chat"}},
+        {"id": "c-closed", "updated_at": "2026-10-06T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {"title": "Closed chat"}},
+    ]
+    messages = {"c-open": [_plan_message("p-open")], "c-closed": [_plan_message("p-closed")]}
+    manager = CachedManager(rows, messages)
+    bd = Bd({"success": True, "data": [
+        issue("p-open", status="open", updated_at="2026-10-05T12:00:00Z"),
+        issue("p-closed", status="closed", updated_at="2026-10-06T12:00:00Z"),
+        issue("p-lonely", status="blocked", updated_at="2026-10-07T12:00:00Z"),
+    ]})
+    client = TestClient(make_app(bd, space=_cached_space(manager)))
+
+    closed = client.get("/api/tasks?status=closed&updated_from=2026-10-01&updated_to=2026-11-01").json()
+    assert [task["id"] for task in closed["tasks"]] == ["p-closed"]
+    assert closed["total"] == 1
+    assert closed["counts"]["closed"] == 1
+    # Both statuses' chats facet the period, though only one task answered.
+    assert closed["contexts"] == [
+        {"id": "c-open", "name": "Open chat"},
+        {"id": "c-closed", "name": "Closed chat"},
+    ]
+    assert "--status" not in bd.calls[-1][0]
+
+    everything = client.get("/api/tasks?updated_from=2026-10-01&updated_to=2026-11-01").json()
+    assert [task["id"] for task in everything["tasks"]] == ["p-open", "p-closed", "p-lonely"]
+    lonely = everything["tasks"][2]
+    assert lonely["chat_ids"] == [] and lonely["chats"] == []
+
+
+def test_a_period_that_cannot_be_read_is_refused_before_bd_runs():
+    bd = Bd({"success": True, "data": [issue("p-1")]})
+    client = TestClient(make_app(bd))
+    assert client.get("/api/tasks?updated_from=not-a-date").status_code == 400
+    assert client.get("/api/tasks?updated_from=2026-11-01&updated_to=2026-10-01").status_code == 400
+    assert client.get("/api/tasks/p-1?updated_to=soonish").status_code == 400
+    assert bd.calls == []
+
+
+def test_period_bounds_are_half_open_from_inclusive_to_exclusive():
+    """``[from, to)``: a "today to tomorrow" range holds exactly that day.
+
+    A bare-date ``to`` is midnight at its start (no end-of-day extension),
+    a stamp on ``from`` counts and a stamp on ``to`` does not - for a
+    datetime ``to`` just as for a bare date.
+    """
+    from datetime import datetime, timezone
+
+    low, high = tasks_api._period_bounds("2026-10-31", "2026-11-01")
+    assert low == datetime(2026, 10, 31, tzinfo=timezone.utc)
+    assert high == datetime(2026, 11, 1, tzinfo=timezone.utc)
+    bounds = (low, high)
+    assert tasks_api._within_period("2026-10-31T00:00:00Z", bounds)
+    assert tasks_api._within_period("2026-10-31T23:59:59Z", bounds)
+    assert not tasks_api._within_period("2026-11-01T00:00:00Z", bounds)
+    assert not tasks_api._within_period("2026-10-30T23:59:59Z", bounds)
+
+    until_noon = tasks_api._period_bounds(None, "2026-10-31T12:00:00Z")
+    assert tasks_api._within_period("2026-10-31T11:59:59Z", until_noon)
+    assert not tasks_api._within_period("2026-10-31T12:00:00Z", until_noon)
+
+
+def test_show_task_names_its_source_chats_beyond_the_period_scan():
+    rows = [
+        {"id": "c-1", "updated_at": "2026-10-05T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {"title": "October chat"}},
+        {"id": "c-2", "updated_at": "2026-09-01T08:00:00Z", "message_count": 3, "visible_count": 3,
+         "cold": True, "metadata": {"title": "September chat"}},
+    ]
+    messages = {"c-1": [_plan_message("p-1")], "c-2": [_plan_message("p-1")]}
+    manager = CachedManager(rows, messages)
+    bd = Bd({"success": True, "data": [issue("p-1", updated_at="2026-10-05T12:00:00Z")]})
+    client = TestClient(make_app(bd, space=_cached_space(manager)))
+
+    # The scan scoped to this one task: September's chat planned it too, so
+    # the period does not drop it for its catalog date. Both chats were
+    # read once and cached.
+    in_period = client.get("/api/tasks/p-1?updated_from=2026-10-01&updated_to=2026-11-01").json()
+    assert in_period["chat_ids"] == ["c-1", "c-2"]
+    assert in_period["chats"] == [
+        {"id": "c-1", "name": "October chat"},
+        {"id": "c-2", "name": "September chat"},
+    ]
+    assert manager.reads == ["c-1", "c-2"]
+
+    whole = client.get("/api/tasks/p-1").json()
+    assert whole["chat_ids"] == ["c-1", "c-2"]
+    assert whole["chats"] == [
+        {"id": "c-1", "name": "October chat"},
+        {"id": "c-2", "name": "September chat"},
+    ]
+    assert manager.reads == ["c-1", "c-2"]  # answered from the cache, not re-read
 
 
 def test_a_space_without_a_plan_route_still_lists_tasks_without_chat_ids():

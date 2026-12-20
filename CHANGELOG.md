@@ -61,6 +61,23 @@ All notable changes to Grid are recorded here. The format follows
 
 ### Fixed
 
+- One code index is built once, however many callers ask for it at the same
+  time: an auto-run's `init_codegraph`, a person's, two chats preparing the
+  same space, the first question that finds no index and a `codegraph_reindex`
+  share the build already running in this process, keyed by the index file
+  itself rather than by the set of spaces one call names
+  (`core/codeindex/shared.py`, `tools/codegraph_tools.py`,
+  `core/codeindex/answers.py`). A budget that ends stops the waiting, not the
+  build, so the next call reads what it wrote instead of writing the same
+  index twice. A build another *process* holds is only visible as SQLite's
+  write lock: it is not joined, taken over or broken, and the message says so.
+  A timeout now names the space and the stage - waiting for a free worker,
+  reading the sources, reading the status, or a write lock a SQLite probe saw
+  held at that instant - so an auto-run's failure line and its log say where
+  the time went. That probe is reported as what it saw, never as proof that
+  another process is building; and a build that finishes between its submit
+  and the bookkeeping that follows no longer deadlocks the caller.
+
 - A new chat no longer opens with a copy of its project's notes pushed in, and
   a copy already stored is left out of every reader that would show it - the
   page, the title, the model's history, search, an export, a published

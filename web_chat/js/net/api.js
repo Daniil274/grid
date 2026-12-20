@@ -179,7 +179,13 @@ export const api = {
   continueConversation: (id, strategy = "plan") =>
     request(`/api/chat/conversations/${encodeURIComponent(id)}/continue`, json("POST", { strategy })),
   /** The plan of a project: the tasks its chats planned, bd's statuses first. */
-  projectPlan: (id) => request(`/api/projects/${encodeURIComponent(id)}/plan`, { cache: "no-store" }),
+  projectPlan: (id, { updated_from = "", updated_to = "" } = {}) => {
+    const params = new URLSearchParams();
+    if (updated_from) params.set("updated_from", updated_from);
+    if (updated_to) params.set("updated_to", updated_to);
+    const query = params.toString();
+    return request(`/api/projects/${encodeURIComponent(id)}/plan${query ? `?${query}` : ""}`, { cache: "no-store" });
+  },
   /**
    * One chat of a project's map: its safe messages, runs and operations.
    * Asked only when that chat is selected; never the full transcript.
@@ -230,8 +236,14 @@ export const api = {
   prepareAgent: (systemKey, agentKey) =>
     request("/api/chat/prepare-agent", json("POST", { system_key: systemKey, agent_key: agentKey })),
   /** The tracker page (web_chat/tasks_api.py): the user's tasks, live from bd. */
-  tasks: (status) =>
-    request(`/api/tasks${status ? `?status=${encodeURIComponent(status)}` : ""}`, { cache: "no-store" }),
+  tasks: (status, { updated_from = "", updated_to = "" } = {}) => {
+    const params = new URLSearchParams();
+    if (status) params.set("status", status);
+    if (updated_from) params.set("updated_from", updated_from);
+    if (updated_to) params.set("updated_to", updated_to);
+    const query = params.toString();
+    return request(`/api/tasks${query ? `?${query}` : ""}`, { cache: "no-store" });
+  },
   task: (id) => request(`/api/tasks/${encodeURIComponent(id)}`, { cache: "no-store" }),
   createTask: (task) => request("/api/tasks", json("POST", task)),
   updateTask: (id, patch) => request(`/api/tasks/${encodeURIComponent(id)}`, json("PATCH", patch)),

@@ -628,3 +628,64 @@ test("a wake reusing a pending burst resyncs the turn on screen now", async () =
   assert.equal(chat.isStreaming, true, "and follows the running turn again");
   assert.equal(transcript.last().role, "assistant", "rebuilt from the server's snapshot");
 });
+
+// -- a request with attachments is still the stored request ------------------
+// The stored user message closes with an "Attached files:" block (what the
+// page hides), while the live request is only the typed words. Comparing raw
+// text made the finished turn look unsent, so reconcile kept the live request
+// and answer beside the stored copy - the pair appeared twice until reload.
+const withAttachedImage = (text) => [
+  text,
+  "",
+  "Attached files:",
+  '- [image-20261215-112939-3953189e-1.jpg](/api/workspace/files/uploads/image-20261215-112939-3953189e-1.jpg?context=c1) — workspace path: "uploads/image-20261215-112939-3953189e-1.jpg"',
+].join("\n");
+
+test("a message with an attached image is reconciled without duplicating the pair", async () => {
+  const state = { messages: [], active_turn: null };
+  const { chat, transcript } = await openChat(state);
+  const image = "data:image/jpeg;base64,AAAA";
+  await chat.send("Что на картинке?", { images: [image] });
+  const socket = lastSocket();
+  socket.deliver({ type: "token", content: "A screenshot." });
+
+  // The server stores the request with its attachment block and the answer,
+  // then says the turn is done.
+  state.messages = [
+    { ...userMessage("u1", withAttachedImage("Что на картинке?")), images: [image] },
+    { ...assistantMessage("a1", "A screenshot."), trace: null },
+  ];
+  socket.deliver({ type: "done", duration_ms: 20, stopped: false });
+  await tick(5);
+
+  assert.equal(chat.isStreaming, false);
+  assert.equal(transcript.count(), 2, "one request and one answer, not the stored pair beside the live one");
+  assert.equal(transcript.last().messageId, "a1", "the stored answer is the one on screen");
+  assert.equal(transcript.requestOf(transcript.last()).messageId, "u1");
+  assert.equal(chat._liveAnswer, null, "the held live answer was let go");
+});
+
+test("opening a running turn whose stored request has an attachment adds no second request", async () => {
+  const state = {
+    messages: [{ ...userMessage("u1", withAttachedImage("Что на картинке?")), images: ["data:image/jpeg;base64,AAAA"] }],
+    active_turn: { message: "Что на картинке?", resumes: false, elapsed_ms: 1000 },
+  };
+  const { transcript } = await openChat(state);
+  lastSocket().deliver({ type: "token", content: "A screenshot." });
+
+  assert.equal(transcript.count(), 2, "the stored request and the running answer, the request not added again");
+  assert.equal(transcript.requestOf(transcript.last()).messageId, "u1");
+});
+
+test("a stored request with attachments adopts the live request without a redraw", async () => {
+  const state = { messages: [], active_turn: null };
+  const { transcript } = await openChat(state);
+  transcript.add({ role: "user", content: "Что на картинке?", timestamp: 1 });
+  transcript.add({ role: "assistant", content: "A screenshot.", timestamp: 2 });
+
+  const stored = [
+    { id: "u1", role: "user", content: withAttachedImage("Что на картинке?"), timestamp: 1 },
+    { id: "a1", role: "assistant", content: "A screenshot.", timestamp: 2 },
+  ];
+  assert.equal(transcript.adopt(stored), true, "the visible text is the same message");
+});

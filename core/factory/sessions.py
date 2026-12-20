@@ -61,12 +61,15 @@ class SessionUpkeep:
     self.compact_config and self._compact_tracking.
     """
 
-    def sync_memory_from_context(self, messages) -> list:
+    def sync_memory_from_context(self, messages, context_id=None) -> list:
         """Best-effort distillation of messages about to leave the SDK session.
 
         Skipped when a model already reads every answered turn (``extract_on_turn``
         with ``extract_with_model``): those turns are in memory, and the heuristic
         here would only add sentence fragments beside the model's records.
+        With *context_id* (compaction), each distilled record goes to its level
+        of that chat (core.factory.memory.store_distilled_records) - a project
+        chat's facts never land in the shared user memory from compaction.
         """
         try:
             config = getattr(self, "config", None)
@@ -92,6 +95,15 @@ class SessionUpkeep:
                         if isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text")
                     )
                 normalized.append(item)
+            levels_of = getattr(self, "memory_levels", None)
+            if context_id and levels_of is not None:
+                levels = levels_of(context_id)
+                if levels:
+                    from core.factory.memory import store_distilled_records
+
+                    records = levels[-1][1].extract_records_from_messages(normalized)
+                    return store_distilled_records(
+                        levels, records, source_ref=f"chat:{context_id}")
             return manager.extract_and_store_from_messages(normalized)
         except Exception:
             logger.warning("Memory extraction failed; compaction continues", exc_info=True)
@@ -580,7 +592,7 @@ class SessionUpkeep:
             if tokens_after > target_max:
                 failures[key] = failures.get(key, 0) + 1
                 return None
-        await asyncio.to_thread(self.sync_memory_from_context, items)
+        await asyncio.to_thread(self.sync_memory_from_context, items, context_id)
         await session.clear_session()
         await session.add_items(compacted_items)
         failures.pop(key, None)

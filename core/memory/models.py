@@ -73,6 +73,49 @@ class MemoryRecord:
         if not 0 <= self.confidence <= 1:
             raise ValueError("confidence must be between 0 and 1")
 
+#: Metadata key recording that a record was stored at the user level on purpose.
+SHARED_LEVEL_KEY = "memory_level"
+
+
+def is_explicitly_shared(record: MemoryRecord) -> bool:
+    """Whether *record* verifiably belongs to the user everywhere, not just here.
+
+    That is the provenance a reader may trust: an L3 profile record (the user's
+    standing preferences, by definition theirs in any project), a record whose
+    scope was set to ``user`` when it was stored, or one a host stamped when it
+    deliberately filed it at the user level (:func:`stamp_shared`). Anything
+    else found in the user namespace - a pre-level record, or a project fact a
+    fallback once dropped there - is ambiguous legacy: it may belong to some
+    project, so it is not handed to projects.
+    """
+    return (record.layer == MemoryLayer.L3
+            or record.scope == MemoryScope.USER
+            or record.metadata.get(SHARED_LEVEL_KEY) == "user")
+
+
+def stamp_shared(record: MemoryRecord) -> MemoryRecord:
+    """Mark *record* as deliberately filed at the user level (see :func:`is_explicitly_shared`)."""
+    if record.metadata.get(SHARED_LEVEL_KEY) == "user":
+        return record
+    return replace(record, metadata={**record.metadata, SHARED_LEVEL_KEY: "user"})
+
+
+def unstamp_shared(record: MemoryRecord) -> MemoryRecord:
+    """Drop the shared stamp of *record* (it is being filed at a narrower level)."""
+    if SHARED_LEVEL_KEY not in record.metadata:
+        return record
+    return replace(record, metadata={k: v for k, v in record.metadata.items() if k != SHARED_LEVEL_KEY})
+
+
+def visible_at_level(record: MemoryRecord, level: str, *, has_project: bool) -> bool:
+    """Whether *record* of *level* may be shown in a context with a project.
+
+    Only the user level is shared ground, so only there does provenance matter:
+    with a project in play, ambiguous legacy in the user namespace stays hidden;
+    without one, the user's memory is the chat's own, as it always was.
+    """
+    return level != "user" or not has_project or is_explicitly_shared(record)
+
 
 @dataclass(frozen=True, slots=True)
 class MemoryQuery:

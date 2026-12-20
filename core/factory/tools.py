@@ -858,6 +858,13 @@ class ToolAssembly:
             )
             nested_observer = hasattr(sub_observer, "nested")
             if nested_observer:
+                # The badge shows the delegate's catalog name, not its bare
+                # key; the block title keeps the key, the colour its stable
+                # system/agent key below.
+                try:
+                    delegate_name = getattr(self.config.get_agent(agent_key), "name", None) or agent_key
+                except Exception:
+                    delegate_name = agent_key
                 sub_observer = sub_observer.nested(
                     agent_key,
                     call_id=getattr(context, "tool_call_id", None),
@@ -868,6 +875,8 @@ class ToolAssembly:
                     # another system. A freshly minted context id would be
                     # an ephemeral run, not an identity, so it stays out.
                     author_key=self.agent_author_key(agent_key),
+                    author_label=delegate_name,
+                    tool_name=tool_name,
                 )
             sub_run_ctx.stream_observer = sub_observer
 

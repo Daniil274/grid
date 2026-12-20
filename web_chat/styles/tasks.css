@@ -59,6 +59,36 @@
 .tasksPreset:hover { border-color: var(--accent-line); color: var(--text); }
 .tasksPreset[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 700; }
 
+/* Context and period tags in the search row: same pill shape as the presets. */
+.tasksContextTags, .tasksPeriodTags { flex-basis: 100%; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.tasksContextTags[hidden] { display: none; }
+.tasksContextTag, .tasksPeriodTag { border: 1px solid var(--line); border-radius: 999px; background: var(--bg-1); color: var(--text-2);
+  font-size: 12px; padding: 5px 12px; cursor: pointer; max-width: 100%; overflow-wrap: anywhere; }
+.tasksContextTag:hover, .tasksPeriodTag:hover { border-color: var(--accent-line); color: var(--text); }
+.tasksContextTag[aria-pressed=true], .tasksPeriodTag[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 700; }
+
+/* The context tags collapse under the search field, hidden until opened. */
+.tasksContextTagsWrap { flex-basis: 100%; border: 1px solid var(--line); border-radius: 9px; background: var(--bg-2); padding: 6px 10px; }
+.tasksContextTagsWrap[hidden] { display: none; }
+.tasksContextTagsWrap__summary { cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); padding: 4px 0; }
+.tasksContextTagsWrap__count { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; }
+.tasksContextTagsWrap__count[hidden] { display: none; }
+.tasksContextTagsWrap .tasksContextTags { margin-top: 8px; }
+
+/* A context group inside a board column: a boxed plate under a header naming the chat. */
+.tasksContextGroup { margin: 0 0 12px; padding: 10px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg-inset); display: flex; flex-direction: column; gap: 8px; }
+.tasksContextGroup:last-child { margin-bottom: 0; }
+.tasksContextHead { display: flex; align-items: stretch; gap: 8px; margin: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-2); width: 100%; box-sizing: border-box; }
+.tasksContextHead__toggle, .tasksContextGroup__toggle { display: block; flex: 1 1 auto; min-width: 0; width: 100%; text-align: left; border: 1px solid var(--accent-line); border-radius: 6px; background: var(--bg-1); color: var(--text); font: inherit; font-size: 12px; font-weight: 600; line-height: 1.45; padding: 6px 10px; cursor: pointer; overflow-wrap: anywhere; }
+.tasksContextHead__toggle:hover, .tasksContextGroup__toggle:hover { border-color: var(--accent-hover, var(--accent-line)); color: var(--accent-text, var(--text)); }
+.tasksContextHead__toggle[aria-pressed=true], .tasksContextGroup__toggle[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+.tasksContextHead__label { display: block; flex: 1 1 auto; min-width: 0; width: 100%; text-align: left; border: 1px dashed var(--line-strong); border-radius: 6px; background: var(--bg-1); color: var(--text-3); font: inherit; font-size: 12px; font-weight: 600; line-height: 1.45; padding: 6px 10px; overflow-wrap: anywhere; }
+.tasksContextHead__open, .tasksContextGroup__open { flex: none; display: inline-flex; align-items: center; justify-content: center; margin-left: auto; color: var(--text-3); border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; text-decoration: none; }
+.tasksContextHead__open:hover, .tasksContextGroup__open:hover { color: var(--accent-hover); border-color: var(--accent-line); }
+.tasksContextHead__count { flex: none; align-self: center; font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tasksContextRow > td { background: var(--bg-inset); }
+.tasksContextRow .tasksContextHead, .tasksContextHead--row { margin: 0; padding: 2px 0; border: 0; background: transparent; }
+
 .tasksActiveFilters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 .tasksActiveFilters__label { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-3); }
 .tasksFilterChip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--accent-line);
