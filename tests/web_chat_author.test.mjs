@@ -206,9 +206,13 @@ test("the signature directly above the final text is the main agent's, after an 
   assert.equal(signature.dataset.authorKey, "grid/coder");
   assert.equal(signature.style.backgroundColor, authorColors("grid/coder").background);
   assert.equal(signature.style.backgroundColor, message.el.find("msg__author").style.backgroundColor);
+  // Бейдж автора теперь живёт в обёртке подписи (там же фактическая модель
+  // хода): обёртка целиком — непосредственно перед финальным текстом.
   const siblings = [...message.el.childNodes];
   const body = message.el.find("msg__body");
-  assert.equal(siblings[siblings.indexOf(signature) + 1], body);
+  const sign = signature.parentNode;
+  assert.equal(sign.classList.contains("msg__finalSign"), true);
+  assert.equal(siblings[siblings.indexOf(sign) + 1], body);
 });
 
 test("an unattributed child replica never takes the main agent's badge, before or after routing", () => {

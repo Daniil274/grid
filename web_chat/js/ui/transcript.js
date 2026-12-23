@@ -175,6 +175,8 @@ export function createTranscript({
    */
   let passGeneration = 0;
   let restoreGeneration = 0;
+  /** Таймер снятия подсветки найденного через поиск сообщения. */
+  let flashTimer = null;
 
   /** The reader's place on screen right now, or null when it cannot be read. */
   const currentPlace = () => {
@@ -481,6 +483,49 @@ export function createTranscript({
       return [...messages.values()].find((handle) => handle.messageId === messageId) ?? null;
     },
 
+    /**
+     * Прокрутить к найденному сообщению, поставить на него фокус и мигнуть
+     * подсветкой. Возвращает false, если такого сообщения в ветке нет
+     * (компакт/удаление/другая ветка) — вызывающий показывает уведомление.
+     */
+    focusMessage(messageId, { flash = true } = {}) {
+      const handle = this.byMessageId(messageId);
+      if (!handle) return false;
+      // Пользовательский переход важнее автоматического следования вниз.
+      pendingReveal = false;
+      settling = 0;
+      restoring = null;
+      landing += 1;
+      scrollFollower.setFollowing(false);
+      const target = handle.el;
+      target.setAttribute("tabindex", "-1");
+      const box = container.getBoundingClientRect?.();
+      const rect = target.getBoundingClientRect?.();
+      if (box && rect) {
+        const center = container.clientHeight ? (container.clientHeight - (rect.height ?? 0)) / 2 : 0;
+        container.scrollTop = Math.max(0, container.scrollTop + (rect.top - box.top) - center);
+      } else {
+        target.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      }
+      try {
+        target.focus?.({ preventScroll: true });
+      } catch {
+        target.focus?.();
+      }
+      if (flash) {
+        if (flashTimer) clearTimeout(flashTimer);
+        target.classList.add("is-flash");
+        flashTimer = setTimeout(() => {
+          target.classList.remove("is-flash");
+          flashTimer = null;
+        }, 1800);
+        // В Node-тестах таймер подсветки не удерживает процесс.
+        flashTimer?.unref?.();
+      }
+      syncJumpButton();
+      return true;
+    },
+
     setSpeechState(id, state) {
       messages.get(id)?.setSpeechState(state);
     },
@@ -576,8 +621,10 @@ export function createTranscript({
             // reload shows the same final time the live timer froze at.
             durationMs: message.duration_ms ?? null,
             // The model that answered, stored with the answer: the chip of
-            // the live "model" frames, shown again after a reload.
+            // the live "model" frames, shown again after a reload. The stored
+            // selection snapshot rides along for the title and final signature.
             answerModel: message.answer_model ?? null,
+            modelSelection: message.model_selection ?? null,
           });
           handle.reasoning?.hydrate(message.trace, {
             loadStep: loadStep && message.id ? (stepId) => loadStep(message.id, stepId) : null,
@@ -627,6 +674,10 @@ export function createTranscript({
       landing += 1;
       passGeneration += 1;
       restoreGeneration += 1;
+      if (flashTimer) {
+        clearTimeout(flashTimer);
+        flashTimer = null;
+      }
       restoring = null;
       settling = 0;
       pendingReveal = false;
@@ -668,7 +719,7 @@ export function createTranscript({
         // Only a stored identity replaces the live one: a turn the server
         // stored without one keeps the author routing already named for it.
         author: stored[index].author ?? undefined, authorKey: stored[index].author_key || undefined,
-        answerModel: stored[index].answer_model ?? null, durationMs: stored[index].duration_ms ?? null,
+        answerModel: stored[index].answer_model ?? null, modelSelection: stored[index].model_selection ?? null, durationMs: stored[index].duration_ms ?? null,
       }));
       return true;
     },

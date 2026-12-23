@@ -25,6 +25,7 @@ import { SettingsDrawer } from "./settings/drawer.js";
 import { createRoutePicker } from "./ui/route-picker.js";
 import { createTargetPicker } from "./ui/target-picker.js";
 import { createComposer } from "./ui/composer.js";
+import { createModelMenu } from "./ui/model-menu.js";
 import { createPolicySwitch } from "./ui/policy-switch.js";
 import { createQueueTray } from "./ui/queue.js";
 import { createConversationList } from "./ui/sidebar.js";
@@ -317,6 +318,9 @@ async function boot() {
     onContinue: () => chat.continueTurn(),
   });
 
+  // Меню модели создаётся ниже; запись звука гасит его через эту ссылку.
+  let modelMenu = null;
+
   // One-shot voice input is *transcribed into the composer*, never sent as raw
   // audio: the reader sees the words, can fix them, and sends the message
   // themselves with Send / Enter. VoiceUI retains its independent continuous
@@ -392,6 +396,7 @@ async function boot() {
       recordingTimer = null;
       if (recording) {
         $("#composer-tools").open = false;
+        modelMenu?.close();
         const started = Date.now();
         const updateTime = () => {
           const seconds = Math.floor((Date.now() - started) / 1000);
@@ -457,10 +462,10 @@ async function boot() {
       await chat.startConversation();
       composer.focus();
     },
-    onSelect: async (contextId) => {
+    onSelect: async (contextId, options = {}) => {
       closeRail();
       try {
-        await chat.openConversation(contextId);
+        await chat.openConversation(contextId, options);
       } catch (error) {
         toast(`Could not load chat: ${error.message}`, { tone: "error" });
       }
@@ -668,6 +673,29 @@ async function boot() {
     },
     { onSaved: reloadRuntime },
   );
+
+  // Меню модели — отдельная кнопка в баре композера рядом с «+»: открывается
+  // без панели вложений, а с ней взаимно исключается (открытие одного
+  // закрывает другое). Постоянная цепочка агента открывается во вкладке
+  // настроек Model chains.
+  modelMenu = createModelMenu({
+    button: $("#model-menu-button"),
+    currentNode: $("#model-menu-current"),
+    container: $("#model-menu"),
+    store,
+    api,
+    onEditChain: ({ systemKey, agentKey }) => {
+      void settings
+        .openModelChains(systemKey, agentKey)
+        .catch((error) => toast(error.message, { tone: "error" }));
+    },
+    onOpen: () => {
+      $("#composer-tools").open = false;
+    },
+  });
+  $("#composer-tools").addEventListener("toggle", () => {
+    if ($("#composer-tools").open) modelMenu.close();
+  });
 
   const personalAgents = new PersonalAgentsDrawer(
     {
@@ -946,6 +974,8 @@ async function boot() {
   const settingsParam = params.get("settings");
   const pinned = params.get("system");
   const conversationParam = params.get("conversation");
+  // Прямая ссылка на сообщение из поиска: /?conversation=<id>&message=<id>.
+  const messageParam = params.get("message");
   const taskParam = params.get("task");
   // ?project=<id>, or the project remembered from last time, is active on a
   // plain visit: the rail filters to it and "New chat" starts in it. A deep
@@ -972,7 +1002,7 @@ async function boot() {
     // chat, position its plan on the task, and clean the URL.
     history.replaceState(null, "", "/");
     if (taskParam) globalThis.GridFocusTask = taskParam;
-    await chat.openConversation(conversationParam);
+    await chat.openConversation(conversationParam, messageParam ? { messageId: messageParam } : undefined);
     // The stored plan arrives asynchronously; tell whatever card holds it.
     if (taskParam) document.dispatchEvent(new CustomEvent("grid:focus-task", { detail: { id: taskParam } }));
     // Focus the project that chat belongs to, so "back from tasks" lands in it.
@@ -982,6 +1012,10 @@ async function boot() {
     setActiveProject(store, opened?.project ?? null);
   } else if (latest) {
     await chat.openConversation(latest.open_id ?? latest.id);
+  } else {
+    // Первый экран без единого чата: пустой разговор открывается сразу,
+    // чтобы настройки модели были доступны до первого сообщения.
+    await chat.startConversation();
   }
 
   // Remember the active project across reloads and mirror it into ?project=.

@@ -489,6 +489,32 @@ async def test_continue_resumes_with_the_agent_that_was_interrupted():
 
 
 @pytest.mark.asyncio
+async def test_continue_after_a_chain_failure_keeps_current_auto_and_pins_no_model():
+    continued = []
+
+    async def continue_agent(agent_key, context_id, **kwargs):
+        continued.append(kwargs)
+        return 'Resumed on the reserve model.'
+
+    space, socket = space_for(AsyncMock(), continue_agent=continue_agent), Socket()
+    manager = space.context_manager()
+    # Ход упал на исчерпанной цепочке (reason=error): упавшая модель не должна
+    # закрепиться за Continue ни как manual override, ни как цепочка-снимок.
+    record_interruption(manager, 'earlier-turn', reason='error')
+    manager.update_context_metadata('ctx', {'routed_system': 's', 'routed_agent': 'a'})
+
+    session = asyncio.create_task(chat_session(space, socket, 'ctx'))
+    await socket.incoming.put('{"action":"continue"}')
+    assert (await socket.event('final_output'))['content'] == 'Resumed on the reserve model.'
+    await socket.event('done')
+    assert len(continued) == 1
+    assert 'model_override' not in continued[0]
+    assert 'chain_override' not in continued[0]
+    await socket.incoming.put(None)
+    await session
+
+
+@pytest.mark.asyncio
 async def test_continue_with_nothing_to_resume_is_refused():
     space, socket = space_for(AsyncMock()), Socket()
     session = asyncio.create_task(chat_session(space, socket, 'ctx'))

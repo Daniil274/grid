@@ -23,6 +23,8 @@ from agents.tracing.processor_interface import TracingExporter
 from agents.tracing.traces import Trace
 from agents.tracing.spans import Span
 
+from core.crypto import CryptoError, EnvelopeCodec, StoreType, decode_text, parse_header
+
 logger = logging.getLogger("grid.timeline")
 
 #: What one span's input or output may hold, in characters. A tool that returns
@@ -65,6 +67,8 @@ CREATE TABLE IF NOT EXISTS traces (
     status        TEXT DEFAULT 'running',
     started_at    TEXT,
     ended_at      TEXT,
+    owner_user_id    TEXT,
+    owner_context_id TEXT,
     created_at    TEXT DEFAULT (datetime('now'))
 );
 
@@ -82,6 +86,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     duration_ms   REAL,
     metadata      TEXT,
     edited_output TEXT,
+    owner_user_id    TEXT,
+    owner_context_id TEXT,
     FOREIGN KEY(trace_id) REFERENCES traces(id)
 );
 
@@ -89,6 +95,11 @@ CREATE INDEX IF NOT EXISTS idx_nodes_trace  ON nodes(trace_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id);
 CREATE INDEX IF NOT EXISTS idx_traces_started ON traces(started_at DESC);
 """
+
+#: Текстовый префикс конверта GRC2; строки без него — legacy plaintext.
+_ENC_PREFIX = "g2:"
+#: Тип хранилища для конвертов timeline (входит в AAD).
+_STORE_TYPE = StoreType.TIMELINE
 
 
 def _now_iso() -> str:
@@ -131,15 +142,89 @@ class ExecutionTracer(TracingExporter):
     Registers as TracingExporter in ImmediateTraceProcessor.
     """
 
-    def __init__(self, db_path: str | Path = _DEFAULT_DB):
+    def __init__(
+        self,
+        db_path: str | Path = _DEFAULT_DB,
+        *,
+        codec: EnvelopeCodec | None = None,
+        user_id: str | None = None,
+        context_id: str | None = None,
+        codec_resolver: Callable[[str, str], EnvelopeCodec | None] | None = None,
+    ):
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        #: Opt-in кодек GRC2; при None поведение полностью прежнее (plaintext).
+        self._codec = codec
+        #: Узкий адаптер для БД с несколькими пользователями: (user, context) -> codec.
+        self._codec_resolver = codec_resolver
+        #: Владелец по умолчанию для новых записей (обязателен при codec).
+        self._owner_user_id = user_id
+        self._owner_context_id = context_id
+        #: Потокобезопасный override владельца для одного export_with_owner.
+        self._owner_local = threading.local()
+        if codec is not None:
+            if not user_id:
+                raise ValueError("user_id is required when codec is provided")
+            if user_id != codec.user_id:
+                raise ValueError("user_id must match codec.user_id")
         self._ws_callbacks: list[Callable[[dict], None]] = []
         #: Finished traces since the last automatic prune, and whether one runs now.
         self._finished = 0
         self._pruning = False
         self._init_db()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Owner / узкий adapter API (интеграция: фабрика/ход задаёт владельца)
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def set_owner(self, user_id: str | None, context_id: str | None) -> None:
+        """Задать владельца по умолчанию для последующих новых записей.
+
+        В шифрованном режиме (codec) owner обязателен: user_id должен совпадать
+        с codec.user_id, context_id — непустой (входит в AAD как scope_id).
+        В legacy/plaintext режиме допустимо None (неатрибутированные записи).
+        """
+        with self._lock:
+            if self._codec is not None:
+                if not user_id or user_id != self._codec.user_id:
+                    raise CryptoError("owner user_id must match codec.user_id")
+                if not context_id:
+                    raise ValueError("owner context_id is required in encrypted mode")
+            self._owner_user_id = user_id
+            self._owner_context_id = context_id
+
+    def get_owner(self) -> tuple[str | None, str | None]:
+        with self._lock:
+            return self._owner_user_id, self._owner_context_id
+
+    def _current_owner(self) -> tuple[str | None, str | None]:
+        """Владелец текущего потока: override export_with_owner или значение по умолчанию."""
+        override = getattr(self._owner_local, "owner", None)
+        if override is not None:
+            return override
+        with self._lock:
+            return self._owner_user_id, self._owner_context_id
+
+    def export_with_owner(
+        self, items: list[Trace | Span[Any]], user_id: str, context_id: str
+    ) -> None:
+        """Узкий adapter API: экспортировать *items* от имени (user_id, context_id).
+
+        Нужен, пока внешний SDK-экспортер не пробрасывает владельца сам: ход
+        вызывает этот метод на время своей работы, не меняя глобальный tracer.
+        """
+        if self._codec is not None:
+            if user_id != self._codec.user_id:
+                raise CryptoError("owner user_id must match codec.user_id")
+            if not context_id:
+                raise ValueError("owner context_id is required in encrypted mode")
+        previous = getattr(self._owner_local, "owner", None)
+        self._owner_local.owner = (user_id, context_id)
+        try:
+            self.export(items)
+        finally:
+            self._owner_local.owner = previous
 
     # ──────────────────────────────────────────────────────────────────────────
     # Public API
@@ -169,7 +254,7 @@ class ExecutionTracer(TracingExporter):
                 """,
                 (limit, offset),
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._decrypt_trace_row(dict(r)) for r in rows]
 
     def get_trace(self, trace_id: str) -> dict | None:
         """Full trace tree: trace + nested nodes."""
@@ -178,13 +263,13 @@ class ExecutionTracer(TracingExporter):
             row = cur.fetchone()
             if not row:
                 return None
-            trace = dict(row)
+            trace = self._decrypt_trace_row(dict(row))
 
             cur2 = conn.execute(
                 "SELECT * FROM nodes WHERE trace_id = ? ORDER BY started_at",
                 (trace_id,),
             )
-            nodes = [dict(r) for r in cur2.fetchall()]
+            nodes = [self._decrypt_node_row(dict(r)) for r in cur2.fetchall()]
 
         trace["nodes"] = self._build_tree(nodes)
         trace["nodes_flat"] = nodes
@@ -193,9 +278,36 @@ class ExecutionTracer(TracingExporter):
     def update_node_output(self, node_id: str, edited_output: str) -> bool:
         """Save the edited output of a node."""
         with self._connect() as conn:
+            stored = edited_output
+            if self._codec is not None:
+                row = conn.execute(
+                    "SELECT edited_output, owner_user_id, owner_context_id"
+                    " FROM nodes WHERE id = ?",
+                    (node_id,),
+                ).fetchone()
+                if row is not None:
+                    user_id, context_id = row["owner_user_id"], row["owner_context_id"]
+                    if not user_id or not context_id:
+                        raise CryptoError("legacy timeline node has no owner for encryption")
+                    stored = self._seal_field(
+                        edited_output,
+                        record_id=node_id,
+                        field="edited_output",
+                        rev=self._next_rev(row["edited_output"]),
+                        user_id=user_id,
+                        context_id=context_id,
+                    )
+            elif edited_output is not None:
+                existing = conn.execute(
+                    "SELECT edited_output FROM nodes WHERE id = ?", (node_id,)
+                ).fetchone()
+                if existing and isinstance(existing["edited_output"], str) and existing[
+                    "edited_output"
+                ].startswith(_ENC_PREFIX):
+                    raise CryptoError("encrypted timeline node requires a codec")
             conn.execute(
                 "UPDATE nodes SET edited_output = ? WHERE id = ?",
-                (edited_output, node_id),
+                (stored, node_id),
             )
         return True
 
@@ -203,7 +315,110 @@ class ExecutionTracer(TracingExporter):
         with self._connect() as conn:
             cur = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,))
             row = cur.fetchone()
-            return dict(row) if row else None
+            return self._decrypt_node_row(dict(row)) if row else None
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Полевое шифрование GRC2 (opt-in) и legacy-чтение
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _codec_for(self, user_id: str | None, context_id: str | None) -> EnvelopeCodec | None:
+        """Кодек для владельца строки; чужой пользователь без резолвера — отказ."""
+        if self._codec_resolver is not None:
+            return self._codec_resolver(user_id or "", context_id or "")
+        if self._codec is not None and user_id == self._codec.user_id:
+            return self._codec
+        return None
+
+    def _seal_field(
+        self,
+        text: str | None,
+        *,
+        record_id: str,
+        field: str,
+        rev: int,
+        user_id: str | None,
+        context_id: str | None,
+    ) -> str | None:
+        """Зашифровать текстовую колонку в ``g2:``-строку (None остаётся None)."""
+        if text is None:
+            return None
+        codec = self._codec
+        if codec is None:
+            return text
+        if not user_id or user_id != codec.user_id:
+            raise CryptoError("owner user_id must match codec.user_id")
+        if not context_id:
+            raise ValueError("owner context_id is required in encrypted mode")
+        return codec.seal_text(
+            store_type=_STORE_TYPE,
+            scope_id=context_id,
+            record_id=record_id,
+            field=field,
+            plaintext=text.encode("utf-8"),
+            rev=rev,
+        )
+
+    @staticmethod
+    def _next_rev(existing: Any) -> int:
+        """Следующая ревизия поля: rev из существующего конверта + 1."""
+        if isinstance(existing, str) and existing.startswith(_ENC_PREFIX):
+            try:
+                return parse_header(decode_text(existing))[0].rev + 1
+            except Exception:  # noqa: BLE001 - повреждённый заголовок: новая ревизия
+                return 1
+        return 1
+
+    def _open_field(
+        self,
+        value: Any,
+        *,
+        user_id: str | None,
+        context_id: str | None,
+        record_id: str,
+        field: str,
+    ) -> Any:
+        """Расшифровать поле GRC2; legacy plaintext (без ``g2:``) вернуть как есть."""
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.startswith(_ENC_PREFIX):
+            return value
+        if not context_id:
+            raise CryptoError("encrypted timeline field has no owner context")
+        codec = self._codec_for(user_id, context_id)
+        if codec is None:
+            raise CryptoError("encrypted timeline field requires a matching codec")
+        raw = codec.open_text(
+            value,
+            store_type=_STORE_TYPE,
+            scope_id=context_id,
+            record_id=record_id,
+            field=field,
+        )
+        return raw.decode("utf-8")
+
+    def _decrypt_trace_row(self, row: dict) -> dict:
+        row["metadata"] = self._open_field(
+            row.get("metadata"),
+            user_id=row.get("owner_user_id"),
+            context_id=row.get("owner_context_id"),
+            record_id=row.get("id") or "",
+            field="metadata",
+        )
+        return row
+
+    def _decrypt_node_row(self, row: dict) -> dict:
+        user_id = row.get("owner_user_id")
+        context_id = row.get("owner_context_id")
+        record_id = row.get("id") or ""
+        for field in ("input_data", "output_data", "metadata", "edited_output"):
+            row[field] = self._open_field(
+                row.get(field),
+                user_id=user_id,
+                context_id=context_id,
+                record_id=record_id,
+                field=field,
+            )
+        return row
 
     # ──────────────────────────────────────────────────────────────────────────
     # Rotation: a timeline keeps the recent past, not every step ever taken
@@ -368,6 +583,12 @@ class ExecutionTracer(TracingExporter):
         trace_id = data.get("id") or ""
         if not trace_id:
             return
+        owner_user, owner_ctx = self._current_owner()
+        if self._codec is not None:
+            if not owner_user or owner_user != self._codec.user_id:
+                raise CryptoError("owner user_id must match codec.user_id")
+            if not owner_ctx:
+                raise ValueError("owner context_id is required in encrypted mode")
         row = {
             "id": trace_id,
             "workflow_name": data.get("workflow_name"),
@@ -376,26 +597,53 @@ class ExecutionTracer(TracingExporter):
             "started_at": data.get("started_at") or _now_iso(),
             "ended_at": data.get("ended_at"),
             "status": "completed" if data.get("ended_at") else "running",
+            "owner_user_id": owner_user,
+            "owner_context_id": owner_ctx,
         }
+        stored = dict(row)
 
         with self._connect() as conn:
+            if self._codec is not None:
+                existing = conn.execute(
+                    "SELECT metadata, owner_user_id, owner_context_id FROM traces WHERE id = ?",
+                    (trace_id,),
+                ).fetchone()
+                existing_meta = None
+                if existing is not None:
+                    if existing["owner_user_id"] not in (None, owner_user) or existing[
+                        "owner_context_id"
+                    ] not in (None, owner_ctx):
+                        raise CryptoError("trace belongs to another owner")
+                    existing_meta = existing["metadata"]
+                stored["metadata"] = self._seal_field(
+                    row["metadata"],
+                    record_id=trace_id,
+                    field="metadata",
+                    rev=self._next_rev(existing_meta),
+                    user_id=owner_user,
+                    context_id=owner_ctx,
+                )
             cur = conn.execute(
                 """
                 UPDATE traces SET
                     ended_at = :ended_at,
                     status   = :status,
-                    metadata = COALESCE(:metadata, metadata)
+                    metadata = COALESCE(:metadata, metadata),
+                    owner_user_id = COALESCE(:owner_user_id, owner_user_id),
+                    owner_context_id = COALESCE(:owner_context_id, owner_context_id)
                 WHERE id = :id
                 """,
-                row,
+                stored,
             )
             if cur.rowcount == 0:
                 conn.execute(
                     """
-                    INSERT INTO traces (id, workflow_name, group_id, metadata, started_at, ended_at, status)
-                    VALUES (:id, :workflow_name, :group_id, :metadata, :started_at, :ended_at, :status)
+                    INSERT INTO traces (id, workflow_name, group_id, metadata, started_at, ended_at,
+                                        status, owner_user_id, owner_context_id)
+                    VALUES (:id, :workflow_name, :group_id, :metadata, :started_at, :ended_at,
+                            :status, :owner_user_id, :owner_context_id)
                     """,
-                    row,
+                    stored,
                 )
 
         self._notify_ws({"event": "trace_update", "trace": row})
@@ -477,8 +725,44 @@ class ExecutionTracer(TracingExporter):
             "status": "completed" if ended_at else "running",
             "metadata": _dumps(metadata) if metadata else None,
         }
+        owner_user, owner_ctx = self._current_owner()
+        if self._codec is not None:
+            if not owner_user or owner_user != self._codec.user_id:
+                raise CryptoError("owner user_id must match codec.user_id")
+            if not owner_ctx:
+                raise ValueError("owner context_id is required in encrypted mode")
+        row["owner_user_id"] = owner_user
+        row["owner_context_id"] = owner_ctx
+        stored = dict(row)
 
         with self._connect() as conn:
+            if self._codec is not None:
+                existing = conn.execute(
+                    "SELECT input_data, output_data, metadata, owner_user_id, owner_context_id"
+                    " FROM nodes WHERE id = ?",
+                    (span_id,),
+                ).fetchone()
+                if existing is not None:
+                    if existing["owner_user_id"] not in (None, owner_user) or existing[
+                        "owner_context_id"
+                    ] not in (None, owner_ctx):
+                        raise CryptoError("node belongs to another owner")
+                    existing_values = {
+                        "input_data": existing["input_data"],
+                        "output_data": existing["output_data"],
+                        "metadata": existing["metadata"],
+                    }
+                else:
+                    existing_values = {}
+                for field in ("input_data", "output_data", "metadata"):
+                    stored[field] = self._seal_field(
+                        row[field],
+                        record_id=span_id,
+                        field=field,
+                        rev=self._next_rev(existing_values.get(field)),
+                        user_id=owner_user,
+                        context_id=owner_ctx,
+                    )
             cur = conn.execute(
                 """
                 UPDATE nodes SET
@@ -488,20 +772,24 @@ class ExecutionTracer(TracingExporter):
                     duration_ms = :duration_ms,
                     status      = :status,
                     output_data = COALESCE(:output_data, output_data),
-                    metadata    = COALESCE(:metadata, metadata)
+                    metadata    = COALESCE(:metadata, metadata),
+                    owner_user_id = COALESCE(:owner_user_id, owner_user_id),
+                    owner_context_id = COALESCE(:owner_context_id, owner_context_id)
                 WHERE id = :id
                 """,
-                row,
+                stored,
             )
             if cur.rowcount == 0:
                 conn.execute(
                     """
                     INSERT INTO nodes (id, trace_id, parent_id, node_type, name, input_data, output_data,
-                                       started_at, ended_at, duration_ms, status, metadata)
+                                       started_at, ended_at, duration_ms, status, metadata,
+                                       owner_user_id, owner_context_id)
                     VALUES (:id, :trace_id, :parent_id, :node_type, :name, :input_data, :output_data,
-                            :started_at, :ended_at, :duration_ms, :status, :metadata)
+                            :started_at, :ended_at, :duration_ms, :status, :metadata,
+                            :owner_user_id, :owner_context_id)
                     """,
-                    row,
+                    stored,
                 )
 
         self._notify_ws({"event": "node_update", "node": row})
@@ -524,6 +812,16 @@ class ExecutionTracer(TracingExporter):
             fresh.close()
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            # Политика legacy: старые БД получают NULL-владельца (plaintext),
+            # новые шифрованные записи всегда несут owner_user_id/context_id.
+            for table in ("traces", "nodes"):
+                columns = {
+                    row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if "owner_user_id" not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN owner_user_id TEXT")
+                if "owner_context_id" not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN owner_context_id TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
@@ -559,9 +857,9 @@ class ExecutionTracer(TracingExporter):
 _tracer: ExecutionTracer | None = None
 
 
-def get_tracer(db_path: str | Path = _DEFAULT_DB) -> ExecutionTracer:
+def get_tracer(db_path: str | Path = _DEFAULT_DB, **kwargs: Any) -> ExecutionTracer:
     """Returns (or creates) the global ExecutionTracer instance."""
     global _tracer
     if _tracer is None:
-        _tracer = ExecutionTracer(db_path)
+        _tracer = ExecutionTracer(db_path, **kwargs)
     return _tracer

@@ -145,3 +145,55 @@ async def test_init_tools_the_model_orchestrator_asked_for_are_not_set_up_calls(
     assert not row.get("startup")
     assert row.get("subtitle") != "set-up step"
     assert row.get("generation_id") == "g7"
+
+
+class _SpyObserver:
+    """Collects host call ids without drawing a trace."""
+
+    def __init__(self):
+        self.started = []
+        self.finished = []
+
+    def tool_call_started(self, agent_key, tool_name, params=None, *, startup=False, call_id=None):
+        self.started.append((tool_name, call_id, startup))
+
+    def tool_call_finished(self, agent_key, tool_name, output="", *, call_id=None):
+        self.finished.append((tool_name, call_id))
+
+
+async def test_two_parallel_init_tools_share_run_id_and_name_but_not_call_id():
+    """Two executors with the same run_id, tool and bead shape get distinct ids."""
+    import asyncio
+
+    blocked_a = json.dumps(
+        {"status": "blocked", "rule": "review_timeout", "next_step": "ask for A"}
+    )
+    blocked_b = json.dumps(
+        {"status": "blocked", "rule": "review_timeout", "next_step": "ask for B"}
+    )
+    factory_a, tools_a = make_factory({"beads_update": blocked_a})
+    factory_b, tools_b = make_factory({"beads_update": blocked_b})
+    factory_a.config = SimpleNamespace(get_working_directory=lambda: ".")
+    factory_b.config = SimpleNamespace(get_working_directory=lambda: ".")
+    spy_a, spy_b = _SpyObserver(), _SpyObserver()
+    # Same run id and same tool name: only the per-call identity separates them.
+    ctx_a = SimpleNamespace(stream_observer=spy_a, run_id="run-same")
+    ctx_b = SimpleNamespace(stream_observer=spy_b, run_id="run-same")
+
+    info_a, info_b = await asyncio.gather(
+        factory_a._execute_init_tools(
+            [{"name": "beads_update", "parameters": {"id": "bead-a", "claim": True}}],
+            tools_a, ctx_a,
+        ),
+        factory_b._execute_init_tools(
+            [{"name": "beads_update", "parameters": {"id": "bead-b", "claim": True}}],
+            tools_b, ctx_b,
+        ),
+    )
+
+    (call_a,), (call_b,) = spy_a.started, spy_b.started
+    assert call_a[1] != call_b[1] and call_a[1] and call_b[1]
+    assert spy_a.finished == [("beads_update", call_a[1])]
+    assert spy_b.finished == [("beads_update", call_b[1])]
+    assert "review_timeout" in info_a.failure_report("init_tools")
+    assert "review_timeout" in info_b.failure_report("init_tools")

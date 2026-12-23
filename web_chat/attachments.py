@@ -208,7 +208,13 @@ def _download_url(path: str, context: Optional[str]) -> str:
     return f"{url}?context={quote(str(context), safe='')}"
 
 
-def save_images(images: Sequence[Any], workspace: Path, context: Optional[str] = None) -> List[dict[str, Any]]:
+def save_images(
+    images: Sequence[Any],
+    workspace: Path,
+    context: Optional[str] = None,
+    *,
+    cold_store: Any = None,
+) -> List[dict[str, Any]]:
     """Write *images* into ``<workspace>/uploads``; how to link them.
 
     Each image is kept as the bytes the user sent (a :class:`ImageAttachment`'s
@@ -220,6 +226,11 @@ def save_images(images: Sequence[Any], workspace: Path, context: Optional[str] =
     server runs as root (as uploads there are). Returns, per image, its path
     relative to the workspace, its name and the download URL of *context* the
     agent and the page use; blocking file work, so call it off the event loop.
+
+    *cold_store* (opt-in) — объект :class:`web_chat.uploads.ColdBlobStore` для
+    архивной зашифрованной копии вне живого workspace. Живой файл в
+    ``uploads/`` остаётся plaintext-by-design; в холодном хранилище
+    создаётся только ciphertext (никаких plaintext data-URL дублей).
     """
 
     if not images:
@@ -247,15 +258,37 @@ def save_images(images: Sequence[Any], workspace: Path, context: Optional[str] =
                     pass
                 raise
             path = f"{uploads.prefix}/{name}" if uploads.prefix else name
-            saved.append(
-                {
-                    "path": path,
-                    "name": name,
-                    "url": _download_url(path, context),
-                    "bytes": len(data),
-                    "type": mime,
-                }
-            )
+            entry: dict[str, Any] = {
+                "path": path,
+                "name": name,
+                "url": _download_url(path, context),
+                "bytes": len(data),
+                "type": mime,
+            }
+            if cold_store is not None:
+                # Opt-in: зашифрованная архивная копия вне живого workspace.
+                blob_id = f"attachment/{context or 'chat'}/{name}"
+                try:
+                    cold_store.put_bytes(blob_id, data)
+                except BaseException:
+                    try:
+                        uploads.unlink(name)
+                    except OSError:
+                        pass
+                    # Откатываем уже записанные вложения этого вызова.
+                    for earlier in saved:
+                        try:
+                            uploads.unlink(earlier["name"])
+                        except OSError:
+                            pass
+                        if earlier.get("cold_blob"):
+                            try:
+                                cold_store.delete(earlier["cold_blob"])
+                            except Exception:
+                                pass
+                    raise
+                entry["cold_blob"] = blob_id
+            saved.append(entry)
     return saved
 
 

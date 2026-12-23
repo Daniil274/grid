@@ -187,6 +187,7 @@ class ContextManager:
         max_hot_chats: int = MAX_HOT_CHATS,
         hot_chat_seconds: float = HOT_CHAT_SECONDS,
         busy_probe: Optional[Callable[[str], bool]] = None,
+        listener: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ):
         """
         Initialize context manager.
@@ -207,6 +208,9 @@ class ContextManager:
             hot_chat_seconds: How long an unused conversation may stay parsed
             busy_probe: Asked whether a turn holds a conversation, so evict() never
                 lets go of the chat it is working in (web_chat.turns.is_busy)
+            listener: Optional ``(event, payload) -> None`` sink called after a
+                successful write/delete/metadata change (used by web_chat.search).
+                It must be quick and non-throwing; errors are logged and ignored.
         """
         self.max_history = max_history
         self.persist_path = Path(persist_path) if persist_path else None
@@ -242,6 +246,8 @@ class ContextManager:
         # keep their owner alive, and an unloaded space must be able to go.
         self._atexit_cb: Optional[Callable[[], None]] = None
         self._closed = False
+        #: Необязательный атомарный слушатель изменений (без импорта web_chat здесь).
+        self._listener = listener
         # One closer at a time: close() saves, joins and unregisters, and a
         # second call must find the work already done.
         self._close_lock = Lock()
@@ -275,9 +281,17 @@ class ContextManager:
         # Load from persistence if available (but don't auto-activate old contexts)
         if self.store is not None:
             if self._catalog is None:
-                self._catalog = ContextCatalog(catalog_path(self.store.directory))
+                # Кодек берём у самого store: protected-store не должен
+                # порождать plaintext-каталог по умолчанию (fail-closed).
+                self._catalog = ContextCatalog(
+                    catalog_path(self.store.directory),
+                    codec=getattr(self.store, "envelope_codec", None),
+                )
         if self.store is not None and self.store.exists:
             self._load_from_store()
+            # Хвосты прошлого переноса single-file в protected-режиме не
+            # должны оставаться plaintext-копиями рядом с GRC2-стором.
+            self._retire_plaintext_persist_files()
         elif self.persist_path and self.persist_path.exists():
             self._load_from_file(auto_activate=False, normalize_and_save=not self.read_only and self.store is None)
             if self.store is not None and not self.read_only and self._contexts:
@@ -312,6 +326,20 @@ class ContextManager:
                 self.read_only,
                 len(self._contexts),
             )
+
+    def set_listener(self, listener: Optional[Callable[[str, Dict[str, Any]], None]]) -> None:
+        """Подключить слушатель изменений (search-индексатор); None — отключить."""
+        self._listener = listener
+
+    def _notify(self, event: str, **payload: Any) -> None:
+        """Уведомить слушателя; его ошибки не должны ломать сохранение чата."""
+        listener = self._listener
+        if listener is None:
+            return
+        try:
+            listener(event, payload)
+        except Exception:  # noqa: BLE001 - поиск производный, чат важнее
+            logger.warning("Conversation listener failed on %s", event, exc_info=True)
 
     def _generate_context_id(self) -> str:
         """Generate a short identifier for a context session."""
@@ -1368,8 +1396,10 @@ class ContextManager:
 
     def replace_conversation_history(self, messages: List[ContextMessage]) -> None:
         """Replace this task's conversation history with a new message list."""
+        context_id: Optional[str] = None
         try:
             with safe_lock(self._lock, timeout=5.0):
+                context_id = self._target_id()
                 conversation = self._conversation_history
                 conversation[:] = messages
                 self._touch()
@@ -1377,6 +1407,8 @@ class ContextManager:
         except ContextError as exc:
             logger.error("Lock timeout in replace_conversation_history", exc_info=exc)
             raise
+        if context_id:
+            self._notify("history_replaced", context_id=context_id)
 
     def add_execution(self, execution: AgentExecution, *, context_id: Optional[str] = None) -> None:
         """Add agent execution to the history of *context_id*, by default this task's."""
@@ -1717,7 +1749,8 @@ class ContextManager:
             self._contexts[context_id]["metadata"].update(updates)
             self._mark_metadata_changed(context_id)
             self._request_save()
-            return True
+        self._notify("metadata_changed", context_id=context_id)
+        return True
 
     def ensure_context(self, context_id: str) -> None:
         """Create *context_id* if it does not exist, without activating it."""
@@ -1762,7 +1795,9 @@ class ContextManager:
                 else:
                     self._current_context_id = None
             self._save_to_file()
-            return True
+        # Синхронно уведомляем поиск после снятия lock (удаление индекса до ответа).
+        self._notify("deleted", context_ids=[context_id])
+        return True
 
     def update_last_message_metadata(
         self,
@@ -3089,6 +3124,7 @@ class ContextManager:
             if snapshot is None:
                 self.store.remove(context_id)
                 self._forget_catalog_rows([context_id])
+                self._notify("deleted", context_ids=[context_id])
                 continue
             with self._parts_lock:
                 if self._versions.get(context_id, 0) != version:
@@ -3099,6 +3135,7 @@ class ContextManager:
             # What was written stays encoded for the hot conversations only
             # (see _settle_parts); the rest of the space is the store's to hold.
             self._settle_parts(context_id, version, parts)
+            self._notify("saved", context_id=context_id, version=version)
         self.store.set_manifest(self._store_manifest())
 
     def _settle_parts(self, context_id: str, version: int, parts: Optional[Dict[str, str]] = None) -> None:
@@ -3157,6 +3194,7 @@ class ContextManager:
                     self._forget_catalog_rows([context_id])
                     with self._parts_lock:
                         self._parts.pop(context_id, None)
+                    self._notify("deleted", context_ids=[context_id])
                     continue
                 with self._parts_lock:
                     version = self._versions.get(context_id, 0)
@@ -3164,6 +3202,7 @@ class ContextManager:
                 # Written at this version: a snapshot taken before this save is
                 # stale, and only the hot conversations keep their parts.
                 self._settle_parts(context_id, version)
+                self._notify("saved", context_id=context_id, version=version)
             self._dirty.difference_update(ready)
             self.store.set_manifest(self._store_manifest())
             with self._save_cond:
@@ -3260,12 +3299,130 @@ class ContextManager:
         keep that file aside: from now on the store is the record."""
         self._dirty = set(self._contexts)
         self.save(strict=True)
+        if getattr(self.store, "envelope_codec", None) is not None:
+            # Protected-режим: plaintext single-file нельзя оставлять копией.
+            # Пишем GRC2-стор, проверяем покрытие, затем атомарно убираем
+            # plaintext в *.migrating и удаляем только после контрольной
+            # проверки; обрыв до удаления подчищается при следующем старте
+            # (_retire_plaintext_persist_files).
+            self._finish_protected_move()
+            return
         kept = self.persist_path.with_name(f"{self.persist_path.name}.migrated-{datetime.now():%Y%m%d-%H%M%S}")
         os.replace(self.persist_path, kept)
         logger.info(
             "Moved %d conversation(s) into %s; the old file is kept as %s",
             len(self._contexts), self.store.directory, kept.name,
         )
+
+    def _fsync_persist_directory(self) -> None:
+        """Синхронизировать каталог persist_path после rename/unlink."""
+        if os.name != "posix":
+            return
+        try:
+            descriptor = os.open(self.persist_path.parent, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+
+    def _finish_protected_move(self) -> None:
+        """Убрать plaintext single-file после проверенной записи GRC2-стора."""
+        expected = set(self._contexts)
+        stored = self.store.ids()
+        missing = expected - stored
+        if missing:
+            raise StoreError(
+                f"protected store {self.store.directory} is missing {len(missing)} "
+                f"conversation(s) after save (first: {sorted(missing)[0]}); "
+                "legacy plaintext file is kept"
+            )
+        staged = self.persist_path.with_name(self.persist_path.name + ".migrating")
+        os.replace(self.persist_path, staged)
+        self._fsync_persist_directory()
+        if not expected.issubset(self.store.ids()):
+            # Не удаляем единственную копию до подтверждения: staged останется
+            # и будет обработан на следующем старте/миграции.
+            raise StoreError(
+                "conversation store lost data during protected move; "
+                f"legacy plaintext kept as {staged.name}"
+            )
+        try:
+            staged.unlink()
+        except OSError:
+            logger.warning("Could not remove staged legacy plaintext file %s", staged.name)
+            raise
+        self._fsync_persist_directory()
+        logger.info(
+            "Moved %d conversation(s) into %s; legacy plaintext file removed",
+            len(self._contexts), self.store.directory,
+        )
+
+    def _retire_plaintext_persist_files(self) -> None:
+        """Удалить plaintext-хвосты single-file, если GRC2-стор их уже покрывает.
+
+        Речь только о protected-сторе: legacy-режим по-прежнему хранит
+        ``conversations.json.migrated-*`` как страховку. Файл, чьи чаты не
+        подтверждены в store, не удаляется.
+        """
+        if getattr(self.store, "envelope_codec", None) is None or not self.persist_path:
+            return
+        name = self.persist_path.name
+        candidates = []
+        if self.persist_path.is_file() and not self.persist_path.is_symlink():
+            candidates.append(self.persist_path)
+        for pattern in (f"{name}.migrated-*", f"{name}.migrating"):
+            candidates.extend(
+                path for path in sorted(self.persist_path.parent.glob(pattern))
+                if path.is_file() and not path.is_symlink()
+            )
+        if not candidates:
+            return
+        stored = self.store.ids()
+        for path in candidates:
+            ids = self._legacy_persist_ids(path)
+            if ids is None:
+                logger.warning(
+                    "Legacy plaintext file %s cannot be parsed; left in place", path.name
+                )
+                continue
+            if not ids.issubset(stored):
+                logger.error(
+                    "Legacy plaintext file %s holds conversations missing from the "
+                    "store (missing: %d); left in place",
+                    path.name, len(ids - stored),
+                )
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                logger.warning("Could not remove legacy plaintext file %s", path.name)
+                continue
+            self._fsync_persist_directory()
+            logger.info(
+                "Removed legacy plaintext file %s: its %d conversation(s) are GRC2 in the store",
+                path.name, len(ids),
+            )
+
+    @staticmethod
+    def _legacy_persist_ids(path: Path) -> Optional[set]:
+        """Id чатов из single-file JSON; None, если файл не разобрать."""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        contexts = data.get("contexts")
+        if isinstance(contexts, dict):
+            return {str(key) for key in contexts}
+        context_id = data.get("context_id")
+        if isinstance(context_id, str) and context_id:
+            return {context_id}
+        return None
 
     def _bucket_from(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """A context bucket from its stored JSON."""

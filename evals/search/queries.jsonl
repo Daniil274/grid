@@ -1,0 +1,146 @@
+{"id": "u1-q001", "user": "u1", "query": "автозапуск сервиса systemd", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-systemd-u1"]}
+{"id": "u1-q002", "user": "u1", "query": "docker build cache", "lang": "en", "type": "ru_lexical", "expected_message_ids": ["u1-docker-u1"]}
+{"id": "u1-q003", "user": "u1", "query": "борщ свёкла капуста", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-borscht-a1"]}
+{"id": "u1-q004", "user": "u1", "query": "поход палатка аптечка", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-hiking-a1"]}
+{"id": "u1-q005", "user": "u1", "query": "конфликт git merge", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-git-u1"]}
+{"id": "u1-q006", "user": "u1", "query": "прокси сертификат dns", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-dns-a1"]}
+{"id": "u1-q007", "user": "u1", "query": "p95 задержки алерт prometheus", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-metrics-u1"]}
+{"id": "u1-q008", "user": "u1", "query": "css grid сайдбар", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-css-u1"]}
+{"id": "u1-q009", "user": "u1", "query": "snapshot восстановить диск", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-backup-u1"]}
+{"id": "u1-q010", "user": "u1", "query": "smtp логин пароль порт", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-email-a1"]}
+{"id": "u1-q011", "user": "u1", "query": "eacces chown права каталог", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-eacces-a1"]}
+{"id": "u1-q012", "user": "u1", "query": "vacuum full блокировка таблица", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u1-pg-a1"]}
+{"id": "u1-q013", "user": "u1", "query": "кошками коты пледы", "lang": "ru", "type": "morphology", "expected_message_ids": ["u1-cats-a1"]}
+{"id": "u1-q014", "user": "u1", "query": "сервисами автозапуском", "lang": "ru", "type": "morphology", "expected_message_ids": ["u1-systemd-u1"]}
+{"id": "u1-q015", "user": "u1", "query": "борща свёклы", "lang": "ru", "type": "morphology", "expected_message_ids": ["u1-borscht-a1"]}
+{"id": "u1-q016", "user": "u1", "query": "ошибками доступа каталогами", "lang": "ru", "type": "morphology", "expected_message_ids": ["u1-eacces-a1"]}
+{"id": "u1-q017", "user": "u1", "query": "таблицами блокировками", "lang": "ru", "type": "morphology", "expected_message_ids": ["u1-pg-a1"]}
+{"id": "u1-q018", "user": "u1", "query": "историей диалогами сводками", "lang": "ru", "type": "morphology", "expected_message_ids": ["u1-compact-a1"]}
+{"id": "u1-q019", "user": "u1", "query": "конфликтами слияниями", "lang": "ru", "type": "morphology", "expected_message_ids": ["u1-git-a1"]}
+{"id": "u1-q020", "user": "u1", "query": "задержками метриками", "lang": "ru", "type": "morphology", "expected_message_ids": ["u1-metrics-u1"]}
+{"id": "u1-q021", "user": "u1", "query": "письмами логинами паролями", "lang": "ru", "type": "morphology", "expected_message_ids": ["u1-email-a1"]}
+{"id": "u1-q022", "user": "u1", "query": "pytest fixtures yield setup", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u1-pytest-a1"]}
+{"id": "u1-q023", "user": "u1", "query": "embeddings semantic cache", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u1-cache-a1"]}
+{"id": "u1-q024", "user": "u1", "query": "cat blanket scent territory", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u1-encats-a1"]}
+{"id": "u1-q025", "user": "u1", "query": "docker prune cache layers", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u1-docker-a1"]}
+{"id": "u1-q026", "user": "u1", "query": "vacuum full table locks", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u1-pg-a1"]}
+{"id": "u1-q027", "user": "u1", "query": "dns proxy tls certificate", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u1-dns-a1"]}
+{"id": "u1-q028", "user": "u1", "query": "prometheus alert latency p95", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u1-metrics-u1"]}
+{"id": "u1-q029", "user": "u1", "query": "css grid overflow z-index", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u1-css-a1"]}
+{"id": "u1-q030", "user": "u1", "query": "feline kneading scent glands", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u1-encats-a1"]}
+{"id": "u1-q031", "user": "u1", "query": "почему кошки мнут одеяло инстинкт котят", "lang": "ru", "type": "cross_lingual", "expected_message_ids": ["u1-encats-u1"]}
+{"id": "u1-q032", "user": "u1", "query": "семантический кэш хранит эмбеддинги запросов", "lang": "ru", "type": "cross_lingual", "expected_message_ids": ["u1-cache-u1"]}
+{"id": "u1-q033", "user": "u1", "query": "удалить слои кэша сборки docker", "lang": "ru", "type": "cross_lingual", "expected_message_ids": ["u1-docker-u1"]}
+{"id": "u1-q034", "user": "u1", "query": "enable daemon on boot", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u1-systemd-a1"]}
+{"id": "u1-q035", "user": "u1", "query": "how does compaction shrink conversation history", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u1-compact-u1"]}
+{"id": "u1-q036", "user": "u1", "query": "how to restore data from disk snapshot", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u1-backup-u1"]}
+{"id": "u1-q037", "user": "u1", "query": "как фикстуры pytest делят setup", "lang": "ru", "type": "cross_lingual", "expected_message_ids": ["u1-pytest-u1"]}
+{"id": "u1-q038", "user": "u1", "query": "почему питомец спит на ноутбуке", "lang": "ru", "type": "semantic", "expected_message_ids": ["u1-cats-u1"]}
+{"id": "u1-q039", "user": "u1", "query": "как уменьшить длинную переписку перед отправкой в модель", "lang": "ru", "type": "semantic", "expected_message_ids": ["u1-compact-a1"]}
+{"id": "u1-q040", "user": "u1", "query": "reuse vectors of previous questions to skip model call", "lang": "en", "type": "semantic", "expected_message_ids": ["u1-cache-a1"]}
+{"id": "u1-q041", "user": "u1", "query": "как вернуть файлы из точки восстановления", "lang": "ru", "type": "semantic", "expected_message_ids": ["u1-backup-a1"]}
+{"id": "u1-q042", "user": "u1", "query": "как отслеживать высокую задержку запросов", "lang": "ru", "type": "semantic", "expected_message_ids": ["u1-metrics-u1"]}
+{"id": "u1-q043", "user": "u1", "query": "почему сервер не может записать файл в каталог", "lang": "ru", "type": "semantic", "expected_message_ids": ["u1-eacces-u1"]}
+{"id": "u1-q044", "user": "u1", "query": "как разрешить конфликт версий при слиянии кода", "lang": "ru", "type": "semantic", "expected_message_ids": ["u1-git-a1"]}
+{"id": "u1-q045", "user": "u1", "query": "почему питомец ищет тёплое место рядом с хозяином", "lang": "ru", "type": "semantic", "expected_message_ids": ["u1-cats-a1"]}
+{"id": "u1-q046", "user": "u1", "query": "prj-dcba1234", "lang": "ru", "type": "exact_id", "expected_message_ids": ["u1-ids-u1"]}
+{"id": "u1-q047", "user": "u1", "query": "/var/log/grid/web.log", "lang": "ru", "type": "exact_id", "expected_message_ids": ["u1-ids-u1"]}
+{"id": "u1-q048", "user": "u1", "query": "EACCES", "lang": "ru", "type": "exact_id", "expected_message_ids": ["u1-eacces-u1"]}
+{"id": "u1-q049", "user": "u1", "query": "grid-web-chat.service", "lang": "ru", "type": "exact_id", "expected_message_ids": ["u1-systemd-a1"]}
+{"id": "u1-q050", "user": "u1", "query": "reconcile_indexes_v7", "lang": "ru", "type": "exact_id", "expected_message_ids": ["u1-long-a1"]}
+{"id": "u1-q051", "user": "u1", "query": "скрипт миграции", "lang": "ru", "type": "long_message", "expected_message_ids": ["u1-long-a1"]}
+{"id": "u1-q052", "user": "u1", "query": "дедлайн 10 января основной ветке", "lang": "ru", "type": "branch", "expected_message_ids": ["u1-branch-root-only-a1"]}
+{"id": "u1-q053", "user": "u1", "query": "альтернативная ветка релиз 15 февраля", "lang": "ru", "type": "branch", "expected_message_ids": ["u1-branch-alt-only-a1"]}
+{"id": "u1-q054", "user": "u1", "query": "smoke-тесты проверка бэкапа релиз", "lang": "ru", "type": "branch", "expected_message_ids": ["u1-branch-shared-a1"]}
+{"id": "u1-q055", "user": "u1", "query": "кошки", "lang": "ru", "type": "filter_project", "expected_message_ids": ["u1-cats-u1"], "filters": {"project_id": "prj-u1-pets"}}
+{"id": "u1-q056", "user": "u1", "query": "борщ рецепт", "lang": "ru", "type": "filter_project", "expected_message_ids": ["u1-borscht-u1"], "filters": {"project_id": "prj-u1-life"}}
+{"id": "u1-q057", "user": "u1", "query": "smtp", "lang": "ru", "type": "filter_project", "expected_message_ids": ["u1-email-u1"], "filters": {"project_id": "prj-u1-life"}}
+{"id": "u1-q058", "user": "u1", "query": "конфликт merge", "lang": "ru", "type": "filter_agent", "expected_message_ids": ["u1-git-u1"], "filters": {"agent_key": "coder"}}
+{"id": "u1-q059", "user": "u1", "query": "snapshot", "lang": "ru", "type": "filter_agent", "expected_message_ids": ["u1-backup-u1"], "filters": {"agent_key": "ops"}}
+{"id": "u1-q060", "user": "u1", "query": "docker", "lang": "en", "type": "negative_filter", "expected_message_ids": [], "filters": {"date_from": "2026-01-02"}}
+{"id": "u1-q061", "user": "u1", "query": "docker", "lang": "en", "type": "filter_date", "expected_message_ids": ["u1-docker-u1"], "filters": {"date_from": "2025-12-31", "date_to": "2026-01-31"}}
+{"id": "u1-q062", "user": "u1", "query": "15 февраля", "lang": "ru", "type": "filter_date", "expected_message_ids": ["u1-branch-alt-only-a1"], "filters": {"date_from": "2026-01-24"}}
+{"id": "u1-q063", "user": "u1", "query": "postgres", "lang": "ru", "type": "filter_combined", "expected_message_ids": ["u1-pg-u1"], "filters": {"project_id": "prj-u1-dev", "agent_key": "coder"}}
+{"id": "u1-q064", "user": "u1", "query": "борщ", "lang": "ru", "type": "negative_filter", "expected_message_ids": [], "filters": {"project_id": "prj-u1-ops"}}
+{"id": "u1-q065", "user": "u1", "query": "космический корабль на Марсе", "lang": "ru", "type": "negative", "expected_message_ids": []}
+{"id": "u1-q066", "user": "u1", "query": "banana quantum teleport", "lang": "en", "type": "negative", "expected_message_ids": []}
+{"id": "u1-q067", "user": "u1", "query": "плов с бараниной и зирой", "lang": "ru", "type": "negative", "expected_message_ids": []}
+{"id": "u1-q068", "user": "u1", "query": "kubernetes ingress controller", "lang": "en", "type": "negative", "expected_message_ids": []}
+{"id": "u1-q069", "user": "u1", "query": "zxqv-u1-9876", "lang": "ru", "type": "negative_deleted", "expected_message_ids": []}
+{"id": "u1-q070", "user": "u1", "query": "tool-noise-u1-42", "lang": "en", "type": "negative_tool_noise", "expected_message_ids": []}
+{"id": "u1-q071", "user": "u1", "query": "marker-zxqk-u1-99", "lang": "ru", "type": "negative_tool_noise", "expected_message_ids": []}
+{"id": "u1-q073", "user": "u1", "query": "a1b2c3d4", "lang": "ru", "type": "negative_other_user", "expected_message_ids": []}
+{"id": "u2-q001", "user": "u2", "query": "postgres explain analyze", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-pg-u1"]}
+{"id": "u2-q002", "user": "u2", "query": "docker network сервисные имена", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-compose-a1"]}
+{"id": "u2-q003", "user": "u2", "query": "systemd timer расписание", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-timer-u1"]}
+{"id": "u2-q004", "user": "u2", "query": "python asyncio taskgroup", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-async-u1"]}
+{"id": "u2-q005", "user": "u2", "query": "pytest parametrize декоратор", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-param-a1"]}
+{"id": "u2-q006", "user": "u2", "query": "ssh-keygen authorized_keys публичный ключ", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-ssh-a1"]}
+{"id": "u2-q007", "user": "u2", "query": "oauth подпись issuer exp", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-oauth-a1"]}
+{"id": "u2-q008", "user": "u2", "query": "raid резервное копирование", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-raid-u1"]}
+{"id": "u2-q009", "user": "u2", "query": "пятницу приглашение календаре", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-cal-a1"]}
+{"id": "u2-q010", "user": "u2", "query": "поход горы зимой", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-travel-u1"]}
+{"id": "u2-q011", "user": "u2", "query": "тыква бульон блендер", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-recipe-a1"]}
+{"id": "u2-q012", "user": "u2", "query": "useeffect usememo зависимости", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-react-a1"]}
+{"id": "u2-q013", "user": "u2", "query": "git reflog reset HEAD", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-rebase-a1"]}
+{"id": "u2-q014", "user": "u2", "query": "histogram_quantile alert grafana", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-graf-a1"]}
+{"id": "u2-q015", "user": "u2", "query": "ttl resolver кэшируют записи", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-dns-a1"]}
+{"id": "u2-q016", "user": "u2", "query": "ticket prj-a1b2c3d4 config.yaml", "lang": "en", "type": "ru_lexical", "expected_message_ids": ["u2-ids-u1"]}
+{"id": "u2-q017", "user": "u2", "query": "кот ветеринар сутки корм", "lang": "ru", "type": "ru_lexical", "expected_message_ids": ["u2-vet-a1"]}
+{"id": "u2-q018", "user": "u2", "query": "контейнерами compose", "lang": "ru", "type": "morphology", "expected_message_ids": ["u2-compose-u1"]}
+{"id": "u2-q019", "user": "u2", "query": "графиками latency", "lang": "ru", "type": "morphology", "expected_message_ids": ["u2-graf-u1"]}
+{"id": "u2-q020", "user": "u2", "query": "тестами параметризацией", "lang": "ru", "type": "morphology", "expected_message_ids": ["u2-param-u1"]}
+{"id": "u2-q021", "user": "u2", "query": "резервными копиями", "lang": "ru", "type": "morphology", "expected_message_ids": ["u2-raid-u1"]}
+{"id": "u2-q022", "user": "u2", "query": "встречами пятницами", "lang": "ru", "type": "morphology", "expected_message_ids": ["u2-cal-u1"]}
+{"id": "u2-q023", "user": "u2", "query": "котами ветеринарами", "lang": "ru", "type": "morphology", "expected_message_ids": ["u2-vet-a1"]}
+{"id": "u2-q024", "user": "u2", "query": "горами походами", "lang": "ru", "type": "morphology", "expected_message_ids": ["u2-travel-u1"]}
+{"id": "u2-q025", "user": "u2", "query": "context compaction summary window", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u2-compact-a1"]}
+{"id": "u2-q026", "user": "u2", "query": "pytest parametrize decorator", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u2-param-a1"]}
+{"id": "u2-q027", "user": "u2", "query": "docker network compose services", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u2-compose-a1"]}
+{"id": "u2-q028", "user": "u2", "query": "ssh keygen authorized_keys", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u2-ssh-a1"]}
+{"id": "u2-q029", "user": "u2", "query": "oauth jwt signature issuer", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u2-oauth-a1"]}
+{"id": "u2-q030", "user": "u2", "query": "raid backup snapshot", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u2-raid-a1"]}
+{"id": "u2-q031", "user": "u2", "query": "prometheus histogram_quantile alert", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u2-graf-a1"]}
+{"id": "u2-q032", "user": "u2", "query": "explain analyze postgres", "lang": "en", "type": "en_lexical", "expected_message_ids": ["u2-pg-u1"]}
+{"id": "u2-q033", "user": "u2", "query": "how to schedule a script by timer", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u2-timer-u1"]}
+{"id": "u2-q034", "user": "u2", "query": "why containers cannot see each other on network", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u2-compose-a1"]}
+{"id": "u2-q035", "user": "u2", "query": "how to make pumpkin soup with blender", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u2-recipe-u1"]}
+{"id": "u2-q036", "user": "u2", "query": "what to pack for a winter mountain hike", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u2-travel-u1"]}
+{"id": "u2-q037", "user": "u2", "query": "why old ip stays cached after dns change", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u2-dns-u1"]}
+{"id": "u2-q038", "user": "u2", "query": "why react component rerenders forever", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u2-react-u1"]}
+{"id": "u2-q039", "user": "u2", "query": "how to rollback failed git rebase", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u2-rebase-u1"]}
+{"id": "u2-q040", "user": "u2", "query": "как работает компактирование контекста диалога", "lang": "ru", "type": "cross_lingual", "expected_message_ids": ["u2-compact-u1"]}
+{"id": "u2-q041", "user": "u2", "query": "how to handle cat refusing food", "lang": "en", "type": "cross_lingual", "expected_message_ids": ["u2-vet-u1"]}
+{"id": "u2-q042", "user": "u2", "query": "почему данные пропадают при сбое диска", "lang": "ru", "type": "semantic", "expected_message_ids": ["u2-raid-a1"]}
+{"id": "u2-q043", "user": "u2", "query": "как защитить данные от удаления и сбоя диска", "lang": "ru", "type": "semantic", "expected_message_ids": ["u2-raid-a1"]}
+{"id": "u2-q044", "user": "u2", "query": "как организовать расписание резервных копий", "lang": "ru", "type": "semantic", "expected_message_ids": ["u2-timer-u1"]}
+{"id": "u2-q045", "user": "u2", "query": "почему встреча перенеслась в календаре", "lang": "ru", "type": "semantic", "expected_message_ids": ["u2-cal-a1"]}
+{"id": "u2-q046", "user": "u2", "query": "how to avoid rerender loops in react effects", "lang": "en", "type": "semantic", "expected_message_ids": ["u2-react-u1"]}
+{"id": "u2-q047", "user": "u2", "query": "how to reduce long dialog before sending to model", "lang": "en", "type": "semantic", "expected_message_ids": ["u2-compact-a1"]}
+{"id": "u2-q048", "user": "u2", "query": "prj-a1b2c3d4", "lang": "ru", "type": "exact_id", "expected_message_ids": ["u2-ids-u1"]}
+{"id": "u2-q049", "user": "u2", "query": "/srv/grid/config.yaml", "lang": "ru", "type": "exact_id", "expected_message_ids": ["u2-ids-u1"]}
+{"id": "u2-q050", "user": "u2", "query": "EACCES", "lang": "ru", "type": "exact_id", "expected_message_ids": ["u2-ids-a1"]}
+{"id": "u2-q051", "user": "u2", "query": "BUILD-7741", "lang": "en", "type": "exact_id", "expected_message_ids": ["u2-longlog-a1"]}
+{"id": "u2-q052", "user": "u2", "query": "pytest.mark.parametrize", "lang": "en", "type": "exact_id", "expected_message_ids": ["u2-param-a1"]}
+{"id": "u2-q053", "user": "u2", "query": "HEAD@{1}", "lang": "en", "type": "exact_id", "expected_message_ids": ["u2-rebase-a1"]}
+{"id": "u2-q054", "user": "u2", "query": "BUILD-7741 missing artifact manifest", "lang": "en", "type": "long_message", "expected_message_ids": ["u2-longlog-a1"]}
+{"id": "u2-q055", "user": "u2", "query": "старая ветка понедельник", "lang": "ru", "type": "branch", "expected_message_ids": ["u2-branch-root-only-a1"]}
+{"id": "u2-q056", "user": "u2", "query": "новая ветка среда миграция", "lang": "ru", "type": "branch", "expected_message_ids": ["u2-branch-alt-only-a1"]}
+{"id": "u2-q057", "user": "u2", "query": "бэкап миграция схемы", "lang": "ru", "type": "branch", "expected_message_ids": ["u2-branch-shared-a1"]}
+{"id": "u2-q058", "user": "u2", "query": "docker", "lang": "en", "type": "filter_project", "expected_message_ids": ["u2-compose-a1"], "filters": {"project_id": "prj-u2-ops"}}
+{"id": "u2-q059", "user": "u2", "query": "кошка", "lang": "ru", "type": "filter_project", "expected_message_ids": ["u2-vet-u1"], "filters": {"project_id": "prj-u2-life"}}
+{"id": "u2-q060", "user": "u2", "query": "суп тыква", "lang": "ru", "type": "filter_project", "expected_message_ids": ["u2-recipe-u1"], "filters": {"project_id": "prj-u2-life"}}
+{"id": "u2-q061", "user": "u2", "query": "explain analyze", "lang": "en", "type": "filter_agent", "expected_message_ids": ["u2-pg-u1"], "filters": {"agent_key": "analyst"}}
+{"id": "u2-q062", "user": "u2", "query": "календарь встреча", "lang": "ru", "type": "filter_agent", "expected_message_ids": ["u2-cal-a1"], "filters": {"agent_key": "home"}}
+{"id": "u2-q063", "user": "u2", "query": "compose network", "lang": "en", "type": "negative_filter", "expected_message_ids": [], "filters": {"date_from": "2026-01-07"}}
+{"id": "u2-q064", "user": "u2", "query": "histogram_quantile", "lang": "en", "type": "filter_date", "expected_message_ids": ["u2-graf-a1"], "filters": {"date_from": "2026-01-18", "date_to": "2026-01-18T23:59:59"}}
+{"id": "u2-q065", "user": "u2", "query": "схемы", "lang": "ru", "type": "filter_date", "expected_message_ids": ["u2-branch-shared-u1"], "filters": {"date_from": "2026-01-25"}}
+{"id": "u2-q066", "user": "u2", "query": "кошка", "lang": "ru", "type": "negative_filter", "expected_message_ids": [], "filters": {"project_id": "prj-u2-dev"}}
+{"id": "u2-q067", "user": "u2", "query": "миграция", "lang": "ru", "type": "filter_combined", "expected_message_ids": ["u2-branch-alt-only-a1"], "filters": {"project_id": "prj-u2-data", "agent_key": "analyst", "date_from": "2026-01-25"}}
+{"id": "u2-q068", "user": "u2", "query": "космическая станция на орбите", "lang": "ru", "type": "negative", "expected_message_ids": []}
+{"id": "u2-q069", "user": "u2", "query": "flamenco guitar tablature", "lang": "en", "type": "negative", "expected_message_ids": []}
+{"id": "u2-q070", "user": "u2", "query": "volcano eruption lava flow", "lang": "en", "type": "negative", "expected_message_ids": []}
+{"id": "u2-q071", "user": "u2", "query": "zxqv-u2-4321", "lang": "ru", "type": "negative_deleted", "expected_message_ids": []}
+{"id": "u2-q073", "user": "u2", "query": "noisy-tool-output-u2-qzxv77", "lang": "en", "type": "negative_tool_noise", "expected_message_ids": []}
+{"id": "u2-q074", "user": "u2", "query": "dcba1234", "lang": "ru", "type": "negative_other_user", "expected_message_ids": []}
+{"id": "u2-q075", "user": "u2", "query": "reconcile_indexes_v7", "lang": "en", "type": "negative_other_user", "expected_message_ids": []}

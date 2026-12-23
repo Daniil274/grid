@@ -48,10 +48,10 @@
         <button class="btn btn--primary rail__new" id="new-chat" type="button" data-icon="compose" data-icon-size="15">New chat</button>
         <div class="railTarget" id="project-context" hidden></div>
         <div class="rail__search">
-          <label class="visuallyHidden" for="chat-search">Search chats and projects</label>
+          <label class="visuallyHidden" for="chat-search">Search chats, projects and messages</label>
           <span class="rail__searchIcon" data-icon="search" data-icon-size="14"></span>
           <!-- Not a login: browsers and password managers must not fill a saved username in here. -->
-          <input id="chat-search" name="grid-chat-search" type="search" placeholder="Search chats and projects" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other">
+          <input id="chat-search" name="grid-chat-search" type="search" placeholder="Search chats and messages" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" aria-controls="chat-list" aria-label="Search chats, projects and messages">
           <kbd class="rail__kbd" aria-hidden="true">Ctrl K</kbd>
         </div>
       </div>
@@ -288,6 +288,10 @@
                 </label>
               </div>
             </details>
+            <div class="modelSelector">
+              <button class="modelSelector__button" id="model-menu-button" data-model-menu type="button" data-icon="sliders" title="Model and reasoning for this chat" aria-label="Model and reasoning for this chat" aria-expanded="false" aria-controls="model-menu" aria-haspopup="dialog"><span class="modelMenu__label">Model</span><span class="modelMenu__current" id="model-menu-current"></span><span class="modelSelector__chevron" data-icon="chevronDown" data-icon-size="14" aria-hidden="true"></span></button>
+              <div class="modelMenu" id="model-menu" data-model-menu role="dialog" aria-label="Model and reasoning for this chat" hidden></div>
+            </div>
             <span class="composer__hint"><kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line</span>
             <div class="composer__buttons">
               <button class="btn btn--ghost" id="continue" type="button" data-icon="resume" title="Continue from where the agent stopped" hidden>Continue</button>

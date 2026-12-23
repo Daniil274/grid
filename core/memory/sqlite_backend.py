@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -14,7 +16,13 @@ from dataclasses import replace
 from pathlib import Path
 from threading import RLock
 from types import MappingProxyType
-from typing import ClassVar, Self
+from typing import ClassVar, Optional, Self
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from core.crypto import EnvelopeCodec, StoreType, derive_user_kek, root_fingerprint
+from core.crypto.errors import EnvelopeBindingError
 
 from .models import (
     MemoryContextPack,
@@ -31,6 +39,8 @@ from .models import (
     utc_now,
 )
 
+logger = logging.getLogger("grid.memory.sqlite")
+
 
 def _tokens(text: str) -> set[str]:
     return set(re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold()))
@@ -46,6 +56,25 @@ def _content_hash(content: str) -> str:
     return hashlib.sha256(normalized.encode()).hexdigest()
 
 
+#: Префикс маркера GRC2-текста: отличает шифртекст от legacy-plaintext.
+_GRC2_PREFIX = "g2:"
+
+
+def _blind_token(key: bytes, token: str) -> str:
+    """Детерминированный HMAC-токен слова (exact blind-index, без plaintext)."""
+    return hmac.new(key, token.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def _derive_blind_key(codec: EnvelopeCodec, namespace: str) -> bytes:
+    """Ключ blind-index памяти: ROOT -> per-user KEK -> домен памяти/namespace."""
+    root = codec.keyring.provider.root_key
+    base = derive_user_kek(root, codec.user_id)
+    return HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=namespace.encode("utf-8"),
+        info=b"grid:memory-blind-v1",
+    ).derive(base)
+
+
 class SQLiteMemoryBackend:
     name = "sqlite"
     _tables: ClassVar[Mapping[MemoryLayer, str]] = MappingProxyType({
@@ -54,7 +83,8 @@ class SQLiteMemoryBackend:
     })
 
     def __init__(self, workspace_root: str | Path, db_path: str | Path | None = None,
-                 *, tenant_id: str = "default", enable_fts: bool = True) -> None:
+                 *, tenant_id: str = "default", enable_fts: bool = True,
+                 codec: Optional[EnvelopeCodec] = None) -> None:
         self.workspace_root = Path(workspace_root).resolve(strict=True)
         if not self.workspace_root.is_dir() or not tenant_id:
             raise ValueError("A workspace directory and tenant_id are required")
@@ -64,9 +94,15 @@ class SQLiteMemoryBackend:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.namespace = hashlib.sha256(json.dumps(
             [str(self.workspace_root), tenant_id], ensure_ascii=False).encode()).hexdigest()
+        # opt-in защищённый режим: без codec поведение прежнее (legacy plaintext),
+        # с codec — GRC2 для content/payload и exact blind-index вместо plaintext FTS.
+        self.codec = codec
+        self._protected = codec is not None
+        self._blind_key_cache: Optional[bytes] = None
         self._lock = RLock()
         self._closed = False
         self._fts = False
+        self._blind = False
         with self._connection() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             for table in self._tables.values():
@@ -74,10 +110,38 @@ class SQLiteMemoryBackend:
                     namespace TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL,
                     category TEXT NOT NULL, memory_key TEXT NOT NULL, content_hash TEXT NOT NULL,
                     content TEXT NOT NULL, payload TEXT NOT NULL, superseded_by TEXT,
+                    rev INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(namespace, id))""")
+                # Миграция существующих таблиц: колонка rev для монотонного GRC2.
+                columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "rev" not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
                 conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_dedup ON {table} "
                              "(namespace,scope,category,memory_key,content_hash) WHERE superseded_by IS NULL")
-            if enable_fts:
+            if self._protected:
+                # Plaintext FTS в защищённом режиме не наполняем; старые
+                # производные plaintext-строки этого namespace чистим.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS memory_meta ("
+                    "namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,"
+                    " PRIMARY KEY(namespace, key))"
+                )
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_fts'"
+                ).fetchone():
+                    conn.execute("DELETE FROM memory_fts WHERE namespace=?", (self.namespace,))
+                if enable_fts:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS memory_blind ("
+                        "namespace TEXT NOT NULL, id TEXT NOT NULL, layer TEXT NOT NULL,"
+                        " token TEXT NOT NULL, PRIMARY KEY(namespace, id, layer, token))"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS memory_blind_token "
+                        "ON memory_blind(namespace, token)"
+                    )
+                    self._blind = True
+            elif enable_fts:
                 try:
                     conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(namespace UNINDEXED, id UNINDEXED, layer UNINDEXED, content)")
                     self._fts = True
@@ -88,6 +152,168 @@ class SQLiteMemoryBackend:
                 except sqlite3.OperationalError as exc:
                     if "no such module" not in str(exc).lower():
                         raise
+        if self._protected:
+            self._sync_derived_key()
+
+    def _meta_value(self, conn: sqlite3.Connection, key: str) -> Optional[str]:
+        row = conn.execute(
+            "SELECT value FROM memory_meta WHERE namespace=? AND key=?",
+            (self.namespace, key),
+        ).fetchone()
+        return row[0] if row else None
+
+    def _set_meta_value(self, conn: sqlite3.Connection, key: str, value: str) -> None:
+        conn.execute(
+            "INSERT INTO memory_meta(namespace, key, value) VALUES (?, ?, ?)"
+            " ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+            (self.namespace, key, value),
+        )
+
+    def _derived_fingerprint(self) -> str:
+        assert self.codec is not None
+        return root_fingerprint(self.codec.keyring.provider.root_key).hex()
+
+    def _sync_derived_key(self) -> None:
+        """Перестроить keyed memory_key/content_hash/blind после ротации ROOT.
+
+        Привязанные к ROOT производные поля (memory_key, content_hash,
+        memory_blind) после смены активного ROOT устаревают; строки с g2:
+        payload пересчитываются из расшифрованной записи. Pure-legacy строки
+        не трогаем: они и так читаются явным legacy-путём.
+        """
+        if not self._protected:
+            return
+        with self._connection() as conn:
+            stored = self._meta_value(conn, "derived_root_fp")
+            protected_rows = sum(
+                int(conn.execute(
+                    f"SELECT COUNT(*) FROM {table}"
+                    " WHERE namespace=? AND payload LIKE 'g2:%'",
+                    (self.namespace,),
+                ).fetchone()[0] or 0)
+                for table in self._tables.values()
+            )
+            if stored is None and not protected_rows:
+                return
+            current = self._derived_fingerprint()
+            if stored == current:
+                return
+            key = self._blind_key()
+            for layer, table in self._tables.items():
+                rows = conn.execute(
+                    f"SELECT id, payload FROM {table}"
+                    " WHERE namespace=? AND payload LIKE 'g2:%'",
+                    (self.namespace,),
+                ).fetchall()
+                for row in rows:
+                    try:
+                        record = record_from_dict(self._decode_payload(row["payload"], row["id"]))
+                    except EnvelopeBindingError:
+                        # Общая keyring может содержать записи другого пользователя.
+                        continue
+                    conn.execute(
+                        f"UPDATE {table} SET memory_key=?, content_hash=?"
+                        " WHERE namespace=? AND id=?",
+                        (self._stored_key(record.key), self._content_hash(record.content),
+                         self.namespace, row["id"]),
+                    )
+                    if self._blind:
+                        conn.execute(
+                            "DELETE FROM memory_blind WHERE namespace=? AND id=? AND layer=?",
+                            (self.namespace, row["id"], layer.value),
+                        )
+                        text = " ".join((record.content, record.title, record.key, *record.tags))
+                        for token in sorted(_tokens(text)):
+                            conn.execute(
+                                "INSERT OR IGNORE INTO memory_blind(namespace,id,layer,token)"
+                                " VALUES (?,?,?,?)",
+                                (self.namespace, row["id"], layer.value,
+                                 _blind_token(key, token)),
+                            )
+            self._set_meta_value(conn, "derived_root_fp", current)
+        logger.info(
+            "Memory namespace %s: ROOT rotated, derived index rebuilt (%d rows)",
+            self.namespace, protected_rows,
+        )
+
+    def _blind_key(self) -> bytes:
+        """Ленивый ключ exact blind-index; без ROOT — fail-closed."""
+        if self._blind_key_cache is None:
+            assert self.codec is not None
+            self._blind_key_cache = _derive_blind_key(self.codec, self.namespace)
+        return self._blind_key_cache
+
+    def _stored_key(self, key: str) -> str:
+        """memory_key в БД: в защищённом режиме — blind-токен, не plaintext."""
+        if not self._protected:
+            return key
+        return _blind_token(self._blind_key(), "key:" + key)
+
+    def _content_hash(self, content: str) -> str:
+        """content_hash для dedup: в защищённом режиме keyed HMAC, не sha256."""
+        normalized = " ".join(unicodedata.normalize("NFKC", content).casefold().split())
+        if not self._protected:
+            return _content_hash(content)
+        return hmac.new(
+            self._blind_key(), b"hash:" + normalized.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
+    def _seal_field(self, plaintext: str, *, record_id: str, field: str, rev: int) -> str:
+        """Зашифровать поле записи GRC2-текстом (g2:...)."""
+        assert self.codec is not None
+        return self.codec.seal_text(
+            store_type=StoreType.MEMORY, scope_id=self.namespace, record_id=record_id,
+            field=field, plaintext=plaintext.encode("utf-8"), rev=rev,
+        )
+
+    def _encode_row_fields(self, record: MemoryRecord, *, rev: int) -> tuple[str, str]:
+        """Вернуть (payload, content) для записи: GRC2 в protected, plaintext иначе."""
+        payload_plain = json.dumps(record_to_dict(record))
+        if not self._protected:
+            return payload_plain, record.content
+        payload = self._seal_field(payload_plain, record_id=record.id, field="payload", rev=rev)
+        content = self._seal_field(record.content, record_id=record.id, field="content", rev=rev)
+        return payload, content
+
+    def _decode_payload(self, payload: str, record_id: str) -> dict:
+        """Расшифровать payload; legacy-plaintext читается явным путём."""
+        if self._protected and isinstance(payload, str) and payload.startswith(_GRC2_PREFIX):
+            assert self.codec is not None
+            raw = self.codec.open_text(
+                payload, store_type=StoreType.MEMORY, scope_id=self.namespace,
+                record_id=record_id, field="payload",
+            )
+            return json.loads(raw.decode("utf-8"))
+        # Явный путь чтения legacy: строка записана до включения codec.
+        return json.loads(payload)
+
+    def _update_indexes(self, conn: sqlite3.Connection, record: MemoryRecord) -> None:
+        """Обновить производный индекс записи (blind либо legacy FTS)."""
+        if self._protected:
+            if self._blind:
+                conn.execute(
+                    "DELETE FROM memory_blind WHERE namespace=? AND id=? AND layer=?",
+                    (self.namespace, record.id, record.layer.value),
+                )
+                key = self._blind_key()
+                text = " ".join((record.content, record.title, record.key, *record.tags))
+                for token in sorted(_tokens(text)):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO memory_blind(namespace,id,layer,token) "
+                        "VALUES (?,?,?,?)",
+                        (self.namespace, record.id, record.layer.value,
+                         _blind_token(key, token)),
+                    )
+            return
+        if self._fts:
+            conn.execute(
+                "DELETE FROM memory_fts WHERE namespace=? AND id=? AND layer=?",
+                (self.namespace, record.id, record.layer),
+            )
+            conn.execute(
+                "INSERT INTO memory_fts VALUES (?,?,?,?)",
+                (self.namespace, record.id, record.layer, record.content),
+            )
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -113,6 +339,8 @@ class SQLiteMemoryBackend:
                 removed = removed or cursor.rowcount > 0
             if self._fts:
                 conn.execute("DELETE FROM memory_fts WHERE namespace=? AND id=?", (self.namespace, record_id))
+            if self._blind:
+                conn.execute("DELETE FROM memory_blind WHERE namespace=? AND id=?", (self.namespace, record_id))
         return removed
 
     def forget_namespace(self) -> int:
@@ -125,6 +353,8 @@ class SQLiteMemoryBackend:
                 removed += conn.execute(f"DELETE FROM {table} WHERE namespace=?", (self.namespace,)).rowcount
             if self._fts:
                 conn.execute("DELETE FROM memory_fts WHERE namespace=?", (self.namespace,))
+            if self._blind:
+                conn.execute("DELETE FROM memory_blind WHERE namespace=?", (self.namespace,))
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vectors'").fetchone():
                 conn.execute("DELETE FROM memory_vectors WHERE namespace=?", (self.namespace,))
         return removed
@@ -206,39 +436,83 @@ class SQLiteMemoryBackend:
     def remember(self, record: MemoryRecord, *, supersedes: str | None = None) -> MemoryRecord:
         record = self._snapshot(replace(record, updated_at=utc_now()))
         table = self._tables[record.layer]
-        digest = _content_hash(record.content)
+        stored_key = self._stored_key(record.key)
+        digest = self._content_hash(record.content)
         with self._connection() as conn:
             # Serialize read-modify-write across processes as well as threads.
             conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute(f"SELECT payload FROM {table} WHERE namespace=? AND scope=? AND category=? AND memory_key=? AND content_hash=? AND superseded_by IS NULL",
-                                    (self.namespace, record.scope, record.category, record.key, digest)).fetchone()
+            existing = conn.execute(
+                f"SELECT id, payload, rev FROM {table} WHERE namespace=? AND scope=? AND category=?"
+                " AND memory_key=? AND content_hash=? AND superseded_by IS NULL",
+                (self.namespace, record.scope, record.category, stored_key, digest),
+            ).fetchone()
+            if existing is None and self._protected:
+                # Legacy-строки имеют plaintext key/hash и не совпадают с keyed
+                # индексом. Находим такую запись по содержимому, чтобы не
+                # создавать дубликат; последующий upsert переведёт её на GRC2.
+                legacy_rows = conn.execute(
+                    f"SELECT id, payload, rev FROM {table}"
+                    " WHERE namespace=? AND scope=? AND category=?"
+                    " AND superseded_by IS NULL AND payload NOT LIKE 'g2:%'",
+                    (self.namespace, record.scope, record.category),
+                ).fetchall()
+                for candidate in legacy_rows:
+                    old_record = record_from_dict(
+                        self._decode_payload(candidate["payload"], candidate["id"])
+                    )
+                    if old_record.key == record.key and old_record.content == record.content:
+                        existing = candidate
+                        break
             if existing:
-                old = record_from_dict(json.loads(existing[0]))
+                old = record_from_dict(self._decode_payload(existing["payload"], existing["id"]))
                 record = replace(record, id=old.id, created_at=old.created_at)
+            # Монотонный rev строки (нужен для одноразового MK в GRC2).
+            current = conn.execute(
+                f"SELECT rev FROM {table} WHERE namespace=? AND id=?",
+                (self.namespace, record.id),
+            ).fetchone()
+            rev = (int(current["rev"]) if current else 0) + 1
             if supersedes and supersedes != record.id:
-                old_row = conn.execute(f"SELECT payload FROM {table} WHERE namespace=? AND id=?", (self.namespace, supersedes)).fetchone()
+                old_row = conn.execute(
+                    f"SELECT id, payload, rev FROM {table} WHERE namespace=? AND id=?",
+                    (self.namespace, supersedes),
+                ).fetchone()
                 if old_row is None:
                     raise ValueError("Superseded record does not exist in this namespace/layer")
-                old = replace(record_from_dict(json.loads(old_row[0])), superseded_by=record.id, updated_at=utc_now())
-                conn.execute(f"UPDATE {table} SET superseded_by=?,payload=? WHERE namespace=? AND id=?",
-                             (record.id, json.dumps(record_to_dict(old)), self.namespace, supersedes))
-            conn.execute(f"""INSERT INTO {table} VALUES (?,?,?,?,?,?,?,?,?)
+                old = replace(
+                    record_from_dict(self._decode_payload(old_row["payload"], old_row["id"])),
+                    superseded_by=record.id, updated_at=utc_now(),
+                )
+                old_rev = int(old_row["rev"]) + 1
+                old_payload, old_content = self._encode_row_fields(old, rev=old_rev)
+                conn.execute(
+                    f"UPDATE {table} SET superseded_by=?, payload=?, content=?, rev=?"
+                    " WHERE namespace=? AND id=?",
+                    (record.id, old_payload, old_content, old_rev, self.namespace, supersedes),
+                )
+            payload, content = self._encode_row_fields(record, rev=rev)
+            conn.execute(f"""INSERT INTO {table}
+                (namespace,id,scope,category,memory_key,content_hash,content,payload,superseded_by,rev)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(namespace,id) DO UPDATE SET scope=excluded.scope, category=excluded.category,
                 memory_key=excluded.memory_key, content_hash=excluded.content_hash, content=excluded.content,
-                payload=excluded.payload, superseded_by=excluded.superseded_by""",
-                         (self.namespace, record.id, record.scope, record.category, record.key, digest,
-                          record.content, json.dumps(record_to_dict(record)), record.superseded_by))
-            if self._fts:
-                conn.execute("DELETE FROM memory_fts WHERE namespace=? AND id=? AND layer=?", (self.namespace, record.id, record.layer))
-                conn.execute("INSERT INTO memory_fts VALUES (?,?,?,?)", (self.namespace, record.id, record.layer, record.content))
+                payload=excluded.payload, superseded_by=excluded.superseded_by, rev=excluded.rev""",
+                         (self.namespace, record.id, record.scope, record.category, stored_key, digest,
+                          content, payload, record.superseded_by, rev))
+            self._update_indexes(conn, record)
         return record
 
     def get(self, record_id: str) -> MemoryRecord | None:
         with self._connection() as conn:
             for table in self._tables.values():
-                row = conn.execute(f"SELECT payload FROM {table} WHERE namespace=? AND id=?", (self.namespace, record_id)).fetchone()
+                row = conn.execute(
+                    f"SELECT id, payload FROM {table} WHERE namespace=? AND id=?",
+                    (self.namespace, record_id),
+                ).fetchone()
                 if row:
-                    return self.check_staleness(record_from_dict(json.loads(row[0])))
+                    return self.check_staleness(
+                        record_from_dict(self._decode_payload(row["payload"], row["id"]))
+                    )
         return None
 
     def search(self, query: MemoryQuery) -> list[MemorySearchHit]:
@@ -249,14 +523,28 @@ class SQLiteMemoryBackend:
         with self._connection() as conn:
             for layer in query.layers:
                 table = self._tables[layer]
-                rows = conn.execute(f"SELECT payload FROM {table} WHERE namespace=?" +
+                rows = conn.execute(f"SELECT id, payload FROM {table} WHERE namespace=?" +
                                     ("" if query.include_superseded else " AND superseded_by IS NULL"), (self.namespace,))
                 for row in rows:
-                    record = self.check_staleness(record_from_dict(json.loads(row[0])))
+                    record = self.check_staleness(
+                        record_from_dict(self._decode_payload(row["payload"], row["id"]))
+                    )
                     if record.scope in query.scopes and (query.include_stale or record.stale_status != StaleStatus.STALE):
                         records[record.id] = record
             tokens = sorted(_tokens(query.text))
-            if tokens and self._fts:
+            if tokens and self._protected and self._blind:
+                # Exact blind-index: только точное совпадение HMAC-токена слова.
+                key = self._blind_key()
+                blind_tokens = sorted({_blind_token(key, token) for token in tokens})
+                marks = ",".join("?" for _ in blind_tokens)
+                rows = conn.execute(
+                    "SELECT id, COUNT(*) AS hits FROM memory_blind"
+                    " WHERE namespace=? AND token IN (" + marks + ")"
+                    " GROUP BY id ORDER BY hits DESC, id",
+                    (self.namespace, *blind_tokens),
+                )
+                bm25 = list(dict.fromkeys(row["id"] for row in rows if row["id"] in records))
+            elif tokens and self._fts:
                 expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
                 rows = conn.execute("SELECT id FROM memory_fts WHERE memory_fts MATCH ? AND namespace=? ORDER BY bm25(memory_fts),id", (expression, self.namespace))
                 bm25 = list(dict.fromkeys(row[0] for row in rows if row[0] in records))
@@ -292,11 +580,12 @@ class SQLiteMemoryBackend:
         stale = 0
         with self._connection() as conn:
             for layer, table in self._tables.items():
-                rows = conn.execute(f"SELECT payload FROM {table} WHERE namespace=? AND superseded_by IS NULL",
+                rows = conn.execute(f"SELECT id, payload FROM {table} WHERE namespace=? AND superseded_by IS NULL",
                                     (self.namespace,)).fetchall()
                 counts[layer.value] = len(rows)
                 stale += sum(1 for row in rows if self.check_staleness(
-                    record_from_dict(json.loads(row[0]))).stale_status == StaleStatus.STALE)
+                    record_from_dict(self._decode_payload(row["payload"], row["id"]))
+                ).stale_status == StaleStatus.STALE)
         return {"counts": counts, "stale_count": stale, "total": sum(counts.values())}
 
     def healthcheck(self) -> bool:

@@ -85,6 +85,19 @@ _TOOL_CALLS_AS_TEXT = (
 _SPENT_ACCOUNT_MARKERS = (
     "insufficient balance",
     "insufficient_quota",
+    # A bare streaming APIError carries no status: the plan is spent in words
+    # (ChatGPT Subscription Sharing / subscription ended / billing). Retrying
+    # the same chain cannot help; the next key/model already had its chance
+    # inside FallbackModel, and an empty window re-opens only on a later turn.
+    "subscription sharing",
+    "subscription ended",
+    "subscription has ended",
+    "subscription expired",
+    "usage limit",
+    "usage_limit",
+    "billing",
+    "payment required",
+    "gousagelimit",
     "exceeded_current_quota",
     "suspended due to insufficient",
     "billing details",
@@ -110,7 +123,9 @@ def is_retriable(exc: BaseException) -> bool:
         if cause is None or credential_error_in(cause) is not None:
             return False  # a refused credential is the key's, not an outage
         return is_retriable(cause)
-    if any(marker in str(exc).lower() for marker in _SPENT_ACCOUNT_MARKERS):
+    # The refusal may be named only by the exception class (GoUsageLimit).
+    named = f"{type(exc).__name__} {exc}".lower()
+    if any(marker in named for marker in _SPENT_ACCOUNT_MARKERS):
         return False
     if isinstance(exc, _TRANSIENT_ERRORS):
         return True

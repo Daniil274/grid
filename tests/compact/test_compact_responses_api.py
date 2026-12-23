@@ -82,3 +82,40 @@ async def test_plan_options_drop_the_output_cap():
 
     assert client.responses.request["store"] is False
     assert "max_output_tokens" not in client.responses.request
+
+
+class _KimiLikeCompletions:
+    """kimi-k3.x rejects every temperature but 1, as it did in production."""
+
+    def __init__(self):
+        self.request = None
+
+    async def create(self, **kwargs):
+        self.request = kwargs
+        if kwargs.get("temperature", 1) != 1:
+            raise RuntimeError(
+                "400 invalid temperature: only 1 is allowed for this model"
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Chat summary."))]
+        )
+
+
+@pytest.mark.asyncio
+async def test_chat_summary_sends_no_temperature():
+    completions = _KimiLikeCompletions()
+    client = SimpleNamespace(
+        responses=_Responses(),
+        chat=SimpleNamespace(completions=completions),
+    )
+
+    result = await compact_conversation(
+        messages=_messages(),
+        llm_client=client,
+        model="kimi-k3.2-flash",
+    )
+
+    assert result.status == CompactionStatus.SUCCESS
+    assert "Chat summary." in result.summary_messages[0].get_text()
+    assert completions.request["model"] == "kimi-k3.2-flash"
+    assert "temperature" not in completions.request

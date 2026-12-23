@@ -420,6 +420,17 @@
   color: var(--danger);
 }
 
+/* Постоянная цепочка моделей (вкладка Model chains): ряды как у .ordered,
+   подсказка «in this file» — своя колонка, чтобы кнопки не уезжали. */
+.modelChains__list .ordered__row {
+  grid-template-columns: 22px minmax(0, 1fr) auto repeat(3, auto);
+}
+.modelChains__field { max-width: 360px; }
+.modelChains__add { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.modelChains__addSelect { flex: 1 1 220px; max-width: 100%; }
+.modelChains__actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.modelChains__error { display: grid; gap: 6px; justify-items: start; color: var(--danger); }
+
 .iconBtn--small {
   width: 26px;
   height: 26px;

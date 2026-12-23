@@ -387,3 +387,28 @@ async def test_a_cancellation_inside_grid_does_not_end_the_turn(tmp_path):
 
     assert "cancelled inside GRID" in answer["error"]
     assert answer["cancelled"].startswith("CancelledError")
+
+
+def test_inner_parallel_call_gets_a_copy_of_the_run_context_with_the_batch_view():
+    """A lane reports into the parallel block, not beside it, and does not
+    mutate the caller's shared run context."""
+    from tools.parallel_tools import _call_context
+
+    batch_view = SimpleNamespace(handle_event=lambda _event: None)
+    run_context = SimpleNamespace(
+        run_id="run-1", stream_observer=None, metadata={"k": 1}
+    )
+    outer = ToolContext(
+        context=run_context, usage=Usage(), tool_name="parallel",
+        tool_call_id="parallel-1", tool_arguments="",
+    )
+
+    inner = _call_context(outer, "parallel-1:0", "orchestrate", "{}", batch_view)
+
+    assert inner.context is not run_context
+    assert inner.context.stream_observer is batch_view
+    assert inner.context.run_id == "run-1"
+    assert inner.context.metadata == {"k": 1}
+    assert run_context.stream_observer is None
+    assert inner.tool_call_id == "parallel-1:0"
+    assert inner.tool_name == "orchestrate"

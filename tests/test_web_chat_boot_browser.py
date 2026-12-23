@@ -68,5 +68,19 @@ def test_chat_boots_with_current_composer_markup(width, height):
             page.locator("#composer-tools summary").click()
             assert page.locator("#compact-context .compactLabel").is_visible()
             assert page.locator("#compact-context svg").count() == 1
+            # Селектор модели доступен без «+»: закрываем панель, кликаем кнопку в баре.
+            page.keyboard.press("Escape")
+            assert not page.locator("#compact-context .compactLabel").is_visible()
+            model_button = page.locator("#model-menu-button")
+            assert model_button.is_visible()
+            tools_box = page.locator("#composer-tools summary").bounding_box()
+            button_box = model_button.bounding_box()
+            assert button_box["x"] >= tools_box["x"] + tools_box["width"] - 1
+            assert width - button_box["x"] - button_box["width"] >= 0
+            model_button.click()
+            assert page.locator("#model-menu").is_visible()
+            assert page.locator("#composer-tools").evaluate("el => el.open") is False
+            page.keyboard.press("Escape")
+            assert not page.locator("#model-menu").is_visible()
         finally:
             browser.close()

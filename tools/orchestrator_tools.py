@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from agents import RunContextWrapper, function_tool
 
 from core.factory.turns import new_run_id, settle_task_bindings
+from core.fallback_model import ModelOverride, TieredModelOverride
 from core.model_access import tally_spend
 from core.pricing import MICRO
 from core.run_stream import STOPPED_ERROR, RunOutcome
@@ -290,6 +291,69 @@ def _chosen_models(factory: Any, model: str, model_keys: List[str]) -> List[str]
     if model not in offered:
         raise ValueError(f"model '{model}' is not one of this system's executor models: {', '.join(offered)}")
     return [model, *(key for key in model_keys if key != model)]
+
+
+#: Уровни усилия, которые понимает снимок настроек чата (тот же набор, что
+#: ``web_chat.model_preference.EFFORTS``; tools не импортирует web_chat).
+_OVERRIDE_EFFORTS = ("none", "low", "medium", "high", "xhigh")
+
+
+def _raw_tier_override(raw_ctx: Any, tier: Optional[str]) -> Tuple[bool, Optional[ModelOverride]]:
+    """(нашлась запись, override) по сырым ``tiers`` снимка tool_settings хода.
+
+    Запись ``{}`` (или None) — явный Auto: ``(True, None)``. Имени tier в
+    карте нет — ``(False, None)``, решает вызывающий (наследуется flat).
+    Битый вид записи — строгий отказ этого tier, как у resolved-override:
+    модель и усилие берутся как есть, вариантные ключи каталога здесь не
+    разрешаются (это работа session при сборке снимка хода).
+    """
+    tool_overrides = getattr(raw_ctx, "tool_overrides", None)
+    orch = tool_overrides.get("orchestrate") if isinstance(tool_overrides, dict) else None
+    tiers = orch.get("tiers") if isinstance(orch, dict) else None
+    if not isinstance(tiers, dict):
+        return (False, None)
+    if not tiers:
+        # Явный пустой tiers={} целиком — Auto для всех tier, он сильнее flat.
+        return (True, None)
+    if (tier or "") not in tiers:
+        return (False, None)
+    entry = tiers.get(tier or "")
+    if entry is None or entry == {}:
+        return (True, None)
+    key = entry.get("model_key") if isinstance(entry, dict) else None
+    effort = entry.get("effort") if isinstance(entry, dict) else None
+    where = f"tiers[{tier or ''!r}]"
+    if not isinstance(entry, dict) or set(entry) - {"model_key", "effort"}:
+        return (True, ModelOverride(key=key if isinstance(key, str) else "",
+                                     refused_reason=f"tool setting {where} must be an object with model_key/effort"))
+    if not isinstance(key, str) or not key.strip():
+        return (True, ModelOverride(key="", refused_reason=f"tool setting {where} has no model_key"))
+    if effort is not None and not (isinstance(effort, str) and effort.strip().lower() in _OVERRIDE_EFFORTS):
+        return (True, ModelOverride(key=key, effort=effort if isinstance(effort, str) else None,
+                                     refused_reason=f"tool setting {where}: unknown effort {effort!r}"))
+    return (True, ModelOverride(key=key.strip(),
+                                 effort=effort.strip().lower() if isinstance(effort, str) else None))
+
+
+def _effective_tier_override(raw_ctx: Any, tier: Optional[str]) -> Optional[ModelOverride]:
+    """Override исполнителя для эффективного tier именно этого вызова.
+
+    Источник по приоритету: resolved-объект снимка хода
+    (``TieredModelOverride`` — выбор по tier, отсутствие записи наследует
+    его flat; плоский ``ModelOverride`` — прежнее поведение для любого
+    tier), иначе сырые ``tiers`` из снимка tool_settings. None означает
+    Auto для этого tier: цепочка tier/per-call model и её fallback не
+    трогаются.
+    """
+    override = getattr(raw_ctx, "orchestrate_model_override", None)
+    if isinstance(override, TieredModelOverride):
+        return override.for_tier(tier)
+    found, raw_override = _raw_tier_override(raw_ctx, tier)
+    if found:
+        return raw_override
+    if isinstance(override, ModelOverride):
+        return override
+    return None
 
 
 #: tools.orchestrate.min_timeout_seconds when the config does not say.
@@ -630,6 +694,26 @@ async def orchestrate(
     run_timeout = _executor_timeout(factory, timeout_seconds)
     resolved_model_key = factory.resolve_model_key(model_keys[0] if model_keys else None)
     fallback_model_keys = model_keys[1:]
+    # Строгий manual-выбор orchestrate из настроек чата (v2) побеждает выбор
+    # модели вызовом: исполнитель строится ровно на нём, без fallback-списка.
+    # Недоступный в этой системе ключ — отказ шага, а не подмена моделью тира.
+    # Выбор снимается в момент вызова по эффективному tier (аргумент вызова
+    # либо tier продолженного исполнителя, разрешён выше) — поэтому resume и
+    # вложенные вызовы получают свою запись tiers, а явный Auto ({}) для
+    # tier оставляет цепочку выше нетронутой, с fallback и per-call model.
+    orchestrate_override = _effective_tier_override(raw_ctx, tier)
+    orchestrate_effort = None
+    if orchestrate_override is not None and getattr(orchestrate_override, "refused_reason", ""):
+        return f"❌ orchestrate: {orchestrate_override.refused_reason}"
+    if orchestrate_override is not None:
+        if not _is_model(factory, orchestrate_override.key):
+            return (
+                f"❌ orchestrate: the chat's chosen model '{orchestrate_override.key}' "
+                "is not in this system's config."
+            )
+        resolved_model_key = factory.resolve_model_key(orchestrate_override.key)
+        fallback_model_keys = []
+        orchestrate_effort = orchestrate_override.effort
     coerced_executor_tools = _coerce_tool_list(executor_tools) or previous.get("tools")
 
     # Parse init_tools JSON (optional context-gathering tools)
@@ -688,6 +772,30 @@ async def orchestrate(
     executor_ctx.parent_run_id = getattr(raw_ctx, "run_id", None)
     executor_ctx.task_bindings = []
 
+    # The executor reports into the caller's view (the web trace, not the
+    # console) as a block of its own under this orchestrate call. The block
+    # is opened before the executor is prepared: its init_tools are the
+    # executor's first work and belong inside this block, not beside it.
+    # The block title carries what it works on (task words, bead, tier); the
+    # badge name is only who it is - an executor is a role, not a task - and
+    # the badge colour comes from its handle alone.
+    observer = getattr(raw_ctx, "stream_observer", None)
+    if hasattr(observer, "nested"):
+        observer = observer.nested(
+            executor_title,
+            call_id=getattr(context, "tool_call_id", None),
+            # The executor's handle is its identity: kept when a caller
+            # continues it, so its badge colour survives a new title/run.
+            author_key=handle,
+            author_label="Executor",
+            tool_name="orchestrate",
+        )
+        # init_tools run on the preparation context; give it the same block
+        # so their trace rows nest under the executor.
+        executor_ctx.stream_observer = observer
+    else:
+        observer = None
+
     try:
         executor = await factory.create_dynamic_agent(
             name=_executor_name(handle),
@@ -698,6 +806,7 @@ async def orchestrate(
             system_skills=coerced_system_skills,
             action_state=action_state,
             fallback_model_keys=fallback_model_keys,
+            effort=orchestrate_effort,
             # The executor's init_tools act for the caller's user in its
             # container, under its observer and stop control - not in a blank
             # context of their own - and under the executor's own run identity.
@@ -708,6 +817,8 @@ async def orchestrate(
         # executor was started, and the caller gets the real reason. A policy
         # refusal arrives here too and is not retried or worked around.
         logger.warning("orchestrate: executor %s did not start: %s", handle, failed)
+        if observer is not None:
+            observer.finish(error=str(failed))
         settle_task_bindings(
             executor_ctx, "not_started", "the executor did not start after its preparation"
         )
@@ -716,6 +827,8 @@ async def orchestrate(
         # The executor could not be built (its model is not available, say):
         # the caller is told instead of receiving an empty report.
         logger.warning("orchestrate: executor %s was not created: %s", handle, error)
+        if observer is not None:
+            observer.finish(error=str(error))
         settle_task_bindings(
             executor_ctx, "not_started", "the executor was not created"
         )
@@ -764,24 +877,6 @@ async def orchestrate(
                 compacted = None
         run_input = _CONTINUED.format(summarized=", summarized" if compacted else "") + task
 
-    # The executor reports into the caller's view (the web trace, not the
-    # console) as a block of its own under this orchestrate call. The block
-    # title carries what it works on (task words, bead, tier); the badge
-    # name is only who it is - an executor is a role, not a task - and the
-    # badge colour comes from its handle alone.
-    observer = getattr(raw_ctx, "stream_observer", None)
-    if hasattr(observer, "nested"):
-        observer = observer.nested(
-            executor_title,
-            call_id=getattr(context, "tool_call_id", None),
-            # The executor's handle is its identity: kept when a caller
-            # continues it, so its badge colour survives a new title/run.
-            author_key=handle,
-            author_label="Executor",
-            tool_name="orchestrate",
-        )
-    else:
-        observer = None
     run_error: Optional[str] = None
     caller_depth = getattr(raw_ctx, "action_depth", 0)
     action_depth = (caller_depth if isinstance(caller_depth, int) else 0) + 1
@@ -805,6 +900,10 @@ async def orchestrate(
                     run_id=executor_run_id,
                     parent_run_id=getattr(raw_ctx, "run_id", None),
                     task_bindings=executor_ctx.task_bindings,
+                    orchestrate_model_override=getattr(
+                        raw_ctx, "orchestrate_model_override", None
+                    ),
+                    tool_overrides=getattr(raw_ctx, "tool_overrides", None),
                 )
 
             # The caller's clock stops while its executor works under its own;

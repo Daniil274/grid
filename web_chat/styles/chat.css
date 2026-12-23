@@ -197,6 +197,29 @@
   from { opacity: 0; transform: translateY(6px); }
 }
 
+/* Найденное через поиск сообщение: коротко подсвечиваем и сразу снимаем
+   фокусную рамку, чтобы не выглядело залипшим состоянием. */
+.msg.is-flash {
+  border-radius: var(--radius-sm);
+  animation: msgIn 200ms var(--ease), msgFlash 1.8s ease-out;
+}
+
+@keyframes msgFlash {
+  0%, 25% {
+    box-shadow: 0 0 0 2px var(--accent-line), 0 0 0 8px var(--accent-soft);
+  }
+  100% {
+    box-shadow: 0 0 0 2px transparent, 0 0 0 8px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg.is-flash {
+    animation: none;
+    box-shadow: 0 0 0 2px var(--accent-line);
+  }
+}
+
 /* A table is allowed to grow past the message column (.tableScroll below is
    centred on it). `content-visibility` above brings paint containment with it,
    which clipped both overhanging sides; a message that holds a table keeps the
@@ -258,6 +281,297 @@
   color: var(--text-3);
   font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11px;
+}
+
+/* Подпись финала: автор и фактическая модель хода одной строкой над текстом. */
+.msg__finalSign {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  justify-self: start;
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  margin: 2px 0 4px;
+}
+.msg__finalSign[hidden] { display: none; }
+.msg__finalSign .msg__finalAuthor { margin: 0; }
+.msg__finalModel {
+  max-width: 20em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+}
+.msg__finalModel[hidden] { display: none; }
+
+/* Кнопка модели живёт в баре композера рядом с «+», меню — отдельной
+   панелью: та же нижняя позиция, что у панели «+», но со своим жизненным
+   циклом. Панель позиционируется от .composer (left: 0), а не от кнопки,
+   чтобы на узком экране не уезжать за правый край. */
+.modelSelector { flex: 0 1 auto; min-width: 0; display: flex; }
+.modelSelector__button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: min(230px, 44vw);
+  min-height: 34px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+.modelSelector__button:hover { background: var(--bg-3); color: var(--text); }
+.modelSelector__button[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); }
+.modelSelector__button > svg { flex: none; }
+.modelSelector__chevron { flex: none; display: inline-flex; }
+.modelSelector__button[aria-expanded="true"] .modelSelector__chevron > svg { transform: rotate(180deg); }
+.modelMenu__label { flex: none; color: var(--text-3); font-size: 12px; }
+.modelMenu__current {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modelSelector__button[aria-expanded="true"] .modelMenu__current { color: inherit; }
+.modelMenu {
+  position: absolute;
+  z-index: 30;
+  left: 0;
+  bottom: calc(100% + 8px);
+  display: grid;
+  gap: 10px;
+  width: min(344px, calc(100vw - 24px));
+  max-height: min(72dvh, 560px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--bg-1);
+  box-shadow: 0 16px 40px rgb(0 0 0 / .32), 0 3px 10px rgb(0 0 0 / .20);
+}
+.modelMenu[hidden] { display: none; }
+.modelMenu__head { display: flex; align-items: center; gap: 8px; }
+.modelMenu__status { color: var(--text-3); font-size: 11px; white-space: nowrap; }
+.modelMenu__block { display: grid; gap: 8px; }
+.modelMenu__tool {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-2);
+}
+.modelMenu__toolTitle { margin: 0; color: var(--text); font-size: 13px; font-weight: 650; letter-spacing: .01em; }
+.modelMenu__note { margin: 0; color: var(--text-3); font-size: 12px; line-height: 1.4; }
+.modelMenu__error { margin: 0; color: var(--danger); font-size: 12px; line-height: 1.35; }
+/* Авто / Точная модель: сегменты поверх настоящих radio — клавиатура и
+   data-control контролов те же, вид — единый переключатель. */
+.modelMenu__segments {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-2);
+}
+.modelMenu__segment {
+  position: relative;
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 999px;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color .15s ease, color .15s ease;
+}
+.modelMenu__segment:hover { color: var(--text); }
+.modelMenu__segment.is-active { background: var(--accent); color: #fff; }
+.modelMenu__segment.is-active:hover { color: #fff; }
+.modelMenu__segment input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+}
+.modelMenu__segment:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.modelMenu__field {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.modelMenu__agentField { flex: 1; min-width: 0; }
+.modelMenu__fieldLabel { overflow: visible; white-space: normal; overflow-wrap: break-word; line-height: 1.25; }
+.modelMenu__modelRow { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.modelMenu__modelRow .modelMenu__dropdown { flex: 1; min-width: 0; }
+.modelMenu__gear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--bg-2);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease;
+}
+.modelMenu__gear:hover { color: var(--text); border-color: var(--text-3); background: var(--bg-3); }
+.modelMenu__gear:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.modelMenu__check { display: inline-flex; align-items: center; gap: 7px; min-height: 30px; color: var(--text-2); font-size: 13px; cursor: pointer; }
+.modelMenu__check input { accent-color: var(--accent); width: 16px; height: 16px; }
+.modelMenu__select,
+.modelMenu__input {
+  width: 100%;
+  max-width: 100%;
+  min-height: 38px;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--bg-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.modelMenu__tool .modelMenu__select,
+.modelMenu__tool .modelMenu__input { background-color: var(--bg-1); }
+/* Собственный dropdown: триггер-кнопка выглядит как прежний select,
+   а меню — тёмный listbox в body (fixed), поэтому overflow попапа его
+   не клиппует; направление и высоту считает positionDropdown. */
+.modelMenu__dropdown { position: relative; min-width: 0; flex: 1; }
+.modelMenu__dropdownButton {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  text-align: left;
+  appearance: none;
+  cursor: pointer;
+}
+.modelMenu__dropdownValue {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modelMenu__dropdownChevron {
+  flex: none;
+  display: inline-flex;
+  color: var(--text-3);
+  transition: transform .15s ease, color .15s ease;
+}
+.modelMenu__dropdownButton[aria-expanded="true"] { border-color: var(--accent); }
+.modelMenu__dropdownButton[aria-expanded="true"] .modelMenu__dropdownChevron {
+  transform: rotate(180deg);
+  color: var(--accent);
+}
+.modelMenu__listbox {
+  position: fixed;
+  z-index: 70;
+  box-sizing: border-box;
+  min-width: 160px;
+  max-width: calc(100vw - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--bg-2);
+  box-shadow: 0 18px 44px rgb(0 0 0 / .45), 0 3px 12px rgb(0 0 0 / .28);
+  color: var(--text);
+  font-size: 13px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--text-3) transparent;
+}
+.modelMenu__listbox[hidden] { display: none; }
+.modelMenu__listbox::-webkit-scrollbar { width: 10px; }
+.modelMenu__listbox::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background: var(--text-3);
+  background-clip: padding-box;
+}
+.modelMenu__option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 8px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.modelMenu__option:hover,
+.modelMenu__option.is-active { background: var(--bg-3); color: var(--text); }
+.modelMenu__option[aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+.modelMenu__option[aria-selected="true"]:hover,
+.modelMenu__option[aria-selected="true"].is-active { background: var(--accent-soft); color: var(--text); }
+.modelMenu__option:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.modelMenu__optionLabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modelMenu__optionCheck {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+}
+.modelMenu__select:hover,
+.modelMenu__input:hover { border-color: var(--text-3); }
+.modelMenu__select:focus-visible,
+.modelMenu__input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+/* Disabled в Auto спокойный, но читаемый: без прозрачной мути (opacity 1). */
+.modelMenu__select:disabled,
+.modelMenu__input:disabled {
+  opacity: 1;
+  color: var(--text-2);
+  border-color: var(--line);
+  cursor: default;
+}
+@media (max-width: 480px) {
+  .modelMenu__field { grid-template-columns: 96px minmax(0, 1fr); }
+  .modelMenu__segment { min-height: 36px; }
 }
 
 /* A model reached after another one could not take the request. */
@@ -850,9 +1164,11 @@
 }
 .composer.is-recording .composer__input,
 .composer.is-recording .composer__hint,
-.composer.is-recording .composerTools { display: none; }
+.composer.is-recording .composerTools,
+.composer.is-recording .modelSelector { display: none; }
 .composerTools__toggle:focus-visible,
-.composerTools__action:focus-visible {
+.composerTools__action:focus-visible,
+.modelSelector__button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -910,6 +1226,8 @@
     padding: 0 10px;
   }
 
+  .modelSelector__button { min-height: 32px; }
+
   .composer__compact {
     padding: 0 8px;
   }
@@ -947,6 +1265,8 @@
     min-height: 44px;
     min-width: 44px;
   }
+  .modelSelector__button { min-height: 44px; min-width: 44px; max-width: 38vw; }
+  .modelMenu__label { display: none; }
   .composer__buttons .composer__send,
   .composer__buttons .composer__stop {
     width: 44px;

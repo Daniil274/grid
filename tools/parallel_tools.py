@@ -20,6 +20,7 @@ reached through their servers, not as function tools, and are not offered.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import time
@@ -141,7 +142,8 @@ async def run_parallel(
                 with parallel_lanes.entering(lane):
                     invoked.add(index)
                     output = await tools[call.tool].on_invoke_tool(
-                        _call_context(context, call_id, call.tool, call.arguments), call.arguments
+                        _call_context(context, call_id, call.tool, call.arguments, view),
+                        call.arguments,
                     )
             except BaseException:
                 # Do not let a queued invocation start as the failed lane releases its slot.
@@ -273,10 +275,24 @@ def _plan(raw_ctx: Any, calls: List[ParallelCall], tools: Dict[str, Any]) -> Lis
     ]
 
 
-def _call_context(context: Any, call_id: str, tool: str, arguments: str) -> ToolContext:
-    """The context of one inner call: the parallel call's run, the inner call's identity."""
+def _call_context(
+    context: Any, call_id: str, tool: str, arguments: str, view: Any = None
+) -> ToolContext:
+    """The context of one inner call: the parallel call's run, the inner call's identity.
+
+    The run context is a shallow copy with the batch's observer, so a nested
+    executor (or any tool that reports trace steps) lands inside the parallel
+    block; the caller's shared run context is not mutated.
+    """
+    run_context = getattr(context, "context", None)
+    if view is not None and run_context is not None and hasattr(view, "handle_event"):
+        try:
+            run_context = copy.copy(run_context)
+            run_context.stream_observer = view
+        except (AttributeError, TypeError):
+            run_context = getattr(context, "context", None)
     return ToolContext(
-        context=context.context,
+        context=run_context,
         usage=context.usage,
         tool_name=tool,
         tool_call_id=call_id,

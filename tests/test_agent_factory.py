@@ -157,7 +157,7 @@ class TestAgentFactory:
             assert session is mock_session
             assert ("test_agent", "test_context") in factory._agent_sessions
             mock_session_class.assert_called_once_with(
-                "agent_test_agent_test_context", factory._agent_session_db_path
+                "agent_test_agent_test_context", factory._agent_session_db_path, codec=None
             )
     
     def test_get_agent_session_reuses_existing(self, config_file):
@@ -215,6 +215,17 @@ class TestAgentFactory:
         assert not is_retriable(Exception("Error code: 429 - insufficient_quota"))
         # A bare 429 is still a burst of traffic, and is worth waiting out.
         assert is_retriable(Exception("Error code: 429 - rate limit reached for requests"))
+        # A bare streaming APIError names the spent plan only in words; the
+        # word "provider" must not reclassify it as a transient outage, and a
+        # refusal named only by the exception class counts as spent too.
+        assert not is_retriable(Exception(
+            "The ChatGPT user has reached their Subscription Sharing usage limit. "
+            "Ask the user to try again after their usage limit resets or use an API key instead. (provider)"
+        ))
+        assert not is_retriable(Exception("Your subscription has ended. Please upgrade your plan."))
+        assert not is_retriable(Exception("billing quota exhausted for this key"))
+        go_usage_limit = type("GoUsageLimit", (Exception,), {})
+        assert not is_retriable(go_usage_limit())
     
     def test_is_reasoning_model_name(self, config_file):
         """Test reasoning model detection."""

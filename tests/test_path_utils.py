@@ -113,3 +113,71 @@ def test_without_an_agent_paths_stay_inside_the_process_directory(tmp_path, monk
     assert resolve_agent_path("notes.txt", None) == str(tmp_path.resolve() / "notes.txt")
     with pytest.raises(ValueError):
         resolve_agent_path("../outside.txt", None)
+
+
+class _DeviceFactory(_DummyFactory):
+    """Фабрика чата на устройстве: цель и её рабочий каталог без узла в сети."""
+
+    def __init__(self, working_directory, target, workdir, extras=None):
+        super().__init__(working_directory)
+        self.execution_target = "cloud"
+        self.execution_workdir = ""
+        self._target = target
+        self._workdir = workdir
+        self.extra_roots = extras or {}
+
+    def execution_target_of(self):
+        return self._target, self._workdir
+
+
+def test_device_workdir_is_not_glued_to_the_server_workspace(tmp_path: Path):
+    workspace = tmp_path / "chat"
+    workspace.mkdir()
+    device_root = "/srv/agent-work/project"
+    factory = _DeviceFactory(str(workspace), "device:dev-7", device_root)
+
+    from utils.path_utils import display_agent_path, is_device_workdir_path, resolve_agent_path
+
+    assert is_device_workdir_path(device_root, factory)
+    assert is_device_workdir_path(device_root + "/src", factory)
+    assert not is_device_workdir_path(device_root + "-other", factory)
+    with pytest.raises(ValueError):
+        resolve_agent_path(device_root, factory)
+    with pytest.raises(ValueError):
+        resolve_agent_path(device_root + "/src", factory)
+    # Никакого <server-workspace>/srv/... и никакого "./home/..." в отображении.
+    assert not (workspace / device_root.lstrip("/")).exists()
+    assert display_agent_path(device_root + "/src", factory) == "."
+
+    # Законные серверные пути и относительные пути работают как раньше.
+    assert resolve_agent_path(str(workspace), factory) == str(workspace.resolve())
+    assert resolve_agent_path("src", factory) == str((workspace / "src").resolve())
+
+
+def test_device_workdir_with_windows_spelling(tmp_path: Path):
+    workspace = tmp_path / "chat"
+    workspace.mkdir()
+    factory = _DeviceFactory(str(workspace), "device:pc-2", r"C:\Users\Agent\proj")
+
+    from utils.path_utils import is_device_workdir_path, resolve_agent_path
+
+    assert is_device_workdir_path(r"c:/users/agent/proj/sub", factory)
+    with pytest.raises(ValueError):
+        resolve_agent_path(r"D:\other", factory)
+    assert not (workspace / "C:").exists()
+
+
+def test_device_workdir_keeps_explicit_project_extra_root(tmp_path: Path):
+    workspace = tmp_path / "chat"
+    shared = tmp_path / "project"
+    workspace.mkdir()
+    shared.mkdir()
+    factory = _DeviceFactory(
+        str(workspace), "device:dev-7", "/srv/agent-work/project",
+        extras={"/project": str(shared)},
+    )
+
+    from utils.path_utils import resolve_agent_path
+
+    assert resolve_agent_path("/project", factory) == str(shared.resolve())
+    assert resolve_agent_path("/project/sub", factory) == str((shared / "sub").resolve())

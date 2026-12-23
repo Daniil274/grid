@@ -61,6 +61,7 @@ import re
 import stat
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,6 +92,8 @@ SESSIONS_DIR = ".grid-upload-sessions"
 META_SUFFIX = ".json"
 PART_SUFFIX = ".part"
 TMP_PREFIX = "."
+#: Зашифрованные chunk'и opt-in защищённой сессии: ``<session_id>.<index>.chunk``.
+CHUNK_SUFFIX = ".chunk"
 
 #: The state a record may be in; ``complete`` removes the record, so only an
 #: open one is ever read back.
@@ -413,6 +416,7 @@ class _Dir:
         fd = self.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY)
         try:
             _write_all(fd, data)
+            os.fsync(fd)
         finally:
             os.close(fd)
         self.replace(temporary, name)
@@ -543,9 +547,19 @@ class UploadSessionStore:
     chats with spaces of their own, are isolated by the filesystem itself.
     """
 
-    def __init__(self, policy: Callable[[], Any], *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        policy: Callable[[], Any],
+        *,
+        clock: Callable[[], float] = time.time,
+        blob_codec: Any = None,
+    ) -> None:
         self._policy = policy
         self._clock = clock
+        # Opt-in: если задан ChunkedBlobCodec, chunk'и сессии хранятся на диске
+        # только зашифрованными (GRC2 chunked AEAD), а complete() расшифровывает
+        # их атомарно в живой workspace. По умолчанию поведение прежнее.
+        self._blob_codec = blob_codec
         self._guard = threading.Lock()
         self._locks: dict[Path, threading.RLock] = {}
         self._roots: set[Path] = set()
@@ -600,6 +614,27 @@ class UploadSessionStore:
     def _discard(self, sessions: _Dir, session_id: str) -> None:
         sessions.unlink_quiet(session_id + PART_SUFFIX)
         sessions.unlink_quiet(session_id + META_SUFFIX)
+        for name in self._chunk_names(sessions, session_id):
+            sessions.unlink_quiet(name)
+
+    @staticmethod
+    def _chunk_names(sessions: _Dir, session_id: str) -> list[str]:
+        """Файлы зашифрованных chunk'ов одной сессии."""
+        prefix = session_id + "."
+        found: list[str] = []
+        for name in sessions.names():
+            if not (name.startswith(prefix) and name.endswith(CHUNK_SUFFIX)):
+                continue
+            middle = name[len(prefix): -len(CHUNK_SUFFIX)]
+            if middle.isdigit():
+                found.append(name)
+        return found
+
+    @staticmethod
+    def _session_blob_id(root: Path, session_id: str) -> str:
+        """AAD-привязка chunk'ов к конкретному пространству и сессии."""
+        root_hash = hashlib.sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()[:16]
+        return f"chunked-upload/{root_hash}/{session_id}"
 
     # -- the view a client gets ---------------------------------------------
     def _status_view(self, meta: dict[str, Any], session_id: str) -> dict[str, Any]:
@@ -700,6 +735,7 @@ class UploadSessionStore:
                         and int(existing.get("size") or -1) == size
                         and str(existing.get("fingerprint") or "") == digest
                         and list(existing.get("parts") or ()) == list(target.parts)
+                        and bool(existing.get("protected", False)) == bool(self._blob_codec)
                         and sessions.exists(session_id + PART_SUFFIX)
                     )
                     if same:
@@ -722,7 +758,8 @@ class UploadSessionStore:
                 fd = sessions.create(session_id + PART_SUFFIX)
                 try:
                     keep_ownership(root, fd)
-                    _preallocate(fd, size)
+                    if self._blob_codec is None:
+                        _preallocate(fd, size)
                 except BaseException:
                     os.close(fd)
                     self._discard(sessions, session_id)
@@ -731,6 +768,7 @@ class UploadSessionStore:
 
                 meta = {
                     "state": STATE_OPEN,
+                    "protected": bool(self._blob_codec),
                     "filename": name,
                     "size": size,
                     "parts": list(target.parts),
@@ -783,6 +821,21 @@ class UploadSessionStore:
                     raise ChunkedUploadError(f"Chunk {index} must be {expected} bytes, got {len(payload)}.")
                 if sha256 is not None and not _same_digest(payload, sha256):
                     raise ChunkMismatch(f"Chunk {index} does not match its X-Chunk-Sha256.")
+                if self._blob_codec is not None:
+                    # Opt-in: chunk на диске только в зашифрованном виде.
+                    blob_id = self._session_blob_id(root, session_id)
+                    try:
+                        sealed = self._blob_codec.seal_chunk(blob_id, index, payload)
+                    except Exception as exc:
+                        raise ChunkedUploadError(
+                            "The protected upload failed encryption."
+                        ) from exc
+                    sessions.write_atomic(f"{session_id}.{index}{CHUNK_SUFFIX}", sealed)
+                    ranges = _add_chunk(_normalise_ranges(meta.get("ranges")), index)
+                    meta["ranges"] = ranges
+                    meta["updated_at"] = self._clock()
+                    self._save(sessions, session_id, meta)
+                    return self._status_view(meta, session_id)
                 fd = sessions.open(session_id + PART_SUFFIX, os.O_RDWR | O_BINARY)
                 offset = index * int(meta["chunk_size"])
 
@@ -843,18 +896,24 @@ class UploadSessionStore:
                 try:
                     with _uploads_of(final) as uploads:
                         name = _free_name(set(uploads.names()), str(meta.get("filename") or "file"))
-                    part = session_id + PART_SUFFIX
-                    _sync_file(sessions, part)
-                    try:
-                        sessions.link_into(destination, part, name)
-                    except OSError as exc:
-                        if exc.errno not in _LINK_FALLBACK:
-                            raise ChunkedUploadError(
-                                f"The file cannot be put away: {exc.strerror or exc}."
-                            ) from None
-                        _copy_into(sessions, part, destination, name, root)
-                    sessions.unlink_quiet(part)
-                    sessions.unlink_quiet(session_id + META_SUFFIX)
+                    if self._blob_codec is None:
+                        part = session_id + PART_SUFFIX
+                        _sync_file(sessions, part)
+                        try:
+                            sessions.link_into(destination, part, name)
+                        except OSError as exc:
+                            if exc.errno not in _LINK_FALLBACK:
+                                raise ChunkedUploadError(
+                                    f"The file cannot be put away: {exc.strerror or exc}."
+                                ) from None
+                            _copy_into(sessions, part, destination, name, root)
+                        sessions.unlink_quiet(part)
+                        sessions.unlink_quiet(session_id + META_SUFFIX)
+                    else:
+                        self._complete_protected(
+                            sessions, destination, root, session_id, meta, total, name
+                        )
+                        self._discard(sessions, session_id)
                 finally:
                     destination.close()
 
@@ -870,6 +929,68 @@ class UploadSessionStore:
                 }
             finally:
                 sessions.close()
+
+    def _complete_protected(
+        self,
+        sessions: _Dir,
+        destination: _Dir,
+        root: Path,
+        session_id: str,
+        meta: dict[str, Any],
+        total: int,
+        name: str,
+    ) -> None:
+        """Расшифровать chunk'и в временный файл и опубликовать атомарно.
+
+        Временный файл живёт в каталоге сессий (``.tmp``), расшифровывается
+        последовательно по индексам, fsync'ится и публикуется через
+        ``link_into`` (или копию на ФС без hardlink). При любом сбое временный
+        файл удаляется, цель не появляется.
+        """
+        blob_id = self._session_blob_id(root, session_id)
+        temp_name = f"{TMP_PREFIX}{session_id}.{uuid.uuid4().hex}.dec.tmp"
+        fd = sessions.create(temp_name)
+        try:
+            try:
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                keep_ownership(root, handle.fileno())
+                written = 0
+                for index in range(total):
+                    chunk_name = f"{session_id}.{index}{CHUNK_SUFFIX}"
+                    try:
+                        blob = sessions.read(chunk_name)
+                    except OSError:
+                        raise IncompleteUpload(f"Chunk {index} is missing.") from None
+                    try:
+                        plain = self._blob_codec.open_chunk(blob_id, index, blob)
+                    except Exception as exc:
+                        raise ChunkedUploadError(
+                            f"Chunk {index} failed its integrity check."
+                        ) from exc
+                    expected = _expected_length(meta, index)
+                    if expected is None or len(plain) != expected:
+                        raise ChunkedUploadError(f"Chunk {index} has the wrong length.")
+                    handle.write(plain)
+                    written += len(plain)
+                if written != int(meta.get("size") or 0):
+                    raise ChunkedUploadError("The protected upload is incomplete.")
+                handle.flush()
+                os.fsync(handle.fileno())
+            _sync_file(sessions, temp_name)
+            try:
+                sessions.link_into(destination, temp_name, name)
+            except OSError as exc:
+                if exc.errno not in _LINK_FALLBACK:
+                    raise ChunkedUploadError(
+                        f"The file cannot be put away: {exc.strerror or exc}."
+                    ) from None
+                _copy_into(sessions, temp_name, destination, name, root)
+        finally:
+            sessions.unlink_quiet(temp_name)
 
     # -- give up -------------------------------------------------------------
     def delete(self, target: UploadTarget, session_id: str) -> None:
@@ -918,6 +1039,13 @@ class UploadSessionStore:
                 session_id = entry[: -len(PART_SUFFIX)]
                 if not sessions.exists(session_id + META_SUFFIX) and now - sessions.mtime(entry) > ttl:
                     sessions.unlink_quiet(entry)
+            elif entry.endswith(CHUNK_SUFFIX) and not entry.startswith(TMP_PREFIX):
+                # Осиротевшие/просроченные зашифрованные chunk'и сессий.
+                session_id = entry.split(".", 1)[0]
+                meta = self._load(sessions, session_id) if SESSION_ID.fullmatch(session_id) else None
+                if (meta is None or meta.get("state") != STATE_OPEN) and now - sessions.mtime(entry) > ttl:
+                    sessions.unlink_quiet(entry)
+                    removed += 1
             elif entry.startswith(TMP_PREFIX) and entry.endswith(".tmp"):
                 if now - sessions.mtime(entry) > ttl:
                     sessions.unlink_quiet(entry)
@@ -1169,9 +1297,13 @@ def create_chunked_uploads_router(
 
 
 def register_chunked_upload_routes(
-    api: APIRouter, current_space: Callable[..., Any], policy: Callable[[], Any]
+    api: APIRouter,
+    current_space: Callable[..., Any],
+    policy: Callable[[], Any],
+    *,
+    blob_codec: Any = None,
 ) -> UploadSessionStore:
     """Mount the resumable uploads of the authenticated workspace on *api*."""
-    store = UploadSessionStore(policy)
+    store = UploadSessionStore(policy, blob_codec=blob_codec)
     api.include_router(create_chunked_uploads_router(store, policy, current_space=current_space))
     return store

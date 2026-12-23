@@ -75,11 +75,22 @@ models:
 tools:
   orchestrate:
     type: "function"
-    name: "orchestrate"
+    # Человеческое имя для UI (capabilities label), не имя функции.
+    name: "Dynamic subagents"
     description: "Launch a dynamic subagent for a bounded video workflow task."
     models:
       - video-fast
 
+    # Настройки чата для попапа: опции model — из models выше.
+    user_settings:
+      model_key:
+        kind: "model"
+        label: "Model"
+        strict: true
+      effort:
+        kind: "effort"
+        label: "Reasoning"
+        strict: true
   list_files:
     type: "function"
     description: "List files in a directory of the workspace."

@@ -74,6 +74,7 @@ _MIB = 1024.0 * 1024.0
 _CHAT_LIST = re.compile(r"^/api/chat/conversations/?$")
 _CHAT_OPEN = re.compile(r"^/api/chat/conversations/[^/]+/?$")
 _CHAT_STEP = re.compile(r"^/api/chat/conversations/[^/]+/messages/[^/]+/steps/[^/]+/?$")
+_SEARCH = re.compile(r"^/api/chat/search/?$")
 
 #: The sample columns, in the order the tables declare them.
 SAMPLE_COLUMNS: Tuple[str, ...] = (
@@ -81,13 +82,15 @@ SAMPLE_COLUMNS: Tuple[str, ...] = (
     "idle_rss_bytes", "active_turns", "spaces_alive", "chats_hot", "chats_known",
     "sessions_open", "db_total_bytes", "wal_total_bytes", "loop_lag_p95_ms",
     "loop_lag_max_ms", "chat_list_p50_ms", "chat_list_p95_ms", "chat_open_p50_ms",
-    "chat_open_p95_ms", "chat_step_p50_ms", "chat_step_p95_ms", "req_count", "error_count",
+    "chat_open_p95_ms", "chat_step_p50_ms", "chat_step_p95_ms",
+    "search_p50_ms", "search_p95_ms", "req_count", "error_count",
 )
 
 #: Rolled up with MAX: the peaks and the already-computed p95s.
 _AGG_MAX = frozenset({
     "rss_bytes", "pss_bytes", "loop_lag_max_ms",
     "chat_list_p95_ms", "chat_open_p95_ms", "chat_step_p95_ms",
+    "search_p95_ms",
 })
 #: Rolled up with SUM: the counters.
 _AGG_SUM = frozenset({"req_count", "error_count"})
@@ -119,6 +122,8 @@ _SCHEMA = (
         chat_open_p95_ms REAL,
         chat_step_p50_ms REAL,
         chat_step_p95_ms REAL,
+        search_p50_ms REAL,
+        search_p95_ms REAL,
         req_count INTEGER,
         error_count INTEGER
     );
@@ -147,6 +152,8 @@ _SCHEMA = (
         chat_open_p95_ms REAL,
         chat_step_p50_ms REAL,
         chat_step_p95_ms REAL,
+        search_p50_ms REAL,
+        search_p95_ms REAL,
         req_count INTEGER,
         error_count INTEGER
     );
@@ -203,6 +210,8 @@ def classify_route(method: str, path: str) -> Optional[str]:
         return "chat.open"
     if _CHAT_LIST.match(clean):
         return "chat.list"
+    if _SEARCH.match(clean):
+        return "search"
     return "api.other"
 
 
@@ -288,6 +297,7 @@ class PerfMonitor:
             self._db.execute("PRAGMA busy_timeout=5000")
             for statement in _SCHEMA:
                 self._db.execute(statement)
+            self._migrate_columns()
             self._db.commit()
         #: Latencies of the minute in progress, route -> durations.
         self._latency: Dict[str, List[float]] = {}
@@ -307,6 +317,16 @@ class PerfMonitor:
         with self._lock:
             with suppress(sqlite3.Error):
                 self._db.close()
+
+    def _migrate_columns(self) -> None:
+        """Добавить новые колонки latency в старые perf-таблицы (идемпотентно)."""
+        for table in ("perf_samples_1m", "perf_samples_15m"):
+            existing = {
+                row["name"] for row in self._db.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for column in ("search_p50_ms", "search_p95_ms"):
+                if column not in existing:
+                    self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} REAL")
 
     def _load_last_idle(self) -> Optional[int]:
         """The last idle RSS of this instance, so a leak is measured across restarts."""
@@ -527,6 +547,8 @@ class PerfMonitor:
             "chat_open_p95_ms": (latencies.get("chat.open") or {}).get("p95"),
             "chat_step_p50_ms": (latencies.get("chat.step") or {}).get("p50"),
             "chat_step_p95_ms": (latencies.get("chat.step") or {}).get("p95"),
+            "search_p50_ms": (latencies.get("search") or {}).get("p50"),
+            "search_p95_ms": (latencies.get("search") or {}).get("p95"),
             "req_count": requests,
             "error_count": errors,
             "uptime_sec": values["uptime_sec"],
@@ -903,6 +925,8 @@ def _series(rows: Sequence[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
         "chat_open_p95_ms": lambda row: row.get("chat_open_p95_ms"),
         "chat_step_p50_ms": lambda row: row.get("chat_step_p50_ms"),
         "chat_step_p95_ms": lambda row: row.get("chat_step_p95_ms"),
+        "search_p50_ms": lambda row: row.get("search_p50_ms"),
+        "search_p95_ms": lambda row: row.get("search_p95_ms"),
         "loop_lag_p95_ms": lambda row: row.get("loop_lag_p95_ms"),
         "loop_lag_max_ms": lambda row: row.get("loop_lag_max_ms"),
         "db_total_mb": lambda row: _mb(row.get("db_total_bytes")),
@@ -954,6 +978,8 @@ def _kpis(
         "chat_open_p95_ms": last.get("chat_open_p95_ms"),
         "chat_step_p50_ms": last.get("chat_step_p50_ms"),
         "chat_step_p95_ms": last.get("chat_step_p95_ms"),
+        "search_p50_ms": last.get("search_p50_ms"),
+        "search_p95_ms": last.get("search_p95_ms"),
         "req_count": requests,
         "error_count": errors,
         "error_rate": round(errors / requests, 4) if requests else 0.0,

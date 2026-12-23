@@ -36,7 +36,7 @@ import copy
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequence, Tuple, Union
 
 import yaml
 
@@ -375,6 +375,53 @@ def _resolve_section(
         if kind == "providers":
             spec.setdefault("name", key)
     return resolved
+
+
+def ensure_model_keys_resolvable(
+    document: MutableMapping[str, Any],
+    model_keys: Iterable[str],
+    *,
+    registry_keys: Iterable[str],
+) -> bool:
+    """Технически дополнить ``models.use`` ключами цепочки, которых там ещё нет.
+
+    Это не второй пользовательский список: редактор цепочки берёт ключи из
+    общего реестра, а сервер в той же транзакции записи только добавляет
+    отсутствующие ключи в ``use``, иначе резолвер оставил бы цепочку на
+    неразрешимые модели. Существующий набор разрешимых моделей никогда не
+    сужается: при ``use: '*'``/``all`` и при пустой секции с ``models_file``
+    (весь реестр) дополнять нечего, а инлайн- и ``refine``-ключи продолжают
+    разрешаться как раньше. Возвращает True, если документ изменился.
+    """
+    section = document.get("models")
+    if not isinstance(section, Mapping):
+        return False
+    inline = {str(key) for key in section if str(key) not in RESERVED_SECTION_KEYS}
+    refine_raw = section.get("refine")
+    refine_keys = {str(key) for key in refine_raw} if isinstance(refine_raw, Mapping) else set()
+    use_present = "use" in section
+    use = section.get("use")
+    if use_present and use in ("*", "all"):
+        return False
+    if not use_present and document.get("models_file") is not None and not inline and "refine" not in section:
+        # Пустая секция при явном файле реестра: разрешён весь реестр.
+        return False
+    if use_present and not isinstance(use, list):
+        # Битый use не чиним здесь: его отклонит обычная валидация документа.
+        return False
+    resolvable = inline | refine_keys | ({str(key) for key in use} if use_present else set())
+    known = {str(key) for key in registry_keys}
+    missing = [key for key in dict.fromkeys(str(key) for key in model_keys) if key in known and key not in resolvable]
+    if not missing:
+        return False
+    if not isinstance(section, dict):
+        section = dict(section)
+        document["models"] = section
+    if use_present:
+        section["use"] = [*use, *missing]
+    else:
+        section["use"] = missing
+    return True
 
 
 def resolve_document(

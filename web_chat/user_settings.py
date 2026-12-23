@@ -147,6 +147,25 @@ def _write(path: Path, text: str) -> None:
     temporary.replace(path)
 
 
+# Особое значение аргумента CAS: проверку неизменности не делать.
+_CAS_UNSET = object()
+
+
+def _write_if_unchanged(path: Path, text: str, before: Optional[str]) -> None:
+    """Заменить overlay только если он остался тем, что читался при загрузке.
+
+    Overlay лежит вне слоя user_config, поэтому штатный CAS здесь — проверка
+    неизменности перед той же атомарной заменой файла; исполняемая копия в
+    хранилище при этом пишется через user_config.write_text с expected.
+    """
+    from web_chat.deployment import ModelChainConflict
+
+    current = path.read_text(encoding="utf-8") if path.exists() else None
+    if current != before:
+        raise ModelChainConflict("Configuration changed since it was loaded; reload before saving.")
+    _write(path, text)
+
+
 def forget(space: Any, key: str) -> bool:
     """Throw this account's edited document of *key* away. True when one existed."""
     path = overlay_path(space, key)
@@ -201,7 +220,12 @@ def payload(deployment: Any, space: Any, target: Optional[str] = None) -> Dict[s
     registry_models = {
         name: model.model_dump(exclude_none=True) for name, model in offered.items()
     }
-    model_keys = [name for name in (raw.get("models") or {}) if name not in {"use", "refine"}]
+    # Список для редактора — общий каталог аккаунта, а не models.use пресета:
+    # ключи инлайн-секции добавляются только как уже определённые в документе.
+    model_keys = sorted(
+        set(registry_models)
+        | {name for name in (raw.get("models") or {}) if name not in {"use", "refine"} and isinstance(name, str)}
+    )
     customized = _read_overlay(space, key) is not None or _copy_of(space, key) is not None
     return {
         "target": key,
@@ -224,7 +248,7 @@ def payload(deployment: Any, space: Any, target: Optional[str] = None) -> Dict[s
             "container_id": getattr(space, "container_id", None),
             "agent_options": [],
             "systems": [],
-            "model_keys": sorted(model_keys),
+            "model_keys": model_keys,
             "tool_keys": sorted((raw.get("tools") or {}).keys()),
             "prompt_keys": sorted((raw.get("prompt_templates") or {}).keys()),
         },
@@ -292,7 +316,14 @@ def _validate_preset(document: Dict[str, Any], path: Path) -> None:
 
 
 def _save_preset(
-    deployment: Any, space: Any, key: str, text: str, document: Dict[str, Any],
+    deployment: Any,
+    space: Any,
+    key: str,
+    text: str,
+    document: Dict[str, Any],
+    *,
+    expected_config_text: Optional[str] = None,
+    cas_overlay_before: Any = _CAS_UNSET,
 ) -> SystemManifest:
     access = _access(space)
     try:
@@ -304,23 +335,26 @@ def _save_preset(
     _check_preset_edit(original, document)
     _validate_preset(document, preset_path(deployment, key))
     try:
-        manifest = access.save_version(key, document, publish=True)
+        manifest = access.save_version(key, document, publish=True, expected_config_text=expected_config_text)
     except (StoreError, ValueError) as exc:
         raise UserSettingsError(str(exc)) from None
     path = overlay_path(space, key)
     if path is not None:
-        _write(path, text)
+        if cas_overlay_before is _CAS_UNSET:
+            _write(path, text)
+        else:
+            _write_if_unchanged(path, text, cas_overlay_before)
     return manifest
 
 
-def _save_built(space: Any, key: str, text: str) -> None:
+def _save_built(space: Any, key: str, text: str, *, expected: Optional[str] = None) -> None:
     store = getattr(space, "built_systems", None)
     if store is None or not store.exists(key) or store.get(key).override_of:
         raise KeyError(f"No config file '{key}'")
     access = _access(space)
     try:
         access.validate(text, key)
-        store.write_config(key, text)
+        store.write_config(key, text, expected=expected)
     except (StoreError, ValueError) as exc:
         raise UserSettingsError(str(exc)) from None
 
@@ -370,6 +404,118 @@ def save(
     access = _access(space)
     access.done(key, "edited", "in settings")
     return payload(deployment, space, key)
+
+
+def model_chain(deployment: Any, space: Any, target: Optional[str], agent_key: str) -> Dict[str, Any]:
+    """Каталог аккаунта (общий реестр, не models.use пресета) и цепочка агента."""
+    from web_chat.deployment import document_model_chain
+
+    entries = files(deployment, space)
+    if not entries:
+        raise KeyError("This server offers no system to configure")
+    chosen = next((entry for entry in entries if entry["key"] == target), None) if target else entries[0]
+    if chosen is None:
+        raise KeyError(f"No config file '{target}'")
+    key = chosen["key"]
+    current = text_in_force(deployment, space, key)
+    document = yaml.safe_load(current) or {}
+    if not isinstance(document, dict):
+        raise UserSettingsError("A config is a YAML mapping.")
+    access = _access(space)
+    return {
+        "target": key,
+        "agent_key": agent_key,
+        "model_keys": document_model_chain(document, agent_key),
+        "catalog": {
+            name: model.model_dump(exclude_none=True) for name, model in access.allowed_models().items()
+        },
+        "revision": hashlib.sha256(current.encode("utf-8")).hexdigest(),
+    }
+
+
+def save_model_chain(
+    deployment: Any,
+    space: Any,
+    target: Optional[str],
+    agent_key: str,
+    model_keys: Any,
+    *,
+    revision: str,
+) -> Dict[str, Any]:
+    """Узкая запись цепочки агента аккаунта с проверкой ревизии и CAS.
+
+    Меняется только поле model выбранного агента; недостающие ключи общего
+    каталога сервер технически добавляет в models.use в той же записи.
+    Модели, провайдер которых аккаунту не предлагается (включая
+    operator-only провайдеры), отклоняются до любой записи.
+    """
+    from core.model_registry import ensure_model_keys_resolvable
+    from web_chat.deployment import (
+        ModelChainConflict,
+        document_model_chain,
+        inline_model_keys,
+        merge_yaml,
+        normalize_model_chain,
+    )
+
+    current = model_chain(deployment, space, target, agent_key)  # ключи и агент существуют
+    if revision != current["revision"]:
+        raise ModelChainConflict("Configuration changed since it was loaded; reload before saving.")
+    key = current["target"]
+    text_in_force_now = text_in_force(deployment, space, key)
+    document = yaml.safe_load(text_in_force_now) or {}
+    if not isinstance(document, dict):
+        raise UserSettingsError("A config is a YAML mapping.")
+    document_model_chain(document, agent_key)
+    chain = normalize_model_chain(model_keys)
+    access = _access(space)
+    offered_models = access.allowed_models()
+    offered_providers = set(access.providers())
+    inline = inline_model_keys(document)
+    section = document.get("models") if isinstance(document.get("models"), dict) else {}
+    for model_key in chain:
+        if model_key in inline:
+            spec = section.get(model_key)
+            provider = spec.get("provider") if isinstance(spec, dict) else None
+            if provider is None and model_key in offered_models:
+                provider = offered_models[model_key].provider
+            if provider not in offered_providers:
+                raise UserSettingsError(f"Model '{model_key}' is not offered to your account.")
+        elif model_key not in offered_models:
+            raise UserSettingsError(f"Unknown model '{model_key}' for this server.")
+        elif offered_models[model_key].provider not in offered_providers:
+            raise UserSettingsError(f"Model '{model_key}' is not offered to your account.")
+    prospective = copy.deepcopy(document)
+    prospective["agents"][agent_key]["model"] = chain[0] if len(chain) == 1 else chain
+    ensure_model_keys_resolvable(
+        prospective, chain, registry_keys=set(offered_models) | inline
+    )
+    text = merge_yaml(text_in_force_now, prospective)
+    try:
+        if _preset(deployment, key) is not None:
+            store = getattr(space, "built_systems", None)
+            standalone_expected = None
+            if store is not None and _copy_of(space, key) is not None:
+                try:
+                    standalone_expected = store.config_text(key)
+                except OSError:
+                    standalone_expected = None
+            _save_preset(
+                deployment,
+                space,
+                key,
+                text,
+                prospective,
+                expected_config_text=standalone_expected,
+                cas_overlay_before=_read_overlay(space, key),
+            )
+        else:
+            _save_built(space, key, text, expected=text_in_force_now)
+    except RuntimeError as exc:
+        raise ModelChainConflict(str(exc)) from exc
+    space.refresh_extras()
+    access.done(key, "edited", "model chain in settings")
+    return model_chain(deployment, space, key, agent_key)
 
 
 def reset(deployment: Any, space: Any, target: Optional[str]) -> Dict[str, Any]:

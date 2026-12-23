@@ -8,8 +8,10 @@ resolve_agent_path() or resolve_agent_path_auto() to convert them to absolute ho
 import contextvars
 from contextlib import contextmanager
 import os
+import posixpath
+import re
 from pathlib import Path
-from typing import Any, List, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 # Current AgentFactory in the execution context (set by runner when starting agent).
 _current_factory: contextvars.ContextVar[Any] = contextvars.ContextVar("current_agent_factory", default=None)
@@ -59,6 +61,82 @@ def _sandbox_root(factory: Any) -> Path:
 #: Commands there run in it, so ``pwd`` shows paths under it: an agent passes
 #: them on to the file tools.
 CONTAINER_WORKDIR = "/workspace"
+
+#: Буква диска в абсолютном пути устройства Windows (C:/...).
+_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:/")
+
+
+def _device_target(factory: Any) -> Optional[Tuple[str, str]]:
+    """Цель выполнения устройства и его рабочая папка, если чат идёт на устройстве.
+
+    Читаем метаданные контекста через фабрику (``execution_target_of``), а не
+    через подключённый узел: путь должен разрешаться безопасно, даже когда
+    устройство сейчас недоступно. Возвращаем ``None`` для облака/сервера.
+    """
+    if factory is None:
+        return None
+    reader = getattr(factory, "execution_target_of", None)
+    target, workdir = "cloud", ""
+    if callable(reader):
+        try:
+            target, workdir = reader()
+        except Exception:
+            # Без метаданных контекста считаем цель облачной, как и раньше.
+            target = getattr(factory, "execution_target", "cloud")
+            workdir = getattr(factory, "execution_workdir", "")
+    else:
+        target = getattr(factory, "execution_target", "cloud")
+        workdir = getattr(factory, "execution_workdir", "")
+    if not isinstance(target, str) or not target.startswith("device:"):
+        return None
+    return target, str(workdir or "")
+
+
+def _normalize_device_path(path: Any) -> Tuple[bool, str]:
+    """Привести путь устройства к единому виду: (windows-стиль, нормаль)."""
+    raw = str(path or "").strip()
+    if not raw:
+        return False, ""
+    slashed = raw.replace("\\", "/")
+    windows = bool(_WINDOWS_DRIVE.match(slashed) or slashed.startswith("//") or "\\" in raw)
+    # posixpath.normpath схлопывает . и .. и сохраняет ведущий / и букву диска.
+    return windows, posixpath.normpath(slashed)
+
+
+def _is_absolute_device_spelling(path: Any) -> bool:
+    """Абсолютный путь в понимании агента (в том числе Windows-диск)."""
+    raw = str(path or "").strip()
+    if not raw:
+        return False
+    slashed = raw.replace("\\", "/")
+    return slashed.startswith("/") or bool(_WINDOWS_DRIVE.match(slashed))
+
+
+def is_device_workdir_path(path: Any, factory: Any = None) -> bool:
+    """Путь равен рабочей папке устройства или лежит внутри неё.
+
+    Агент на устройстве видит свой каталог как абсолютный путь (например
+    ``/home/user/project`` или ``C:\\work\\app``). Для серверного трекера это
+    не путь хоста: вызывающий код должен сам решить, что такая папка — это
+    корень проекта, а не каталог ``<server-workspace>/home/user/...``.
+    """
+    info = _device_target(factory)
+    if info is None:
+        return False
+    _target, workdir = info
+    win_w, base = _normalize_device_path(workdir)
+    if not base or not _is_absolute_device_spelling(path):
+        return False
+    win_p, candidate = _normalize_device_path(path)
+    if not _is_absolute_device_spelling(candidate):
+        return False
+    if win_w or win_p:
+        base, candidate = base.casefold(), candidate.casefold()
+    if candidate == base:
+        return True
+    if base == "/":
+        return candidate.startswith("/")
+    return candidate.startswith(base.rstrip("/") + "/")
 
 
 def _is_within(base: Path, candidate: Path) -> bool:
@@ -110,7 +188,11 @@ def server_roots(factory: Any) -> List[str]:
 
 
 def _resolve_inside_working_dir(
-    file_path: str, working_dir: Path, container_id: Any, extras: Sequence[Tuple[str, Path]] = ()
+    file_path: str,
+    working_dir: Path,
+    container_id: Any,
+    extras: Sequence[Tuple[str, Path]] = (),
+    device: Optional[Tuple[str, str]] = None,
 ) -> Path:
     """
     Resolve an agent-supplied path inside the working directory.
@@ -126,14 +208,17 @@ def _resolve_inside_working_dir(
     if normalized in ("", ".", "/"):
         return working_dir
 
+    absolute_input = os.path.isabs(file_path) or _is_absolute_device_spelling(file_path)
+
     # Accept leaked absolute host paths only if they still point inside working_dir.
-    if os.path.isabs(file_path):
+    if absolute_input:
         host_candidate = Path(file_path).resolve()
-        if _is_within(working_dir, host_candidate):
+        if os.path.isabs(file_path) and _is_within(working_dir, host_candidate):
             return host_candidate
-        for _prefix, root in extras:
-            if _is_within(root, host_candidate):
-                return host_candidate
+        if os.path.isabs(file_path):
+            for _prefix, root in extras:
+                if _is_within(root, host_candidate):
+                    return host_candidate
         for prefix, root in extras:
             if normalized == prefix or normalized.startswith(prefix + "/"):
                 candidate = (root / normalized[len(prefix):].lstrip("/")).resolve()
@@ -141,10 +226,20 @@ def _resolve_inside_working_dir(
                     raise ValueError("Path escapes working directory")
                 return candidate
 
+        container_rooted = False
         if container_id and (
             normalized == CONTAINER_WORKDIR or normalized.startswith(CONTAINER_WORKDIR + "/")
         ):
             normalized = normalized[len(CONTAINER_WORKDIR):] or "/"
+            container_rooted = True
+        # Абсолютный путь устройства (например, его рабочий каталог) не адрес
+        # на сервере: не приклеиваем его к серверному workspace как
+        # <working_dir>/home/... и не открываем там посторонний трекер.
+        if device is not None and not container_rooted:
+            raise ValueError(
+                f"Path {file_path!r} is on {device[0]} (device folder {device[1]!r}), "
+                "not in this server workspace; server-side tools use the project path"
+            )
         relative_part = normalized.lstrip("/")
         candidate = (working_dir / relative_part).resolve()
     else:
@@ -175,7 +270,15 @@ def resolve_agent_path(file_path: str, factory: Any) -> str:
     """
     working_dir = _sandbox_root(factory)
     container_id = getattr(factory, "container_id", None)
-    return str(_resolve_inside_working_dir(file_path, working_dir, container_id, extra_roots(factory)))
+    return str(
+        _resolve_inside_working_dir(
+            file_path,
+            working_dir,
+            container_id,
+            extra_roots(factory),
+            device=_device_target(factory),
+        )
+    )
 
 
 def container_path(host_path: str | None, factory: Any) -> str:
@@ -219,7 +322,13 @@ def display_agent_path(file_path: str, factory: Any) -> str:
     working_dir = _sandbox_root(factory)
     extras = extra_roots(factory)
     try:
-        resolved = _resolve_inside_working_dir(file_path, working_dir, getattr(factory, "container_id", None), extras)
+        resolved = _resolve_inside_working_dir(
+            file_path,
+            working_dir,
+            getattr(factory, "container_id", None),
+            extras,
+            device=_device_target(factory),
+        )
     except Exception:
         return "."
 

@@ -67,14 +67,21 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, TypeVar
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, TypeVar
 
 from core.agent_factory import AgentFactory
 from core.config import Config
 from core.config.prompt_sections import PromptSection
 from core.context import ContextManager
 from core.checkpoints import Checkpoints
+from core.conversation_catalog import ContextCatalog, catalog_path
 from core.conversation_store import ConversationCodec, ConversationStore
+from web_chat.encryption import (
+    EncryptionUnavailable,
+    SpaceEncryption,
+    build_space_encryption,
+    legacy_plaintext_artifacts,
+)
 from core.factory.execution import (
     CLOUD,
     EXECUTION_TARGET_KEY,
@@ -94,6 +101,8 @@ from web_chat.entitlements import Entitlement, OwnCredentials, UserCredentials
 from web_chat.limits import TurnCounter, TurnLimits
 from web_chat.personal_agents import PersonalAgentError, PersonalAgents, PersonalAgentStore
 from web_chat.projects import ProjectStore
+from web_chat.search.service import SearchService
+from web_chat.search.store import SearchStore
 from web_chat import push
 from web_chat.push import PushSender
 from web_chat.spend import SpaceMeter
@@ -445,6 +454,7 @@ class UserSpace:
         self.workspace_path: Path
         self.conversations_path: Path
         self.conversations: ContextManager
+        self.search: Optional[SearchService]
         self.personal_agents: Optional[PersonalAgents]
         self.user_systems: Optional[UserSystems]
         self.registry: SystemRegistry
@@ -524,11 +534,70 @@ class UserSpace:
         else:
             self.conversations_path, _ = single_user_records(config)
         self.conversations_path.parent.mkdir(parents=True, exist_ok=True)
+        # Protected (GRC2) mode: one KeyProvider/Keyring/EnvelopeCodec for this
+        # user space. None in the default legacy mode (behaviour unchanged).
+        # Single-user: local_vault пишет secrets.key в settings.logs_directory,
+        # поэтому ROOT ищется там же, а не обязательно рядом с разговорами.
+        secrets_path = (
+            self.conversations_path.parent / "secrets.key"
+            if self.layout is not None
+            else Path(config.get_logs_directory()) / "secrets.key"
+        )
+        self.encryption: Optional[SpaceEncryption] = build_space_encryption(
+            user_id=self.user_id,
+            root=self.conversations_path.parent,
+            environ=os.environ,
+            secrets_path=secrets_path,
+        )
         # What the workspace looked like before each turn, for Restore.
         self.checkpoints = Checkpoints(self.conversations_path.parent / "checkpoints")
         # One file per conversation, compressed and - with GRID_SECRETS_KEY -
         # encrypted, written in the background (core.conversation_store). The
-        # old single file, if any, is moved into it on first load.
+        # old single file, if any, is moved into it on first load. In protected
+        # mode the store writes GRC2 through the space's shared EnvelopeCodec
+        # and the catalog shares the same chat-scope codec.
+        # Legacy GRC1-кодек нужен и в protected-режиме: при явном
+        # GRID_ENCRYPTION_LEGACY_READ=1 запечатанные GRC1-файлы должны читаться,
+        # а не падать из-за отсутствия legacy-кодека — и для multi-user env,
+        # и для single-user secrets.key.
+        # GRC1 и GRC2 выводят разные ключи из исходного секрета, поэтому для
+        # legacy reader нужен сам secret material, а не уже выведенный ROOT.
+        legacy_secret = os.environ.get("GRID_SECRETS_KEY")
+        if not legacy_secret and self.encryption is not None and secrets_path.is_file():
+            try:
+                legacy_secret = secrets_path.read_text(encoding="utf-8")
+            except OSError:
+                legacy_secret = None
+        legacy_codec = ConversationCodec.from_secrets(legacy_secret)
+        conv_store = ConversationStore(
+            conversation_directory(self.conversations_path),
+            legacy_codec,
+            **(
+                {
+                    "envelope_codec": self.encryption.chat_codec,
+                    "legacy_read": self.encryption.settings.legacy_read,
+                }
+                if self.encryption is not None
+                else {}
+            ),
+        )
+        catalog = (
+            ContextCatalog(catalog_path(conv_store.directory), codec=self.encryption.chat_codec)
+            if self.encryption is not None
+            else None
+        )
+        try:
+            self._guard_required_mode(catalog)
+        except Exception:
+            try:
+                if catalog is not None:
+                    catalog.close()
+                conv_store.close()
+                if self.encryption is not None:
+                    self.encryption.close()
+            except Exception:  # noqa: BLE001 - исходная ошибка важнее
+                logger.warning("Could not clean up after required-mode guard", exc_info=True)
+            raise
         self.conversations = ContextManager(
             max_history=config.get_max_history(),
             # Every chat is named by its id: starting the space must not add an empty one.
@@ -537,15 +606,17 @@ class UserSpace:
             # A chat with a turn on it is never let go of memory: the turn writes
             # into that bucket (core.context.ContextManager.evict).
             busy_probe=self.turns.is_busy,
-            store=ConversationStore(
-                conversation_directory(self.conversations_path),
-                ConversationCodec.from_secrets(os.environ.get("GRID_SECRETS_KEY")),
-            ),
+            store=conv_store,
+            catalog=catalog,
         )
+        self._build_search(config)
         # The heavy half of every turn's trace, beside the conversations: what a
         # step holds and the message only names (web_chat.trace_store). A chat
         # keeps its steps' identity and timings; the payloads are read per step.
-        self.trace_store = TraceStepStore(self.conversations_path.parent / TRACE_STEPS_DB)
+        self.trace_store = TraceStepStore(
+            self.conversations_path.parent / TRACE_STEPS_DB,
+            codec=self.encryption.chat_codec if self.encryption is not None else None,
+        )
         # Chats whose stored traces were already checked for heavy steps.
         self._traces_settled: set[str] = set()
 
@@ -581,6 +652,89 @@ class UserSpace:
             self.workspace_path,
             ", ".join(self.registry.keys()),
         )
+
+    def _guard_required_mode(self, catalog: Optional[ContextCatalog]) -> None:
+        """Fail-closed guard для GRID_ENCRYPTION_REQUIRED=1.
+
+        В required-режиме нельзя молча стартовать поверх plaintext-остатков
+        переписки: legacy single-file (и его .migrated-*/.migrating хвосты) и
+        legacy-строки каталога должны быть сначала переведены явной миграцией
+        (``python -m core.crypto.cli migrate ... --apply``). Явное окно
+        GRID_ENCRYPTION_LEGACY_READ=1 снимает запрет на legacy-строки.
+        Остальные plaintext-by-design пути перечислены в
+        ``web_chat.encryption.PLAINTEXT_BY_DESIGN`` и docs/chat-encryption.md.
+        """
+        if self.encryption is None:
+            return
+        settings = self.encryption.settings
+        if not (settings.protected and settings.required):
+            return
+        problems: list[str] = []
+        artifacts = legacy_plaintext_artifacts(self.conversations_path)
+        if artifacts and not settings.legacy_read:
+            names = ", ".join(path.name for path in artifacts[:3])
+            problems.append(
+                f"legacy plaintext conversation file(s) present: {names}; "
+                "run `python -m core.crypto.cli migrate --apply` first"
+            )
+        legacy_rows = catalog.legacy_plaintext_count() if catalog is not None else 0
+        if legacy_rows and not settings.legacy_read:
+            problems.append(
+                f"chat catalog holds {legacy_rows} legacy plaintext row(s); "
+                "run `python -m core.crypto.cli migrate --apply --stores catalog` "
+                "or set GRID_ENCRYPTION_LEGACY_READ=1 for an explicit read window"
+            )
+        if problems:
+            raise EncryptionUnavailable(
+                "GRID_ENCRYPTION_REQUIRED=1 refuses to start: " + "; ".join(problems)
+            )
+
+    def _build_search(self, config: Config) -> None:
+        """Создать производный индекс поиска рядом с разговорами (или None при отключении)."""
+        self.search = None
+        try:
+            settings = getattr(self.deployment, "search", None) or config.get_search_config()
+        except Exception:  # noqa: BLE001 - отсутствие search в конфиге не ломает space
+            settings = config.get_search_config()
+        if not settings.enabled:
+            return
+        conv_store = getattr(self.conversations, "store", None)
+        if conv_store is None:
+            return
+        protected = None
+        if self.encryption is not None:
+            from web_chat.search.protected import ProtectedSearchProfile
+
+            protected = ProtectedSearchProfile(
+                provider=self.encryption.provider,
+                user_id=self.user_id,
+                codec=self.encryption.store_codec,
+            )
+        try:
+            search = SearchService(
+                SearchStore.path_of(conversation_directory(self.conversations_path)),
+                settings,
+                codec=None if protected is not None else getattr(conv_store, "codec", None),
+                protected=protected,
+                read_document=conv_store.read_one,
+                exists_fn=lambda cid: conv_store.stat(cid) is not None,
+                stat_fn=conv_store.stat,
+                ids_fn=conv_store.ids,
+                busy_probe=lambda: bool(self.turns.claimed_count),
+                active_branch_provider=lambda root_id: self.conversations.get_context_metadata(root_id).get("active_branch"),
+                catalog_search=lambda query, limit: self.conversations.search_conversations(query, limit=limit),
+                config=config,
+                start_worker=True,
+            )
+        except Exception:  # noqa: BLE001 - битый/недоступный индекс не должен мешать чатам
+            logger.warning("Search index unavailable for %s", self.user_id, exc_info=True)
+            if protected is not None and self.encryption is not None and self.encryption.settings.required:
+                # Protected+required: a missing index must not silently fall back
+                # to a plaintext search; surface the failure.
+                raise
+            return
+        self.conversations.set_listener(search.on_event)
+        self.search = search
 
     def _move_memory_out_of_workspace(self) -> None:
         """Move the memory a space kept in its workspace (``.grid/memory.sqlite``)
@@ -855,6 +1009,11 @@ class UserSpace:
         # A chat remembers at its own level, its project's and the user's (core.factory.memory),
         # in a file beside the workspace that the agents' commands cannot open.
         factory.memory_scopes = self.memory_scopes
+        # Protected mode: memory content/payload and agent sessions are written
+        # as GRC2 through the space's shared codecs (opt-in; None = legacy).
+        if self.encryption is not None:
+            factory.memory_codec = self.encryption.store_codec
+            factory.session_codec = self.encryption.store_codec
         if self.layout is not None and self.layout.memory is not None:
             factory.memory_db = str(self.layout.memory)
             if roots is None:
@@ -1184,11 +1343,22 @@ class UserSpace:
             databases["agent_sessions"] = str(self.layout.agent_sessions)
             if self.layout.memory is not None:
                 databases["memory"] = str(self.layout.memory)
+        search = getattr(self, "search", None)
+        search_stats: Dict[str, Any]
+        if search is not None:
+            try:
+                search_stats = search.stats()
+            except Exception:  # noqa: BLE001
+                search_stats = {"enabled": True, "mode": None, "last_error": "stats unavailable"}
+            databases["search"] = str(search.path)
+        else:
+            search_stats = {"enabled": False, "mode": None}
         return {
             "user": self.user_id,
             "chats": chats,
             "sessions": {"open": cached, "max_cached": max_cached},
             "databases": databases,
+            "search": search_stats,
         }
 
     def empty_trash(self, older_than: float = TRASH_SECONDS) -> int:
@@ -1899,6 +2069,583 @@ class UserSpace:
                 factory.set_policy_filter(context_id, name)
         return True
 
+    # -- предпочтение модели чата (web_chat.model_preference) ----------------
+    def model_preferences(self, context_id: str) -> Any:
+        """Карта предпочтений модели чата из его метаданных (v2, per system/agent).
+
+        Порченная запись бросает ``ModelPreferenceError``: ход отказывается,
+        а не подменяет выбор тихим Auto.
+        """
+        from web_chat.model_preference import stored_preferences
+
+        return stored_preferences(self.conversations.get_context_metadata(context_id))
+
+    def set_model_preferences(self, context_id: str, preferences: Any) -> None:
+        """Сохранить карту предпочтений чата (только этот чат, не конфиг)."""
+        from web_chat.model_preference import KEY
+
+        self.conversations.update_context_metadata(context_id, {KEY: preferences.to_dict()})
+
+    def _preference_catalog_specs(
+        self,
+        models: Dict[str, Any],
+        context_id: Optional[str] = None,
+        *,
+        keep_keys: Any = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Спецификации моделей с аккаунтным фильтром предложения (общий фильтр).
+
+        ``keep_keys`` — ключи цепочки агента: они не режутся фильтром корневого
+        ``providers.use`` (иначе живая цепочка вида chatgpt-моделей при корневом
+        openrouter пропадала из попапа целиком), но оператор-только провайдеры
+        остаются реальным правом и исключаются всегда.
+        """
+        catalog: Dict[str, Dict[str, Any]] = {}
+        for key, model in models.items():
+            dump = getattr(model, "model_dump", None)
+            if callable(dump):
+                try:
+                    catalog[key] = dict(dump(exclude_none=True))
+                except TypeError:
+                    catalog[key] = dict(dump())
+            elif isinstance(model, dict):
+                catalog[key] = dict(model)
+        access = None
+        builder = getattr(self, "_builder_access", None)
+        if callable(builder):
+            try:
+                access = builder()
+            except Exception:
+                access = None
+        if access is not None:
+            try:
+                offered = set(access.allowed_models())
+                providers = set(access.providers())
+            except Exception:
+                offered, providers = set(), set()
+            if offered:
+                operator_only: set = set()
+                operator_fn = getattr(access, "operator_only_providers", None)
+                if callable(operator_fn):
+                    try:
+                        operator_only = set(operator_fn())
+                    except Exception:
+                        operator_only = set()
+                keep = {
+                    key
+                    for key in (keep_keys or ())
+                    if key in catalog
+                    and catalog[key].get("provider") not in operator_only
+                }
+                filtered = {
+                    key: spec
+                    for key, spec in catalog.items()
+                    if key in offered and spec.get("provider") in providers
+                }
+                # Ключи живой цепочки возвращаем с их настоящими спеками;
+                # порядок восстанавливает вызывающий код (каталог цепочки).
+                for key in keep:
+                    filtered[key] = catalog[key]
+                catalog = filtered
+        return catalog
+
+    def model_preference_catalog(
+        self, system_key: Optional[str] = None, context_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        """Каталог моделей, реально разрешимых в системе чата, спецификациями.
+
+        Источник — разрешённый набор моделей системы (``config.models``):
+        ключ, которого там нет, strict-manual всё равно не построит.
+        Аккаунту без админки набор дополнительно урезается до предложенного
+        ему каталога общего реестра (``allowed_models`` и провайдеры вызова),
+        как у редактора цепочек; без аккаунтов (single-user) фильтра нет —
+        тарифный runtime-гейт фабрики остаётся последней проверкой.
+        """
+        # Реестр именно рабочей папки чата: ключ обязан разрешаться в его конфиге.
+        registry = self.registry_of(context_id) if context_id else self.registry
+        system = system_key or registry.default_key()
+        resolved = registry.config(system)
+        inner = resolved.config
+        # Системный список (orchestrate) обязан содержать живую цепочку
+        # дефолтного агента: иначе её модели режет корневой provider.use.
+        keep: List[str] = []
+        default_agent = getattr(getattr(inner, "settings", None), "default_agent", None)
+        if not default_agent:
+            agents = getattr(inner, "agents", None) or {}
+            default_agent = next(iter(agents), None) if isinstance(agents, dict) else None
+        if default_agent:
+            keep = self._chain_of_agent(resolved, default_agent)
+        models = inner.models or {}
+        return self._preference_catalog_specs(models, context_id, keep_keys=keep)
+
+    def _chain_of_agent(self, resolved: Any, agent_key: Optional[str]) -> List[str]:
+        """Цепочка моделей агента в порядке конфига (свежая: config() уже перечитал файл)."""
+        inner = resolved.config
+        agent_cfg = None
+        for getter_holder in (resolved, inner):
+            getter = getattr(getter_holder, "get_agent", None)
+            if callable(getter):
+                agent_cfg = getter(agent_key)
+                break
+        if agent_cfg is None:
+            agents = getattr(inner, "agents", None) or {}
+            agent_cfg = agents[agent_key] if isinstance(agents, dict) else agents.get(agent_key)
+        model_keys = getattr(agent_cfg, "model_keys", None)
+        if callable(model_keys):
+            return list(model_keys())
+        raw = getattr(agent_cfg, "model", None)
+        return list(raw) if isinstance(raw, (list, tuple)) else [raw] if raw else []
+
+    def model_chain(
+        self,
+        system_key: Optional[str] = None,
+        agent_key: Optional[str] = None,
+        context_id: Optional[str] = None,
+    ) -> List[str]:
+        """Цепочка моделей пары (система, агент) в её порядке."""
+        registry = self.registry_of(context_id) if context_id else self.registry
+        system = system_key or registry.default_key()
+        return self._chain_of_agent(registry.config(system), agent_key)
+
+    def model_chain_revision(
+        self,
+        system_key: Optional[str] = None,
+        agent_key: Optional[str] = None,
+        context_id: Optional[str] = None,
+    ) -> str:
+        """Ревизия цепочки: штамп файла конфига + сама цепочка (для кэша UI)."""
+        import hashlib
+
+        from core import user_config
+
+        registry = self.registry_of(context_id) if context_id else self.registry
+        system = system_key or registry.default_key()
+        resolved = registry.config(system)
+        chain = self._chain_of_agent(resolved, agent_key)
+        path = getattr(resolved, "config_path", None)
+        stamp: Any = None
+        if path is not None:
+            try:
+                stamp = user_config.stamp(path)
+            except Exception:
+                stamp = None
+        return hashlib.sha256(repr((stamp, chain)).encode("utf-8")).hexdigest()
+
+    def orchestrate_model_catalog(
+        self, system_key: Optional[str] = None, context_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        """Единый источник моделей области orchestrate для конкретной системы.
+
+        Динамические агенты orchestrate строятся фабрикой именно этой
+        (разрешённой маршрутом) системы из её ``config.models``, поэтому
+        список для выбора, PUT-валидация и runtime-резолв пользуются одним
+        системным каталогом активной/разрешённой системы — не default-системы.
+        """
+        # Исправление каталога области: собственные models/tiers инструмента
+        # из конфига этой системы, а не цепочка основного агента. Пока
+        # инструмент ничего своего не объявил — прежний системный каталог.
+        registry = self.registry_of(context_id) if context_id else self.registry
+        system = system_key or registry.default_key()
+        inner = registry.config(system).config
+        if "orchestrate" in (getattr(inner, "tools", None) or {}):
+            return self.tool_model_catalog(system, "orchestrate", context_id=context_id)
+        return self.model_preference_catalog(system_key, context_id=context_id)
+
+    @staticmethod
+    def _tool_own_model_keys(tool_cfg: Any) -> Optional[List[str]]:
+        """Собственные ключи моделей инструмента из его models/tiers конфига.
+
+        None — инструмент ничего своего не объявил (тогда каталог обычной
+        системной области); список (возможно пустой) — только свои ключи
+        в порядке models, затем tiers, без дублей.
+        """
+        models = getattr(tool_cfg, "models", None)
+        tiers = getattr(tool_cfg, "tiers", None)
+        if models is None and tiers is None:
+            return None
+        keys: List[str] = []
+
+        def _add(key: Any) -> None:
+            if isinstance(key, str) and key and key not in keys:
+                keys.append(key)
+
+        if isinstance(models, str):
+            _add(models)
+        elif models:
+            for key in models:
+                _add(key)
+        if isinstance(tiers, dict):
+            for tier_keys in tiers.values():
+                if isinstance(tier_keys, str):
+                    _add(tier_keys)
+                elif tier_keys:
+                    for key in tier_keys:
+                        _add(key)
+        return keys
+
+    def tool_model_catalog(
+        self,
+        system_key: Optional[str],
+        tool_key: str,
+        context_id: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Каталог выбора модели инструмента: свой (models/tiers) или системный.
+
+        Единый источник для опций попапа, PUT-валидации kind=model и
+        runtime-резолва: инструмент со своими models/tiers никогда не
+        показывает основную цепочку агента.
+        """
+        registry = self.registry_of(context_id) if context_id else self.registry
+        system = system_key or registry.default_key()
+        resolved = registry.config(system)
+        inner = resolved.config
+        tool_cfg = (getattr(inner, "tools", None) or {}).get(tool_key)
+        own = self._tool_own_model_keys(tool_cfg) if tool_cfg is not None else None
+        if own is None:
+            return self.model_preference_catalog(system, context_id=context_id)
+        specs = self._preference_catalog_specs(
+            inner.models or {}, context_id, keep_keys=own
+        )
+        return {key: specs[key] for key in own if key in specs}
+
+    @staticmethod
+    def _tool_base_model_keys(tool_cfg: Any) -> List[str]:
+        """Базовые (без tiers) ключи моделей инструмента из его ``models``."""
+        models = getattr(tool_cfg, "models", None) if tool_cfg is not None else None
+        keys: List[str] = []
+        candidates = [models] if isinstance(models, str) else list(models or [])
+        for key in candidates:
+            if isinstance(key, str) and key and key not in keys:
+                keys.append(key)
+        return keys
+
+    @staticmethod
+    def _tool_tier_groups(
+        tool_cfg: Any, catalog: Optional[Mapping[str, Any]] = None
+    ) -> Dict[str, List[str]]:
+        """Именованные tier-группы инструмента: {имя:[ключи]} в порядке конфига.
+
+        catalog задан — ключи вне него отбрасываются (UI не предлагает и PUT
+        не принимает того, чего нет в общем каталоге); имена tier при этом
+        сохраняются, даже если список опустел после фильтра.
+        """
+        tiers = getattr(tool_cfg, "tiers", None) if tool_cfg is not None else None
+        if not isinstance(tiers, dict) or not tiers:
+            return {}
+        groups: Dict[str, List[str]] = {}
+        for name, tier_keys in tiers.items():
+            if not isinstance(name, str):
+                continue
+            candidates = [tier_keys] if isinstance(tier_keys, str) else list(tier_keys or [])
+            groups[name] = [
+                key
+                for key in candidates
+                if isinstance(key, str) and key and (catalog is None or key in catalog)
+            ]
+        return groups
+
+    def tool_tier_catalog(
+        self,
+        system_key: Optional[str],
+        tool_key: str,
+        context_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Tier-группы и базовая цепочка инструмента, отфильтрованные каталогом.
+
+        Единый источник для capabilities попапа (tiers/chain) и PUT-валидации
+        per-tier значений: {"base":[...без tier-only...], "tiers":{имя:[...]}}.
+        """
+        registry = self.registry_of(context_id) if context_id else self.registry
+        system = system_key or registry.default_key()
+        inner = registry.config(system).config
+        tool_cfg = (getattr(inner, "tools", None) or {}).get(tool_key)
+        catalog = self.tool_model_catalog(system, tool_key, context_id=context_id)
+        return {
+            "base": [key for key in self._tool_base_model_keys(tool_cfg) if key in catalog],
+            "tiers": self._tool_tier_groups(tool_cfg, catalog),
+        }
+
+    def tool_setting_declarations(
+        self, system_key: Optional[str] = None, context_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """Декларации user_settings инструментов системы: {tool:{field:dict}}.
+
+        Только инструменты, реально назначенные хотя бы одному агенту
+        системы и объявившие user_settings в своём ToolConfig.
+        """
+        registry = self.registry_of(context_id) if context_id else self.registry
+        system = system_key or registry.default_key()
+        inner = registry.config(system).config
+        tools_cfg = getattr(inner, "tools", None) or {}
+        declared: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for agent_cfg in (getattr(inner, "agents", None) or {}).values():
+            for tool_key in getattr(agent_cfg, "tools", None) or []:
+                if tool_key in declared:
+                    continue
+                tool_cfg = tools_cfg.get(tool_key)
+                decl = getattr(tool_cfg, "user_settings", None) if tool_cfg else None
+                if decl:
+                    declared[tool_key] = {
+                        name: field.model_dump() for name, field in decl.items()
+                    }
+        return declared
+
+    def tool_capabilities(
+        self,
+        system_key: Optional[str] = None,
+        context_id: Optional[str] = None,
+        preferences: Any = None,
+    ) -> Dict[str, Any]:
+        """Capabilities попапа для КАЖДОГО агента системы чата.
+
+        Инструмент попадает в агент только если назначен ему и объявил
+        user_settings; имя инструмента здесь не хардкодится — декларацию
+        читает конфиг. Опции kind=model — каталог инструмента, kind=effort —
+        усилия выбранной (или первой доступной) его модели.
+        """
+        from web_chat.model_preference import EFFORTS, efforts_for
+
+        registry = self.registry_of(context_id) if context_id else self.registry
+        system = system_key or registry.default_key()
+        resolved = registry.config(system)
+        inner = resolved.config
+        if preferences is None and context_id:
+            try:
+                preferences = self.model_preferences(context_id)
+            except Exception:
+                preferences = None
+        tools_cfg = getattr(inner, "tools", None) or {}
+        agents_out: Dict[str, Any] = {}
+        for agent_key, agent_cfg in (getattr(inner, "agents", None) or {}).items():
+            entries: List[Dict[str, Any]] = []
+            for tool_key in getattr(agent_cfg, "tools", None) or []:
+                tool_cfg = tools_cfg.get(tool_key)
+                decl = getattr(tool_cfg, "user_settings", None) if tool_cfg else None
+                if not tool_cfg or not decl:
+                    continue
+                values = (
+                    preferences.tool_values(system, tool_key) if preferences else {}
+                )
+                entries.append(
+                    self._tool_capability_entry(
+                        system, tool_key, tool_cfg, decl, values, context_id,
+                        efforts_for, EFFORTS,
+                    )
+                )
+            agents_out[agent_key] = {"tools": entries}
+        return {"system_key": system, "agents": agents_out}
+
+    def _tool_capability_entry(
+        self, system, tool_key, tool_cfg, decl, values, context_id,
+        efforts_for, all_efforts,
+    ) -> Dict[str, Any]:
+        """Один инструмент агента: схема полей, опции и текущие значения."""
+        catalog: Optional[Dict[str, Dict[str, Any]]] = None
+        model_chain: List[str] = []
+        # Сырые tiers конфига решают авто-scope полей model/effort; в выход
+        # группы попадают уже отфильтрованными общим каталогом инструмента.
+        raw_tiers = getattr(tool_cfg, "tiers", None)
+        has_tiers = isinstance(raw_tiers, dict) and bool(raw_tiers)
+        tiers_map = values.get("tiers") if isinstance(values.get("tiers"), dict) else None
+
+        def _effective_value(fname: str, fdecl: Any) -> Any:
+            # Значение поля для показа: tier-поле показывает запись Default
+            # (""), отсутствующая запись наследует легаси-flat, а явный
+            # tiers={} целиком — Auto (дефолт поля), сильнее flat.
+            if fdecl.resolved_scope(raw_tiers) != "tier":
+                return values.get(fname, fdecl.default)
+            if tiers_map is None:
+                return values.get(fname, fdecl.default)
+            if "" in tiers_map:
+                return tiers_map[""].get(fname, fdecl.default)
+            if not tiers_map:
+                return fdecl.default
+            return values.get(fname, fdecl.default)
+
+        model_field = next(
+            (name for name, field in decl.items() if field.kind == "model"), None
+        )
+        settings_out: List[Dict[str, Any]] = []
+        for fname, fdecl in decl.items():
+            kind = fdecl.kind
+            options: Optional[List[Dict[str, Any]]] = None
+            if kind == "model":
+                catalog = self.tool_model_catalog(system, tool_key, context_id)
+                if has_tiers:
+                    # Цепочка — только базовая (модели без tier): tier-only
+                    # ключи живут в entry["tiers"], а не в плоской цепочке.
+                    model_chain = [
+                        key for key in self._tool_base_model_keys(tool_cfg) if key in catalog
+                    ]
+                else:
+                    model_chain = list(catalog)
+                options = [
+                    {
+                        "value": key,
+                        "label": str(
+                            spec.get("label") or spec.get("name") or key
+                        ),
+                    }
+                    for key, spec in catalog.items()
+                ]
+            elif kind == "effort":
+                if catalog is None:
+                    catalog = self.tool_model_catalog(system, tool_key, context_id)
+                chosen = (
+                    _effective_value(model_field, decl[model_field]) if model_field else None
+                )
+                if chosen not in catalog:
+                    chosen = next(iter(catalog), None)
+                efforts = (
+                    efforts_for(catalog, chosen)
+                    if chosen in catalog
+                    else list(all_efforts)
+                )
+                options = [{"value": e, "label": e} for e in efforts]
+            elif kind == "enum":
+                options = [dict(option) for option in (fdecl.options or [])]
+            value = _effective_value(fname, fdecl)
+            setting: Dict[str, Any] = {
+                "name": fname,
+                "kind": kind,
+                "scope": fdecl.resolved_scope(raw_tiers),
+                "label": fdecl.label or fname.replace("_", " ").title(),
+                "description": fdecl.description or "",
+                "default": fdecl.default,
+                "options": options,
+                "value": value,
+                "strict": bool(fdecl.strict),
+            }
+            if fdecl.minimum is not None:
+                setting["minimum"] = fdecl.minimum
+            if fdecl.maximum is not None:
+                setting["maximum"] = fdecl.maximum
+            settings_out.append(setting)
+        values_out: Dict[str, Any] = {
+            s["name"]: s["value"] for s in settings_out if s["value"] is not None
+        }
+        if tiers_map is not None:
+            # Явная карта tiers собеседника — часть текущих значений: попап
+            # показывает per-tier выборы, не только Default/flat.
+            values_out["tiers"] = {
+                name: dict(tier_values) if isinstance(tier_values, dict) else tier_values
+                for name, tier_values in tiers_map.items()
+            }
+        entry: Dict[str, Any] = {
+            "tool_key": tool_key,
+            "label": getattr(tool_cfg, "name", None) or tool_key,
+            "description": getattr(tool_cfg, "description", "") or "",
+            "settings": settings_out,
+            "values": values_out,
+        }
+        if model_chain:
+            entry["model_chain"] = model_chain
+        if has_tiers:
+            if catalog is None:
+                catalog = self.tool_model_catalog(system, tool_key, context_id)
+            entry["tiers"] = self._tool_tier_groups(tool_cfg, catalog)
+        return entry
+
+    def model_chain_catalog(
+        self,
+        system_key: Optional[str] = None,
+        agent_key: Optional[str] = None,
+        context_id: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Каталог manual-выбора пары: ТОЛЬКО модели цепочки агента, в её порядке.
+
+        Общий источник для списка UI, PUT-валидации и runtime-резолва записи
+        пары (v2/критерий QA): модель вне цепочки агента недоступна ручному
+        выбору этого агента, даже если она есть в ``config.models`` системы.
+        """
+        registry = self.registry_of(context_id) if context_id else self.registry
+        system = system_key or registry.default_key()
+        resolved = registry.config(system)
+        inner = resolved.config
+        # config() выше перечитал файл при изменении: цепочка всегда свежая.
+        chain = self._chain_of_agent(resolved, agent_key)
+        specs = self._preference_catalog_specs(
+            inner.models or {}, context_id, keep_keys=chain
+        )
+        return {key: specs[key] for key in chain if key in specs}
+
+    def exact_model_catalog(
+        self, context_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        """Полный доступный пользователю каталог для Exact — как редактор цепочек.
+
+        Та же форма, что у ``catalog`` в payload попапа (ключ → спецификация
+        модели с ``name``), но без сужения до цепочки агента/инструмента:
+        admin — общий реестр деплоя, не-админ — ``BuilderAccess.allowed_models``
+        (уже отфильтрован по правам провайдеров пользователя).
+        Ничего не расширяет: что не попало сюда, Exact выбрать не сможет;
+        plan-гейт и наличие ключей по-прежнему проверяет runtime-фабрика.
+        """
+        # Admin: общий реестр деплоя (тот же источник, что каталог редактора).
+        deployment = getattr(self, "deployment", None)
+        model_registry = getattr(deployment, "model_registry", None)
+        catalog: Dict[str, Dict[str, Any]] = {}
+        if getattr(self, "admin", False) and callable(model_registry):
+            try:
+                entries = model_registry().models or {}
+            except Exception:
+                entries = {}
+            if entries:
+                for key, entry in entries.items():
+                    catalog[key] = self._exact_spec(key, entry)
+        # Не-админ (и admin без деплоя/реестра): каталог builder-доступа —
+        # тот же, что отдаёт редактору цепочек для не-админа.
+        if not catalog:
+            builder = self._builder_access()
+            if builder is not None:
+                allowed = builder.allowed_models()
+                if allowed:
+                    catalog = {key: self._exact_spec(key, model) for key, model in allowed.items()}
+        if not catalog:
+            # Single-user без builder: системный preference-каталог дефолтной системы.
+            catalog = self._preference_catalog_specs({}, context_id)
+        # Права тарифа: каталог Exact не должен предлагать (и PUT не должен
+        # принимать) модели вне plan-globs не-админа; runtime-фабрика при этом
+        # остаётся второй линией (operator_only, ключи, лимиты).
+        if not getattr(self, "admin", False):
+            entitlement = getattr(self, "entitlement", None)
+            if callable(entitlement):
+                entitlement = entitlement()
+            permits = getattr(entitlement, "permits_model", None)
+            if callable(permits):
+                catalog = {
+                    key: spec
+                    for key, spec in catalog.items()
+                    if permits(key, str(spec.get("name") or key))
+                }
+        return catalog
+
+    @staticmethod
+    def _exact_spec(key: str, entry: Any) -> Dict[str, Any]:
+        """Спецификация exact-каталога той же формы, что ``catalog`` попапа.
+
+        Сырые записи реестра нормализуются через ModelConfig: только поля
+        схемы (никаких extra-ключей из YAML в ответе пользователю), дефолты
+        как у каталожных спецификаций, ``name`` — из записи или ключ.
+        Непарсимая запись отдаётся срезом по полям схемы без дефолтов.
+        """
+        dump = getattr(entry, "model_dump", None)
+        if callable(dump):
+            spec = dump(exclude_none=True)
+            spec.setdefault("name", getattr(entry, "name", None) or key)
+            return spec
+        if isinstance(entry, dict):
+            from schemas.schemas import ModelConfig
+
+            raw = dict(entry)
+            raw.setdefault("name", key)
+            try:
+                return {**ModelConfig(**raw).model_dump(exclude_none=True), "name": raw["name"]}
+            except Exception:
+                allowed_fields = set(ModelConfig.model_fields)
+                return {k: v for k, v in raw.items() if k in allowed_fields}
+        return {"name": key}
+
     # -- where a chat works: the server or one of the user's devices ---------
     def device_choices(self) -> List[Dict[str, Any]]:
         """The devices this user has connected now: the targets a chat may pick.
@@ -2057,6 +2804,24 @@ class UserSpace:
         its pool replaces it with a new one (web_chat.spaces)."""
         await self.turns.close()
         manager = getattr(self, "conversations", None)
+        search = getattr(self, "search", None)
+        if search is not None:
+            # Финальный строгий flush разговоров доставляет listener-события,
+            # затем останавливаем воркер поиска и отключаем слушатель.
+            save = getattr(manager, "save", None)
+            if callable(save):
+                try:
+                    await asyncio.to_thread(save, strict=True)
+                except Exception:
+                    logger.exception("Could not flush conversations before closing search")
+            try:
+                await asyncio.to_thread(search.close)
+            except Exception:
+                logger.exception("Could not close the search index of the space")
+            setter = getattr(manager, "set_listener", None)
+            if callable(setter):
+                setter(None)
+            self.search = None
         close = getattr(manager, "close", None)
         if callable(close):
             try:
@@ -2108,6 +2873,10 @@ class UserSpace:
             if store is not None:
                 await asyncio.to_thread(store.close)
             getattr(self, "_traces_settled", set()).clear()
+            # Close the shared keyring last: every store using it is closed.
+            encryption = getattr(self, "encryption", None)
+            if encryption is not None:
+                await asyncio.to_thread(encryption.close)
 
     # -- conversation metadata --------------------------------------------
     def context_manager(self) -> ContextManager:

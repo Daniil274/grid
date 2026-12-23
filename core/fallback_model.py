@@ -19,8 +19,8 @@ import re
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
-from typing import Any, AsyncIterator, Dict, FrozenSet, Iterator, Optional, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, AsyncIterator, Dict, FrozenSet, Iterator, Mapping, Optional, Sequence
 
 from agents.models.interface import Model
 import httpx
@@ -35,11 +35,76 @@ from core.redaction import redacted
 logger = logging.getLogger("grid.models.fallback")
 
 # Lifecycle events a stream always opens with; buffered but never "content".
-_LIFECYCLE_EVENT_TYPES = frozenset({"response.created", "response.in_progress"})
+_LIFECYCLE_EVENT_TYPES = frozenset({"response.created", "response.in_progress", "response.queued"})
 # A provider can report failure as an in-stream event instead of raising; before
 # any real content has been yielded, that must still fall back to the next
 # candidate rather than being forwarded as committed content.
 _FAILURE_EVENT_TYPES = frozenset({"response.failed", "response.incomplete"})
+
+# Scaffold a stream emits before the answer itself: output items being opened,
+# content parts being opened, annotations. None of it is answer text, and a
+# provider that is about to refuse (a spent subscription key) commonly sends
+# exactly these - a reasoning item first - before its error chunk. Buffering
+# them until the first *visible* content lets a limit error still fall back
+# cleanly instead of being trapped behind an already-committed stream.
+_PRE_CONTENT_EVENT_TYPES = frozenset({
+    *_LIFECYCLE_EVENT_TYPES,
+    "response.output_item.added",
+    "response.content_part.added",
+    "response.output_text.annotation.added",
+})
+
+
+def _payload_text(value: Any) -> str:
+    """Text carried by an event-shaped value, wherever the SDK tucked it."""
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    parts = []
+    for attr in ("delta", "text", "arguments", "refusal"):
+        piece = getattr(value, attr, None)
+        if isinstance(piece, str) and piece:
+            parts.append(piece)
+    content = getattr(value, "content", None)
+    if isinstance(content, (list, tuple)):
+        parts.extend(_payload_text(item) for item in content)
+    return "".join(parts)
+
+
+def _has_visible_content(event: Any) -> bool:
+    """Whether *event* is answer content the consumer has effectively seen.
+
+    Reasoning text is trace, not the answer: it stays buffered (and is
+    discarded if this candidate then fails) until a non-empty answer text,
+    tool-call arguments, a finished message/tool item, or the completed
+    response commits the stream. Untyped events (plain strings in adapters
+    and tests) keep the old meaning: they are content.
+    """
+    if isinstance(event, str):
+        return bool(event)
+    event_type = getattr(event, "type", None)
+    if event_type is None:
+        return True
+    if "reasoning" in event_type:
+        return False
+    if event_type in _FAILURE_EVENT_TYPES:
+        return False
+    if event_type in _PRE_CONTENT_EVENT_TYPES:
+        # A content part can in principle open already carrying its text.
+        return bool(_payload_text(getattr(event, "part", None))) if event_type == "response.content_part.added" else False
+    if event_type == "response.completed":
+        return True
+    if event_type.endswith(".delta"):
+        return bool(_payload_text(event))
+    if event_type.endswith(".done"):
+        item = getattr(event, "item", None)
+        if item is not None and getattr(item, "type", None) == "reasoning":
+            return False
+        # A finished output item/part is the content itself when it carries
+        # text or a tool call; an empty shell is still scaffold.
+        return bool(_payload_text(event) or _payload_text(item) or _payload_text(getattr(event, "part", None)))
+    return True
 
 #: What stands in for an image in a request to a model that cannot see.
 IMAGE_NOTE = "[An image is attached here, but this model cannot see images.]"
@@ -224,7 +289,14 @@ def can_fallback(exc: BaseException) -> bool:
     if _STATUS_IN_TEXT.search(text):
         return True
     return any(marker in text for marker in (
+        # Account-level limits: this key/plan is spent, the next key or model
+        # is the only way the request can still be answered. A bare APIError
+        # from a streaming backend carries no status_code, so these words are
+        # the whole signal (ChatGPT "Subscription Sharing usage limit").
         "rate limit", "rate_limit", "usage limit", "usage_limit",
+        "subscription sharing", "subscription ended", "subscription has ended",
+        "subscription expired", "subscription inactive",
+        "billing", "insufficient balance", "payment required",
         "session limit", "quota exceeded", "quota exhausted", "insufficient_quota",
         "you've hit your limit", "you have hit your limit",
         "connection error", "connection reset", "timed out", "timeout",
@@ -234,7 +306,9 @@ def can_fallback(exc: BaseException) -> bool:
         # The Claude Code CLI as a process: a crash or a binary the updater
         # removed is an outage of that backend, not a refusal.
         "cli exited with status", "was not found on path",
-    ))
+    )) or "gousagelimit" in f"{type(exc).__name__.lower()} {text}"
+    # ^ Some gateways name the refusal only in the exception class
+    # (GoUsageLimit) and leave the message empty or generic.
 
 
 def _stream_failure(event: Any) -> BaseException:
@@ -316,22 +390,57 @@ class ModelSelection:
     task would not be visible to the consumer's task. The task inherits the
     binding (and this object) by reference, so what it records here is what
     the consumer reads.
+
+    Наряду с ключом пишется фактическая атрибуция живого потока — провайдер,
+    метка ключа провайдера и усилие этого кандидата (``selected``) — и список
+    моделей, пропущенных при построении главного агента хода
+    (``note_skipped``, записывается один раз: первым построенным агентом хода,
+    чтобы субагент позже не переписал снимок ответа).
     """
 
-    __slots__ = ("_key", "_failures")
+    __slots__ = ("_key", "_failures", "_provider", "_label", "_effort", "_skipped")
 
     def __init__(self) -> None:
         self._key: Optional[str] = None
         self._failures: list[ModelFailure] = []
+        self._provider: str = ""
+        self._label: str = ""
+        self._effort: Optional[str] = None
+        self._skipped: Optional[tuple[tuple[str, str], ...]] = None
 
     @property
     def key(self) -> Optional[str]:
         """The candidate of the latest live stream, or None before one commits."""
         return self._key
 
-    def selected(self, key: str) -> None:
-        """Record that *key* now produces the live stream."""
+    def selected(
+        self, key: str, *, provider: str = "", label: str = "", effort: Optional[str] = None
+    ) -> None:
+        """Record that *key* now produces the live stream, with who it is."""
         self._key = key
+        self._provider = provider or ""
+        self._label = label or ""
+        self._effort = effort if isinstance(effort, str) and effort else None
+
+    def info(self) -> Optional[Dict[str, str]]:
+        """Фактическая атрибуция последнего живого потока, как её видит потребитель."""
+        if self._key is None:
+            return None
+        return {
+            "key": self._key,
+            "provider": self._provider,
+            "label": self._label,
+            "effort": self._effort or "",
+        }
+
+    def note_skipped(self, skipped: Sequence[tuple[str, str]]) -> None:
+        """Модели, пропущенные при построении: пишется только первым вызывающим."""
+        if self._skipped is None:
+            self._skipped = tuple((str(key), str(reason)) for key, reason in skipped)
+
+    def skipped_snapshot(self) -> list[Dict[str, str]]:
+        """Пропущенные при построении модели снимком ответа (пусто до записи)."""
+        return [{"key": key, "reason": reason} for key, reason in (self._skipped or ())]
 
     def failed(self, key: str, reason: str, label: str = "", kind: str = "") -> None:
         """Record that *key* was tried and died with *reason*."""
@@ -378,6 +487,19 @@ def selected_model_key() -> Optional[str]:
     return selection.key if selection is not None else None
 
 
+def selected_model_info() -> Optional[Dict[str, str]]:
+    """Фактическая атрибуция живого потока в контексте (ключ, провайдер, метка, усилие)."""
+    selection = _SELECTION.get()
+    return selection.info() if selection is not None else None
+
+
+def note_selected_skipped(skipped: Sequence[tuple[str, str]]) -> None:
+    """Записать пропущенные модели в привязанный выбор хода (фабрика агента)."""
+    selection = _SELECTION.get()
+    if selection is not None:
+        selection.note_skipped(skipped)
+
+
 def take_selected_model_failures() -> list[ModelFailure]:
     """The failed attempts of the bound turn, cleared as they are read.
 
@@ -388,7 +510,14 @@ def take_selected_model_failures() -> list[ModelFailure]:
     return selection.take_failures() if selection is not None else []
 
 
-def _report_model_key(key: str) -> None:
+def _candidate_effort(candidate: Any) -> Optional[str]:
+    """Усилие кандидата из его ModelSettings (reasoning.effort), если задано."""
+    reasoning = getattr(getattr(candidate, "settings", None), "reasoning", None)
+    effort = getattr(reasoning, "effort", None)
+    return effort if isinstance(effort, str) and effort else None
+
+
+def _report_model_key(key: str, candidate: Any = None) -> None:
     """Record *key* for the bound selection, creating an implicit one if none.
 
     An unbound call (a direct caller, a test) still gets a record in its own
@@ -398,7 +527,56 @@ def _report_model_key(key: str) -> None:
     if selection is None:
         selection = ModelSelection()
         _SELECTION.set(selection)
-    selection.selected(key)
+    selection.selected(
+        key,
+        provider=getattr(candidate, "provider", "") or "",
+        label=getattr(candidate, "label", "") or "",
+        effort=_candidate_effort(candidate),
+    )
+
+
+@dataclass(frozen=True)
+class ModelOverride:
+    """Строгий ручной выбор одного хода: ровно эта модель, без подмены цепочкой.
+
+    ``effort`` — применённый уровень усилия (None — каталожный ключа);
+    фабрика кладёт его в ``ModelSettings`` кандидата при построении.
+    """
+
+    key: str
+    effort: Optional[str] = None
+    refused_reason: str = ""  # заполнен, когда ключ не разрешился в области runtime
+
+
+@dataclass(frozen=True)
+class TieredModelOverride:
+    """Manual-выборы чата по эффективным tier вызовов orchestrate.
+
+    Собирает их ``web_chat.session`` из
+    ``tool_settings[system][orchestrate].tiers[имя] = {model_key, effort}``
+    (ключ ``""`` — вызов без tier) и пробрасывает в снимок хода, как прежде
+    плоский ``ModelOverride``.
+
+    ``flat`` — прежний (legacy) ручной выбор без разбивки по tier;
+    ``tiers`` — выбор по имени эффективного tier (аргумент вызова либо
+    продолженного исполнителя). Значение ``None`` в карте — явный Auto
+    (``{}`` в настройках): отменяет flat именно для этого tier, и обычная
+    цепочка tier/model с fallback сохраняется. Имени нет в карте и
+    ``inherit_flat`` истинно — наследуется flat (``None``, когда и flat —
+    Auto); ``inherit_flat`` ложно (явный пустой ``tiers={}`` целиком) —
+    Auto действует на все tier, flat не наследуется.
+    """
+
+    flat: Optional[ModelOverride] = None
+    tiers: Mapping[str, Optional[ModelOverride]] = field(default_factory=dict)
+    inherit_flat: bool = True
+
+    def for_tier(self, tier: Optional[str]) -> Optional[ModelOverride]:
+        """Override для эффективного tier этого вызова; None — Auto (обычная цепочка)."""
+        name = tier or ""
+        if name in self.tiers:
+            return self.tiers[name]
+        return self.flat if self.inherit_flat else None
 
 
 def _report_model_failure(key: str, reason: str, label: str = "", kind: str = "") -> None:
@@ -690,13 +868,17 @@ class FallbackModel(Model):
                         if event_type in _FAILURE_EVENT_TYPES:
                             raise _stream_failure(event)
                         events.append(event)
-                        if event_type in _LIFECYCLE_EVENT_TYPES:
+                        # Pre-content (lifecycle, scaffold, reasoning, empty
+                        # deltas) stays buffered: this candidate has not
+                        # answered yet, so a limit/account error can still
+                        # discard it and fall back without mixing streams.
+                        if not _has_visible_content(event):
                             continue
                         committed = True
                         # This candidate now produces the live stream: publish
                         # it before its first event reaches the consumer, so an
                         # observer attributes every event of the turn correctly.
-                        _report_model_key(candidate.key)
+                        _report_model_key(candidate.key, candidate)
                         # The key answered, so an older rest no longer describes it.
                         key_health.clear(candidate.provider, candidate.label)
                         for initial in events:

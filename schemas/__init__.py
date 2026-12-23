@@ -1,6 +1,6 @@
 """Configuration and runtime data schemas."""
 
-from .config import MemoryConfig, VoiceConfig, VoiceSttConfig, VoiceTtsConfig
+from .config import MemoryConfig, VoiceConfig, VoiceSttConfig, VoiceTtsConfig, SearchConfig, SearchEmbeddingConfig, SearchRerankConfig
 
 from .schemas import (
     AgentConfig,
@@ -25,6 +25,7 @@ from .schemas import (
     Settings,
     TextContent,
     ToolConfig,
+    ToolUserSetting,
     ToolType,
     VoiceConfig,
     VoiceSttConfig,
@@ -33,6 +34,9 @@ from .schemas import (
 
 __all__ = [
     "MemoryConfig",
+    "SearchConfig",
+    "SearchEmbeddingConfig",
+    "SearchRerankConfig",
     "AgentConfig",
     "AgentExecution",
     "AgentLoggingConfig",
@@ -55,6 +59,7 @@ __all__ = [
     "Settings",
     "TextContent",
     "ToolConfig",
+    "ToolUserSetting",
     "ToolType",
     "VoiceConfig",
     "VoiceSttConfig",

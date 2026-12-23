@@ -287,7 +287,8 @@ export function createComposer({
       const button = event.target.closest("button");
       // Attach opens the system picker: keep the menu (and the hidden input
       // inside it) alive until the choice comes back. Closing on the same
-      // tap hid the input on Android and swallowed the change event.
+      // tap hid the input on Android and swallowed the change event. Меню
+      // модели живёт отдельной кнопкой в баре и сюда кликами не попадает.
       if (button && button !== attachButton) close();
     });
     document.addEventListener("pointerdown", (event) => {

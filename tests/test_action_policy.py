@@ -1612,3 +1612,48 @@ def test_a_users_model_may_not_run_on_an_operator_only_provider(tmp_path, monkey
         ModelAccess(UserSource()).check_model(config, "validator")
     # The server's own source may: that is the validator's path.
     ModelAccess(OperatorCredentials(config)).check_model(config, "validator")
+
+
+async def test_a_user_allow_lets_the_held_call_run():
+    """Allow from the chat really continues the waiting call."""
+    gate, _validator, state, ctx = setup_gate("review", review_ttl_seconds=30)
+    state.interactive = True
+    state.context_id = "ctx-chat"
+    running = asyncio.create_task(call(gate, ctx, args={"bead": "b-1"}))
+    for _ in range(200):
+        pending = gate.pending_reviews()
+        if pending:
+            break
+        await asyncio.sleep(0.01)
+    (review,) = pending
+    assert review["tool"] == "bash_tool"
+    assert gate.resolve_review(review["approval_id"], approve=True, context_id="ctx-chat")
+    out = await asyncio.wait_for(running, 2)
+    assert out == 'ran:{"bead": "b-1"}'
+    assert not gate.pending_reviews()
+
+
+async def test_a_user_decline_keeps_declined_on_the_blocked_answer():
+    gate, _validator, state, ctx = setup_gate("review", review_ttl_seconds=30)
+    state.interactive = True
+    state.context_id = "ctx-chat"
+    running = asyncio.create_task(call(gate, ctx, args={"bead": "b-1"}))
+    for _ in range(200):
+        pending = gate.pending_reviews()
+        if pending:
+            break
+        await asyncio.sleep(0.01)
+    (review,) = pending
+    assert gate.resolve_review(review["approval_id"], approve=False, context_id="ctx-chat")
+    answer = json.loads(await asyncio.wait_for(running, 2))
+    assert answer["status"] == "blocked" and answer["rule"] == "declined"
+
+
+async def test_a_review_timeout_keeps_review_timeout_on_the_blocked_answer():
+    gate, _validator, state, ctx = setup_gate("review", review_ttl_seconds=30)
+    gate.config = gate.config.model_copy(update={"review_ttl_seconds": 0.02})
+    state.interactive = True
+    state.context_id = "ctx-chat"
+    answer = json.loads(await asyncio.wait_for(call(gate, ctx, args={"bead": "b-1"}), 2))
+    assert answer["status"] == "blocked" and answer["rule"] == "review_timeout"
+    assert "nobody answered in time" in answer["next_step"]

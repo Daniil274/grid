@@ -61,6 +61,8 @@ from web_chat.audio_ingress import AudioAttachment, parse_audio_data_url, runtim
 from web_chat.accounts.service import SessionRevoked
 from web_chat.delivery import DELIVERIES, MessageQueue, decide_delivery
 from web_chat.errors import error_text
+from web_chat import model_preference as model_pref
+from web_chat.model_preference import ModelPreferences, ModelPreferenceError
 from web_chat.observer import EVENTS_KEY, WebStreamObserver, stamp_top_author
 from web_chat.plan_board import PlanBoard
 from web_chat.spend import TurnSpend, tracking
@@ -565,6 +567,8 @@ class AgentTurn:
         audio: Optional[AudioAttachment] = None,
         edit_of: Optional[str] = None,
         ui_origin: Optional[dict[str, Any]] = None,
+        model_preferences: Optional[ModelPreferences] = None,
+        chain_snapshot: Optional[List[str]] = None,
     ) -> None:
         """``message`` None is Continue: the turn resumes the conversation's
         interrupted turn with the agent that ran it. ``images`` are the
@@ -577,6 +581,22 @@ class AgentTurn:
         self._images_saved = images_saved
         self._audio = audio
         self._edit_of = edit_of
+        # Снимок карты предпочтений модели этого хода (v2): authoritative карта
+        # чата в момент принятия хода либо снимок очереди. Выбор применяется по
+        # паре, разрешённой маршрутом, и сам маршрут не пинит.
+        self._preferences = model_preferences or model_pref.default_preferences()
+        self._target_preference: Any = None
+        self._resolved_model_key: Optional[str] = None
+        self._applied_effort: Optional[str] = None
+        self._turn_chain: List[str] = []
+        # Порядок Auto-цепочки, зафиксированный на приёме снимка очереди;
+        # None — снимка нет, порядок текущий. Эффективная (после перепроверки
+        # членства) цепочка уходит в фабрику chain_override.
+        self._chain_snapshot: Optional[List[str]] = (
+            list(chain_snapshot) if chain_snapshot is not None else None
+        )
+        self._chain_override: Optional[List[str]] = None
+        self._turn_selection: Any = None
         #: Where the request came from, when a UI button sent it (web_chat.ui_state).
         self._ui_origin = ui_origin
         self._requested = (system_key, agent_key)
@@ -1045,6 +1065,11 @@ class AgentTurn:
             manifest = revisions.preflight(self._session.manager, self._session.context_id)
             if manifest is not None and getattr(resolution.config, "config", None) is not None:
                 revisions.compatible(manifest, resolution.config, self._session.context_id)
+            # Строгий manual-выбор разрешённой пары: ровно одна модель.
+            # Недоступность выбранной (нет в системе, не в тарифе, operator-only,
+            # нет входа) — отказ этого хода, подмены на Auto нет.
+            model_override = self._manual_override(resolution)
+            orchestrate_override = self._orchestrate_override(resolution)
             warm = self._recorder.open(
                 StepKind.PREPARE,
                 "Warming the runtime",
@@ -1075,6 +1100,31 @@ class AgentTurn:
             from core.fallback_model import ModelSelection, model_selection
 
             selection = ModelSelection()
+            self._turn_selection = selection
+            # Override пробрасывается только в manual: штатный путь вызова
+            # фабрики (Auto, легаси-вызывающие) не меняется.
+            override_kw = {}
+            if model_override is not None:
+                override_kw["model_override"] = model_override
+            if orchestrate_override is not None:
+                override_kw["orchestrate_override"] = orchestrate_override
+            # Generic tool_settings снимка хода: только когда есть значения,
+            # иначе вызов фабрики остаётся прежним (легаси-вызывающие).
+            tool_overrides = self._preferences.tool_settings_for(resolution.system)
+            # Сырые tiers — в снимок tool_settings хода рядом с resolved-объектом:
+            # tools читают их как запасной канал, снимок целиком наследуется
+            # вложенными исполнителями. tool_settings_for обычно уже несёт
+            # tiers; правка нужна представлениям без этого разворота и пустым {}.
+            tiers_raw = self._orchestrate_tiers_raw(resolution.system)
+            if tiers_raw is not None:
+                tool_overrides = {
+                    **tool_overrides,
+                    "orchestrate": {**(tool_overrides.get("orchestrate") or {}), "tiers": tiers_raw},
+                }
+            if tool_overrides:
+                override_kw["tool_overrides"] = tool_overrides
+            if model_override is None and self._chain_override is not None:
+                override_kw["chain_override"] = self._chain_override
             with model_selection(selection):
                 if self._message is None:
                     result = await resolution.factory.continue_agent(
@@ -1084,6 +1134,7 @@ class AgentTurn:
                         user_id=space.user_id,
                         stream_observer=self._observer,
                         turn_id=self.run_id,
+                        **override_kw,
                     )
                 else:
                     text, images = await self._message_for_agent(resolution)
@@ -1096,6 +1147,7 @@ class AgentTurn:
                         user_id=space.user_id,
                         stream_observer=self._observer,
                         turn_id=self.run_id,
+                        **override_kw,
                     )
             self._recorder.end_all_reasoning()
             self.outcome = "answered"
@@ -1118,6 +1170,333 @@ class AgentTurn:
             if drop is not None:
                 drop()
             self._queue.put_nowait({"type": _FINISHED})
+
+    def _pair_catalog(self, resolution: Resolution, chain: List[str]) -> Optional[dict[str, Any]]:
+        """Текущий каталог цепочки пары: серверный источник, иначе системный, обрезанный цепочкой."""
+        chain_getter = getattr(self._session.space, "model_chain_catalog", None)
+        if callable(chain_getter):
+            try:
+                return chain_getter(
+                    resolution.system, resolution.agent, context_id=self._session.context_id
+                )
+            except Exception:
+                pass
+        getter = getattr(self._session.space, "model_preference_catalog", None)
+        if callable(getter):
+            try:
+                full = getter(resolution.system, context_id=self._session.context_id)
+            except Exception:
+                return None
+            if full is not None:
+                return {key: full[key] for key in chain if key in full} if chain else full
+        return None
+
+    def _exact_catalog(self, resolution: Resolution, chain: List[str]) -> Optional[dict[str, Any]]:
+        """Каталог для Exact-разрешения: полный exact-каталог пространства.
+
+        Предпочитает ``exact_model_catalog`` контекста (модель может отсутствовать
+        в цепочке пары); без метода пространства — прежний каталог цепочки пары.
+        Auto этим методом не пользуется: снимок Auto сверяется с ``_pair_catalog``.
+        """
+        getter = getattr(self._session.space, "exact_model_catalog", None)
+        if callable(getter):
+            catalog: Any = None
+            try:
+                catalog = getter(context_id=self._session.context_id)
+            except TypeError:
+                try:
+                    catalog = getter()
+                except Exception:
+                    catalog = None
+            except Exception:
+                catalog = None
+            if isinstance(catalog, dict) and catalog:
+                return catalog
+        return self._pair_catalog(resolution, chain)
+
+    def _expand_factory_for_exact(self, resolution: Resolution, key: str, spec: Any) -> bool:
+        """Разрешить exact-модель вне ``models.use`` системы — копией конфига хода.
+
+        Общая конфигурация реестра НЕ мутируется: делается deepcopy GridConfig
+        хода с добавленной моделью, shallow-копии обёртки Config, фабрики и её
+        ModelProvider; Resolution этого хода (локальный объект) перекидывается
+        на копии. True — когда модель теперь разрешима в копии; иначе False и
+        вызывающий отказывает ходу строго, как раньше.
+        """
+        import copy as _copy
+
+        shared_config = getattr(resolution, "config", None)
+        grid = getattr(shared_config, "_config", None)
+        if grid is None or not hasattr(grid, "models") or key in (grid.models or {}):
+            return False
+        provider = getattr(getattr(resolution, "factory", None), "models", None)
+        if provider is None or not hasattr(provider, "config"):
+            return False
+        try:
+            from schemas.schemas import ModelConfig
+
+            raw = dict(spec or {})
+            raw.setdefault("name", key)
+            model_cfg = ModelConfig(**raw)
+        except Exception:
+            return False
+        try:
+            grid_copy = _copy.deepcopy(grid)
+            grid_copy.models[key] = model_cfg
+            config_copy = _copy.copy(shared_config)
+            config_copy._config = grid_copy
+            factory_copy = _copy.copy(resolution.factory)
+            provider_copy = _copy.copy(provider)
+            provider_copy.config = config_copy
+            factory_copy.models = provider_copy
+            try:
+                factory_copy.config = config_copy
+            except Exception:
+                pass
+        except Exception:
+            return False
+        object.__setattr__(resolution, "config", config_copy)
+        object.__setattr__(resolution, "factory", factory_copy)
+        return True
+
+    def _manual_override(self, resolution: Resolution) -> Any:
+        """Strict-manual запись разрешённой пары -> ModelOverride; иначе None (Auto).
+
+        Запись берётся из снимка карты предпочтений хода по паре, которую
+        разрешил маршрут (web_chat.model_preference, v2): выбор модели маршрут
+        не пинит, а недоступность выбранной модели — отказ, не подмена.
+        """
+        from core.fallback_model import ModelOverride
+
+        entry = self._preferences.for_target(resolution.system, resolution.agent)
+        self._target_preference = entry
+        try:
+            chain = list(resolution.config.get_agent(resolution.agent).model_keys())
+        except Exception:
+            chain = []
+        self._turn_chain = chain
+        if not entry.manual:
+            if self._chain_snapshot is not None:
+                # Замороженный на приёме порядок Auto: членство перепроверяется
+                # по текущему каталогу цепочки, права — на построении в фабрике.
+                # Порядок снимка не переставляется под текущий конфиг.
+                catalog_now = self._pair_catalog(resolution, chain)
+                members = set(catalog_now) if catalog_now is not None else set(chain)
+                effective = [key for key in self._chain_snapshot if key in members]
+                if not effective:
+                    raise RuntimeError(
+                        "The model chain this message was queued with is no longer "
+                        "available for this agent"
+                    )
+                self._turn_chain = effective
+                self._chain_override = effective
+            return None
+        # Единый источник области пары: цепочка агента (тот же каталог, что
+        # у списка UI и PUT-валидации). Manual теперь сверяется с полным
+        # exact-каталогом: модель вне цепочки пары допустима, вне каталога —
+        # отказ здесь же, не выбор другой модели.
+        catalog = self._exact_catalog(resolution, chain)
+        if catalog is not None:
+            try:
+                resolved, applied = model_pref.resolve_manual(catalog, entry)
+            except ModelPreferenceError as exc:
+                raise RuntimeError(str(exc)) from exc
+        else:
+            resolved, applied = entry.model_key or "", entry.effort
+        config = resolution.config
+        try:
+            config.get_model(resolved)
+        except Exception as exc:
+            # Exact вне ограниченного models.use системы: расширяем копию
+            # конфига этого хода (общий конфиг не трогаем) и повторяем гейт;
+            # не получилось — прежний строгий отказ без подмены.
+            exact_spec = catalog.get(resolved) if catalog else None
+            if exact_spec is None or not self._expand_factory_for_exact(
+                resolution, resolved, exact_spec
+            ):
+                raise RuntimeError(
+                    f"Chosen model '{entry.model_key}' is not available in this system: {exc}"
+                ) from exc
+            config = resolution.config
+        access = getattr(getattr(resolution.factory, "models", None), "access", None)
+        if access is not None:
+            # Тариф/operator-only: отказ здесь — ход не стартует на другой модели.
+            access.check_model(config, resolved)
+        self._resolved_model_key = resolved
+        self._applied_effort = applied
+        self._turn_chain = [resolved]
+        return ModelOverride(key=resolved, effort=applied)
+
+    def _orchestrate_override(self, resolution: Resolution) -> Any:
+        """Manual-запись orchestrate карты -> override исполнителей; иначе None.
+
+        Резолв по каталогу разрешённой системы; ключ вне её не убивает главный
+        ход — шаг orchestrate откажет сам (tools/orchestrator_tools).
+        Рядом с legacy flat-записью снимок может нести карту ``tiers`` из
+        ``tool_settings[system][orchestrate].tiers``: тогда возвращается
+        ``TieredModelOverride``, и конкретную запись выбирает уже вызов
+        orchestrate по своему эффективному tier.
+        """
+        from core.fallback_model import ModelOverride, TieredModelOverride
+
+        entry = self._preferences.orchestrate_for(resolution.system)
+        raw_tiers = self._orchestrate_tiers_raw(resolution.system)
+        if not entry.manual and raw_tiers is None:
+            return None
+        # Единый источник области orchestrate: каталог разрешённой маршрутом
+        # системы (тот же, что у списка UI и PUT-валидации активной системы),
+        # а для Exact — полный exact-каталог контекста, если пространство его даёт:
+        # flat и per-tier записи могут указывать модель вне models/tiers.
+        catalog = None
+        exact_getter = getattr(self._session.space, "exact_model_catalog", None)
+        if callable(exact_getter):
+            try:
+                catalog = exact_getter(context_id=self._session.context_id)
+            except TypeError:
+                try:
+                    catalog = exact_getter()
+                except Exception:
+                    catalog = None
+            except Exception:
+                catalog = None
+            if not isinstance(catalog, dict) or not catalog:
+                catalog = None
+        if catalog is None:
+            for name in ("orchestrate_model_catalog", "model_preference_catalog"):
+                getter = getattr(self._session.space, name, None)
+                if callable(getter):
+                    try:
+                        catalog = getter(resolution.system, context_id=self._session.context_id)
+                    except Exception:
+                        catalog = None
+                    break
+        flat = None
+        if entry.manual:
+            if catalog is not None:
+                try:
+                    resolved, applied = model_pref.resolve_manual(catalog, entry)
+                except ModelPreferenceError as exc:
+                    # Ключ не из области разрешённой системы: шаг orchestrate
+                    # откажет с причиной, подмены моделью тира не будет.
+                    flat = ModelOverride(
+                        key=entry.model_key or "", effort=entry.effort, refused_reason=str(exc)
+                    )
+                else:
+                    flat = ModelOverride(key=resolved, effort=applied)
+            else:
+                flat = ModelOverride(key=entry.model_key or "", effort=entry.effort)
+        if raw_tiers is None:
+            return flat
+        tiers = {
+            name: self._resolve_tier_override(raw_entry, catalog)
+            for name, raw_entry in raw_tiers.items()
+            if isinstance(name, str)
+        }
+        if not tiers:
+            # Явный пустой tiers={} целиком — Auto для всех tier, сильнее
+            # legacy flat (семантика ModelPreferences.tool_tier_values).
+            return TieredModelOverride(flat=None, tiers={}, inherit_flat=False)
+        return TieredModelOverride(flat=flat, tiers=tiers)
+
+    def _orchestrate_tiers_raw(self, system: str) -> Optional[dict[str, Any]]:
+        """Сырая карта ``tiers[имя]`` из tool_settings[system][orchestrate]; None — её нет.
+
+        Источник — ``ModelPreferences.tool_tiers``: она различает отсутствие
+        записи (None, наследуется legacy flat) и явный пустой ``tiers={}``
+        (тоже запись — Auto для всех). Generic-карта и производное
+        ``tool_settings_for`` проверяются следом для представлений
+        предпочтений без этого метода.
+        """
+        prefs = self._preferences
+        tiers_getter = getattr(prefs, "tool_tiers", None)
+        if callable(tiers_getter):
+            try:
+                tiers = tiers_getter(system, model_pref.LEGACY_ORCHESTRATE_TOOL)
+            except Exception:
+                tiers = None
+            if isinstance(tiers, dict):
+                return tiers
+        generic = getattr(prefs, "tool_settings", None)
+        orch = ((generic.get(system) or {}).get("orchestrate") or {}) if isinstance(generic, dict) else {}
+        tiers = orch.get("tiers") if isinstance(orch, dict) else None
+        if isinstance(tiers, dict):
+            return tiers
+        getter = getattr(prefs, "tool_settings_for", None)
+        if callable(getter):
+            try:
+                derived = getter(system) or {}
+            except Exception:
+                derived = {}
+            orch = derived.get("orchestrate") if isinstance(derived, dict) else None
+            tiers = orch.get("tiers") if isinstance(orch, dict) else None
+            if isinstance(tiers, dict):
+                return tiers
+        return None
+
+    def _resolve_tier_override(self, raw_entry: Any, catalog: Optional[dict[str, Any]]) -> Any:
+        """Одна запись ``tiers[имя]`` -> ModelOverride; ``{}`` -> None (явный Auto).
+
+        Правила те же, что у плоской записи: ключ и effort разрешаются по
+        каталогу области orchestrate (вариантный ключ того же шлюза —
+        по усилию), битая запись — отказ именно этого tier
+        (``refused_reason``), шаг откажет сам в момент своего вызова.
+        """
+        from core.fallback_model import ModelOverride
+
+        if raw_entry is None or raw_entry == {}:
+            return None
+        raw_key = raw_entry.get("model_key") if isinstance(raw_entry, dict) else None
+        raw_effort = raw_entry.get("effort") if isinstance(raw_entry, dict) else None
+        key = raw_key.strip() if isinstance(raw_key, str) else ""
+        effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else None
+        if not isinstance(raw_entry, dict) or set(raw_entry) - {"model_key", "effort"}:
+            return ModelOverride(
+                key=key, effort=effort,
+                refused_reason="tool setting tiers entry must be an object with model_key/effort",
+            )
+        if not key:
+            return ModelOverride(
+                key=key, effort=effort,
+                refused_reason="tool setting tiers entry has no model_key",
+            )
+        if raw_effort is not None and effort not in model_pref.EFFORTS:
+            return ModelOverride(
+                key=key, effort=effort,
+                refused_reason=f"tool setting tiers entry: unknown effort {raw_effort!r}",
+            )
+        chosen = model_pref.TargetPreference("manual", key, effort)
+        if catalog is not None:
+            try:
+                resolved, applied = model_pref.resolve_manual(catalog, chosen)
+            except ModelPreferenceError as exc:
+                return ModelOverride(
+                    key=key, effort=effort, refused_reason=str(exc)
+                )
+            return ModelOverride(key=resolved, effort=applied)
+        return ModelOverride(key=key, effort=effort)
+
+    def _model_selection_snapshot(self, answer_model: Any) -> Optional[dict[str, Any]]:
+        """Снимок выбора хода рядом с ответом (C6): режим, цепочка, кто ответил."""
+        if not answer_model:
+            return None
+        entry = self._target_preference
+        skipped: list[dict[str, str]] = []
+        if self._turn_selection is not None:
+            try:
+                skipped = self._turn_selection.skipped_snapshot()
+            except Exception:
+                skipped = []
+        return {
+            "mode": entry.mode if entry is not None else "auto",
+            "requested_key": entry.model_key if entry is not None and entry.manual else None,
+            "resolved_key": self._resolved_model_key,
+            "chain": list(self._turn_chain) or [answer_model["key"]],
+            "skipped": skipped,
+            "chosen": answer_model["key"],
+            "effort": answer_model.get("effort") or self._applied_effort,
+            "provider": answer_model.get("provider", ""),
+            "label": answer_model.get("label", ""),
+        }
 
     def _warn_about_tools(self, resolution: Resolution, label: str) -> None:
         """Say which tools will fail before the agent starts; nothing is disabled."""
@@ -1543,6 +1922,7 @@ class AgentTurn:
             )
         ui_blocks = self._observer.ui_blocks()
         answer_model = self._observer.answer_model()
+        model_selection = self._model_selection_snapshot(answer_model)
         # What the model saw in its last call of the turn - the context the
         # answer was written at; history shows it beside the message.
         context_tokens = self._recorder.last_input_tokens
@@ -1621,6 +2001,7 @@ class AgentTurn:
                 **({"ui": ui_blocks} if ui_blocks else {}),
                 # The model that answered, for the chip history shows.
                 **({"answer_model": answer_model} if answer_model else {}),
+                **({"model_selection": model_selection} if model_selection else {}),
                 **({"context_tokens": context_tokens} if context_tokens > 0 else {}),
                 # The answering response's own boundary, stored beside the
                 # trace so a reload shows the same TTFT the live block did.
@@ -1760,6 +2141,33 @@ class ChatSession:
         self._succeed_queued(turn)
 
     # -- commands ----------------------------------------------------------
+    def _chat_preferences(self) -> ModelPreferences:
+        """Authoritative карта предпочтений модели чата (v2) из серверных настроек."""
+        getter = getattr(self.space, "model_preferences", None)
+        if callable(getter):
+            return getter(self.context_id)
+        return model_pref.stored_preferences(self.manager.get_context_metadata(self.context_id))
+
+    def _snapshot_chain(self, system_key: Any, agent_key: Any) -> Optional[List[str]]:
+        """Порядок цепочки пары на приёме; None — пара неизвестна или каталога нет."""
+        if not (isinstance(system_key, str) and system_key and isinstance(agent_key, str) and agent_key):
+            return None
+        getter = getattr(self.space, "model_chain_catalog", None)
+        if not callable(getter):
+            return None
+        try:
+            catalog = getter(system_key, agent_key, context_id=self.context_id)
+        except Exception:
+            return None
+        return list(catalog) if catalog is not None else None
+
+    def _snapshot_preferences(self, item: Any) -> ModelPreferences:
+        """Карта из снимка пункта очереди; легаси без снимка — текущая карта чата."""
+        snap = model_pref.preferences_from_snapshot(
+            item.get("selection") if isinstance(item, dict) else None
+        )
+        return snap if snap is not None else self._chat_preferences()
+
     async def _dispatch(self, raw: str) -> None:
         if not await self._authorized():
             await self._refuse_revoked()
@@ -1796,7 +2204,20 @@ class ChatSession:
                 await self.send({"type": "done"})
             return
         if payload.get("action") == "continue":
-            await self._start(None, payload.get("system_key"), payload.get("agent_key"))
+            # Предпочтения модели — серверные настройки чата (v2): обычный send
+            # их не несёт и не меняет, клиент задаёт лишь маршрут.
+            try:
+                preferences = self._chat_preferences()
+            except ModelPreferenceError as exc:
+                await self.send({"type": "error", "content": str(exc)})
+                await self.send({"type": "done"})
+                return
+            await self._start(
+                None,
+                payload.get("system_key"),
+                payload.get("agent_key"),
+                model_preferences=preferences,
+            )
             return
         if payload.get("action") in ("unqueue", "send_queued"):
             await self._queued_action(payload.get("action"), payload.get("id"))
@@ -1836,19 +2257,50 @@ class ChatSession:
             await self.send({"type": "error", "content": _published_error(exc)})
             await self.send({"type": "done"})
             return
+        try:
+            preferences = self._chat_preferences()
+        except ModelPreferenceError as exc:
+            await self.send({"type": "error", "content": str(exc)})
+            if not self._turns.is_claimed(self.context_id):
+                await self.send({"type": "done"})
+            return
+        chain_snapshot = self._snapshot_chain(payload.get("system_key"), payload.get("agent_key"))
         if self._turns.is_claimed(self.context_id):
             if audio is not None:
                 await self.send({"type": "busy", "content": "Audio cannot be added while this conversation is busy. Please retry after the current turn."})
                 return
             # The agent is working: the message is delivered, not refused. A
             # decision can take seconds, so it runs beside the command loop.
-            self._background(self._deliver_during_turn(text, images, payload.get("delivery")))
+            self._background(
+                self._deliver_during_turn(
+                    text,
+                    images,
+                    payload.get("delivery"),
+                    selection=model_pref.selection_snapshot(
+                        preferences,
+                        system_key=payload.get("system_key")
+                        if isinstance(payload.get("system_key"), str)
+                        else None,
+                        agent_key=payload.get("agent_key")
+                        if isinstance(payload.get("agent_key"), str)
+                        else None,
+                        chain=chain_snapshot,
+                    ),
+                )
+            )
             return
         edit_of = payload.get("edit_of")
         if not (isinstance(edit_of, str) and 0 < len(edit_of) <= 64):
             edit_of = None
         await self._start(
-            text, payload.get("system_key"), payload.get("agent_key"), images=images, audio=audio, edit_of=edit_of
+            text,
+            payload.get("system_key"),
+            payload.get("agent_key"),
+            images=images,
+            audio=audio,
+            edit_of=edit_of,
+            model_preferences=preferences,
+            chain_snapshot=chain_snapshot,
         )
 
     async def _set_policy_filter(self, name: Any) -> None:
@@ -1971,7 +2423,12 @@ class ChatSession:
             fields["message_id"], fields["ui_id"], fields["action_id"], document, values, saved["state_revision"]
         )
         await self.send({"type": "ui_submitted", "text": text, "origin": origin})
-        if not await self._start(text, None, None, ui_origin=origin):
+        try:
+            preferences = self._chat_preferences()
+        except ModelPreferenceError as exc:
+            await self._ui_refused("model.preference", str(exc), **where)
+            return
+        if not await self._start(text, None, None, ui_origin=origin, model_preferences=preferences):
             # The turn did not start (a refusal was already sent): nothing was
             # sent, and this socket's one button attempt must still settle.
             await self._ui_refused(
@@ -1998,12 +2455,30 @@ class ChatSession:
         """Run *coroutine* beside the command loop, owned by the space."""
         self._turns.spawn(coroutine)
 
-    async def _deliver_during_turn(self, text: str, images: Sequence[Any], requested: Any) -> None:
+    async def _deliver_during_turn(
+        self, text: str, images: Sequence[Any], requested: Any, *, selection: Any = None
+    ) -> None:
         """Deliver a message sent while a turn runs: now, next step or after the turn."""
         active = self._turns.running(self.context_id)
         if active is None:
-            # The turn ended meanwhile: it is an ordinary message now.
-            await self._start(text, None, None, images=images)
+            # The turn ended meanwhile: it is an ordinary message now, but it
+            # still runs on the snapshot taken when it was sent (v2).
+            snap_system, snap_agent = model_pref.snapshot_target(selection)
+            try:
+                snap_preferences = model_pref.preferences_from_snapshot(selection)
+                if snap_preferences is None:
+                    snap_preferences = self._chat_preferences()
+            except ModelPreferenceError as exc:
+                await self.send({"type": "error", "content": str(exc)})
+                return
+            await self._start(
+                text,
+                snap_system,
+                snap_agent,
+                images=images,
+                model_preferences=snap_preferences,
+                chain_snapshot=model_pref.snapshot_chain(selection),
+            )
             return
         turn, task = active
         queue = MessageQueue(self.manager, self.context_id)
@@ -2032,6 +2507,7 @@ class ChatSession:
                 delivery,
                 state="steering" if delivery == "next_step" else "queued",
                 front=delivery == "now",
+                selection=selection,
             )
         except ValueError as exc:
             await self.send({"type": "error", "content": _published_error(exc)})
@@ -2065,7 +2541,9 @@ class ChatSession:
         queue.remove(item["id"])
         if action == "send_queued":
             # Sent now while the agent works: first in line, and the turn stops.
-            queue.add(item["text"], item.get("images") or [], "now", front=True)
+            queue.add(
+                item["text"], item.get("images") or [], "now", front=True, selection=item.get("selection")
+            )
         snapshot = {"type": "queue", "items": queue.public()}
         if active is None:
             await self.send(snapshot)
@@ -2131,14 +2609,24 @@ class ChatSession:
             return
         # Taken out here, in the same step: between the turns the queue is
         # never ahead of what starts.
+        snap_system, snap_agent = model_pref.snapshot_target(item.get("selection"))
+        try:
+            snap_preferences = self._snapshot_preferences(item)
+        except ModelPreferenceError:
+            # Снимок был проверен при постановке; битый — сообщение остаётся
+            # в очереди, подмены на тихий Auto нет.
+            logger.warning("Queued message %s has invalid model preferences; it stays queued", item.get("id"))
+            return
         queue.remove(item["id"])
         successor = AgentTurn(
             self,
             item["text"],
-            system_key=None,
-            agent_key=None,
+            system_key=snap_system,
+            agent_key=snap_agent,
             images=tuple(item.get("images") or []),
             images_saved=True,
+            model_preferences=snap_preferences,
+            chain_snapshot=model_pref.snapshot_chain(item.get("selection")),
         )
         # Claimed and registered before the successor's preamble runs, so its
         # message is the conversation's active turn at once (see _start).
@@ -2166,6 +2654,7 @@ class ChatSession:
                 item.get("images") or [],
                 item.get("delivery") or "after_turn",
                 front=True,
+                selection=item.get("selection"),
             )
         await self.send({"type": "queue", "items": queue.public()})
 
@@ -2177,8 +2666,36 @@ class ChatSession:
         only their normalized copies wait in the queue for the model."""
         queue.remove(item["id"])
         images = item.get("images") or []
-        if not await self._start(item["text"], None, None, images=images, images_saved=True):
-            queue.add(item["text"], images, item.get("delivery") or "after_turn", front=True)
+        snap_system, snap_agent = model_pref.snapshot_target(item.get("selection"))
+        try:
+            preferences = self._snapshot_preferences(item)
+        except ModelPreferenceError as exc:
+            await self.send({"type": "error", "content": str(exc)})
+            queue.add(
+                item["text"],
+                images,
+                item.get("delivery") or "after_turn",
+                front=True,
+                selection=item.get("selection"),
+            )
+            await self.send({"type": "queue", "items": queue.public()})
+            return
+        if not await self._start(
+            item["text"],
+            snap_system,
+            snap_agent,
+            images=images,
+            images_saved=True,
+            model_preferences=preferences,
+            chain_snapshot=model_pref.snapshot_chain(item.get("selection")),
+        ):
+            queue.add(
+                item["text"],
+                images,
+                item.get("delivery") or "after_turn",
+                front=True,
+                selection=item.get("selection"),
+            )
         await self.send({"type": "queue", "items": queue.public()})
 
     def _image_config(self) -> Any:
@@ -2281,6 +2798,8 @@ class ChatSession:
         edit_of: Optional[str] = None,
         restart_resume: bool = False,
         ui_origin: Optional[dict[str, Any]] = None,
+        model_preferences: Optional[ModelPreferences] = None,
+        chain_snapshot: Optional[List[str]] = None,
     ) -> bool:
         """Start a turn; ``message`` None continues the interrupted one.
         Whether it started; a refusal was sent to the socket.
@@ -2318,6 +2837,8 @@ class ChatSession:
             audio=audio,
             edit_of=edit_of,
             ui_origin=ui_origin,
+            model_preferences=model_preferences,
+            chain_snapshot=chain_snapshot,
         )
         if not self._turns.claim(self.context_id, turn):
             # A claim raced this one in the window above: one turn per

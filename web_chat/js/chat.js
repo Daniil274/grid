@@ -1135,7 +1135,13 @@ export class ChatController {
    * Load a stored conversation, including its reasoning traces.
    * `keepSelection` keeps the agent picked on screen instead of the chat's own.
    */
-  async openConversation(contextId, intent = null, { keepSelection = false } = {}) {
+  async openConversation(contextId, intent = null, options = {}) {
+    // Новый вызов openConversation(id, { messageId }) и старый (id, intent, opts).
+    if (intent && typeof intent === "object") {
+      options = intent;
+      intent = null;
+    }
+    const { keepSelection = false, messageId = null } = options ?? {};
     if (!contextId) return;
     if (intent === null) intent = ++this._navigationIntent;
     // The place the reader has in this chat, remembered when they left it, is
@@ -1228,6 +1234,20 @@ export class ChatController {
     this._renderedId = payload.id;
     this._shownCompactions = countCompactions(payload.messages);
     this._transcript.render(payload.messages, { loadStep: this._stepLoader(payload.id), reveal: !place, place });
+    // Переход из поиска к конкретному сообщению: прокрутка, фокус и
+    // подсветка. Если сообщения в ветке уже нет — чат всё равно открыт,
+    // а читатель получает понятное уведомление вместо пустого экрана.
+    if (messageId) {
+      const found = this._transcript.focusMessage
+        ? this._transcript.focusMessage(messageId)
+        : Boolean(this._transcript.byMessageId?.(messageId));
+      if (!found) {
+        toast(
+          "That message is no longer in this chat — it may have been compacted, edited in another branch or deleted.",
+          { tone: "attention", timeout: 7000 },
+        );
+      }
+    }
     this._syncResumable();
     // The saved plan of the chat, before any live plan step of a new turn.
     void this._showStoredPlan(payload.id);
@@ -1450,7 +1470,8 @@ export class ChatController {
       // cannot take (a picture it does not see, a route that fails) is served by
       // the next one: the switch is shown instead of leaving the answer's model
       // a guess. Only the turn's own stream names it (web_chat/observer.py).
-      .on("model", live(({ key, from }) => message.setModel(key, from ?? null)))
+      // Живой кадр целиком: extras (provider/label/effort), когда сервер их знает.
+      .on("model", live((frame) => message.setModel(frame)))
       // The server's own count of the running turn: a page that attaches
       // starts its clocks from this frame, not from the history it read first.
       .on("attached", live(({ elapsed_ms: elapsedMs }) => {

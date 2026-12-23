@@ -167,3 +167,80 @@ class VoiceConfig(BaseModel):
     auto_route: bool = False
     stt: VoiceSttConfig = Field(default_factory=VoiceSttConfig)
     tts: VoiceTtsConfig = Field(default_factory=VoiceTtsConfig)
+
+
+class SearchEmbeddingConfig(BaseModel):
+    """Dense-канал поиска по чатам: эмбеддинги через Embedder (OpenAI-совместимый API).
+
+    По умолчанию провайдер не задан — dense выключен, поиск остаётся lexical.
+    Разрешены только локальные (loopback) сервисы, пока админ явно не разрешит
+    внешний провайдер флагом ``allow_external``: текст чатов наружу не уходит.
+    """
+
+    provider: str | None = None
+    model: str = "local/multilingual-e5-small"
+    query_instruction: str = ""
+    dimensions: int | None = Field(default=None, ge=1, le=4096)
+    timeout_seconds: float = Field(default=0.4, gt=0, le=30.0)
+    batch_size: int = Field(default=32, ge=1, le=256)
+    max_chars: int = Field(default=4000, ge=100, le=32000)
+    allow_external: bool = False
+
+
+class SearchRerankConfig(BaseModel):
+    """Опциональный этап реранжирования; выключен по умолчанию."""
+
+    enabled: bool = False
+    provider: str | None = None
+    model: str | None = None
+    top_n: int = Field(default=20, ge=1, le=100)
+    timeout_seconds: float = Field(default=0.8, gt=0, le=30.0)
+
+
+class SearchConfig(BaseModel):
+    """Гибридный поиск по чатам: производный индекс, лимиты и деградация.
+
+    ``mode=lexical`` — только BM25 (FTS5); ``mode=hybrid`` — BM25 + dense через
+    Embedder и слияние RRF. Без настроенной модели hybrid безопасно деградирует
+    до lexical. Все лимиты — защита от DoS и больших индексов.
+    """
+
+    enabled: bool = True
+    mode: Literal["lexical", "hybrid"] = "lexical"
+    embedding: SearchEmbeddingConfig = Field(default_factory=SearchEmbeddingConfig)
+    rerank: SearchRerankConfig = Field(default_factory=SearchRerankConfig)
+    chunk_chars: int = Field(default=1200, ge=200, le=8000)
+    chunk_max_chars: int = Field(default=1800, ge=200, le=16000)
+    chunk_overlap: float = Field(default=0.15, ge=0.0, le=0.5)
+    max_message_chars: int = Field(default=32000, ge=256, le=1_000_000)
+    max_chunks_chat: int = Field(default=10000, ge=1, le=100000)
+    max_chunks_user: int = Field(default=200000, ge=1, le=2_000_000)
+    index_max_mb: int = Field(default=256, ge=1, le=4096)
+    max_dense_scan: int = Field(default=50000, ge=1, le=1_000_000)
+    #: Батч dense-скана: память на батч ≈ dense_batch_size × dims × 4 байт.
+    dense_batch_size: int = Field(default=1024, ge=16, le=8192)
+    #: Без numpy чистый Python допускается только для малого числа кандидатов;
+    #: больше — быстрый явный degraded, без неограниченного скана.
+    dense_pure_max: int = Field(default=512, ge=1, le=10000)
+    #: Минимальный cosine для dense-кандидата; ниже — не считаем совпадением
+    #: (иначе семантический канал отвечал бы на любой запрос).
+    dense_min_similarity: float = Field(default=0.2, ge=0.0, le=1.0)
+    #: Более высокий порог для dense-only выдачи (лексика ничего не нашла):
+    #: без лексической опоры семантический шум на общих словах заметнее.
+    dense_only_min_similarity: float = Field(default=0.7, ge=0.0, le=1.0)
+    rate_burst: int = Field(default=10, ge=1, le=1000)
+    rate_per_second: float = Field(default=5.0, gt=0, le=1000)
+    rate_per_minute: int = Field(default=300, ge=1, le=100000)
+    lexical_timeout_ms: int = Field(default=150, ge=1, le=5000)
+    dense_timeout_ms: int = Field(default=400, ge=1, le=10000)
+    rerank_timeout_ms: int = Field(default=800, ge=1, le=10000)
+    query_timeout_ms: int = Field(default=1000, ge=1, le=20000)
+    max_query_chars: int = Field(default=512, ge=1, le=4096)
+    max_terms: int = Field(default=32, ge=1, le=128)
+    max_results: int = Field(default=50, ge=1, le=200)
+    max_offset: int = Field(default=200, ge=0, le=10000)
+    snippet_chars: int = Field(default=320, ge=80, le=1000)
+    query_cache_size: int = Field(default=256, ge=0, le=4096)
+    query_cache_seconds: float = Field(default=300.0, gt=0, le=3600)
+    debounce_seconds: float = Field(default=1.5, ge=0.0, le=60.0)
+    backfill_pause_seconds: float = Field(default=0.01, ge=0.0, le=10.0)

@@ -127,6 +127,10 @@ class AgentFactory(
     #: The memory levels a chat has besides the user's (core.factory.memory):
     #: ``memory_scopes(context_id)`` -> {"chat": key, "project": key}. None: the user's only.
     memory_scopes: Optional[Callable[[Optional[str]], Dict[str, str]]] = None
+    #: Protected-mode GRC2 codec for memory content/payload (None = legacy plaintext).
+    memory_codec: Any = None
+    #: Protected-mode GRC2 codec for agent SDK sessions (None = legacy plaintext).
+    session_codec: Any = None
 
     def get_memory_manager(self):
         """Lazily share one host-bound memory manager across tools and runtime.
@@ -164,7 +168,8 @@ class AgentFactory(
                 managers.move_to_end((root, tenant))
                 return cached
             manager = self.config.create_memory_manager(
-                tenant_id=tenant, force=True, root=self.memory_root, db_path=self.memory_db)
+                tenant_id=tenant, force=True, root=self.memory_root, db_path=self.memory_db,
+                codec=self.memory_codec)
             managers[(root, tenant)] = manager
             # A factory shared by many chats keeps the memories of the latest ones open.
             while len(managers) > LEVEL_MANAGERS:
@@ -180,7 +185,8 @@ class AgentFactory(
             self._memory_manager = None
         if self._memory_manager is None:
             self._memory_manager = self.config.create_memory_manager(
-                tenant_id=self._memory_tenant, force=force, root=self.memory_root, db_path=self.memory_db)
+                tenant_id=self._memory_tenant, force=force, root=self.memory_root, db_path=self.memory_db,
+                codec=self.memory_codec)
             self._memory_workspace = root
         return self._memory_manager
 
@@ -412,7 +418,9 @@ class AgentFactory(
 
     def _create_persistent_sqlite_session(self, session_id: str) -> SQLiteSession:
         """Create a file-backed SDK session so history survives process restarts."""
-        return FileSQLiteSession(session_id, self._agent_session_db_path)
+        return FileSQLiteSession(
+            session_id, self._agent_session_db_path, codec=self.session_codec
+        )
 
 
     def _logs_directory_path(self) -> Path:
@@ -437,11 +445,31 @@ class AgentFactory(
                 try:
                     from core.tracing.tracer import get_tracer
 
-                    timeline_exporter = get_tracer()
-                    timeline_processor = ImmediateTraceProcessor(
-                        timeline_exporter, export_span_start=True
+                    # Fail-closed guard: глобальный timeline пишет payload
+                    # спанов (вход/выход агента) plaintext. В protected+required
+                    # режиме он не подключается без явного opt-in.
+                    from web_chat.encryption import (
+                        EncryptionSettings,
+                        timeline_plaintext_allowed,
                     )
-                    tracing_config._processors.append(timeline_processor)
+
+                    encryption_settings = EncryptionSettings.from_env(os.environ)
+                    if (
+                        encryption_settings.protected
+                        and encryption_settings.required
+                        and not timeline_plaintext_allowed(os.environ)
+                    ):
+                        logging.getLogger("grid.tracing").error(
+                            "Plaintext timeline is disabled in protected+required mode; "
+                            "set GRID_ENCRYPTION_ALLOW_PLAINTEXT_TIMELINE=1 to accept "
+                            "plaintext timeline (see docs/chat-encryption.md)"
+                        )
+                    else:
+                        timeline_exporter = get_tracer()
+                        timeline_processor = ImmediateTraceProcessor(
+                            timeline_exporter, export_span_start=True
+                        )
+                        tracing_config._processors.append(timeline_processor)
                 except Exception as e:
                     logging.getLogger("grid.tracing").warning(
                         f"Timeline tracer init failed: {e}"
@@ -472,9 +500,16 @@ class AgentFactory(
         agent_key: str,
         context_path: Optional[str] = None,
         force_reload: bool = False,
+        model_override: Any = None,
+        chain_override: Any = None,
     ) -> Agent:
         """
         Create or retrieve cached agent.
+
+        ``model_override`` (core.fallback_model.ModelOverride) — строгий
+        ручной выбор одного хода: агент строится ровно на одном кандидате
+        выбранной модели, и её недоступность — отказ, а не цепочка конфига.
+        Кэш при этом отдельный: штатный (Auto) агент тем же ключом не тронут.
 
         Args:
             agent_key: Agent configuration key
@@ -492,7 +527,14 @@ class AgentFactory(
         # list or catalog applies to this turn, not to the next restart.
         self._reload_config_if_changed()
         # Use agent_key only for caching to ensure consistent sessions
-        cache_key = agent_key
+        if model_override is not None:
+            cache_key = f"{agent_key}#manual:{model_override.key}@{model_override.effort or ''}"
+        elif chain_override is not None:
+            # Замороженный порядок Auto из снимка очереди: отдельный агент,
+            # штатный кэш конфига не тронут и не перезаписан.
+            cache_key = f"{agent_key}#chain:{','.join(chain_override)}"
+        else:
+            cache_key = agent_key
         # Agents are built for what the user's plan allows and for the model
         # chain its config names now; a change of either rebuilds them.
         signature = self.models.access.signature()
@@ -502,12 +544,26 @@ class AgentFactory(
         self._access_signature = (signature, chain)
 
         if not force_reload and cache_key in self._agent_cache:
-            return self._agent_cache[cache_key]
+            cached = self._agent_cache[cache_key]
+            # Пропущенные модели главного агента хода — в снимок его ответа;
+            # пишется один раз, субагент снимок не переписывает.
+            from core.fallback_model import note_selected_skipped
+
+            note_selected_skipped(getattr(cached, "_grid_skipped_models", []) or [])
+            return cached
 
         try:
             # Get configurations
             agent_config = self.config.get_agent(agent_key)
-            model_keys = agent_config.model_keys()
+            if model_override is not None:
+                # Строгий manual: одна выбранная модель, цепочка конфига не участвует.
+                model_keys = [model_override.key]
+            elif chain_override is not None:
+                # Порядок снимка очереди на приёме (членство и права уже
+                # перепроверены вызывающим; построение перепроверит права).
+                model_keys = list(chain_override)
+            else:
+                model_keys = agent_config.model_keys()
             candidates: list[ModelCandidate] = []
             unavailable: list[AgentError] = []
             skipped: list[tuple[str, str]] = []
@@ -517,6 +573,8 @@ class AgentFactory(
                 except (ModelNotInPlan, CredentialError) as refusal:
                     # A fallback excluded by the plan or missing its own login
                     # must not prevent the available models from running.
+                    # В strict-manual список кандидатов пуст, и отказ ниже —
+                    # raise unavailable[0]: подмены выбранной модели нет.
                     unavailable.append(refusal)
                     skipped.append((model_key, str(refusal)))
                     logger.warning("Skipping unavailable model %s: %s", model_key, refusal)
@@ -528,7 +586,9 @@ class AgentFactory(
                         key=model_key,
                         model=sdk_model,
                         settings=self.models.settings(
-                            candidate_config, agent_config.parallel_tool_calls
+                            candidate_config,
+                            agent_config.parallel_tool_calls,
+                            effort=model_override.effort if model_override is not None else None,
                         ),
                         vision=getattr(candidate_config, "vision", None),
                         modalities=self.models.input_modalities(model_key),
@@ -537,8 +597,13 @@ class AgentFactory(
                     )
                     for sdk_model, candidate_config, key_label in built
                 )
+            if not candidates and not unavailable:
+                raise AgentError("No model in this turn's chain could be built")
             if not candidates:
                 raise unavailable[0]
+            from core.fallback_model import note_selected_skipped
+
+            note_selected_skipped(skipped)
             model_config = self.config.get_model(candidates[0].key)
             # Even one model goes through FallbackModel: it keeps images away
             # from a model that cannot see them, and it names the models the
@@ -572,7 +637,9 @@ class AgentFactory(
                 instructions=instructions,
                 model=model,
                 model_settings=self.models.settings(
-                    model_config, agent_config.parallel_tool_calls
+                    model_config,
+                    agent_config.parallel_tool_calls,
+                    effort=model_override.effort if model_override is not None else None,
                 ),
                 tools=tools,
                 mcp_servers=mcp_servers_list,
@@ -580,6 +647,12 @@ class AgentFactory(
             setattr(agent, "_grid_agent_key", agent_key)
             setattr(agent, "_grid_model_key", candidates[0].key)
             setattr(agent, "_grid_model_keys", model_keys)
+            if model_override is not None:
+                setattr(
+                    agent,
+                    "_grid_model_override",
+                    {"key": model_override.key, "effort": model_override.effort},
+                )
             # Models of its list this user cannot use now, and why: the turn says so.
             setattr(agent, "_grid_skipped_models", skipped)
             # Auto-run tools (beads_init, beads_ready, etc.) run only once per user/agent
@@ -651,6 +724,7 @@ class AgentFactory(
         system_skills: Optional[List[str]] = None,
         action_state: Optional[Any] = None,
         fallback_model_keys: Optional[List[str]] = None,
+        effort: Optional[str] = None,
         run_context: Optional[GridRunContext] = None,
     ) -> Agent:
         """
@@ -741,7 +815,7 @@ class AgentFactory(
                     ModelCandidate(
                         key=candidate_key,
                         model=candidate_model,
-                        settings=self.models.settings(candidate_cfg),
+                        settings=self.models.settings(candidate_cfg, effort=effort),
                         vision=getattr(candidate_cfg, "vision", None),
                         modalities=self.models.input_modalities(candidate_key),
                         label=key_label or "",
@@ -863,7 +937,7 @@ class AgentFactory(
             name=name,
             instructions=enhanced_instructions,
             model=model,
-            model_settings=self.models.settings(model_cfg),
+            model_settings=self.models.settings(model_cfg, effort=effort),
             tools=tools,
             mcp_servers=mcp_servers_list,
         )
@@ -922,6 +996,11 @@ class AgentFactory(
             # makes has no owner and no run to settle it (core.tracker_lifecycle).
             run_id=getattr(parent, "run_id", None),
             parent_run_id=getattr(parent, "parent_run_id", None),
+            orchestrate_model_override=getattr(parent, "orchestrate_model_override", None),
+            tool_overrides={
+                k: (dict(v) if isinstance(v, dict) else v)
+                for k, v in (getattr(parent, "tool_overrides", None) or {}).items()
+            },
             # The *same* list (not a copy): an executor's preparation and its
             # model settle their claims together in one finally.
             task_bindings=(

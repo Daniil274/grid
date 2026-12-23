@@ -117,6 +117,12 @@ export const api = {
     return request(`/api/workspace/uploads${scope}`, { method: "POST", body });
   },
   listConversations: () => request("/api/chat/conversations", { cache: "no-store" }),
+  /**
+   * Поиск по чатам (web_chat/search): отдаёт сниппеты с диапазонами
+   * подсветки, а не HTML. Ответ можно отменить через AbortSignal.
+   */
+  searchChat: (params = {}, { signal } = {}) =>
+    request(`/api/chat/search${queryString(params)}`, { cache: "no-store", signal }),
   /** A chat as a file the browser downloads (web_chat/export_api.py). */
   exportConversationUrl: (id, format) =>
     `/api/chat/conversations/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`,
@@ -273,6 +279,22 @@ export const api = {
   resetSettings: (target) => request(`/api/settings/reset?target=${encodeURIComponent(target ?? "")}`, json("POST", {})),
   saveYaml: (yamlContent, target, revision) =>
     request("/api/settings/yaml", json("PUT", { yaml_content: yamlContent, target, revision })),
+  /** Постоянная цепочка моделей агента одной системы (web_chat/deployment.py): каталог общего реестра, CAS по revision. */
+  modelChain: (target, agentKey) =>
+    request(`/api/settings/model-chain${queryString({ target, agent_key: agentKey })}`, { cache: "no-store" }),
+  saveModelChain: (target, agentKey, modelKeys, revision) =>
+    request("/api/settings/model-chain", json("PUT", { target, agent_key: agentKey, model_keys: modelKeys, revision })),
+  /**
+   * Предпочтения модели этого чата (web_chat/model_preference.py): карта per
+   * system/agent + обобщённые tool_settings; system_key/agent_key задают
+   * область каталога (цепочка агента) и capabilities всех агентов системы.
+   * PUT — полная замена по CAS-revision: tool_settings опущен — generic
+   * значения сервер сохраняет, прислан — заменяет присланной картой.
+   */
+  modelPreferences: (id, systemKey, agentKey) =>
+    request(`/api/chat/conversations/${encodeURIComponent(id)}/model-preferences${queryString({ system_key: systemKey, agent_key: agentKey })}`, { cache: "no-store" }),
+  saveModelPreferences: (id, body, scope) =>
+    request(`/api/chat/conversations/${encodeURIComponent(id)}/model-preferences${queryString({ system_key: scope?.systemKey, agent_key: scope?.agentKey })}`, json("PUT", body)),
   /** Report a problem with an answer: freezes it for the admins (web_chat/review). */
   reportAnswer: (contextId, messageId, note) =>
     request(`/api/chat/conversations/${encodeURIComponent(contextId)}/reviews`, json("POST", { message_id: messageId, note })),

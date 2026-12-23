@@ -36,6 +36,10 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from web_chat.accounts.limits import AttemptLimiter
+from web_chat.shares import (
+    ShareError,
+    _ProtectedShares,
+)
 
 logger = logging.getLogger("grid.web_chat.project_shares")
 
@@ -308,7 +312,16 @@ def _read(path: Path) -> Optional[ProjectShare]:
 class ProjectShareStore:
     """The server's shared projects, one JSON file per link."""
 
-    def __init__(self, directory: Path, *, attempts: Optional[AttemptLimiter] = None) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        attempts: Optional[AttemptLimiter] = None,
+        protected: bool = False,
+        keyring: Any = None,
+        key_provider: Any = None,
+        secrets_path: Optional[Path] = None,
+    ) -> None:
         # ``directory`` is the shares directory the chat shares also live in:
         # the project shares take a subdirectory of it and never its files.
         self.root = Path(directory)
@@ -320,6 +333,66 @@ class ProjectShareStore:
         self._lock = threading.RLock()
         #: Guessing an invite code is counted per share, never per address.
         self.attempts = attempts or AttemptLimiter(limit=INVITE_ATTEMPTS, window=INVITE_WINDOW_SECONDS)
+        self._protected = bool(protected)
+        self._crypto: Optional[_ProtectedShares] = None
+        if self._protected:
+            try:
+                self._crypto = _ProtectedShares(
+                    index_dir=self.directory / "_index",
+                    index_scope="shares-index:projects",
+                    fallback_keyring_path=self.root / "keys.sqlite",
+                    keyring=keyring,
+                    key_provider=key_provider,
+                    secrets_path=secrets_path,
+                )
+            except ShareError as exc:
+                raise ProjectShareError(str(exc)) from exc
+            self._migrate_legacy()
+
+    def close(self) -> None:
+        if self._crypto is not None:
+            self._crypto.close()
+
+    # -- защищённый режим ------------------------------------------------
+    def _path_for_token(self, token: str) -> Path:
+        if self._protected and self._crypto is not None:
+            return self._crypto.public_path(self.directory, token)
+        return self.directory / f"{token}.json"
+
+    def _read_token(self, token: Any) -> Optional["ProjectShare"]:
+        if not isinstance(token, str) or not TOKEN.match(token):
+            return None
+        if self._protected and self._crypto is not None:
+            raw = self._crypto.open_public(token, self._path_for_token(token))
+            if raw is None:
+                return None
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return None
+            if not isinstance(data, dict):
+                return None
+            # token не хранится в зашифрованном payload: подставляем из запроса.
+            return ProjectShare.from_dict({**data, "token": token})
+        return _read(self._path_for_token(token))
+
+    def _migrate_legacy(self) -> None:
+        """Перенести старые ``<token>.json`` проектов в защищённый формат."""
+        if self._crypto is None:
+            return
+        for path in list(self._files()):
+            share = _read(path)
+            if share is None:
+                continue
+            try:
+                self._write(share)
+            except (ProjectShareError, ShareError):
+                logger.warning("Could not migrate a legacy project share: %s", path.name)
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove a migrated legacy project share: %s", path.name)
 
     # -- reading ---------------------------------------------------------
     def _files(self) -> Iterator[Path]:
@@ -331,6 +404,14 @@ class ProjectShareStore:
 
     def shares(self) -> List[ProjectShare]:
         """Every live share, freshest first."""
+        if self._protected and self._crypto is not None:
+            found: List[ProjectShare] = []
+            for _user_id, entry in self._crypto.all_entries():
+                share = self._read_token(entry.get("token"))
+                if share is not None:
+                    found.append(share)
+            found.sort(key=lambda share: share.updated_at, reverse=True)
+            return found
         found = [share for share in map(_read, self._files()) if share is not None]
         found.sort(key=lambda share: share.updated_at, reverse=True)
         return found
@@ -339,12 +420,25 @@ class ProjectShareStore:
         """The share a public link names, or None for an unknown, expired or revoked one."""
         if not isinstance(token, str) or not TOKEN.match(token):
             return None
-        share = _read(self.directory / f"{token}.json")
+        share = self._read_token(token)
         if share is None or _expired(share.expires_at):
             return None
         return share
 
     def find(self, user_id: str, project_id: str) -> Optional[ProjectShare]:
+        if self._protected and self._crypto is not None:
+            try:
+                entries = self._crypto.read_index(user_id)
+            except ShareError as exc:
+                raise ProjectShareError(str(exc)) from exc
+            for entry in entries:
+                if entry.get("project_id") != project_id:
+                    continue
+                share = self._read_token(entry.get("token"))
+                if share is not None and not _expired(share.expires_at):
+                    return share
+                return None
+            return None
         for share in self.shares():
             if share.user_id == user_id and share.project_id == project_id and not _expired(share.expires_at):
                 return share
@@ -398,6 +492,15 @@ class ProjectShareStore:
 
         with self._lock:
             existing = self.find(user_id, project_id)
+            old_entry: Optional[Dict[str, Any]] = None
+            if self._protected and self._crypto is not None:
+                try:
+                    entries = self._crypto.read_index(user_id)
+                except ShareError as exc:
+                    raise ProjectShareError(str(exc)) from exc
+                old_entry = next(
+                    (entry for entry in entries if entry.get("project_id") == project_id), None
+                )
             now = _now()
             token = existing.token if existing is not None else secrets.token_urlsafe(24)
             if invite_code is None:
@@ -427,6 +530,17 @@ class ProjectShareStore:
                 ),
             )
             self._write(share)
+            # Просроченная/старая запись могла иметь другой token: убираем файл.
+            if (
+                self._protected
+                and old_entry is not None
+                and old_entry.get("token")
+                and old_entry.get("token") != token
+            ):
+                try:
+                    self._path_for_token(str(old_entry["token"])).unlink(missing_ok=True)
+                except OSError:
+                    pass
             return share
 
     def rotate_token(self, user_id: str, project_id: str) -> ProjectShare:
@@ -441,7 +555,7 @@ class ProjectShareStore:
             if rotated is None:  # a stored share that cannot be rebuilt is not rotated silently
                 raise ProjectShareError("The project share cannot be read")
             try:
-                (self.directory / f"{share.token}.json").unlink(missing_ok=True)
+                self._path_for_token(share.token).unlink(missing_ok=True)
             except OSError as exc:
                 raise ProjectShareError("The old project link could not be removed") from exc
             self._write(rotated)
@@ -454,9 +568,14 @@ class ProjectShareStore:
             if share is None:
                 return False
             try:
-                (self.directory / f"{share.token}.json").unlink(missing_ok=True)
+                self._path_for_token(share.token).unlink(missing_ok=True)
             except OSError as exc:
                 raise ProjectShareError("The project link could not be removed") from exc
+            if self._protected and self._crypto is not None:
+                try:
+                    self._crypto.remove_entry(user_id, "project_id", project_id)
+                except ShareError as exc:
+                    raise ProjectShareError(str(exc)) from exc
             return True
 
     def remove_projects(self, user_id: str, project_ids: Any) -> int:
@@ -464,11 +583,38 @@ class ProjectShareStore:
         wanted = set(project_ids)
         removed = 0
         with self._lock:
+            if self._protected and self._crypto is not None:
+                try:
+                    entries = self._crypto.read_index(user_id)
+                except ShareError as exc:
+                    raise ProjectShareError(str(exc)) from exc
+                targets = [entry for entry in entries if entry.get("project_id") in wanted]
+                if not targets:
+                    return 0
+                remaining = [
+                    entry for entry in entries if entry.get("project_id") not in wanted
+                ]
+                failed: List[Dict[str, Any]] = []
+                for entry in targets:
+                    token = str(entry.get("token") or "")
+                    if not token:
+                        removed += 1
+                        continue
+                    try:
+                        self._path_for_token(token).unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        failed.append(entry)
+                try:
+                    self._crypto.write_index(user_id, remaining + failed)
+                except ShareError as exc:
+                    raise ProjectShareError(str(exc)) from exc
+                return removed
             for share in self.shares():
                 if share.user_id != user_id or share.project_id not in wanted:
                     continue
                 try:
-                    (self.directory / f"{share.token}.json").unlink(missing_ok=True)
+                    self._path_for_token(share.token).unlink(missing_ok=True)
                     removed += 1
                 except OSError:
                     continue
@@ -552,6 +698,37 @@ class ProjectShareStore:
 
     # -- the file --------------------------------------------------------
     def _write(self, share: ProjectShare) -> None:
+        if self._protected and self._crypto is not None:
+            data = share.to_dict()
+            # token не хранится в зашифрованном payload: он остаётся только в
+            # адресе ссылки и в владельческом индексе под K_user.
+            data.pop("token", None)
+            payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            target = self._path_for_token(share.token)
+            existed = target.exists()
+            try:
+                self._crypto.write_public(share.token, target, payload)
+            except ShareError as exc:
+                raise ProjectShareError(str(exc)) from exc
+            entry = {
+                "token": share.token,
+                "project_id": share.project_id,
+                "created_at": share.created_at,
+                "updated_at": share.updated_at,
+                "title": share.title,
+            }
+            try:
+                self._crypto.upsert_entry(
+                    share.user_id, "project_id", share.project_id, entry
+                )
+            except ShareError as exc:
+                if not existed:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise ProjectShareError(str(exc)) from exc
+            return
         target = self.directory / f"{share.token}.json"
         temporary = target.with_name(f".{share.token}.{os.getpid()}.tmp")
         try:
@@ -880,3 +1057,32 @@ def build_public_project_snapshot(space: Any, share: ProjectShare) -> Dict[str, 
         "chat_count": len(chats),
         "chats": chats,
     }
+
+
+def open_project_share_store(
+    directory: Path,
+    *,
+    attempts: Optional[AttemptLimiter] = None,
+    protected: Optional[bool] = None,
+    keyring: Any = None,
+    key_provider: Any = None,
+    secrets_path: Optional[Path] = None,
+) -> ProjectShareStore:
+    """Узкий совместимый адаптер для будущей интеграции маршрутов.
+
+    Заменяет ``ProjectShareStore(shares_dir)`` без изменения публичного API:
+    режим берётся из аргумента или ``GRID_SHARES_PROTECTED`` (1/true/yes/on),
+    по умолчанию остаётся legacy-режим, поэтому живой public project API
+    продолжает работать без правок ``server.py``/``project_share_api.py``.
+    """
+    if protected is None:
+        flag = os.environ.get("GRID_SHARES_PROTECTED", "").strip().lower()
+        protected = flag in {"1", "true", "yes", "on"}
+    return ProjectShareStore(
+        directory,
+        attempts=attempts,
+        protected=protected,
+        keyring=keyring,
+        key_provider=key_provider,
+        secrets_path=secrets_path,
+    )

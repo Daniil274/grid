@@ -6,6 +6,7 @@ import pytest
 from core.fallback_model import (
     AllModelsFailedError,
     FallbackModel,
+    can_fallback,
     ModelCandidate,
     ModelSelection,
     model_selection,
@@ -205,6 +206,161 @@ def test_technical_unavailability_is_a_fallback_reason():
     assert can_fallback(RateLimitError("x", response=response(429), body=None)) is True
     assert can_fallback(RuntimeError("The Claude Code CLI exited with status 1.")) is True
     assert can_fallback(RuntimeError("Claude Code CLI 'claude' was not found on PATH.")) is True
+
+    # Account-level limits arrive as words on a bare APIError (no status_code
+    # on a streaming error chunk) or named only by the exception class.
+    assert can_fallback(_bare_api_error(
+        "The ChatGPT user has reached their Subscription Sharing usage limit. "
+        "Ask the user to try again after their usage limit resets or use an API key instead."
+    )) is True
+    assert can_fallback(_bare_api_error("Your subscription has ended. Please upgrade your plan.")) is True
+    assert can_fallback(RuntimeError("subscription expired for this account")) is True
+    assert can_fallback(RuntimeError("billing quota exceeded for this key")) is True
+    assert can_fallback(RuntimeError("insufficient balance")) is True
+
+
+class GoUsageLimit(Exception):
+    pass
+
+
+def test_a_limit_named_only_by_the_exception_class_falls_back():
+    assert can_fallback(GoUsageLimit()) is True
+    assert can_fallback(GoUsageLimit("plan usage exhausted")) is True
+
+
+def _bare_api_error(message):
+    # Как бросает openai SDK из SSE error-chunk: голый APIError без status_code.
+    import httpx
+    from openai import APIError
+
+    return APIError(
+        message,
+        request=httpx.Request("POST", "https://example.invalid/v1/responses"),
+        body=None,
+    )
+
+
+_SUBSCRIPTION_LIMIT = (
+    "The ChatGPT user has reached their Subscription Sharing usage limit. "
+    "Ask the user to try again after their usage limit resets or use an API key instead."
+)
+
+
+def _reasoning_prefix():
+    # Порядок SSE ChatGPT перед error-chunk: lifecycle, reasoning-item, reasoning-текст.
+    return [
+        SimpleNamespace(type="response.created"),
+        SimpleNamespace(type="response.in_progress"),
+        SimpleNamespace(
+            type="response.output_item.added",
+            item=SimpleNamespace(type="reasoning", summary=[]),
+        ),
+        SimpleNamespace(type="response.reasoning_summary_part.added", part=SimpleNamespace(type="summary_text", text="")),
+        SimpleNamespace(type="response.reasoning_summary_text.delta", delta="Planning the answer"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_prefix_then_subscription_limit_falls_back_without_mixing():
+    primary = FakeModel(events=_reasoning_prefix(), stream_error=_bare_api_error(_SUBSCRIPTION_LIMIT))
+    backup = FakeModel(events=[
+        SimpleNamespace(type="response.created"),
+        SimpleNamespace(type="response.output_text.delta", delta="kimi answer"),
+    ])
+    model = FallbackModel([
+        _candidate("gpt-spent", primary),
+        _candidate("kimi", backup),
+    ])
+
+    selection = ModelSelection()
+    keys = []
+    with model_selection(selection):
+        events = await _stream_events(model)
+        keys.append(selected_model_key())
+
+    # Буфер primary (reasoning) отброшен: потребитель видит только поток kimi.
+    assert [getattr(event, "type", None) for event in events] == [
+        "response.created", "response.output_text.delta",
+    ]
+    assert backup.stream_settings and primary.stream_settings
+    assert keys == ["kimi"]
+    assert selection.key == "kimi"
+    failures = selection.take_failures()
+    assert [failure.key for failure in failures] == ["gpt-spent"]
+
+
+@pytest.mark.asyncio
+async def test_empty_text_delta_then_limit_falls_back():
+    primary = FakeModel(
+        events=[
+            SimpleNamespace(type="response.created"),
+            SimpleNamespace(type="response.output_item.added", item=SimpleNamespace(type="message", content=[])),
+            SimpleNamespace(type="response.content_part.added", part=SimpleNamespace(type="output_text", text="")),
+            SimpleNamespace(type="response.output_text.delta", delta=""),
+        ],
+        stream_error=_bare_api_error(_SUBSCRIPTION_LIMIT),
+    )
+    backup = FakeModel(events=[SimpleNamespace(type="response.output_text.delta", delta="reserve answer")])
+    model = FallbackModel([
+        _candidate("gpt-spent", primary),
+        _candidate("kimi", backup),
+    ])
+
+    events = await _stream_events(model)
+
+    assert [getattr(event, "delta", None) for event in events] == ["reserve answer"]
+    assert backup.stream_settings
+
+
+@pytest.mark.asyncio
+async def test_response_failed_with_limit_after_reasoning_falls_back():
+    failed = SimpleNamespace(
+        type="response.failed",
+        response=SimpleNamespace(error=SimpleNamespace(
+            code="rate_limit_exceeded", message=_SUBSCRIPTION_LIMIT,
+        )),
+    )
+    primary = FakeModel(events=[*_reasoning_prefix(), failed])
+    backup = FakeModel(events=[SimpleNamespace(type="response.output_text.delta", delta="kimi answer")])
+    model = FallbackModel([
+        _candidate("gpt-spent", primary),
+        _candidate("kimi", backup),
+    ])
+
+    events = await _stream_events(model)
+
+    assert [getattr(event, "delta", None) for event in events] == ["kimi answer"]
+    assert backup.stream_settings
+
+
+@pytest.mark.asyncio
+async def test_visible_text_still_commits_so_a_later_limit_does_not_mix():
+    primary = FakeModel(
+        events=[
+            SimpleNamespace(type="response.created"),
+            SimpleNamespace(type="response.reasoning_summary_text.delta", delta="Planning"),
+            SimpleNamespace(type="response.output_text.delta", delta="partial answer"),
+        ],
+        stream_error=_bare_api_error(_SUBSCRIPTION_LIMIT),
+    )
+    backup = FakeModel(events=[SimpleNamespace(type="response.output_text.delta", delta="reserve answer")])
+    model = FallbackModel([
+        _candidate("primary", primary),
+        _candidate("backup", backup),
+    ])
+
+    stream = model.stream_response(model_settings=None)
+    seen = [await anext(stream), await anext(stream), await anext(stream)]
+    from openai import APIError as _BareAPIError
+
+    with pytest.raises(_BareAPIError):
+        await anext(stream)
+
+    # Reasoning+видимый текст уже у потребителя: вторая модель не подмешивается.
+    assert [getattr(event, "type", None) for event in seen] == [
+        "response.created", "response.reasoning_summary_text.delta", "response.output_text.delta",
+    ]
+    assert not backup.stream_settings
 
 
 @pytest.mark.asyncio

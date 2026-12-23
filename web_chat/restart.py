@@ -197,7 +197,12 @@ class ServerRestart:
                     return
                 if interruption.reason != StopReason.USER_STOP or interruption.in_flight:
                     raise ValueError("The saved interruption is not safe to resume automatically")
-                if not await session._start(None, None, None, restart_resume=True):
+                # Resume по карте чата на момент рестарта: битая карта — отказ
+                # восстановления (recover посчитает ошибку), не тихий Auto.
+                preferences = session._chat_preferences()
+                if not await session._start(
+                    None, None, None, restart_resume=True, model_preferences=preferences
+                ):
                     raise RuntimeError("The saved turn could not be resumed")
             elif row["mode"] == "queue":
                 queue = MessageQueue(manager, context_id)

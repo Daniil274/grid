@@ -313,6 +313,26 @@ class SystemRegistry:
         # not to the preset it replaced.
         return self._overrides.get(default, default)
 
+    def _reload_if_changed(self, system_key: str, config: Any) -> bool:
+        """Перечитать файл конфига системы, если он менялся на диске.
+
+        Каталоги ответов строятся из этого кэша, поэтому правка файла
+        (в т.ч. PUT цепочки) обязана быть видна без пересборки пространства
+        и без рестарта: иначе попап показывает старую цепочку даже после
+        перезагрузки страницы. При перечитывании фабрика системы
+        сбрасывается; персонализацию вызывающий код применяет заново.
+        """
+        reload_config = getattr(config, "maybe_reload", None)
+        if not callable(reload_config):
+            return False
+        try:
+            changed = bool(reload_config())
+        except Exception:
+            return False
+        if changed:
+            self._factories.pop(system_key, None)
+        return changed
+
     def config(self, system_key: str) -> Config:
         extra = self._extras.get(system_key)
         if extra is not None:
@@ -329,11 +349,18 @@ class SystemRegistry:
                     target = extra.overrides or system_key
                     self._customize(target, self._extra_configs[system_key])
                     self._extra_customized[system_key] = target
-            return self._extra_configs[system_key]
+            config = self._extra_configs[system_key]
+            if self._reload_if_changed(system_key, config) and self._customize is not None:
+                target = self._extra_customized.get(system_key) or extra.overrides or system_key
+                self._customize(target, config)
+            return config
         routed = self.has_catalog and system_key in self._router.systems()
         config = self._router.system_config(system_key) if routed else self._base_config
         key = system_key if routed else self._base_key
-        if self._customize is not None and key not in self._customized:
+        # Свежий файл важнее кэша роутера: maybe_reload сам решает по штампам
+        # источников (оверлей оператора важнее репозиторного файла).
+        changed = self._reload_if_changed(key, config)
+        if self._customize is not None and (key not in self._customized or changed):
             self._customize(key, config)
             self._customized[key] = config
         return config

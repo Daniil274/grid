@@ -194,13 +194,38 @@ def delegated_state(parent: Any, tool: str, request: Any) -> Any:
 
 def is_policy_block(result: Any) -> bool:
     """True when a tool result is the gate's own ``blocked`` answer."""
+    return policy_block_payload(result) is not None
+
+
+def policy_block_payload(result: Any) -> Optional[dict]:
+    """The gate's ``blocked`` answer as data, or None when *result* is not one."""
     if not isinstance(result, str) or '"blocked"' not in result:
-        return False
+        return None
     try:
         payload = json.loads(result)
     except ValueError:
-        return False
-    return isinstance(payload, dict) and payload.get("status") == "blocked"
+        return None
+    if not isinstance(payload, dict) or payload.get("status") != "blocked":
+        return None
+    return payload
+
+
+def policy_block_reason(result: Any, *, limit: int = 500) -> str:
+    """Why a call was blocked, in one line: the rule and the safe next step.
+
+    The blocked result carries the rule (``review_timeout``, ``declined``…)
+    and text meant for the model; setup steps report the same reason instead
+    of ``no reason reported``.
+    """
+    payload = policy_block_payload(result)
+    if payload is None:
+        return ""
+    rule = str(payload.get("rule") or "blocked")
+    text = f"action policy blocked it (rule: {rule})"
+    next_step = payload.get("next_step")
+    if isinstance(next_step, str) and next_step.strip():
+        text += f": {' '.join(next_step.split())[:limit]}"
+    return text
 
 
 class PolicyDenied(Exception):
@@ -848,7 +873,16 @@ class ActionGate:
         logger.info("ACTION_POLICY %s", json.dumps(event, ensure_ascii=True))
 
     def _deny(
-        self, run, tool, kind, digest, rule, approval_id=None, verdicts=None, details=None
+        self,
+        run,
+        tool,
+        kind,
+        digest,
+        rule,
+        approval_id=None,
+        verdicts=None,
+        details=None,
+        **extra,
     ):
         # Neither a pending review, a request nobody answered nor an
         # infrastructure outage is a violation. Attempt budgets still bound
@@ -861,7 +895,9 @@ class ActionGate:
             {"kind": kind, "tool": tool, "outcome": "blocked", "rule": rule}
         )
         decision = "unavailable" if rule == "policy_unavailable" else "deny"
-        self._record(run, tool, kind, digest, decision, rule)
+        # The terminal event keeps the call id and the route facts when the
+        # caller has them: a blocked setup row is bound to it by id, not name.
+        self._record(run, tool, kind, digest, decision, rule, **extra)
         filter_name, selected = self.config.filter(run.root.filter)
         payload = {
             "status": "blocked",
@@ -1105,6 +1141,10 @@ class ActionGate:
         call_id = getattr(ctx, "tool_call_id", None)
         call_meta = {"call_id": call_id} if isinstance(call_id, str) and call_id else {}
         root = run.root
+        # Route facts of this call: the terminal refusal repeats them when the
+        # caller failed before they were filled (a budget or filter refusal).
+        route_meta: dict[str, Any] = {}
+        decision_meta: dict[str, Any] = {}
         try:
             async with run.lock:
                 if run.halted:
@@ -1244,7 +1284,7 @@ class ActionGate:
                     self._record(
                         run, tool_name, kind, digest,
                         "allow" if answer else "deny", "policy_check",
-                        **route_meta, source="user" if answer is not None else "no_answer",
+                        **{**decision_meta, "source": "user" if answer is not None else "no_answer"},
                         **call_meta,
                     )
                     if not answer:
@@ -1262,17 +1302,23 @@ class ActionGate:
                     approval_id=exc.approval_id,
                     verdicts=exc.verdicts,
                     details=exc.details,
+                    **decision_meta,
+                    **call_meta,
                 )
         except (ValueError, TypeError, KeyError, OSError):
             async with run.lock:
-                return self._deny(run, tool_name, kind, digest, "invalid_call")
+                return self._deny(
+                    run, tool_name, kind, digest, "invalid_call", **decision_meta, **call_meta
+                )
 
         if previous is not None:
             # Routed concurrently, executed in the order the model issued them.
             await asyncio.shield(previous)
             if run.halted:
                 async with run.lock:
-                    return self._deny(run, tool_name, kind, digest, "run_stopped")
+                    return self._deny(
+                        run, tool_name, kind, digest, "run_stopped", **decision_meta, **call_meta
+                    )
 
         # Executed outside the judgment: a tool's own error is neither a policy
         # denial nor a reason to stop the run - the agent sees it and goes on.

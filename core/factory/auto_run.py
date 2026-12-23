@@ -14,10 +14,11 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
+from uuid import uuid4
 
 from agents import Agent
 
-from core.action_policy import is_policy_block
+from core.action_policy import is_policy_block, policy_block_reason
 from core.factory.preparation import (
     BLOCKED,
     DONE,
@@ -503,9 +504,17 @@ class AutoRunTools:
         )
         steps = plan_steps(init_tools)
 
-        async def run_one(step: Step) -> Tuple[str, str]:
+        async def run_one(step: Step) -> Tuple[Any, ...]:
             spec = step.spec
             tool_name = spec.get("name")
+            # One identity per init_tool call: two executors preparing at the
+            # same time may share run_id and tool name (beads_update) yet work
+            # on different beads; the policy verdict of one must close its own
+            # row. The random tail makes the id unique even then.
+            call_id = (
+                f"init:{getattr(run_context, 'run_id', '') or id(run_context)}"
+                f":{step.index}:{tool_name}:{uuid4().hex[:8]}"
+            )
             # The tool is resolved before its folder: where it runs (the device
             # or the server) is what the tool itself declares, not its name.
             target_tool = next(
@@ -525,15 +534,17 @@ class AutoRunTools:
                 try:
                     if hasattr(observer, "tool_call_started"):
                         observer.tool_call_started(
-                            agent_key, tool_name, tool_params
+                            agent_key, tool_name, tool_params, call_id=call_id
                         )
-                    wrapper = AutoRunToolContext(run_context, tool_name=tool_name)
+                    wrapper = AutoRunToolContext(
+                        run_context, tool_name=tool_name, tool_call_id=call_id
+                    )
                     result = await target_tool.on_invoke_tool(
                         wrapper, json.dumps(tool_params)
                     )
                     if hasattr(observer, "tool_call_finished"):
                         observer.tool_call_finished(
-                            agent_key, tool_name, result
+                            agent_key, tool_name, result, call_id=call_id
                         )
                     # Log the full result of the init tool call in verbose mode
                     Logger("agent_factory").log_verbose(
@@ -542,11 +553,13 @@ class AutoRunTools:
                     )
                     if is_policy_block(result):
                         # A refusal is not context: injected into the
-                        # instructions it only misleads the agent.
+                        # instructions it only misleads the agent. The reason
+                        # (rule=review_timeout, declined…) still reaches the
+                        # caller through the step's detail.
                         logger.warning(
                             f"⚠️ init_tool '{tool_name}' blocked by action policy"
                         )
-                        return "", BLOCKED
+                        return "", BLOCKED, policy_block_reason(result)
                     reason = failure_reason(result)
                     if reason:
                         logger.warning(
@@ -562,7 +575,8 @@ class AutoRunTools:
                     logger.warning(f"⚠️ init_tool '{tool_name}' error: {e}")
                     if hasattr(observer, "tool_call_finished"):
                         observer.tool_call_finished(
-                            agent_key, tool_name, f"❌ {type(e).__name__}: {e}"
+                            agent_key, tool_name, f"❌ {type(e).__name__}: {e}",
+                            call_id=call_id,
                         )
                     raise
             logger.warning(
@@ -572,6 +586,7 @@ class AutoRunTools:
                 observer.tool_call_finished(
                     agent_key, tool_name,
                     f"❌ init_tool '{tool_name}' not found in the agent's tool list",
+                    call_id=call_id,
                 )
             raise StepDidNotSucceed(
                 f"tool '{tool_name}' is not available to this agent"

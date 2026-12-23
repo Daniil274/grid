@@ -12,17 +12,29 @@ ignores is not snapshotted, nor are :data:`ALWAYS_EXCLUDED` directories.
 
 A checkpoint is ``{"workspace": path, "roots": {relative root: tree id}}``. Restoring one brings
 every file changed since back to how it was and removes files created since.
+
+Граница открытого текста: shadow-git store — рабочий формат для ``git``, он
+остаётся plaintext-by-design и не ломается ради шифрования. Зашифрованные
+холодные копии создаются только явным opt-in вызовом :meth:`Checkpoints.export_archive`
+через адаптер codec (``seal_file(source, destination, *, blob_id)`` /
+``open_file(source, destination, *, blob_id)``, например
+``web_chat.uploads.ChunkedBlobCodec``); :meth:`Checkpoints.open_archive`
+расшифровывает и безопасно распаковывает такую копию.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import logging
 import os
 import subprocess
+import tarfile
+import tempfile
 import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 logger = logging.getLogger("grid.checkpoints")
 
@@ -113,6 +125,134 @@ class Checkpoints:
                 self._tree(root, roots)
         return restored
 
+    # -- защищённые архивные копии (opt-in) ------------------------------------
+    def export_archive(
+        self,
+        workspace: Path,
+        destination: Path,
+        *,
+        codec: Any,
+        blob_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Зашифровать холодную копию текущего checkpoint-снимка *workspace*.
+
+        *codec* — адаптер с ``seal_file(source, destination, *, blob_id)``
+        (например ``web_chat.uploads.ChunkedBlobCodec``). Shadow-git store не
+        меняется: архив строится через ``git archive`` по tree id снимка,
+        упаковывается в tar во временный файл и шифруется chunked AEAD.
+        Симлинки/устройства в архив не попадают.
+        """
+        workspace = Path(workspace).resolve()
+        destination = Path(destination)
+        snapshot = self.snapshot(workspace)
+        if blob_id is None:
+            material = json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            blob_id = f"checkpoint/{hashlib.sha256(material).hexdigest()[:32]}"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=".checkpoint-", suffix=".tar.tmp", dir=str(destination.parent)
+        )
+        os.close(fd)
+        temp_path = Path(temp_name)
+        try:
+            with tarfile.open(temp_path, "w") as archive:
+                for label, tree in sorted((snapshot.get("roots") or {}).items()):
+                    root = _root_of(workspace, label)
+                    git_dir = self._git_dir(root)
+                    data = self._git_bytes(git_dir, "archive", "--format=tar", tree)
+                    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as inner:
+                        for member in inner.getmembers():
+                            if not (member.isfile() or member.isdir()):
+                                continue
+                            member.name = _join(label, member.name)
+                            if member.isdir():
+                                archive.addfile(member)
+                                continue
+                            fileobj = inner.extractfile(member)
+                            if fileobj is None:
+                                continue
+                            archive.addfile(member, fileobj)
+            return codec.seal_file(temp_path, destination, blob_id=blob_id)
+        finally:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+    def open_archive(
+        self,
+        source: Path,
+        workspace: Path,
+        *,
+        codec: Any,
+        blob_id: str,
+    ) -> List[str]:
+        """Расшифровать архив :meth:`export_archive` и распаковать в *workspace*.
+
+        Пути членов tar проверяются: никаких ``..``, абсолютных путей и
+        симлинков; существующие файлы перезаписываются атомарно. Возвращает
+        список восстановленных относительных путей.
+        """
+        workspace = Path(workspace).resolve()
+        workspace.mkdir(parents=True, exist_ok=True)
+        source = Path(source)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=".checkpoint-open-", suffix=".tar.tmp", dir=str(workspace.parent)
+        )
+        os.close(fd)
+        temp_path = Path(temp_name)
+        restored: List[str] = []
+        try:
+            codec.open_file(source, temp_path, blob_id=blob_id)
+            with tarfile.open(temp_path, "r:") as archive:
+                for member in archive.getmembers():
+                    if not (member.isfile() or member.isdir()):
+                        continue
+                    relative = _safe_member_name(member.name)
+                    if relative is None:
+                        continue
+                    target = workspace / relative
+                    if not _inside_workspace(workspace, target):
+                        continue
+                    if member.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if not _plain_parent(workspace, target):
+                        continue
+                    fileobj = archive.extractfile(member)
+                    if fileobj is None:
+                        continue
+                    data = fileobj.read()
+                    temp_out = target.parent / f".{target.name}.{os.getpid()}.restore.tmp"
+                    try:
+                        flags = (
+                            os.O_WRONLY
+                            | os.O_CREAT
+                            | os.O_EXCL
+                            | getattr(os, "O_NOFOLLOW", 0)
+                        )
+                        out_fd = os.open(temp_out, flags, 0o600)
+                        try:
+                            os.write(out_fd, data)
+                            os.fsync(out_fd)
+                        finally:
+                            os.close(out_fd)
+                        os.replace(temp_out, target)
+                    except BaseException:
+                        try:
+                            temp_out.unlink()
+                        except OSError:
+                            pass
+                        raise
+                    restored.append(relative)
+            return restored
+        finally:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
     # -- git -------------------------------------------------------------------
     def _roots(self, workspace: Path) -> List[Path]:
         roots = [workspace]
@@ -176,6 +316,24 @@ class Checkpoints:
             raise CheckpointError(f"git {args[0]} failed: {result.stderr.strip()[:500]}")
         return result.stdout
 
+    @staticmethod
+    def _git_bytes(git_dir: Path, *args: str) -> bytes:
+        """Запустить git и вернуть сырой stdout (для ``git archive``)."""
+        environment = {
+            **os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "grid", "GIT_AUTHOR_EMAIL": "grid@localhost",
+            "GIT_COMMITTER_NAME": "grid", "GIT_COMMITTER_EMAIL": "grid@localhost",
+        }
+        result = subprocess.run(
+            ["git", "--git-dir", str(git_dir), "-c", "core.safecrlf=false",
+             "-c", "core.autocrlf=false", *args],
+            capture_output=True, env=environment, timeout=_TIMEOUT,
+        )
+        if result.returncode != 0:
+            message = result.stderr.decode("utf-8", "replace").strip()[:500]
+            raise CheckpointError(f"git {args[0]} failed: {message}")
+        return result.stdout
+
 
 def _root_of(workspace: Path, label: str) -> Path:
     return workspace if label == "." else workspace / label
@@ -200,3 +358,35 @@ def _prune_empty(directory: Path, root: Path) -> None:
     while directory != root and directory.is_dir() and not any(directory.iterdir()):
         directory.rmdir()
         directory = directory.parent
+
+
+def _safe_member_name(name: str) -> Optional[str]:
+    """Относительный путь члена tar или None для небезопасного имени."""
+    raw = str(name or "").replace("\\", "/")
+    parts = [part for part in raw.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." or "\0" in part for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _inside_workspace(workspace: Path, target: Path) -> bool:
+    """Не выходит ли *target* за пределы *workspace* (с учётом симлинков)."""
+    try:
+        resolved = target.resolve(strict=False)
+        return resolved == workspace or resolved.is_relative_to(workspace)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _plain_parent(workspace: Path, target: Path) -> bool:
+    """Все родительские каталоги *target* внутри *workspace* — не симлинки."""
+    current = workspace
+    for part in target.relative_to(workspace).parts[:-1]:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return False
+        if os.path.islink(current) or not os.path.isdir(current):
+            return False
+    return True

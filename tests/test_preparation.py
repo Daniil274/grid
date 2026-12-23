@@ -689,3 +689,31 @@ async def test_a_raising_init_tool_keeps_its_error_for_the_caller():
     assert failure.status == FAILED
     assert "tracker is down" in failure.detail
     assert "tracker is down" in info.failure_report()
+
+
+async def test_a_policy_blocked_init_tool_keeps_its_rule_for_the_caller():
+    """A refused init_tool reports the rule (review_timeout…), not "no reason"."""
+    blocked = json.dumps(
+        {
+            "status": "blocked",
+            "rule": "review_timeout",
+            "run_stopped": False,
+            "next_step": "Ask the user whether the call may run.",
+        }
+    )
+    factory = make_factory()
+    tool = SimpleNamespace(
+        name="beads_update", on_invoke_tool=AsyncMock(return_value=blocked)
+    )
+
+    info = await factory._execute_init_tools(
+        [{"name": "beads_update"}], [tool], SimpleNamespace(stream_observer=None)
+    )
+
+    assert not info.ok
+    (failure,) = info.failures
+    assert failure.status == BLOCKED
+    assert "review_timeout" in failure.detail
+    report = info.failure_report("init_tools")
+    assert "review_timeout" in report
+    assert "no reason reported" not in report

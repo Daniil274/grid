@@ -64,10 +64,14 @@ export class SettingsDrawer {
     this.snapshot = "";
     this.target = null;
     this.activeTab = null;
+    this._chainAgent = null;
+    this._chainsAgent = null;
+    this._chainsState = null;
     this._bindChrome();
   }
 
-  async open(target) {
+  async open(target, tab) {
+    if (tab) this.activeTab = tab;
     await this.load(target ?? this.target);
     this.nodes.drawer.classList.add("is-open");
     showOverlay(this.nodes.drawer);
@@ -106,6 +110,18 @@ export class SettingsDrawer {
     return this.config != null && JSON.stringify(this.config) !== this.snapshot;
   }
 
+  /** Редактируемая здесь цепочка отличается от сохранённой на сервере. */
+  _chainDirty() {
+    const state = this._chainsState;
+    return Boolean(state && !state.loading && JSON.stringify(state.chain) !== JSON.stringify(state.saved));
+  }
+
+  /** Открыть настройки сразу на постоянных цепочках (вход из композера). */
+  async openModelChains(target, agentKey) {
+    this._chainAgent = agentKey ?? null;
+    await this.open(target, "chains");
+  }
+
   // -- chrome ------------------------------------------------------------
   _bindChrome() {
     const { drawer, backdrop, closeButton, saveButton, reloadButton, resetButton } = this.nodes;
@@ -113,7 +129,7 @@ export class SettingsDrawer {
     closeButton.addEventListener("click", () => this.close());
     saveButton.addEventListener("click", () => this._save());
     reloadButton.addEventListener("click", async () => {
-      if (this._dirty() && !window.confirm("Discard unsaved changes?")) return;
+      if ((this._dirty() || this._chainDirty()) && !window.confirm("Discard unsaved changes?")) return;
       await this.load(this.target);
       this._status("Re-read from disk.");
     });
@@ -153,7 +169,7 @@ export class SettingsDrawer {
 
   async _switchFile(key) {
     if (key === this.target) return;
-    if (this._dirty() && !window.confirm("Discard unsaved changes to this file?")) return;
+    if ((this._dirty() || this._chainDirty()) && !window.confirm("Discard unsaved changes to this file?")) return;
     try {
       await this.load(key);
     } catch (error) {
@@ -184,6 +200,7 @@ export class SettingsDrawer {
     const tabs = [
       ["general", "General", () => this._generalPane()],
       ["agents", "Agents", () => this._collectionPane("agents", "AgentConfig", "agent")],
+      ["chains", "Model chains", () => this._modelChainsPane()],
       ["tools", "Tools", () => this._collectionPane("tools", "ToolConfig", "tool")],
       ["models", "Models", () => this._modelSelectionPane()],
       ["prompts", "Prompts", () => this._promptsPane()],
@@ -232,6 +249,7 @@ export class SettingsDrawer {
   }
 
   _switchTab(id) {
+    if (id !== this.activeTab && id !== "chains" && this._chainDirty() && !window.confirm("The model chain has unsaved changes and will be discarded. Switch tab anyway?")) return;
     if (id !== this.activeTab && this._invalidJsonControl() && !window.confirm("A field contains invalid JSON and will be discarded. Switch tab anyway?")) return;
     this.activeTab = id;
     this._renderTabs();
@@ -258,6 +276,11 @@ export class SettingsDrawer {
   }
 
   async _save() {
+    if (this.activeTab === "chains" && this._chainDirty()) {
+      this._status("Save the model chain with its own Save button.", "error");
+      toast("Save the model chain with its own Save button", { tone: "error" });
+      return;
+    }
     // A JSON area holding broken JSON keeps the old value in the document;
     // saving anyway would report success while silently dropping the edit.
     if (this.activeTab !== "yaml" && this._invalidJsonControl()) {
@@ -369,6 +392,206 @@ export class SettingsDrawer {
       "The systems the chat routes between, and the model that picks one for each message. Each system's own agents, tools and models are in its tab above.",
       form,
     );
+  }
+
+  /**
+   * Постоянная цепочка моделей одного агента: узкий GET/PUT
+   * /api/settings/model-chain (каталог общего реестра, CAS по revision).
+   * Пишется только поле model этого агента; общая кнопка Save вкладку не
+   * сохраняет — у цепочки своя кнопка и своя ревизия файла.
+   */
+  _modelChainsPane() {
+    const agents =
+      this.config?.agents && typeof this.config.agents === "object" ? Object.keys(this.config.agents) : [];
+    const pane = h("div.pane.pane--chains");
+    if (!agents.length) {
+      this._chainsState = null;
+      pane.append(h("p.pane__empty", { text: "This system has no agents to chain models for." }));
+      return pane;
+    }
+    const wanted = this._chainAgent && agents.includes(this._chainAgent) ? this._chainAgent : null;
+    this._chainAgent = null;
+    const state = {
+      agentKey: wanted ?? (agents.includes(this._chainsAgent) ? this._chainsAgent : agents[0]),
+      chain: [],
+      saved: [],
+      catalog: {},
+      revision: null,
+      target: this.target,
+      loading: true,
+      saving: false,
+      error: "",
+    };
+    this._chainsAgent = state.agentKey;
+    this._chainsState = state;
+    const labelOf = (key) => {
+      const spec = state.catalog?.[key];
+      if (!spec || typeof spec !== "object") return key;
+      const named = [spec.name && spec.name !== key ? spec.name : "", spec.provider ?? ""].filter(Boolean);
+      return named.length ? `${key} (${named.join(" · ")})` : key;
+    };
+    const move = (index, step) => {
+      const next = index + step;
+      if (next < 0 || next >= state.chain.length) return;
+      const [key] = state.chain.splice(index, 1);
+      state.chain.splice(next, 0, key);
+      renderAll();
+    };
+    const renderAll = () => {
+      const dirty = JSON.stringify(state.chain) !== JSON.stringify(state.saved);
+      const agentSelect = h(
+        "select.control.modelChains__agent",
+        {
+          "aria-label": "Agent",
+          disabled: state.loading || state.saving || undefined,
+          on: {
+            change: (event) => {
+              const el = event.currentTarget ?? event.target;
+              state.agentKey = el.value;
+              this._chainsAgent = el.value;
+              void loadChain();
+            },
+          },
+        },
+        agents.map((key) =>
+          h("option", { value: key, text: this.config.agents[key]?.name || key }),
+        ),
+      );
+      agentSelect.value = state.agentKey;
+      const rows = state.chain.map((key, index) =>
+        h(
+          "div.ordered__row",
+          {},
+          h("span.ordered__rank", { text: String(index + 1) }),
+          h("span.ordered__name", { text: labelOf(key), title: key }),
+          key in state.catalog
+            ? null
+            : h("span.field__hint", { text: "in this file" }),
+          h(
+            "button.btn.btn--ghost.btn--small",
+            { type: "button", "aria-label": `Move ${key} up`, title: "Move up", disabled: index === 0 || state.saving || undefined, on: { click: () => move(index, -1) } },
+            "↑",
+          ),
+          h(
+            "button.btn.btn--ghost.btn--small",
+            { type: "button", "aria-label": `Move ${key} down`, title: "Move down", disabled: index === state.chain.length - 1 || state.saving || undefined, on: { click: () => move(index, 1) } },
+            "↓",
+          ),
+          h(
+            "button.btn.btn--ghost.btn--small",
+            { type: "button", "aria-label": `Remove ${key} from chain`, title: "Remove", disabled: state.chain.length === 1 || state.saving || undefined, on: { click: () => { state.chain.splice(index, 1); renderAll(); } } },
+            "✕",
+          ),
+        ),
+      );
+      const available = Object.keys(state.catalog ?? {}).filter((key) => !state.chain.includes(key));
+      const addSelect = h(
+        "select.control.modelChains__addSelect",
+        { "aria-label": "Model to add", disabled: state.loading || state.saving || !available.length || undefined },
+        available.map((key) => h("option", { value: key, text: labelOf(key), title: key })),
+      );
+      replace(
+        pane,
+        h(
+          "p.field__hint",
+          { text: "Permanent fallback chain for Auto in this system file: the first model that can take a request answers. A chat can pin one exact model over this chain (composer +). Only this agent's model field is written." },
+        ),
+        h("label.field.modelChains__field", {}, h("span.field__label", { text: "Agent" }), agentSelect),
+        state.loading ? h("p.pane__empty", { text: "Loading chain…" }) : null,
+        state.error
+          ? h(
+              "div.modelChains__error",
+              {},
+              h("p", { role: "alert", text: state.error }),
+              h("button.btn.btn--ghost", { type: "button", on: { click: () => void loadChain() } }, "Reload chain"),
+            )
+          : null,
+        h("div.ordered.modelChains__list", {}, ...rows),
+        available.length
+          ? h(
+              "div.modelChains__add",
+              {},
+              addSelect,
+              h(
+                "button.btn.btn--ghost",
+                {
+                  type: "button",
+                  disabled: state.saving || undefined,
+                  on: {
+                    click: () => {
+                      if (addSelect.value && !state.chain.includes(addSelect.value)) {
+                        state.chain.push(addSelect.value);
+                        renderAll();
+                      }
+                    },
+                  },
+                },
+                "Add model",
+              ),
+            )
+          : h("p.field__hint", { text: "Every catalog model is already in the chain." }),
+        h(
+          "div.modelChains__actions",
+          {},
+          h(
+            "button.btn.btn--primary",
+            {
+              type: "button",
+              disabled: state.loading || state.saving || !dirty || !state.chain.length || !state.revision || undefined,
+              on: { click: () => void saveChain() },
+            },
+            state.saving ? "Saving…" : "Save chain",
+          ),
+          dirty ? h("span.field__hint", { text: "Unsaved chain changes." }) : null,
+        ),
+      );
+    };
+    const loadChain = async () => {
+      state.loading = true;
+      state.error = "";
+      renderAll();
+      try {
+        const res = await api.modelChain(this.target, state.agentKey);
+        state.chain = [...(res.model_keys ?? [])];
+        state.saved = [...state.chain];
+        state.catalog = res.catalog ?? {};
+        state.revision = res.revision ?? null;
+        state.target = res.target ?? this.target;
+      } catch (error) {
+        state.error = error.message || "Could not load the model chain.";
+      } finally {
+        state.loading = false;
+        renderAll();
+      }
+    };
+    const saveChain = async () => {
+      if (state.saving || !state.revision || !state.chain.length) return;
+      if (this._dirty() && !window.confirm("Saving the chain reloads this file: unsaved changes in other tabs will be discarded. Save the chain anyway?")) return;
+      state.saving = true;
+      state.error = "";
+      renderAll();
+      try {
+        await api.saveModelChain(state.target ?? this.target, state.agentKey, [...state.chain], state.revision);
+        toast("Model chain saved", { tone: "success" });
+        // Файл на сервере изменился: ревизия drawer устарела — перечитываем
+        // файл целиком (активная вкладка chains при этом сохранится).
+        await this.load(this.target);
+        this._status("Model chain saved.", "ok");
+        await this.onSaved?.();
+      } catch (error) {
+        state.error =
+          error.status === 409
+            ? "Configuration changed since the chain was loaded. Reload the chain to see the current one; your edits stay until then."
+            : error.message || "Could not save the model chain.";
+        toast(state.error, { tone: "error" });
+        renderAll();
+      } finally {
+        state.saving = false;
+      }
+    };
+    renderAll();
+    void loadChain();
+    return pane;
   }
 
   _modelSelectionPane() {

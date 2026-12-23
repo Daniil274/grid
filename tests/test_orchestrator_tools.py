@@ -298,9 +298,115 @@ async def test_orchestrate_executor_reports_into_the_callers_trace_under_its_tas
     assert kwargs["action_state"].task == "Study the current changes"
     assert kwargs["action_state"].delegation == {"tool": "orchestrate", "request": "goal"}
     assert kwargs["action_depth"] == 1
+
+
+@pytest.mark.asyncio
+async def test_orchestrate_prepares_init_tools_inside_the_executor_block():
+    """The executor block exists before preparation, and init_tools land in it."""
+    from core.action_policy import ActionRunState
+    from web_chat.observer import WebStreamObserver
+    from web_chat.trace import TraceRecorder
+
+    recorder = TraceRecorder(lambda _event: None)
+    caller = WebStreamObserver(recorder, emit_token=lambda _text: None)
+    factory = Mock()
+    factory.get_active_context_id = Mock(return_value="ctx-12345678")
+    factory.config = Mock()
+    factory.config.get_tool.side_effect = Exception("Not found")
+    factory.resolve_model_key = Mock(return_value="gpt-4")
+    fake_agent = Mock()
+    fake_agent.name = "executor-abc123"
+    seen = {}
+
+    async def prepare(*args, **kwargs):
+        snapshot = recorder.snapshot()
+        seen["kinds"] = [step["kind"] for step in snapshot]
+        run_context = kwargs["run_context"]
+        seen["child"] = run_context.stream_observer
+        run_context.stream_observer.tool_call_started(
+            "init_tools", "beads_update", {"id": "bead-a", "claim": True},
+            call_id="init-a",
+        )
+        run_context.stream_observer.tool_call_finished(
+            "init_tools", "beads_update", json.dumps({"ok": True}), call_id="init-a"
+        )
+        return fake_agent
+
+    factory.create_dynamic_agent = AsyncMock(side_effect=prepare)
+    factory.run_agent_object = AsyncMock(return_value=RunOutcome("DRAFT"))
+    ctx = Mock()
+    ctx.context = SimpleNamespace(
+        factory=factory, user_id="user-1", context_id="ctx-12345678",
+        pipeline_id=None, stream_observer=caller,
+        action_state=ActionRunState(task="Study the current changes"), action_depth=0,
+    )
+    ctx.tool_call_id = "call-7"
+
+    out = await ORCHESTRATOR_TOOLS["orchestrate"].on_invoke_tool(ctx, input='{"task": "goal"}')
+    assert "DRAFT" in out
+    # nested() ran before create_dynamic_agent: the block was already there
+    assert seen["kinds"] == ["agent"]
+    steps = recorder.snapshot()
+    # Внутри блока появилась строка init_tool, поэтому ищем сам блок агента.
+    block = next(step for step in steps if step["kind"] == "agent")
+    assert seen["child"]._parent_id == block["id"]
+    assert block["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_orchestrate_failed_preparation_closes_the_block_with_the_rule():
+    """PreparationFailed ends the nested block as an error and keeps the rule."""
+    from core.action_policy import ActionRunState
+    from core.factory.auto_run import PreparationFailed
+    from core.factory.auto_run import PreparationResult
+    from core.factory.preparation import Step, StepOutcome
+    from web_chat.observer import WebStreamObserver
+    from web_chat.trace import TraceRecorder
+
+    recorder = TraceRecorder(lambda _event: None)
+    caller = WebStreamObserver(recorder, emit_token=lambda _text: None)
+    factory = Mock()
+    factory.get_active_context_id = Mock(return_value="ctx-12345678")
+    factory.config = Mock()
+    factory.config.get_tool.side_effect = Exception("Not found")
+    factory.resolve_model_key = Mock(return_value="gpt-4")
+
+    async def fail(*args, **kwargs):
+        raise PreparationFailed(
+            PreparationResult(
+                "",
+                [
+                    StepOutcome(
+                        step=Step(index=0, name="Update bead", spec={}),
+                        status="failed",
+                        detail="action policy blocked it (rule: review_timeout)",
+                    )
+                ],
+                phase="init_tools",
+            ),
+            "init_tools of agent executor-abc123",
+        )
+
+    factory.create_dynamic_agent = AsyncMock(side_effect=fail)
+    factory.run_agent_object = AsyncMock()
+    ctx = Mock()
+    ctx.context = SimpleNamespace(
+        factory=factory, user_id="user-1", context_id="ctx-12345678",
+        pipeline_id=None, stream_observer=caller,
+        action_state=ActionRunState(task="Study the current changes"), action_depth=0,
+    )
+    ctx.tool_call_id = "call-7"
+
+    out = await ORCHESTRATOR_TOOLS["orchestrate"].on_invoke_tool(ctx, input='{"task": "goal"}')
+    assert "review_timeout" in out
+    factory.run_agent_object.assert_not_awaited()
+    (block,) = recorder.snapshot()
+    assert block["kind"] == "agent"
+    assert block["status"] == "error"
+    assert "review_timeout" in str(block.get("body") or "")
     # Its init_tools are judged under the same state, not refused as taskless.
     created = factory.create_dynamic_agent.await_args.kwargs
-    assert created["action_state"] is kwargs["action_state"]
+    assert created["action_state"].parent is ctx.context.action_state
 
 
 @pytest.mark.asyncio
@@ -599,6 +705,125 @@ async def test_a_model_is_chosen_only_where_and_among_what_the_system_offers():
     out = await _orchestrate(factory, model="gpt-anything")
     assert "not one of this system's executor models: worker-model, cheap-a, cheap-b, big" in out
     factory.create_dynamic_agent.assert_not_awaited()
+
+
+async def _orchestrate_ctx(factory, context_fields, **arguments):
+    """Вызов с полями снимка хода (override/tool_overrides) на raw-контексте."""
+    ctx = Mock()
+    ctx.context = Mock(factory=factory, user_id="user-123", **context_fields)
+    return await ORCHESTRATOR_TOOLS["orchestrate"].on_invoke_tool(
+        ctx, input=json.dumps({"task": "goal", **arguments})
+    )
+
+
+def _created_model(factory):
+    """(model_key, fallback, effort) последнего созданного исполнителя."""
+    kwargs = factory.create_dynamic_agent.await_args.kwargs
+    return (kwargs["model_key"], kwargs["fallback_model_keys"], kwargs.get("effort"))
+
+
+@pytest.mark.asyncio
+async def test_tier_override_applies_by_tier_default_key_and_flat_inheritance():
+    from core.fallback_model import ModelOverride, TieredModelOverride
+
+    factory = _tiered_factory()
+    tiered = TieredModelOverride(
+        flat=ModelOverride("big", "medium"),
+        tiers={
+            "fast": ModelOverride("cheap-b", "low"),
+            "": ModelOverride("worker-model", "high"),  # вызов без tier — свой ключ
+        },
+    )
+    fields = {"orchestrate_model_override": tiered}
+
+    await _orchestrate_ctx(factory, fields, tier="fast")
+    assert _created_model(factory) == ("cheap-b", [], "low")
+
+    await _orchestrate_ctx(factory, fields)
+    assert _created_model(factory) == ("worker-model", [], "high")
+
+    # tier вне карты наследует legacy flat, как прежде.
+    await _orchestrate_ctx(factory, fields, tier="strong")
+    assert _created_model(factory) == ("big", [], "medium")
+
+
+@pytest.mark.asyncio
+async def test_tier_auto_entry_preserves_fallback_and_per_call_model():
+    from core.fallback_model import ModelOverride, TieredModelOverride
+
+    factory = _tiered_factory()
+    factory.config.get_tool.return_value.model_choice = True
+    # {} для fast — Auto: flat не действует, цепочка tier/model цела.
+    tiered = TieredModelOverride(flat=ModelOverride("big"), tiers={"fast": None})
+    await _orchestrate_ctx(
+        factory, {"orchestrate_model_override": tiered}, tier="fast", model="big"
+    )
+    assert _created_model(factory) == ("big", ["cheap-a", "cheap-b"], None)
+
+
+@pytest.mark.asyncio
+async def test_raw_tiers_in_tool_snapshot_apply_and_auto_beats_flat():
+    from core.fallback_model import ModelOverride
+
+    factory = _tiered_factory()
+    fields = {
+        "orchestrate_model_override": ModelOverride("big"),
+        "tool_overrides": {
+            "orchestrate": {
+                "tiers": {
+                    "strong": {"model_key": "big", "effort": "xhigh"},
+                    "fast": {},
+                }
+            }
+        },
+    }
+    await _orchestrate_ctx(factory, fields, tier="strong")
+    assert _created_model(factory) == ("big", [], "xhigh")
+
+    # Сырой {} для fast отменяет и flat-override снимка: обычная цепочка tier.
+    await _orchestrate_ctx(factory, fields, tier="fast")
+    assert _created_model(factory) == ("cheap-a", ["cheap-b"], None)
+
+
+@pytest.mark.asyncio
+async def test_tier_override_reapplies_on_resume_by_the_stored_tier():
+    from core.fallback_model import ModelOverride, TieredModelOverride
+
+    factory = _tiered_factory()
+    tiered = TieredModelOverride(
+        flat=ModelOverride("big"),
+        tiers={"fast": ModelOverride("cheap-b", "low")},
+    )
+    fields = {"orchestrate_model_override": tiered}
+    first = json.loads(await _orchestrate_ctx(factory, fields, tier="fast"))
+    assert _created_model(factory) == ("cheap-b", [], "low")
+
+    # Продолжение без tier: эффективный tier унаследован из записи исполнителя.
+    await _orchestrate_ctx(factory, fields, context_id=first["context_id"])
+    assert _created_model(factory) == ("cheap-b", [], "low")
+
+
+@pytest.mark.asyncio
+async def test_nested_call_inherits_the_tiered_override_and_picks_its_tier():
+    from core.fallback_model import ModelOverride, TieredModelOverride
+
+    factory = _tiered_factory()
+    tiered = TieredModelOverride(
+        flat=ModelOverride("worker-model"),
+        tiers={"fast": ModelOverride("cheap-a"), "strong": ModelOverride("big", "high")},
+    )
+    await _orchestrate_ctx(factory, {"orchestrate_model_override": tiered}, tier="fast")
+    assert _created_model(factory) == ("cheap-a", [], None)
+
+    run_kwargs = factory.run_agent_object.await_args.kwargs
+    assert run_kwargs["orchestrate_model_override"] is tiered
+
+    inner_fields = {
+        "orchestrate_model_override": run_kwargs["orchestrate_model_override"],
+        "tool_overrides": run_kwargs.get("tool_overrides") or {},
+    }
+    await _orchestrate_ctx(factory, inner_fields, tier="strong")
+    assert _created_model(factory) == ("big", [], "high")
 
 
 def test_the_caller_sees_the_executor_models_only_when_it_may_choose(tmp_path, monkeypatch):

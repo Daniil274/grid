@@ -14,13 +14,14 @@ can still route between its own agents.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import logging
 from pathlib import Path
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import yaml
 
@@ -47,6 +48,49 @@ DEFAULT_ROUTING = "routing.yaml"
 CATALOG_TARGET = "__catalog__"
 MODELS_TARGET = "__models__"
 PROVIDERS_TARGET = "__providers__"
+
+
+class ModelChainConflict(RuntimeError):
+    """Конфигурация изменилась с момента чтения: запись по старой ревизии запрещена."""
+
+
+def normalize_model_chain(value: Any) -> List[str]:
+    """Цепочку агента как упорядоченный список различных непустых ключей моделей."""
+    if isinstance(value, str):
+        keys: List[Any] = [value]
+    elif isinstance(value, (list, tuple)):
+        keys = list(value)
+    else:
+        raise ValueError("An agent model chain must be a model key or a list of model keys")
+    cleaned: List[str] = []
+    for key in keys:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("A model chain must contain at least one model key and nothing else")
+        cleaned.append(key.strip())
+    if not cleaned:
+        raise ValueError("A model chain must contain at least one model key")
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError("A model chain must not contain duplicates")
+    return cleaned
+
+
+def document_model_chain(document: Mapping[str, Any], agent_key: str) -> List[str]:
+    """Текущая цепочка агента в документе; KeyError — агента в документе нет."""
+    agents = document.get("agents")
+    if not isinstance(agents, Mapping) or agent_key not in agents:
+        raise KeyError(agent_key)
+    agent = agents[agent_key]
+    if not isinstance(agent, Mapping):
+        raise ValueError(f"Agent '{agent_key}' must be a mapping")
+    return normalize_model_chain(agent.get("model"))
+
+
+def inline_model_keys(document: Mapping[str, Any]) -> set:
+    """Ключи моделей, определённых прямо в секции ``models`` (не ``use``/``refine``)."""
+    section = document.get("models")
+    if not isinstance(section, Mapping):
+        return set()
+    return {str(key) for key in section if str(key) not in {"use", "refine"}}
 
 
 @dataclass(frozen=True)
@@ -192,6 +236,11 @@ class Deployment:
     def review_policy(self) -> ReviewPolicy:
         """Who may file and open reviews: the catalog's ``review``, or the single system's."""
         return (self.catalog or self.config).config.review
+
+    @property
+    def search(self):
+        """Hybrid chat search settings: the catalog's ``search``, or the single system's."""
+        return (self.catalog or self.config).config.search
 
     @property
     def policy_config(self) -> Optional[Config]:
@@ -484,6 +533,79 @@ class Deployment:
 
         text = user_config.current_text(self.config_file(target).path)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def model_chain(self, target: Optional[str], agent_key: str) -> Dict[str, Any]:
+        """Каталог общего реестра и текущая цепочка одного агента в файле *target*.
+
+        Список для редактора — ключи общего реестра (``catalog``), а не
+        системного ``models.use`` и не разрешённого набора системы: выбор из
+        реестра сервер сам сделает разрешимым при записи.
+        """
+        from core import user_config
+
+        file = self.config_file(target)
+        if file.kind != "system":
+            raise ValueError("A model chain is edited in a system config, not in the catalog or a registry file")
+        document = yaml.safe_load(user_config.current_text(file.path)) or {}
+        if not isinstance(document, dict):
+            raise ValueError("The config must be a YAML mapping")
+        return {
+            "target": file.key,
+            "agent_key": agent_key,
+            "model_keys": document_model_chain(document, agent_key),
+            "catalog": copy.deepcopy(self.model_registry().models),
+            "revision": self.config_revision(file.key),
+        }
+
+    def save_model_chain(
+        self,
+        target: Optional[str],
+        agent_key: str,
+        model_keys: Iterable[str],
+        *,
+        revision: str,
+    ) -> str:
+        """Узкая запись цепочки агента с CAS по ревизии файла.
+
+        Меняется только поле model выбранного агента и — технически —
+        models.use, куда сервер добавляет недостающие ключи. Остальной
+        документ пишется мержем в исходный текст, поэтому комментарии
+        и прочие поля не теряются. Возвращает новую ревизию файла.
+        """
+        from core import user_config
+        from core.model_registry import ensure_model_keys_resolvable, resolve_document
+        from schemas import GridConfig
+
+        file = self.config_file(target)
+        if file.kind != "system":
+            raise ValueError("A model chain is edited in a system config, not in the catalog or a registry file")
+        path = file.path
+        original = user_config.current_text(path)
+        if hashlib.sha256(original.encode("utf-8")).hexdigest() != revision:
+            raise ModelChainConflict("Configuration changed since it was loaded; reload before saving.")
+        document = yaml.safe_load(original) or {}
+        if not isinstance(document, dict):
+            raise ValueError("The config must be a YAML mapping")
+        document_model_chain(document, agent_key)  # агент обязан существовать
+        chain = normalize_model_chain(model_keys)
+        registry = self.model_registry()
+        offered = set(registry.models) | inline_model_keys(document)
+        unknown = [key for key in chain if key not in offered]
+        if unknown:
+            raise ValueError(f"Unknown model keys: {', '.join(unknown)}")
+        prospective = copy.deepcopy(document)
+        prospective["agents"][agent_key]["model"] = chain[0] if len(chain) == 1 else chain
+        # Техническое разрешение ссылок: без этого резолвер оставил бы
+        # ключи общего реестра вне разрешённого набора системы.
+        ensure_model_keys_resolvable(prospective, chain, registry_keys=set(registry.models))
+        self._validate_selection_edit(document, prospective)
+        GridConfig(**resolve_document(prospective, path))
+        try:
+            self._atomic_config_write(path, merge_yaml(original, prospective), expected=original)
+        except RuntimeError as exc:
+            raise ModelChainConflict(str(exc)) from exc
+        self.load()
+        return self.config_revision(file.key)
 
     def save_structured_config(self, payload: Dict[str, Any], target: Optional[str] = None) -> None:
         """Validate and write a config; the caller rebuilds the spaces.

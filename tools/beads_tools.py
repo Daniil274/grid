@@ -19,6 +19,7 @@ from typing import List, Dict, Any, Optional
 from agents import function_tool, RunContextWrapper
 from pydantic import BaseModel, ConfigDict, Field
 from utils.path_utils import (
+    is_device_workdir_path,
     resolve_agent_path,
     sanitize_text_for_agent_from_ctx,
 )
@@ -746,6 +747,14 @@ def _resolve_directory(context: RunContextWrapper, directory: str) -> str:
         if tracker:
             return str(tracker)
         return resolve_agent_path(".", factory)
+
+    if tracker and is_device_workdir_path(directory, factory):
+        # Агент на устройстве видит свою рабочую папку абсолютным путём
+        # (например, /home/user/project). Трекер живёт на сервере и привязан к
+        # проекту, поэтому этот путь — корень проекта, а не
+        # <server-workspace>/home/user/project, где искать или создавать
+        # другой трекер нельзя.
+        return str(tracker)
 
     resolved = resolve_agent_path(directory, factory)
     if not tracker:

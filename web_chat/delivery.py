@@ -121,7 +121,14 @@ class MessageQueue:
         self._manager.update_context_metadata(self._context_id, {self.KEY: items})
 
     def add(
-        self, text: str, images: List[str], delivery: str, *, state: str = "queued", front: bool = False
+        self,
+        text: str,
+        images: List[str],
+        delivery: str,
+        *,
+        state: str = "queued",
+        front: bool = False,
+        selection: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         items = self.items()
         if len(items) >= _MAX_QUEUE:
@@ -134,6 +141,11 @@ class MessageQueue:
             "state": state,
             "created_at": datetime.now().isoformat(),
         }
+        # Снимок выбора в момент постановки (web_chat.model_preference):
+        # ожившее сообщение идёт по нему, а не по тому, что чат выберет позже.
+        # У пунктов без снимка (легаси) ключа нет вовсе.
+        if selection is not None:
+            item["selection"] = dict(selection)
         self._save([item, *items] if front else [*items, item])
         return item
 
@@ -170,6 +182,6 @@ class MessageQueue:
     def public(self) -> List[Dict[str, Any]]:
         """What the chat shows."""
         return [
-            {key: item.get(key) for key in ("id", "text", "images", "delivery", "state", "created_at")}
+            {key: item.get(key) for key in ("id", "text", "images", "delivery", "state", "created_at", "selection")}
             for item in self.items()
         ]

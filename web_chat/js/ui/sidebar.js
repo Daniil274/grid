@@ -41,6 +41,27 @@ const EXPANDED_KEY = "grid:rail:expanded";
 const SECTIONS_KEY = "grid:rail:folded";
 const DRAG_TYPE = "application/x-grid-chat";
 
+/** Минимальная длина запроса для серверного поиска; короче — локальный фильтр. */
+export const SEARCH_MIN_CHARS = 2;
+/** Задержка между вводом и запросом к /api/chat/search. */
+export const SEARCH_DEBOUNCE_MS = 220;
+/** Сколько результатов запрашиваем за раз (контракт API: limit ≤ 50). */
+const SEARCH_LIMIT = 20;
+/** Максимальная длина текста сниппета, которую вообще рисуем (защита от раздутого ответа). */
+const SNIPPET_MAX_CHARS = 4000;
+/** Статусы, при которых нового API нет и можно безопасно показать локальный фильтр. */
+const SEARCH_UNAVAILABLE_STATUSES = new Set([404, 405, 501]);
+/** Человекочитаемые причины деградации из контракта /api/chat/search. */
+const DEGRADED_TEXT = {
+  no_model: "Semantic search is unavailable — showing keyword matches.",
+  model_timeout: "Semantic search timed out — showing keyword matches.",
+  no_vectors: "Chats are not embedded yet — showing keyword matches.",
+  indexing: "The search index is still building — results may be incomplete.",
+  index_unavailable: "The full-text index is unavailable — showing fallback results.",
+};
+const ROLE_LABELS = { user: "You", assistant: "Assistant" };
+const MATCH_LABELS = { lexical: "Keyword", semantic: "Semantic", hybrid: "Hybrid" };
+
 const MORE = "M5 12h.01M12 12h.01M19 12h.01";
 
 /** A stable swatch for a project, from its id. */
@@ -82,6 +103,130 @@ function atDepth(node, depth) {
 }
 
 const newest = (a, b) => String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? ""));
+
+/**
+ * Проверяет и склеивает диапазоны подсветки: только целые индексы внутри
+ * текста, без пересечений и выхода за границы. Некорректные пары отбрасываются.
+ */
+function normalizeHighlights(value, length) {
+  if (!Array.isArray(value) || length <= 0) return [];
+  const ranges = [];
+  for (const entry of value) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const start = Number(entry[0]);
+    const end = Number(entry[1]);
+    if (!Number.isInteger(start) || !Number.isInteger(end)) continue;
+    const from = Math.max(0, Math.min(length, start));
+    const to = Math.max(0, Math.min(length, end));
+    if (from < to) ranges.push([from, to]);
+  }
+  ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [];
+  for (const [from, to] of ranges) {
+    const last = merged[merged.length - 1];
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+    else merged.push([from, to]);
+  }
+  return merged;
+}
+
+/** Текст сниппета без разметки: только строки, пригодные для текстовых узлов. */
+function snippetText(snippet) {
+  const raw = typeof snippet?.text === "string" ? snippet.text : "";
+  return raw.length > SNIPPET_MAX_CHARS ? raw.slice(0, SNIPPET_MAX_CHARS) : raw;
+}
+
+/**
+ * Сниппет как DOM: текст и <mark> по диапазонам. innerHTML не используется,
+ * поэтому HTML из сообщения или сервера остаётся обычным текстом.
+ */
+function snippetNode(snippet) {
+  const text = snippetText(snippet);
+  const ranges = normalizeHighlights(snippet?.highlights, text.length);
+  const parts = [];
+  let cursor = 0;
+  for (const [from, to] of ranges) {
+    if (from > cursor) parts.push(text.slice(cursor, from));
+    parts.push(h("mark.chatSearch__hit", { text: text.slice(from, to) }));
+    cursor = to;
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return h("span.chatSearch__snippet", {}, ...parts);
+}
+
+/** Приводит один результат API к безопасной форме; всё лишнее отбрасывается. */
+function normalizeSearchResult(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const contextId = raw.context_id == null ? "" : String(raw.context_id);
+  if (!contextId) return null;
+  const messageId = raw.message_id == null || raw.message_id === "" ? null : String(raw.message_id);
+  const match = ["lexical", "semantic", "hybrid"].includes(raw.match) ? raw.match : "lexical";
+  return {
+    context_id: contextId,
+    root_id: raw.root_id == null ? contextId : String(raw.root_id),
+    message_id: messageId,
+    role: typeof raw.role === "string" ? raw.role : "",
+    title: typeof raw.title === "string" ? raw.title : "",
+    project_id: raw.project_id == null || raw.project_id === "" ? null : String(raw.project_id),
+    agent_key: typeof raw.agent_key === "string" ? raw.agent_key : "",
+    updated_at: typeof raw.updated_at === "string" ? raw.updated_at : "",
+    timestamp: typeof raw.timestamp === "string" ? raw.timestamp : "",
+    score: Number.isFinite(raw.score) ? raw.score : 0,
+    match,
+    snippet: {
+      text: typeof raw.snippet?.text === "string" ? raw.snippet.text : "",
+      highlights: Array.isArray(raw.snippet?.highlights) ? raw.snippet.highlights : [],
+    },
+    truncated: Boolean(raw.truncated),
+  };
+}
+
+/** Нормализует ответ /api/chat/search, даже если он пришёл неполным. */
+function normalizeSearchPayload(raw, fallbackQuery) {
+  const data = raw && typeof raw === "object" ? raw : {};
+  const results = Array.isArray(data.results)
+    ? data.results.map(normalizeSearchResult).filter(Boolean)
+    : [];
+  return {
+    query: typeof data.query === "string" ? data.query : fallbackQuery,
+    mode: typeof data.mode === "string" ? data.mode : "lexical",
+    degraded: Boolean(data.degraded),
+    degraded_reason: typeof data.degraded_reason === "string" ? data.degraded_reason : null,
+    indexing: Boolean(data.indexing),
+    took_ms: Number.isFinite(data.took_ms) ? data.took_ms : null,
+    results,
+    next_offset: Number.isInteger(data.next_offset) ? data.next_offset : null,
+  };
+}
+
+/** Текст причины деградации для человека. */
+function degradedText(reason) {
+  if (reason && DEGRADED_TEXT[reason]) return DEGRADED_TEXT[reason];
+  return "Search is running in a limited mode — results may be incomplete.";
+}
+
+/** Новый API недоступен (нет маршрута/сети): тогда безопасно показать локальный фильтр. */
+function isSearchUnavailable(error) {
+  if (!error) return true;
+  if (SEARCH_UNAVAILABLE_STATUSES.has(error.status)) return true;
+  // Сетевой сбой у fetch приходит без status — сервер поиска недоступен.
+  return typeof error.status !== "number";
+}
+
+/** Текст ошибки поиска с учётом машинных статусов API. */
+function searchErrorMessage(error) {
+  if (error?.status === 429) return "Too many searches — wait a moment and try again.";
+  if (error?.status === 400) return "That search query is not valid. Try fewer or shorter words.";
+  if (typeof error?.message === "string" && error.message) return `Search failed: ${error.message}`;
+  return "Search failed. Try again.";
+}
+
+/** Можно ли сейчас звонить в /api/chat/search (в Node-тестах без location — нельзя). */
+function canUseServerSearch() {
+  return typeof api.searchChat === "function"
+    && typeof globalThis.fetch === "function"
+    && Boolean(globalThis.location?.href);
+}
 
 /** A chat's age in a few characters: "now", "5m", "3h", then its date. */
 export function ageOf(value, now = Date.now()) {
@@ -130,7 +275,7 @@ function treeOf(projects, conversations) {
   const count = (id) => subtree(id).reduce((sum, member) => sum + (chats.get(member)?.length ?? 0), 0);
   const running = (id) => subtree(id).some((member) => (chats.get(member) ?? []).some((chat) => chat.active));
   const path = (id) => [...ancestors(id).reverse(), id].map((member) => byId.get(member)?.title).filter(Boolean);
-  return { byId, children, chats, unfiled, ancestors, count, running, path, depth: (id) => ancestors(id).length };
+  return { byId, children, chats, unfiled, ancestors, subtree, count, running, path, depth: (id) => ancestors(id).length };
 }
 
 /**
@@ -214,6 +359,16 @@ export function createConversationList({
   onNewChat,
 }) {
   let query = "";
+  let rawQuery = "";
+  // Фильтр области поиска: все проекты или только активный (с подпроектами).
+  let projectScope = "all";
+  // Состояние серверного поиска: idle | loading | ready | error | fallback.
+  let searchView = { status: "idle", forQuery: "", response: null, error: null };
+  // Номер рендера и поколение запроса: устаревший ответ не должен рисоваться.
+  let searchVersion = 0;
+  let searchSeq = 0;
+  let searchTimer = null;
+  let searchController = null;
   let renaming = null; // id of the chat whose title is an input right now
   let archivedOpen = false;
   const expanded = new Set(storage.read(EXPANDED_KEY, []));
@@ -221,6 +376,273 @@ export function createConversationList({
   const showAll = new Set(); // projects listing every chat, not the latest few
   // The rail's own changes (a branch opened, a section folded) always redraw it.
   const rerender = () => render(store.get(), { force: true });
+
+  /** Останавливает таймер debounce и отменяет текущий запрос поиска. */
+  const cancelSearchWork = ({ clearTimer = true } = {}) => {
+    if (clearTimer && searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    searchController?.abort?.();
+    searchController = null;
+    searchSeq += 1;
+  };
+
+  const resetSearchState = () => {
+    searchView = { status: "idle", forQuery: "", response: null, error: null };
+  };
+
+  /**
+   * Запрос к /api/chat/search. Поколение searchSeq и сверка с текущим
+   * значением поля отсекают устаревшие ответы, даже если fetch не прервался.
+   */
+  const requestSearch = (text) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const seq = ++searchSeq;
+    searchController?.abort?.();
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    searchController = controller;
+    searchView = { status: "loading", forQuery: trimmed, response: null, error: null };
+    searchVersion += 1;
+    rerender();
+    const params = { q: trimmed, limit: SEARCH_LIMIT, offset: 0 };
+    if (projectScope === "active" && store.get().activeProject) {
+      params.project_id = store.get().activeProject;
+    }
+    void (async () => {
+      try {
+        const payload = await api.searchChat(params, controller ? { signal: controller.signal } : {});
+        if (seq !== searchSeq || searchInput.value.trim() !== trimmed) return;
+        searchView = {
+          status: "ready",
+          forQuery: trimmed,
+          response: normalizeSearchPayload(payload, trimmed),
+          error: null,
+        };
+      } catch (error) {
+        if (seq !== searchSeq || error?.name === "AbortError") return;
+        if (searchInput.value.trim() !== trimmed) return;
+        if (isSearchUnavailable(error)) {
+          searchView = { status: "fallback", forQuery: trimmed, response: null, error: null };
+        } else {
+          searchView = { status: "error", forQuery: trimmed, response: null, error };
+        }
+      }
+      searchVersion += 1;
+      rerender();
+    })();
+  };
+
+  /** Откладывает запрос на SEARCH_DEBOUNCE_MS после последнего ввода. */
+  const scheduleSearch = (text) => {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      if (searchInput.value.trim() !== text) return;
+      requestSearch(text);
+    }, SEARCH_DEBOUNCE_MS);
+    // В Node-тестах таймер не должен удерживать процесс, если тест закончился.
+    searchTimer?.unref?.();
+  };
+
+  /** Сбрасывает поиск и возвращает дерево проектов; при focus — фокус в поле. */
+  const clearSearch = ({ focus = false } = {}) => {
+    cancelSearchWork();
+    searchInput.value = "";
+    rawQuery = "";
+    query = "";
+    resetSearchState();
+    searchVersion += 1;
+    rerender();
+    if (focus) searchInput.focus?.();
+  };
+
+  /** Открывает найденное сообщение в его ветке через родительский onSelect. */
+  const openSearchResult = (result) => {
+    if (!result?.context_id) return;
+    cancelSearchWork();
+    searchInput.value = "";
+    rawQuery = "";
+    query = "";
+    resetSearchState();
+    searchVersion += 1;
+    rerender();
+    onSelect?.(result.context_id, { messageId: result.message_id ?? null });
+  };
+
+  /** Навигация с клавиатуры между результатами поиска. */
+  const onResultKeydown = (event, node) => {
+    if (event?.key === "ArrowDown" || event?.key === "ArrowUp") {
+      event.preventDefault?.();
+      const buttons = [...(container.querySelectorAll?.(".chatSearch__result") ?? [])];
+      const index = buttons.indexOf(node);
+      const next = event.key === "ArrowDown" ? index + 1 : index - 1;
+      if (next < 0) {
+        searchInput.focus?.();
+        return;
+      }
+      buttons[next]?.focus?.();
+    } else if (event?.key === "Escape") {
+      event.preventDefault?.();
+      clearSearch({ focus: true });
+    }
+  };
+
+  /** Кнопка результата: роль, метка канала, сниппет с безопасной подсветкой. */
+  const searchResultButton = (result, activeId) => {
+    const roleLabel = ROLE_LABELS[result.role] || (result.role ? result.role : "Message");
+    const matchLabel = MATCH_LABELS[result.match] ?? "";
+    const plain = snippetText(result.snippet);
+    const labelText = plain.length > 300 ? `${plain.slice(0, 299)}…` : plain;
+    const button = h(
+      "button.chatSearch__result",
+      {
+        type: "button",
+        "aria-label": labelText ? `${roleLabel}: ${labelText}` : roleLabel,
+        dataset: {
+          contextId: result.context_id,
+          messageId: result.message_id ?? "",
+          rootId: result.root_id ?? "",
+        },
+        on: {
+          click: () => openSearchResult(result),
+          keydown: (event) => onResultKeydown(event, button),
+        },
+      },
+      h(
+        "span.chatSearch__meta",
+        {},
+        h("span.chatSearch__role", { text: roleLabel }),
+        matchLabel ? h("span.chatSearch__match", { dataset: { match: result.match }, text: matchLabel }) : null,
+        result.truncated ? h("span.chatSearch__truncated", { title: "The message was truncated for the index", text: "truncated" }) : null,
+        h("span.chatSearch__when", { text: ageOf(result.timestamp || result.updated_at) }),
+      ),
+      snippetNode(result.snippet),
+    );
+    if (result.context_id === activeId) button.classList.add("is-active");
+    return button;
+  };
+
+  /** Селектор «все проекты / активный проект» (только когда активный есть). */
+  const searchScopeControl = (projects = []) => {
+    const activeProject = store.get().activeProject;
+    if (!activeProject || !projects.some((project) => project.id === activeProject)) return null;
+    const activeTitle = projects.find((project) => project.id === activeProject)?.title || "Active project";
+    const select = h(
+      "select.chatSearch__scope",
+      {
+        "aria-label": "Search scope",
+        on: {
+          change: (event) => {
+            const value = event?.target?.value ?? select.value;
+            projectScope = value === "active" ? "active" : "all";
+            const trimmed = rawQuery.trim();
+            if (trimmed.length >= SEARCH_MIN_CHARS && canUseServerSearch()) {
+              cancelSearchWork();
+              requestSearch(trimmed);
+            } else {
+              searchVersion += 1;
+              rerender();
+            }
+          },
+        },
+      },
+      h("option", { value: "all" }, "All projects"),
+      h("option", { value: "active" }, `Project: ${activeTitle}`),
+    );
+    select.value = projectScope === "active" ? "active" : "all";
+    return select;
+  };
+
+  /** Панель ошибки с кнопкой повтора. */
+  const renderSearchError = (error, { scopeControl = null } = {}) => {
+    const out = [];
+    if (scopeControl) out.push(scopeControl);
+    out.push(h(
+      "div.chatSearch__error",
+      { role: "alert" },
+      h("p.chatSearch__errorText", { text: searchErrorMessage(error) }),
+      h(
+        "button.chatSearch__retry",
+        {
+          type: "button",
+          on: {
+            click: () => {
+              const trimmed = rawQuery.trim();
+              if (trimmed.length >= SEARCH_MIN_CHARS && canUseServerSearch()) {
+                cancelSearchWork();
+                requestSearch(trimmed);
+              }
+            },
+          },
+        },
+        "Try again",
+      ),
+    ));
+    replace(container, ...out);
+  };
+
+  /** Ответы API: группировка по проектам и чатам, у каждого — сниппет и роль. */
+  const renderServerResults = (response, { projects = [], activeId = null, scopeControl = null } = {}) => {
+    const out = [];
+    if (scopeControl) out.push(scopeControl);
+    if (response.degraded) {
+      out.push(h("div.chatSearch__notice.chatSearch__notice--degraded", {
+        role: "status",
+        text: degradedText(response.degraded_reason),
+      }));
+    }
+    if (response.indexing) {
+      out.push(h("div.chatSearch__notice.chatSearch__notice--indexing", {
+        role: "status",
+        text: "The search index is still building — new messages may appear shortly.",
+      }));
+    }
+    const results = response.results;
+    if (!results.length) {
+      out.push(h("p.railHint.chatSearch__empty", { role: "status", text: "No messages match that search." }));
+    } else {
+      const queryLabel = response.query || rawQuery.trim();
+      out.push(h("div.chatSearch__summary", {
+        role: "status",
+        text: `${results.length} ${results.length === 1 ? "result" : "results"} for “${queryLabel}”`,
+      }));
+      // Сохраняем порядок сервера: проект → чат → сообщения.
+      const groups = new Map();
+      for (const result of results) {
+        const projectKey = result.project_id || "";
+        if (!groups.has(projectKey)) groups.set(projectKey, new Map());
+        const chats = groups.get(projectKey);
+        const chatKey = result.root_id || result.context_id;
+        if (!chats.has(chatKey)) chats.set(chatKey, { title: result.title, results: [] });
+        chats.get(chatKey).results.push(result);
+      }
+      const tree = treeOf(projects, store.get().conversations ?? []);
+      for (const [projectKey, chats] of groups) {
+        const project = projectKey ? tree.byId.get(projectKey) : null;
+        out.push(h(
+          "div.chatGroup__label.chatSearch__project",
+          {},
+          project
+            ? h("span.railProject__swatch", { class: `railSwatch--${swatchOf(project.id)}`, "aria-hidden": "true" })
+            : null,
+          h("span", { text: project ? (tree.path(project.id).join(" › ") || project.title) : (projectKey || "No project") }),
+        ));
+        for (const chat of chats.values()) {
+          const first = chat.results[0];
+          out.push(h(
+            "div.chatSearch__chat",
+            {},
+            h("span.chatSearch__chatTitle", { text: chat.title || "New chat" }),
+            h("span.chatSearch__chatAge", { text: ageOf(first.updated_at) }),
+          ));
+          for (const result of chat.results) out.push(searchResultButton(result, activeId));
+        }
+      }
+    }
+    replace(container, ...out);
+  };
   container.addEventListener?.("scroll", closeRailMenu);
 
   const toggleExpanded = (id, open = !expanded.has(id)) => {
@@ -655,15 +1077,21 @@ export function createConversationList({
     replace(container, projectsSection, chatsSection);
   };
 
-  const renderSearch = (conversations, projects, activeId) => {
+  const renderSearch = (conversations, projects, activeId, { header = [], footer = [], scopeId = null } = {}) => {
     const tree = treeOf(projects, conversations);
     const words = query.split(/\s+/).filter(Boolean);
     const hit = (text) => words.every((word) => text.toLowerCase().includes(word));
-    const foundProjects = projects.filter((project) => hit(`${project.title} ${project.description ?? ""}`));
+    // В режиме активного проекта локальный фильтр тоже сужает выдачу до его дерева.
+    const scopeIds = scopeId ? new Set(tree.subtree(scopeId)) : null;
+    const inScope = (projectId) => !scopeIds || scopeIds.has(projectId);
+    const foundProjects = projects
+      .filter((project) => hit(`${project.title} ${project.description ?? ""}`))
+      .filter((project) => inScope(project.id));
     const foundChats = conversations
       .filter((conversation) => hit(`${conversation.title ?? ""} ${conversation.routed_agent ?? ""} ${tree.path(conversation.project).join(" ")}`))
+      .filter((conversation) => !scopeIds || inScope(conversation.project))
       .sort(newest);
-    const out = [];
+    const out = [...header];
     if (foundProjects.length) {
       out.push(h("div.chatGroup__label", { text: "Projects" }));
       for (const project of foundProjects) {
@@ -675,8 +1103,12 @@ export function createConversationList({
               click: () => {
                 for (const id of [project.id, ...tree.ancestors(project.id)]) toggleExpanded(id, true);
                 store.set({ activeProject: project.id });
+                cancelSearchWork();
                 searchInput.value = "";
+                rawQuery = "";
                 query = "";
+                resetSearchState();
+                searchVersion += 1;
                 rerender();
               },
             },
@@ -695,7 +1127,10 @@ export function createConversationList({
         out.push(chatRow(conversation, activeId, tree, { where }));
       }
     }
-    if (!out.length) out.push(h("p.railHint", { text: "Nothing matches that search." }));
+    if (!foundProjects.length && !foundChats.length) {
+      out.push(h("p.railHint", { text: "Nothing matches that search." }));
+    }
+    out.push(...footer);
     replace(container, ...out);
   };
 
@@ -704,7 +1139,8 @@ export function createConversationList({
   let shown = null;
   const signature = (conversations, projects, activeId, activeProject) =>
     JSON.stringify([
-      activeId, activeProject, query,
+      activeId, activeProject, query, rawQuery.trim(), projectScope, searchVersion,
+      searchView.status, searchView.forQuery,
       conversations.map((c) => [c.id, c.open_id, c.title, c.project, c.active, c.updated_at, c.message_count, c.routed_agent, c.agent_key, c.workspace]),
       projects.map((p) => [p.id, p.title, p.parent_id, p.archived, p.description]),
       // The age shown ("5m") moves with the clock.
@@ -722,19 +1158,72 @@ export function createConversationList({
     const now = signature(conversations, projects, activeId, activeProject);
     if (!force && now === shown) return;
     shown = now;
-    if (query) renderSearch(conversations, projects, activeId);
-    else renderTree(conversations, projects, activeId, activeProject);
+    const trimmed = rawQuery.trim();
+    const serverQuery = trimmed.length >= SEARCH_MIN_CHARS && canUseServerSearch();
+    const stateMatches = searchView.forQuery === trimmed;
+    const scopeControl = searchScopeControl(projects);
+    const scopeId = projectScope === "active" && activeProject ? activeProject : null;
+    const header = scopeControl ? [scopeControl] : [];
+    container.setAttribute("aria-busy", String(Boolean(query && serverQuery && stateMatches && searchView.status === "loading")));
+    if (query) {
+      if (serverQuery && stateMatches && searchView.status === "ready") {
+        renderServerResults(searchView.response, { projects, activeId, scopeControl });
+      } else if (serverQuery && stateMatches && searchView.status === "error") {
+        renderSearchError(searchView.error, { scopeControl });
+      } else {
+        // Локальный предпросмотр/фолбэк: результаты видны сразу, а под ними
+        // честный статус загрузки или недоступности серверного поиска.
+        const footer = [];
+        if (serverQuery && stateMatches && searchView.status === "loading") {
+          footer.push(h("p.chatSearch__status.railHint", { role: "status", text: "Searching chats…" }));
+        } else if (serverQuery && stateMatches && searchView.status === "fallback") {
+          footer.push(h("p.chatSearch__fallback.railHint", {
+            role: "status",
+            text: "Server search is unavailable — showing local matches.",
+          }));
+        }
+        renderSearch(conversations, projects, activeId, { header, footer, scopeId });
+      }
+    } else {
+      renderTree(conversations, projects, activeId, activeProject);
+    }
   };
 
   searchInput.addEventListener("input", () => {
-    query = searchInput.value.trim().toLowerCase();
+    rawQuery = searchInput.value;
+    query = rawQuery.trim().toLowerCase();
+    const trimmed = rawQuery.trim();
+    cancelSearchWork();
+    if (!query) {
+      resetSearchState();
+      searchVersion += 1;
+      rerender();
+      return;
+    }
+    if (trimmed.length < SEARCH_MIN_CHARS || !canUseServerSearch()) {
+      resetSearchState();
+      searchVersion += 1;
+      rerender();
+      return;
+    }
+    // Пока идёт debounce/запрос, показываем локальный предпросмотр и статус.
+    searchView = { status: "loading", forQuery: trimmed, response: null, error: null };
+    searchVersion += 1;
     rerender();
+    scheduleSearch(trimmed);
   });
   searchInput.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && searchInput.value) {
-      searchInput.value = "";
-      query = "";
-      rerender();
+    if (event.key === "Escape" && (searchInput.value || searchView.status !== "idle")) {
+      event.preventDefault?.();
+      clearSearch({ focus: true });
+      return;
+    }
+    if ((event.key === "ArrowDown" || event.key === "Enter") && rawQuery.trim().length >= SEARCH_MIN_CHARS) {
+      const first = container.querySelector?.(".chatSearch__result");
+      if (first) {
+        event.preventDefault?.();
+        first.focus?.();
+      }
     }
   });
 

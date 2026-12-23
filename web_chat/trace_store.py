@@ -40,6 +40,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
+from core.crypto import EnvelopeCodec, StoreType
 from web_chat.trace import slim_step
 
 logger = logging.getLogger("grid.web_chat.trace_store")
@@ -56,11 +57,19 @@ _SCHEMA = (
         payload    BLOB NOT NULL,
         bytes      INTEGER NOT NULL,
         created_at REAL NOT NULL,
+        format     TEXT NOT NULL DEFAULT 'plain',
+        rev        INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (context_id, message_id, step_id)
     );
     """,
     "CREATE INDEX IF NOT EXISTS step_payloads_by_context ON step_payloads (context_id);",
 )
+
+#: Формат строки: 'plain' (legacy, zlib+JSON) или 'grc2' (конверт GRC2).
+_FORMAT_PLAIN = "plain"
+_FORMAT_GRC2 = "grc2"
+#: Поле конверта для payload шага (входит в AAD).
+_CRYPTO_FIELD = "payload"
 
 #: How many ids one statement may carry: well under SQLite's parameter limit.
 _CHUNK = 400
@@ -90,10 +99,17 @@ def _message_id(message: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _record_id(message_id: str, step_id: str) -> str:
+    """Стабильный record_id шага внутри контекста (входит в AAD конверта)."""
+    return f"{message_id}:{step_id}"
+
+
 class TraceStepStore:
     """The heavy steps of every conversation of one space, by key."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, codec: Optional[EnvelopeCodec] = None) -> None:
+        #: Opt-in кодек GRC2; при None сохраняется прежнее поведение (plaintext).
+        self.codec = codec
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -107,6 +123,21 @@ class TraceStepStore:
             self._db.execute("PRAGMA busy_timeout = 5000")
             for statement in _SCHEMA:
                 self._db.execute(statement)
+            self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        """Добавить колонки format/rev в уже существующую БД (legacy -> 'plain')."""
+        columns = {
+            row[1] for row in self._db.execute("PRAGMA table_info(step_payloads)").fetchall()
+        }
+        if "format" not in columns:
+            self._db.execute(
+                "ALTER TABLE step_payloads ADD COLUMN format TEXT NOT NULL DEFAULT 'plain'"
+            )
+        if "rev" not in columns:
+            self._db.execute(
+                "ALTER TABLE step_payloads ADD COLUMN rev INTEGER NOT NULL DEFAULT 0"
+            )
 
     def close(self) -> None:
         """Stop taking writes and close the file. Idempotent (web_chat.space.close)."""
@@ -163,23 +194,74 @@ class TraceStepStore:
     def _write(self, context_id: str, message_id: str, rows: Sequence[tuple[str, dict[str, Any]]]) -> None:
         """Write *rows* of one message in one transaction."""
         now = time.time()
-        values = []
-        for step_id, step in rows:
-            blob = _pack(step)
-            values.append((context_id, message_id, step_id, blob, len(blob), now))
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                values = []
+                for step_id, step in rows:
+                    packed = _pack(step)
+                    if self.codec is not None:
+                        # Перезапись той же записи обязана увеличить rev (одноразовый MK).
+                        previous = self._db.execute(
+                            "SELECT rev FROM step_payloads"
+                            " WHERE context_id = ? AND message_id = ? AND step_id = ?",
+                            (context_id, message_id, step_id),
+                        ).fetchone()
+                        rev = (int(previous[0]) if previous is not None else 0) + 1
+                        blob = self.codec.seal(
+                            store_type=StoreType.TRACE_STEPS,
+                            scope_id=context_id,
+                            record_id=_record_id(message_id, step_id),
+                            field=_CRYPTO_FIELD,
+                            plaintext=packed,
+                            rev=rev,
+                        )
+                        fmt = _FORMAT_GRC2
+                    else:
+                        blob, fmt, rev = packed, _FORMAT_PLAIN, 0
+                    values.append(
+                        (context_id, message_id, step_id, blob, len(blob), now, fmt, rev)
+                    )
                 self._db.executemany(
                     "INSERT OR REPLACE INTO step_payloads"
-                    " (context_id, message_id, step_id, payload, bytes, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    " (context_id, message_id, step_id, payload, bytes, created_at, format, rev)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     values,
                 )
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+
+    def _decode_payload(
+        self,
+        context_id: str,
+        message_id: str,
+        step_id: str,
+        blob: Any,
+        fmt: Any,
+    ) -> dict:
+        """Расшифровать/распаковать payload; legacy 'plain' читается как раньше."""
+        raw = bytes(blob) if isinstance(blob, (bytearray, memoryview)) else blob
+        encrypted = fmt == _FORMAT_GRC2 or (
+            isinstance(raw, (bytes, bytearray)) and bytes(raw).startswith(b"GRC2")
+        )
+        if encrypted:
+            if self.codec is None:
+                raise RuntimeError("encrypted trace step requires a codec")
+            packed = self.codec.open(
+                bytes(raw),
+                store_type=StoreType.TRACE_STEPS,
+                scope_id=context_id,
+                record_id=_record_id(message_id, step_id),
+                field=_CRYPTO_FIELD,
+            )
+            step = _unpack(packed)
+        else:
+            step = _unpack(raw)
+        if not isinstance(step, dict):
+            raise ValueError("stored trace step is not an object")
+        return step
 
     # -- reading -----------------------------------------------------------
     def get_step(self, context_id: str, message_id: str, step_id: str) -> Optional[dict]:
@@ -193,18 +275,18 @@ class TraceStepStore:
             return None
         with self._lock:
             row = self._db.execute(
-                "SELECT payload FROM step_payloads"
+                "SELECT payload, format FROM step_payloads"
                 " WHERE context_id = ? AND message_id = ? AND step_id = ?",
                 (context_id, message_id, step_id),
             ).fetchone()
         if row is None:
             return None
         try:
-            step = _unpack(row[0])
+            step = self._decode_payload(context_id, message_id, step_id, row[0], row[1])
         except Exception:  # noqa: BLE001 - a damaged row must not break a chat
             logger.exception("Unreadable trace step %s/%s/%s", context_id, message_id, step_id)
             return None
-        return step if isinstance(step, dict) else None
+        return step
 
     def get_message_steps(self, context_id: str, message_id: str) -> dict[str, dict]:
         """Every stored step of one message, by step id (an export reads a message whole)."""
@@ -212,19 +294,18 @@ class TraceStepStore:
             return {}
         with self._lock:
             rows = self._db.execute(
-                "SELECT step_id, payload FROM step_payloads"
+                "SELECT step_id, payload, format FROM step_payloads"
                 " WHERE context_id = ? AND message_id = ?",
                 (context_id, message_id),
             ).fetchall()
         steps: dict[str, dict] = {}
-        for step_id, blob in rows:
+        for step_id, blob, fmt in rows:
             try:
-                step = _unpack(blob)
+                step = self._decode_payload(context_id, message_id, step_id, blob, fmt)
             except Exception:  # noqa: BLE001 - one damaged row must not hide the rest
                 logger.exception("Unreadable trace step %s/%s/%s", context_id, message_id, step_id)
                 continue
-            if isinstance(step, dict):
-                steps[step_id] = step
+            steps[step_id] = step
         return steps
 
     def count(self, context_id: Optional[str] = None) -> int:
@@ -260,25 +341,74 @@ class TraceStepStore:
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
-                select = (
-                    "INSERT OR REPLACE INTO step_payloads"
-                    " (context_id, message_id, step_id, payload, bytes, created_at)"
-                    " SELECT ?, message_id, step_id, payload, bytes, created_at"
-                    " FROM step_payloads WHERE context_id = ?"
-                )
-                if wanted is None:
-                    copied = self._db.execute(select, (target_id, source_id)).rowcount
+                if self.codec is None:
+                    # Без кодека прежний быстрый SQL-путь (legacy/plaintext).
+                    select = (
+                        "INSERT OR REPLACE INTO step_payloads"
+                        " (context_id, message_id, step_id, payload, bytes, created_at, format, rev)"
+                        " SELECT ?, message_id, step_id, payload, bytes, created_at, format, rev"
+                        " FROM step_payloads WHERE context_id = ?"
+                    )
+                    if wanted is None:
+                        copied = self._db.execute(select, (target_id, source_id)).rowcount
+                    else:
+                        for chunk in _chunks(wanted):
+                            placeholders = ", ".join("?" for _ in chunk)
+                            copied += self._db.execute(
+                                select + f" AND message_id IN ({placeholders})",
+                                (target_id, source_id, *chunk),
+                            ).rowcount
                 else:
-                    for chunk in _chunks(wanted):
-                        placeholders = ", ".join("?" for _ in chunk)
-                        copied += self._db.execute(
-                            select + f" AND message_id IN ({placeholders})",
-                            (target_id, source_id, *chunk),
-                        ).rowcount
+                    # Копия в другой контекст: AAD привязан к scope_id, поэтому
+                    # строки перешифровываются под target_id (rev=1 для новых).
+                    copied = self._copy_resealed(source_id, target_id, wanted)
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+        return copied
+
+    def _copy_resealed(
+        self, source_id: str, target_id: str, wanted: Optional[list]
+    ) -> int:
+        """Перешифровать строки source в scope target (вызывается под BEGIN)."""
+        sql = (
+            "SELECT message_id, step_id, payload, format, created_at FROM step_payloads"
+            " WHERE context_id = ?"
+        )
+        params: list[Any] = [source_id]
+        if wanted is not None:
+            placeholders = ", ".join("?" for _ in wanted)
+            sql += f" AND message_id IN ({placeholders})"
+            params.extend(wanted)
+        rows = self._db.execute(sql, params).fetchall()
+        copied = 0
+        for message_id, step_id, blob, fmt, created_at in rows:
+            step = self._decode_payload(source_id, message_id, step_id, blob, fmt)
+            packed = _pack(step)
+            record_id = _record_id(message_id, step_id)
+            previous = self._db.execute(
+                "SELECT rev FROM step_payloads"
+                " WHERE context_id = ? AND message_id = ? AND step_id = ?",
+                (target_id, message_id, step_id),
+            ).fetchone()
+            rev = (int(previous[0]) if previous is not None else 0) + 1
+            sealed = self.codec.seal(
+                store_type=StoreType.TRACE_STEPS,
+                scope_id=target_id,
+                record_id=record_id,
+                field=_CRYPTO_FIELD,
+                plaintext=packed,
+                rev=rev,
+            )
+            self._db.execute(
+                "INSERT OR REPLACE INTO step_payloads"
+                " (context_id, message_id, step_id, payload, bytes, created_at, format, rev)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (target_id, message_id, step_id, sealed, len(sealed), created_at,
+                 _FORMAT_GRC2, rev),
+            )
+            copied += 1
         return copied
 
     def delete_contexts(self, context_ids: Iterable[str]) -> int:

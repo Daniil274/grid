@@ -167,11 +167,15 @@ class SystemStore:
 
         return user_config.current_text(self.config_path(key))
 
-    def _write_config(self, key: str, config_text: str) -> None:
-        """Write a system's config where every other config edit goes (core.user_config)."""
+    def _write_config(self, key: str, config_text: str, *, expected: Optional[str] = None) -> None:
+        """Write a system's config where every other config edit goes (core.user_config).
+
+        С *expected* запись — CAS штатного хранилища: текст в силе обязан
+        совпасть с ожидаемым, иначе RuntimeError и файл не тронут.
+        """
         from core import user_config
 
-        user_config.write_text(self.config_path(key), config_text)
+        user_config.write_text(self.config_path(key), config_text, expected=expected)
 
     def _read(self, key: str) -> SystemManifest:
         document = yaml.safe_load((self.root / key / MANIFEST_FILE).read_text(encoding="utf-8")) or {}
@@ -214,9 +218,9 @@ class SystemStore:
             raise
         return manifest
 
-    def write_config(self, key: str, config_text: str) -> SystemManifest:
+    def write_config(self, key: str, config_text: str, *, expected: Optional[str] = None) -> SystemManifest:
         self.get(key)
-        self._write_config(key, config_text)
+        self._write_config(key, config_text, expected=expected)
         return self.touch(key)
 
     def update(self, key: str, **changes: Any) -> SystemManifest:
@@ -803,10 +807,15 @@ class BuilderAccess:
         from core.model_registry import resolve_document
         from utils.exceptions import ConfigError
 
+        # Документ читается как «в силе» (оверлей оператора), а не сырой
+        # репозиторный файл: иначе правки цепочки из Settings, лежащие
+        # в ~/.grid/config, не попадали в allowed-модели каталога.
+        from core import user_config
+
         found: Dict[str, Dict[str, Any]] = {}
         for key, path in self.catalog_systems().items():
             try:
-                document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                document = user_config.current_document(path) or {}
                 if not isinstance(document, dict):
                     continue
                 found[key] = resolve_document(document, path)
@@ -844,6 +853,39 @@ class BuilderAccess:
                     found[name] = ModelConfig(**entry)
                 except Exception:  # an entry the catalog itself cannot load
                     continue
+        # Общий реестр развертывания: модели из явного файла models_file
+        # якоря (каталога или базовой системы), даже если ни одна система
+        # ещё не выбрала их в свой models.use. Без явного файла не
+        # добавляем ничего: автообнаружение каталога не должно расширять
+        # доступ аккаунтов сверх прежнего поведения.
+        anchor = self.catalog or self.base_config
+        anchor_path = getattr(anchor, "config_path", None)
+        if anchor_path:
+            try:
+                from core import user_config
+                from core.model_registry import load_registry_entries
+
+                raw = user_config.current_document(anchor_path)
+                refs = raw.get("models_file") if isinstance(raw, dict) else None
+                if isinstance(refs, str):
+                    refs = [refs]
+                if isinstance(refs, list):
+                    base = Path(anchor_path).resolve().parent
+                    paths = []
+                    for ref in refs:
+                        if not isinstance(ref, str) or not ref.strip():
+                            continue
+                        candidate = Path(ref).expanduser()
+                        paths.append(candidate if candidate.is_absolute() else (base / candidate).resolve(strict=False))
+                    for name, entry in load_registry_entries(paths, "models").items():
+                        if name in found or entry.get("provider") not in offered_providers:
+                            continue
+                        try:
+                            found[name] = ModelConfig(**entry)
+                        except Exception:
+                            continue
+            except Exception as exc:  # реестр якоря недоступен — прежний набор остаётся в силе
+                logger.debug("Common model registry of the anchor was not loaded: %s", exc)
         self._allowed_models = found
         return found
 
@@ -1067,6 +1109,7 @@ class BuilderAccess:
 
     def save_version(
         self, source_key: str, document: Dict[str, Any], *, name: Optional[str] = None, publish: bool = True,
+        expected_config_text: Optional[str] = None,
     ) -> "SystemManifest":
         """Save the owner's own version of a catalog preset from an edited document.
 
@@ -1077,6 +1120,9 @@ class BuilderAccess:
         in place of the preset; nothing of the operator's reaches the copy.
         A version that already exists is rewritten in place; the first save
         creates it with ``override_of``. The caller refreshes its own space.
+
+        С *expected_config_text* перезапись существующей копии — CAS штатного
+        хранилища по её текущему тексту; создание первой копии им не задаётся.
         """
         source_path = self.catalog_systems().get(source_key)
         if source_path is None:
@@ -1090,7 +1136,7 @@ class BuilderAccess:
             text = yaml.safe_dump(text_document, allow_unicode=True, sort_keys=False)
             self.validate(text, source_key)
             if self.store.exists(source_key):
-                self.store.write_config(source_key, text)
+                self.store.write_config(source_key, text, expected=expected_config_text)
                 if publish:
                     self.store.set_status(source_key, "published")
                 return self.store.get(source_key)
@@ -1111,7 +1157,7 @@ class BuilderAccess:
             )
             text = yaml.safe_dump(text_document, allow_unicode=True, sort_keys=False)
             self.validate(text, source_key)
-            self.store.write_config(source_key, text)
+            self.store.write_config(source_key, text, expected=expected_config_text)
             if publish:
                 self.store.set_status(source_key, "published")
             return self.store.get(source_key)
@@ -1143,6 +1189,41 @@ class BuilderAccess:
             if not (isinstance(provider, dict) and provider.get("operator_only"))
         }
         return self.redact_providers(offered)
+
+    def operator_only_providers(self) -> set:
+        """Провайдеры с флагом ``operator_only`` в якорном документе и его реестре.
+
+        Это реальное право доступа (не ``providers.use`` корня): модели таких
+        провайдеров не предлагаются аккаунтам даже из живой цепочки агента.
+        """
+        names: set = set()
+        try:
+            from core import user_config
+            from core.model_registry import load_registry_entries
+
+            anchor_path = self.base_config.config_path
+            document = user_config.current_document(anchor_path) or {}
+            if not isinstance(document, dict):
+                return names
+            sections: List[Any] = []
+            inline = document.get("providers")
+            if isinstance(inline, Mapping):
+                sections.append(inline)
+            refs = document.get("providers_file")
+            ref_list = refs if isinstance(refs, (list, tuple)) else [refs] if refs else []
+            for ref in ref_list:
+                candidate = Path(str(ref))
+                if not candidate.is_absolute():
+                    candidate = Path(anchor_path).parent / candidate
+                if user_config.readable(candidate):
+                    sections.append(load_registry_entries([candidate], "providers"))
+            for section in sections:
+                for name, spec in section.items():
+                    if isinstance(spec, Mapping) and spec.get("operator_only"):
+                        names.add(str(name))
+        except Exception:
+            return names
+        return names
 
     @staticmethod
     def redact_providers(providers: Dict[str, Any]) -> Dict[str, Any]:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,20 @@ class SettingsYamlUpdateRequest(BaseModel):
     yaml_content: str
     target: Optional[str] = None
     revision: Optional[str] = None
+
+
+class SettingsModelChainUpdateRequest(BaseModel):
+    """Узкая запись цепочки одного агента: порядок задаёт клиент, ревизию даёт GET.
+
+    ``target`` — ключ файла настроек; без него — система по умолчанию
+    развертывания (админ) или первый доступный пресет (аккаунт),
+    ``revision`` обязателен: запись по устаревшей ревизии получает 409.
+    """
+
+    agent_key: str = Field(..., min_length=1)
+    model_keys: List[str] = Field(..., min_length=1)
+    revision: str = Field(..., min_length=1)
+    target: Optional[str] = None
 
 
 class ConversationRenameRequest(BaseModel):
@@ -132,6 +146,25 @@ class WorkspaceRequest(BaseModel):
     """The directory a chat works in, as a full path on the server."""
 
     path: str = Field(min_length=1, max_length=4096)
+
+
+class ModelPreferencesUpdateRequest(BaseModel):
+    """Полная замена карты предпочтений модели чата (v2): targets per system/agent + orchestrate.
+
+    ``revision`` — отпечаток карты из GET: запись по устаревшей ревизии
+    получает 409. Обычный send сообщения карту не меняет — это единственный
+    путь записи предпочтений чата.
+    """
+
+    revision: str = Field(..., min_length=1)
+    targets: Dict[str, Dict[str, Dict[str, Any]]] = Field(default_factory=dict)
+    orchestrate: Optional[Dict[str, Any]] = None
+    # Обобщённые настройки инструментов {system:{tool:{field:value}}}.
+    # Поля scope=tier дополнительно несут вложенный tiers:{имя|"" :{field:value}}.
+    # None (поле опущено старым клиентом) — generic-значения не трогаем;
+    # {} — явный сброс; значения orchestrate здесь побеждают поле orchestrate
+    # той же системы ({} там — сброс записи системы в Auto).
+    tool_settings: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None
 
 
 class ExecutionRequest(BaseModel):

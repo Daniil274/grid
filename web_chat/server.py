@@ -57,6 +57,8 @@ from web_chat.schemas import (
     PushUnsubscribeRequest,
     SettingsStructuredUpdateRequest,
     SettingsYamlUpdateRequest,
+    SettingsModelChainUpdateRequest,
+    ModelPreferencesUpdateRequest,
     config_schema,
     UiStateRequest,
 )
@@ -395,7 +397,50 @@ def stored_answer_model(message: Any) -> Optional[dict[str, Any]]:
         return None
     origin = raw.get("from")
     switched = isinstance(origin, str) and origin.strip() and origin != key
-    return {"key": key, "from": origin if switched else None}
+    answer: dict[str, Any] = {"key": key, "from": origin if switched else None}
+    # Фактическая атрибуция хода: только непустые строки, как их записал поток.
+    for field in ("provider", "label", "effort"):
+        value = raw.get(field)
+        if isinstance(value, str) and value.strip():
+            answer[field] = value
+    return answer
+
+
+def stored_model_selection(message: Any) -> Optional[dict[str, Any]]:
+    """Снимок выбора хода рядом с ответом (web_chat.model_preference, C6).
+
+    ``{mode, requested_key, resolved_key, chain, skipped, chosen, effort,
+    provider, label}``: что выбрал чат, по какой цепочке шёл штатный Auto,
+    какие модели были пропущены при построении, кто фактически ответил и
+    с каким усилием. Хранится только с ``answer_model``; форма без выбранной
+    модели снимком не считается.
+    """
+    raw = (getattr(message, "metadata", None) or {}).get("model_selection")
+    if not isinstance(raw, dict):
+        return None
+    chosen = raw.get("chosen")
+    if not isinstance(chosen, str) or not chosen.strip():
+        return None
+    mode = raw.get("mode")
+    chain = [key for key in (raw.get("chain") or []) if isinstance(key, str) and key]
+    skipped = [
+        {"key": item["key"], "reason": item.get("reason") or ""}
+        for item in (raw.get("skipped") or [])
+        if isinstance(item, dict) and isinstance(item.get("key"), str) and item.get("key")
+    ]
+    selection: dict[str, Any] = {
+        "mode": mode if mode in ("auto", "manual") else "auto",
+        "requested_key": raw.get("requested_key") if isinstance(raw.get("requested_key"), str) else None,
+        "resolved_key": raw.get("resolved_key") if isinstance(raw.get("resolved_key"), str) else None,
+        "chain": chain,
+        "skipped": skipped,
+        "chosen": chosen,
+    }
+    for field in ("effort", "provider", "label"):
+        value = raw.get(field)
+        if isinstance(value, str) and value.strip():
+            selection[field] = value
+    return selection
 
 
 def _revision_view(manager: Any, context_id: str) -> dict[str, Any]:
@@ -584,16 +629,40 @@ class WebChatServer:
                 logger.exception("Could not open the performance history; monitoring is off")
         # Published chats: a snapshot per link, outside every space. Without a
         # directory the routes say sharing is off rather than publishing nowhere.
-        from web_chat.shares import ShareStore
+        from web_chat.shares import open_share_store
+        from web_chat.encryption import EncryptionSettings
 
-        self.shares = ShareStore(shares_dir) if shares_dir is not None else None
+        enc_settings = EncryptionSettings.from_env()
+        shares_protected = enc_settings.protected or (
+            os.environ.get("GRID_SHARES_PROTECTED", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        _config = getattr(self.deployment, "config", None)
+        if _config is not None:
+            _logs_dir = Path(_config.get_logs_directory())
+        elif shares_dir is not None:
+            _logs_dir = Path(shares_dir).parent
+        else:
+            _logs_dir = None
+        secrets_path = (_logs_dir / "secrets.key") if _logs_dir is not None else None
+        self.shares = (
+            open_share_store(
+                shares_dir, protected=shares_protected, secrets_path=secrets_path
+            )
+            if shares_dir is not None
+            else None
+        )
         # Whole projects opened by a link: the same shares directory, its own
         # ``projects`` subdirectory, so a chat share and a project share never
         # share a file (or a token's meaning).
-        from web_chat.project_shares import ProjectShareStore
+        from web_chat.project_shares import open_project_share_store
 
         self.project_share_store = (
-            ProjectShareStore(shares_dir) if shares_dir is not None else None
+            open_project_share_store(
+                shares_dir, protected=shares_protected, secrets_path=secrets_path
+            )
+            if shares_dir is not None
+            else None
         )
         from web_chat.export import missing_export_dependencies
 
@@ -699,6 +768,10 @@ class WebChatServer:
         # A chat as a file, and a chat as a link anyone may read.
         register_export_routes(api, self.current_user, self.current_space, self.shares)
         register_public_share_routes(self.app, self.shares)
+        from web_chat.search.api import register_search_routes
+
+        # Гибридный поиск по своим чатам (производный индекс в space пользователя).
+        register_search_routes(api, self.current_space)
         from web_chat.project_share_api import register_project_share_routes
 
         # A whole project as a link: its files, its chats and its guests, with
@@ -1033,7 +1106,40 @@ class WebChatServer:
                 databases["accounts"] = accounts
         memory = process_memory()
         sizes = database_sizes(databases)
+        search_stats = {
+            "enabled": False,
+            "mode": None,
+            "rows": 0,
+            "chunks": 0,
+            "pending_jobs": 0,
+            "pending_chats": 0,
+            "deferred_limit": 0,
+            "degraded_count": 0,
+            "model": None,
+            "model_ready": False,
+            "last_error": None,
+            "index_bytes": 0,
+            "spaces": 0,
+        }
+        for space in spaces:
+            item = space.get("search") or {}
+            if not item.get("enabled"):
+                continue
+            search_stats["spaces"] += 1
+            search_stats["enabled"] = True
+            search_stats["mode"] = item.get("mode") or search_stats["mode"]
+            for key in (
+                "rows", "chunks", "pending_jobs", "pending_chats",
+                "deferred_limit", "degraded_count", "index_bytes",
+            ):
+                search_stats[key] = int(search_stats.get(key) or 0) + int(item.get(key) or 0)
+            if item.get("model"):
+                search_stats["model"] = item.get("model")
+            search_stats["model_ready"] = bool(search_stats["model_ready"] or item.get("model_ready"))
+            if item.get("last_error"):
+                search_stats["last_error"] = item.get("last_error")
         return {
+            "search": search_stats,
             "memory": {
                 **memory,
                 "rss_mib": None if memory.get("rss") is None else round(memory["rss"] / _MIB, 1),
@@ -1204,7 +1310,7 @@ class WebChatServer:
                 "container_id": space.container_id,
                 "agent_options": agent_options(space.registry),
                 "systems": system_options(space.registry),
-                "model_keys": sorted((cfg.models or {}).keys()),
+                "model_keys": sorted(set(registry.models) | set((cfg.models or {}).keys())),
                 "tool_keys": sorted((raw.get("tools") or {}).keys()),
                 "prompt_keys": sorted((raw.get("prompt_templates") or {}).keys()),
             },
@@ -1729,6 +1835,522 @@ class WebChatServer:
                 )
             return JSONResponse({"ok": True, **space.execution_target(context_id)})
 
+        def _preferences_scope_system(
+            space: UserSpace, context_id: str, system_key: Optional[str]
+        ) -> str:
+            """Активная система области настроек: запрос, иначе последняя из метаданных, иначе default."""
+            registry = space.registry_of(context_id)
+            known = registry.keys() if callable(getattr(registry, "keys", None)) else []
+            if system_key:
+                if known and system_key not in known:
+                    raise HTTPException(status_code=400, detail=f"Unknown system '{system_key}'")
+                return system_key
+            metadata = space.conversations.get_context_metadata(context_id)
+            stored = metadata.get("system_key")
+            if isinstance(stored, str) and stored and (not known or stored in known):
+                return stored
+            return registry.default_key()
+
+        def _model_preferences_payload(
+            space: UserSpace,
+            context_id: str,
+            system_key: Optional[str] = None,
+            agent_key: Optional[str] = None,
+        ) -> dict[str, Any]:
+            """Карта чата + каталог запрошенной области (GET и PUT — один источник).
+
+            С ``agent_key`` каталог — цепочка этого агента активной системы;
+            без него — системный каталог (область orchestrate).
+            """
+            from web_chat import model_preference as model_pref
+
+            prefs = space.model_preferences(context_id)
+            scope_system = _preferences_scope_system(space, context_id, system_key)
+            # Цепочка пары как есть (порядок конфига) + ревизия конфига:
+            # фронт берёт первую доступную модель цепочки для Auto→Exact
+            # и ключует кэш меню ревизией, а не вечным loadedKey.
+            chain: list[str] = []
+            config_revision = ""
+            if agent_key:
+                chain_fn = getattr(space, "model_chain", None)
+                if callable(chain_fn):
+                    try:
+                        chain = list(chain_fn(scope_system, agent_key, context_id=context_id))
+                    except Exception:
+                        chain = []
+                revision_fn = getattr(space, "model_chain_revision", None)
+                if callable(revision_fn):
+                    try:
+                        config_revision = str(
+                            revision_fn(scope_system, agent_key, context_id=context_id) or ""
+                        )
+                    except Exception:
+                        config_revision = ""
+            try:
+                if agent_key:
+                    catalog = space.model_chain_catalog(
+                        scope_system, agent_key, context_id=context_id
+                    )
+                else:
+                    # Область без агента — orchestrate: собственный каталог
+                    # инструмента из его models/tiers, не цепочка основного агента.
+                    orch_fn = getattr(space, "orchestrate_model_catalog", None)
+                    if callable(orch_fn):
+                        catalog = orch_fn(scope_system, context_id=context_id)
+                    else:
+                        catalog = space.model_preference_catalog(
+                            scope_system, context_id=context_id
+                        )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Unknown scope '{scope_system}/{agent_key}': {exc}"
+                ) from None
+            if agent_key and not chain:
+                chain = list(catalog.keys())
+            # Полный каталог для Exact: тот же источник, что редактор цепочек;
+            # у пространств без метода остаётся прежний catalog области.
+            exact_catalog = catalog
+            exact_fn = getattr(space, "exact_model_catalog", None)
+            if callable(exact_fn):
+                try:
+                    exact_catalog = exact_fn(context_id=context_id)
+                except TypeError:
+                    exact_catalog = exact_fn()
+                except Exception:
+                    exact_catalog = catalog
+            # Capabilities инструментов — для каждого агента активной системы,
+            # декларативно из ToolConfig.user_settings (без имён в UI/сервере).
+            capabilities: dict[str, Any] = {"system_key": scope_system, "agents": {}}
+            caps_fn = getattr(space, "tool_capabilities", None)
+            if callable(caps_fn):
+                try:
+                    capabilities = caps_fn(
+                        scope_system, context_id=context_id, preferences=prefs
+                    )
+                except Exception:
+                    capabilities = {"system_key": scope_system, "agents": {}}
+            return {
+                "context_id": context_id,
+                "preferences": prefs.to_dict(),
+                "revision": model_pref.preferences_revision(prefs.to_dict()),
+                "chain": chain,
+                "config_revision": config_revision,
+                "system_key": scope_system,
+                "agent_key": agent_key or None,
+                "catalog": catalog,
+                # Полный доступный каталог для Exact (агент и инструменты,
+                # любой tier) той же формы, что catalog; старые поля целы.
+                "exact_catalog": exact_catalog,
+                "efforts": list(model_pref.EFFORTS),
+                "model_efforts": {
+                    key: model_pref.efforts_for(catalog, key) for key in catalog
+                },
+                "capabilities": capabilities,
+                "tool_settings": prefs.to_dict().get("tool_settings", {}),
+                "orchestrate_chain": [] if agent_key else list(catalog.keys()),
+            }
+
+        @api.get("/api/chat/conversations/{context_id}/model-preferences")
+        async def read_model_preferences(
+            context_id: str,
+            system_key: Optional[str] = None,
+            agent_key: Optional[str] = None,
+            space: UserSpace = Depends(current_space),
+        ) -> JSONResponse:
+            """Authoritative предпочтения модели этого чата (v2): карта per system/agent + orchestrate.
+
+            Каталог — области запроса: ``system_key``+``agent_key`` дают цепочку
+            агента (manual пары), только ``system_key`` — системный каталог
+            области orchestrate; без параметров — активная система чата.
+            """
+            known_conversation(space, context_id)
+            return JSONResponse(_model_preferences_payload(space, context_id, system_key, agent_key))
+
+        @api.put("/api/chat/conversations/{context_id}/model-preferences")
+        async def save_model_preferences(
+            context_id: str,
+            body: ModelPreferencesUpdateRequest,
+            system_key: Optional[str] = None,
+            agent_key: Optional[str] = None,
+            space: UserSpace = Depends(current_space),
+        ) -> JSONResponse:
+            """Полная замена карты предпочтений чата по CAS-ревизии из GET.
+
+            Единственный путь записи: обычный send карту не меняет. Выбор
+            модели маршрут не пинит — запись применяется по паре, которую
+            разрешит маршрутизация хода. Ошибки: 404 нет чата, 409 ревизия,
+            400 форма/неизвестная пара/ключ вне каталога её системы/effort.
+            """
+            from web_chat import model_preference as model_pref
+
+            known_conversation(space, context_id)
+            # Область запроса валидна до записи: ответ PUT не должен падать после сохранения.
+            _preferences_scope_system(space, context_id, system_key)
+            if agent_key:
+                try:
+                    space.model_chain_catalog(system_key, agent_key, context_id=context_id)
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=400, detail=f"Unknown scope agent '{agent_key}': {exc}"
+                    ) from None
+            try:
+                current = space.model_preferences(context_id)
+            except model_pref.ModelPreferenceError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if body.revision != model_pref.preferences_revision(current.to_dict()):
+                raise HTTPException(status_code=409, detail="Model preferences changed; reload them first")
+            try:
+                # tool_settings: опущено старым клиентом — сохраняем текущие
+                # generic-значения; прислано (хоть {}) — полная замена.
+                raw_prefs: dict[str, Any] = {
+                    "targets": body.targets,
+                    "orchestrate": body.orchestrate,
+                }
+                if body.tool_settings is not None:
+                    raw_prefs["tool_settings"] = body.tool_settings
+                elif current.tool_settings or current.orchestrate_tiers:
+                    # Старый клиент без tool_settings: generic-значения и явные
+                    # tiers orchestrate сохраняем (плоский orchestrate придёт
+                    # полем orchestrate выше и не должен затираться derived).
+                    injected: dict[str, Any] = {
+                        s: {t: dict(v) for t, v in tools.items()}
+                        for s, tools in current.tool_settings.items()
+                    }
+                    for orch_system, tiers_map in current.orchestrate_tiers.items():
+                        injected.setdefault(orch_system, {})[
+                            model_pref.LEGACY_ORCHESTRATE_TOOL
+                        ] = {
+                            "tiers": {
+                                name: dict(tier_values)
+                                for name, tier_values in tiers_map.items()
+                            }
+                        }
+                    raw_prefs["tool_settings"] = injected
+                prefs = model_pref.ModelPreferences.from_dict(raw_prefs)
+            except model_pref.ModelPreferenceError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            registry = space.registry_of(context_id)
+            catalogs: dict[tuple[str, str], dict[str, Any]] = {}
+
+            def _validate_tool_setting_value(s_key, tool_key, fname, value, fdecl, values, fields, tool_catalog) -> None:
+                kind = fdecl.get("kind")
+                where = f"Setting '{fname}' of tool '{tool_key}' in '{s_key}'"
+                if kind == "model":
+                    if not isinstance(value, str) or value not in tool_catalog():
+                        raise HTTPException(status_code=400, detail=f"{where}: model outside the tool catalog")
+                elif kind == "effort":
+                    if not isinstance(value, str) or value not in model_pref.EFFORTS:
+                        raise HTTPException(status_code=400, detail=f"{where}: unknown effort {value!r}")
+                    model_field = next((n for n, d in fields.items() if d.get("kind") == "model"), None)
+                    chosen = values.get(model_field) if model_field else None
+                    catalog = tool_catalog()
+                    if isinstance(chosen, str) and chosen in catalog:
+                        allowed = model_pref.efforts_for(catalog, chosen)
+                        if allowed and value not in allowed:
+                            raise HTTPException(status_code=400, detail=f"{where}: effort not available for model '{chosen}'")
+                elif kind == "enum":
+                    allowed_values = [o.get("value") for o in (fdecl.get("options") or [])]
+                    if value not in allowed_values:
+                        raise HTTPException(status_code=400, detail=f"{where}: value {value!r} is not a declared option")
+                elif kind == "bool":
+                    if not isinstance(value, bool):
+                        raise HTTPException(status_code=400, detail=f"{where}: expected a boolean")
+                elif kind == "int":
+                    if isinstance(value, bool) or not isinstance(value, int):
+                        raise HTTPException(status_code=400, detail=f"{where}: expected an integer")
+                    if fdecl.get("minimum") is not None and not value >= fdecl["minimum"]:
+                        raise HTTPException(status_code=400, detail=f"{where}: below minimum")
+                    if fdecl.get("maximum") is not None and value > fdecl["maximum"]:
+                        raise HTTPException(status_code=400, detail=f"{where}: above maximum")
+                elif kind == "string":
+                    if not isinstance(value, str):
+                        raise HTTPException(status_code=400, detail=f"{where}: expected a string")
+                else:
+                    raise HTTPException(status_code=400, detail=f"{where}: unsupported kind {kind!r}")
+            def _decl_scope(fdecl: dict[str, Any], tiers_present: bool) -> str:
+                # Эффективный scope декларации из словаря: явный побеждает,
+                # иначе model/effort при тирах инструмента — tier (как в схеме).
+                if fdecl.get("scope"):
+                    return str(fdecl["scope"])
+                if fdecl.get("kind") in ("model", "effort") and tiers_present:
+                    return "tier"
+                return "global"
+
+            _tier_groups_cache: dict[tuple[str, str], dict[str, Any]] = {}
+
+            def _tier_groups_for(s_key: str, tool_key: str, tool_catalog) -> dict[str, Any]:
+                pair = (s_key, tool_key)
+                if pair not in _tier_groups_cache:
+                    getter = getattr(space, "tool_tier_catalog", None)
+                    if callable(getter):
+                        _tier_groups_cache[pair] = getter(
+                            s_key, tool_key, context_id=context_id
+                        )
+                    else:
+                        _tier_groups_cache[pair] = {
+                            "base": list(tool_catalog()),
+                            "tiers": {},
+                        }
+                return _tier_groups_cache[pair]
+
+            def _validate_tool_tiers(s_key, tool_key, tiers_map, fields, tool_catalog) -> None:
+                """Per-tier значения: имя tier, поле и модель — только свои."""
+                if not isinstance(tiers_map, dict):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Setting 'tiers' of tool '{tool_key}' in '{s_key}': must be an object",
+                    )
+                groups = _tier_groups_for(s_key, tool_key, tool_catalog)
+                group_tiers = groups.get("tiers") or {}
+                if not group_tiers:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Tool '{tool_key}' in '{s_key}' declares no tiers",
+                    )
+                for tier_name, tier_values in tiers_map.items():
+                    if not isinstance(tier_values, dict):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"Setting 'tiers[{tier_name}]' of tool '{tool_key}' "
+                                f"in '{s_key}': must be an object"
+                            ),
+                        )
+                    if tier_name != "" and tier_name not in group_tiers:
+                        known = ", ".join(sorted(group_tiers))
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"Unknown tier '{tier_name}' for tool '{tool_key}' "
+                                f"in '{s_key}'; known tiers: {known}"
+                            ),
+                        )
+                    for fname, value in tier_values.items():
+                        fdecl = fields.get(fname)
+                        where = f"Setting '{fname}' of tool '{tool_key}' in '{s_key}'"
+                        if fdecl is None:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Unknown setting '{fname}' for tool '{tool_key}' in '{s_key}'",
+                            )
+                        if _decl_scope(fdecl, True) != "tier":
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"{where}: setting is not tier-scoped",
+                            )
+                        # Модель Exact внутри tier может отсутствовать в его
+                        # списке/цепочке — предел теперь exact-каталог (проверка
+                        # ниже в kind=model по tool_catalog, который PUT-слой
+                        # для Exact подставляет полным).
+                        _validate_tool_setting_value(
+                            s_key, tool_key, fname, value, fdecl, tier_values, fields, tool_catalog
+                        )
+
+            def _validate_tool_settings(known_systems: list[str]) -> None:
+                """Generic tool_settings по декларациям ToolConfig.user_settings."""
+                decl_fn = getattr(space, "tool_setting_declarations", None)
+                declared_by_system: dict[str, Any] = {}
+
+                def _declared(system_key: str) -> dict[str, Any]:
+                    if system_key not in declared_by_system:
+                        declared_by_system[system_key] = (
+                            decl_fn(system_key, context_id=context_id) if callable(decl_fn) else {}
+                        )
+                    return declared_by_system[system_key]
+
+                # Неизвестные поля orchestrate в присланных tool_settings:
+                # объявленные — по декларации, без неё — только легаси-поля.
+                for s_key, tools in (body.tool_settings or {}).items():
+                    if known_systems and s_key not in known_systems:
+                        raise HTTPException(
+                            status_code=400, detail=f"Unknown tool_settings system '{s_key}'"
+                        )
+                    orch_values = (tools or {}).get(model_pref.LEGACY_ORCHESTRATE_TOOL)
+                    if orch_values:
+                        declared_fields = _declared(s_key).get(
+                            model_pref.LEGACY_ORCHESTRATE_TOOL
+                        )
+                        allowed = (
+                            set(declared_fields) | {"tiers"}
+                            if declared_fields
+                            else {"model_key", "effort", "tiers"}
+                        )
+                        unknown = sorted(set(orch_values) - allowed)
+                        if unknown:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Unknown orchestrate setting(s) {unknown} for '{s_key}'",
+                            )
+                if not callable(decl_fn):
+                    return
+                # Per-tier значения orchestrate не лежат в prefs.tool_settings
+                # (легаси-инструмент), поэтому проверяем их отдельным слоем —
+                # теми же правилами, что generic-инструменты ниже.
+                # Каталог для tier-моделей — exact контекста, если он есть.
+                _tiers_exact_getter = getattr(space, "exact_model_catalog", None)
+                orch_getter = getattr(space, "orchestrate_model_catalog", None) or space.model_preference_catalog
+                if callable(_tiers_exact_getter):
+                    def orch_getter(system_key: str = "", context_id: Any = None) -> dict[str, Any]:  # type: ignore[no-redef]
+                        try:
+                            return _tiers_exact_getter(context_id=context_id)
+                        except TypeError:
+                            return _tiers_exact_getter()
+                for orch_system, tiers_map in getattr(prefs, "orchestrate_tiers", {}).items():
+                    orch_fields = _declared(orch_system).get(model_pref.LEGACY_ORCHESTRATE_TOOL)
+                    if orch_fields is None:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"Tool '{model_pref.LEGACY_ORCHESTRATE_TOOL}' declares no "
+                                f"user settings in '{orch_system}'"
+                            ),
+                        )
+
+                    def _orch_catalog(system_key: str = orch_system) -> dict[str, Any]:
+                        return orch_getter(system_key, context_id=context_id)
+
+                    _validate_tool_tiers(
+                        orch_system,
+                        model_pref.LEGACY_ORCHESTRATE_TOOL,
+                        tiers_map,
+                        orch_fields,
+                        _orch_catalog,
+                    )
+                for s_key, tools in prefs.tool_settings.items():
+                    declared = _declared(s_key)
+                    for tool_key, values in tools.items():
+                        fields = declared.get(tool_key)
+                        if fields is None:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Tool '{tool_key}' declares no user settings in '{s_key}'",
+                            )
+                        catalog: dict[str, Any] | None = None
+
+                        def _tool_catalog() -> dict[str, Any]:
+                            nonlocal catalog
+                            if catalog is None:
+                                # Exact-выборы (flat и любой tier) сверяем с полным
+                                # exact-каталогом контекста; без метода — прежний
+                                # каталог инструмента/системы.
+                                exact_getter = getattr(space, "exact_model_catalog", None)
+                                if callable(exact_getter):
+                                    try:
+                                        catalog = exact_getter(context_id=context_id)
+                                    except TypeError:
+                                        catalog = exact_getter()
+                                else:
+                                    getter = getattr(space, "tool_model_catalog", None)
+                                    catalog = (
+                                        getter(s_key, tool_key, context_id=context_id)
+                                        if callable(getter)
+                                        else space.model_preference_catalog(
+                                            s_key, context_id=context_id
+                                        )
+                                    )
+                            return catalog
+
+                        if "tiers" in values:
+                            _validate_tool_tiers(
+                                s_key, tool_key, values["tiers"], fields, _tool_catalog
+                            )
+                        for fname, value in values.items():
+                            if fname == "tiers":
+                                continue  # псевдо-поле проверено выше целиком
+                            fdecl = fields.get(fname)
+                            if fdecl is None:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=f"Unknown setting '{fname}' for tool '{tool_key}' in '{s_key}'",
+                                )
+                            _validate_tool_setting_value(
+                                s_key, tool_key, fname, value, fdecl, values, fields, _tool_catalog
+                            )
+            try:
+                # Exact-каталог контекста (если пространство его даёт) — единый
+                # предел для manual агента/оркестратора; без метода — прежние
+                # каталоги пары/инструмента (совместимость с fake-пространствами).
+                _exact_getter = getattr(space, "exact_model_catalog", None)
+                _exact_cache: dict[str, Any] = {}
+
+                def _exact_catalog() -> dict[str, Any]:
+                    if "catalog" not in _exact_cache:
+                        try:
+                            _exact_cache["catalog"] = _exact_getter(context_id=context_id)
+                        except TypeError:
+                            _exact_cache["catalog"] = _exact_getter()
+                    return _exact_cache["catalog"]
+
+                for target_system, agents in prefs.targets.items():
+                    for target_agent, entry in agents.items():
+                        if not registry.selection_is_valid(target_system, target_agent):
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Unknown target '{target_system}/{target_agent}' for this chat",
+                            )
+                        if entry.manual:
+                            # Manual пары — полный exact-каталог контекста: модель
+                            # может отсутствовать в цепочке пары, но не в каталоге.
+                            if callable(_exact_getter):
+                                pair_key = ("__exact__", "")
+                                if pair_key not in catalogs:
+                                    catalogs[pair_key] = _exact_catalog()
+                            else:
+                                pair_key = (target_system, target_agent)
+                                if pair_key not in catalogs:
+                                    catalogs[pair_key] = space.model_chain_catalog(
+                                        target_system, target_agent, context_id=context_id
+                                    )
+                            model_pref.validate_against_catalog(catalogs[pair_key], entry)
+                # Orchestrate по системам: каждая запись проверяется каталогом
+                # СВОЕЙ системы (G: запись A не обязана существовать в B и не
+                # блокирует сохранение в B). Неизменённый легаси-fallback не
+                # перепроверяется здесь: runtime резолвит его по routed-системе
+                # на каждом ходе и откажет шагу без подмены, если ключа там нет.
+                # Orchestrate manual сверяем с exact-каталогом контекста, если он
+                # есть (модель может отсутствовать в models/tiers инструмента).
+                _orch_exact_getter = getattr(space, "exact_model_catalog", None)
+                orch_getter = getattr(space, "orchestrate_model_catalog", None) or space.model_preference_catalog
+                if callable(_orch_exact_getter):
+                    def orch_getter(system_key: str = "", context_id: Any = None) -> dict[str, Any]:  # type: ignore[no-redef]
+                        try:
+                            return _orch_exact_getter(context_id=context_id)
+                        except TypeError:
+                            return _orch_exact_getter()
+                known_systems = registry.keys() if callable(getattr(registry, "keys", None)) else []
+                for orch_system, orch_entry in prefs.orchestrate_systems.items():
+                    if known_systems and orch_system not in known_systems:
+                        raise HTTPException(
+                            status_code=400, detail=f"Unknown orchestrate system '{orch_system}'"
+                        )
+                    if orch_entry.manual:
+                        model_pref.validate_against_catalog(
+                            orch_getter(orch_system, context_id=context_id), orch_entry
+                        )
+                fallback = prefs.orchestrate_fallback
+                if (
+                    fallback is not None
+                    and fallback.manual
+                    and fallback != current.orchestrate_fallback
+                ):
+                    scope_system = _preferences_scope_system(space, context_id, system_key)
+                    model_pref.validate_against_catalog(
+                        orch_getter(scope_system, context_id=context_id), fallback
+                    )
+                # Generic tool_settings: по декларациям user_settings системы.
+                _validate_tool_settings(list(known_systems))
+            except HTTPException:
+                raise
+            except model_pref.ModelPreferenceError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            space.set_model_preferences(context_id, prefs)
+            # Ответ — в той же области, что и запрос (P2-2: PUT не теряет system_key/agent_key).
+            return JSONResponse(_model_preferences_payload(space, context_id, system_key, agent_key))
+
         @api.patch("/api/chat/conversations/{context_id}")
         async def rename_conversation(
             context_id: str, body: ConversationRenameRequest, space: UserSpace = Depends(current_space)
@@ -2106,6 +2728,8 @@ class WebChatServer:
                 # (web_chat.session._persist_trace): the chip the live "model"
                 # frames showed, for a page that reads the chat afterwards.
                 message["answer_model"] = stored_answer_model(stored)
+                # Снимок выбора того же хода: цепочка, пропущенные, усилие.
+                message["model_selection"] = stored_model_selection(stored)
                 # The request of a turn that changed files: Restore goes back to before it.
                 turn_id = (stored.metadata or {}).get("turn_id")
                 kept = checkpoints.get(turn_id) if message["role"] == "user" and turn_id else None
@@ -2266,6 +2890,70 @@ class WebChatServer:
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             return JSONResponse(await self._configs_changed(user, body.target))
+
+        # Узкий путь редактора цепочек: каталог — общий реестр развертывания,
+        # а не models.use системы; запись меняет только цепочку одного агента
+        # и только по ревизии, которую отдал GET (устаревшая — 409).
+        @api.get("/api/settings/model-chain")
+        async def get_model_chain(
+            agent_key: str,
+            target: Optional[str] = None,
+            user: User = Depends(current_user),
+            space: UserSpace = Depends(current_space),
+        ) -> JSONResponse:
+            from web_chat import user_settings
+
+            try:
+                if not user.is_admin:
+                    return JSONResponse(
+                        user_settings.model_chain(self.deployment, space, target, agent_key)
+                    )
+                return JSONResponse(self.deployment.model_chain(target, agent_key))
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        @api.put("/api/settings/model-chain")
+        async def save_model_chain_settings(
+            body: SettingsModelChainUpdateRequest,
+            user: User = Depends(current_user),
+            space: UserSpace = Depends(current_space),
+        ) -> JSONResponse:
+            from web_chat import user_settings
+            from web_chat.deployment import ModelChainConflict
+
+            if not user.is_admin:
+                try:
+                    result = user_settings.save_model_chain(
+                        self.deployment, space, body.target, body.agent_key,
+                        body.model_keys, revision=body.revision,
+                    )
+                    # Как админский путь: инвалидируем пространства, чтобы
+                    # каталоги перечитали конфиг, а не жили на кэше.
+                    # Settings payload не-админу не строим — ответ прежний.
+                    self.spaces.invalidate()
+                    await self.spaces.sweep()
+                    return JSONResponse(result)
+                except ModelChainConflict as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                except KeyError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except (user_settings.UserSettingsError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            try:
+                self.deployment.save_model_chain(
+                    body.target, body.agent_key, body.model_keys, revision=body.revision
+                )
+            except ModelChainConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            # Как обычная админская запись: пространства перечитывают конфиг.
+            await self._configs_changed(user, body.target)
+            return JSONResponse(self.deployment.model_chain(body.target, body.agent_key))
 
         @api.post("/api/settings/reset")
         async def reset_settings(

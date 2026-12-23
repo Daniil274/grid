@@ -454,11 +454,27 @@ def configure_tracing_from_env() -> None:
     # Timeline tracer: always enabled (unless explicitly disabled)
     if os.getenv("GRID_TIMELINE_ENABLED", "true").lower() not in ("0", "false", "no"):
         try:
-            from core.tracing.tracer import get_tracer
-            timeline_exporter = get_tracer()
-            # Use export_span_start=True to see running status in real time
-            timeline_processor = ImmediateTraceProcessor(timeline_exporter, export_span_start=True)
-            tracing_config._processors.append(timeline_processor)
+            # Required protected-режим не должен обходить guard через второй,
+            # глобальный путь инициализации tracing.
+            from web_chat.encryption import (
+                EncryptionSettings,
+                timeline_plaintext_allowed,
+            )
+            encryption_settings = EncryptionSettings.from_env(os.environ)
+            if (
+                encryption_settings.protected
+                and encryption_settings.required
+                and not timeline_plaintext_allowed(os.environ)
+            ):
+                logging.getLogger("grid.tracing").info(
+                    "Plaintext timeline is disabled in protected+required mode"
+                )
+            else:
+                from core.tracing.tracer import get_tracer
+                timeline_exporter = get_tracer()
+                # Use export_span_start=True to see running status in real time
+                timeline_processor = ImmediateTraceProcessor(timeline_exporter, export_span_start=True)
+                tracing_config._processors.append(timeline_processor)
         except Exception as e:
             logging.getLogger("grid.tracing").warning(f"Timeline tracer init failed: {e}")
 

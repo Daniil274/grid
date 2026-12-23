@@ -45,7 +45,7 @@ class MemoryConfig:
     tencent: TencentGatewayConfig | None = None
 
 
-def create_memory_backend(config: MemoryConfig) -> MemoryBackend:
+def create_memory_backend(config: MemoryConfig, *, codec: Any = None) -> MemoryBackend:
     if config.backend not in ("sqlite", "tencent", "hybrid"):
         raise ValueError("Unknown memory backend")
     if config.backend != "sqlite" and config.tencent is None:
@@ -55,7 +55,7 @@ def create_memory_backend(config: MemoryConfig) -> MemoryBackend:
     if config.backend != "sqlite" and config.tencent:
         tenant = json.dumps([tenant, config.tencent.service_id, config.tencent.team_id,
                              config.tencent.user_id, config.tencent.agent_id])
-    local = SQLiteMemoryBackend(config.workspace_root, config.db_path, tenant_id=tenant)
+    local = SQLiteMemoryBackend(config.workspace_root, config.db_path, tenant_id=tenant, codec=codec)
     if config.backend == "sqlite":
         return local
     assert config.tencent is not None
@@ -86,8 +86,10 @@ class MemoryManager:
         self.summarizer = summarizer
 
     @classmethod
-    def from_config(cls, config: MemoryConfig, *, summarizer: Summarizer | None = None) -> MemoryManager:
-        return cls(create_memory_backend(config), summarizer=summarizer)
+    def from_config(
+        cls, config: MemoryConfig, *, summarizer: Summarizer | None = None, codec: Any = None
+    ) -> MemoryManager:
+        return cls(create_memory_backend(config, codec=codec), summarizer=summarizer)
 
     def remember(self, record: MemoryRecord, *, supersedes: str | None = None) -> MemoryRecord:
         """Store *record*; credentials in its text are masked first (core.memory.redact)."""

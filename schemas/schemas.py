@@ -9,7 +9,7 @@ import re
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from enum import Enum
 from .action_policy import ActionPolicyConfig
-from .config import MemoryConfig, VoiceConfig, VoiceSttConfig, VoiceTtsConfig
+from .config import MemoryConfig, VoiceConfig, VoiceSttConfig, VoiceTtsConfig, SearchConfig
 
 
 class ToolType(str, Enum):
@@ -324,6 +324,112 @@ class ModelConfig(BaseModel):
         return self
 
 
+class ToolUserSetting(BaseModel):
+    """Декларация одного пользовательского поля настройки инструмента.
+
+    Объявляется в ``tools.
+ключ>.user_settings`` конфига системы. Сервер отдаёт такие поля в
+    capabilities попапа настроек чата только для инструментов, которые
+    реально есть у агента, а значения хранит в обобщённых
+    ``tool_settings`` предпочтений чата. ``model``/``effort`` — системные
+    типы (опции строит сервер из каталога системы), ``enum`` — собственные
+    опции автора инструмента; ``bool``/``int``/``string`` — скаляры.
+    """
+
+    kind: Literal["model", "effort", "enum", "bool", "int", "string"] = Field(
+        description="Тип значения: системный (model/effort) или собственный скаляр."
+    )
+    # Область значения: "global" — одно значение на инструмент (легаси-flat),
+    # "tier" — отдельное значение на каждый tier инструмента из его tiers
+    # (ключ "" — базовый Default). Без scope поле становится tier только
+    # для model/effort при непустых tiers; старый YAML без tiers — global.
+    scope: Optional[Literal["global", "tier"]] = Field(
+        default=None,
+        description=(
+            "Область model/effort: 'global' — одно значение (легаси), "
+            "'tier' — значение на каждый tier инструмента. "
+            "Без scope: 'tier' автоматически при наличии tiers, иначе 'global'."
+        ),
+    )
+    label: Optional[str] = Field(
+        default=None, description="Заголовок в интерфейсе; без него — из имени поля."
+    )
+    description: str = Field(default="", description="Подсказка к полю в интерфейсе.")
+    default: Any = Field(
+        default=None, description="Значение, когда пользователь ничего не выбрал."
+    )
+    options: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Опции enum: {'value','label'} или строки (нормализуются).",
+    )
+    minimum: Optional[float] = Field(default=None, description="Нижняя граница для int.")
+    maximum: Optional[float] = Field(default=None, description="Верхняя граница для int.")
+    strict: bool = Field(
+        default=False,
+        description="Строгий режим: неразрешимое значение — отказ, а не дефолт.",
+    )
+
+    @field_validator("options", mode="before")
+    @classmethod
+    def _normalize_options(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("options must be a list")
+        normalized: List[Dict[str, Any]] = []
+        seen: List[Any] = []
+        for item in value:
+            if isinstance(item, str):
+                option = {"value": item, "label": item}
+            elif isinstance(item, dict) and "value" in item:
+                option = {
+                    "value": item["value"],
+                    "label": str(item.get("label", item["value"])),
+                }
+            else:
+                raise ValueError("each option must be a string or an object with 'value'")
+            if option["value"] in seen:
+                raise ValueError(f"duplicate option value: {option['value']!r}")
+            seen.append(option["value"])
+            normalized.append(option)
+        return normalized
+
+    @model_validator(mode="after")
+    def _check_declaration(self) -> "ToolUserSetting":
+        # Tier-область осмысленна только для model/effort: скаляр на каждый
+        # tier не несёт смысла и только раздул бы хранение.
+        if self.scope == "tier" and self.kind not in ("model", "effort"):
+            raise ValueError("scope 'tier' is only allowed for model/effort user settings")
+        if self.kind == "enum" and not self.options:
+            raise ValueError("an enum user setting needs non-empty options")
+        if (
+            self.minimum is not None
+            and self.maximum is not None
+            and self.minimum > self.maximum
+        ):
+            raise ValueError("minimum must not exceed maximum")
+        if (
+            self.kind == "enum"
+            and self.default is not None
+            and self.options
+            and self.default not in [o["value"] for o in self.options]
+        ):
+            raise ValueError("the default of an enum user setting must be one of its options")
+        return self
+
+    def resolved_scope(self, tool_tiers: Any) -> str:
+        """Эффективная область поля при tiers инструмента (None/{} — tiers нет).
+
+        Явный scope всегда побеждает; без него model/effort при непустых
+        tiers получают tier, остальные поля — global (прежняя логика).
+        """
+        if self.scope is not None:
+            return self.scope
+        if self.kind in ("model", "effort") and tool_tiers:
+            return "tier"
+        return "global"
+
+
 class ToolConfig(BaseModel):
     """Configuration for tools."""
     type: ToolType
@@ -395,6 +501,16 @@ class ToolConfig(BaseModel):
         default=4,
         ge=1,
         description="parallel: how many calls of one parallel call run at once.",
+    )
+    # Декларативные пользовательские настройки этого инструмента (по чату):
+    # сервер отдаёт их попапу только агентам, у которых инструмент есть,
+    # и хранит выбранные значения в обобщённых tool_settings чата.
+    user_settings: Optional[Dict[str, ToolUserSetting]] = Field(
+        default=None,
+        description=(
+            "Declared per-chat user settings of this tool, by field name. "
+            "Absent means the tool exposes no user settings."
+        ),
     )
 
     # For agent tools
@@ -495,12 +611,16 @@ class AgentConfig(BaseModel):
 
 
 class AgentLoggingConfig(BaseModel):
-    """Configuration for agent logging."""
-    enabled: bool = True
-    level: str = "full"
-    save_prompts: bool = True
-    save_conversations: bool = True
-    save_executions: bool = True
+    """Configuration for agent logging.
+
+    Secure defaults: full-content (plaintext prompt/conversation) logging is
+    off. An operator who wants verbose logs must opt in explicitly.
+    """
+    enabled: bool = False
+    level: str = "redacted"
+    save_prompts: bool = False
+    save_conversations: bool = False
+    save_executions: bool = False
 
 
 class ImageProcessingConfig(BaseModel):
@@ -852,6 +972,7 @@ class ReviewPolicy(BaseModel):
 class GridConfig(BaseModel):
     """Complete Grid system configuration."""
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    search: SearchConfig = Field(default_factory=SearchConfig, description="Hybrid chat search index settings")
     settings: Settings = Field(default_factory=Settings)
     isolation: IsolationConfig = Field(default_factory=IsolationConfig)
     compact: "CompactConfig" = Field(default_factory=lambda: CompactConfig())

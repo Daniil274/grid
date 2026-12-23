@@ -151,14 +151,28 @@ def data_dependencies(steps: Sequence[Step], index: int) -> List[int]:
     return needed
 
 
+def _unpack_result(result: Any) -> Tuple[str, str, str]:
+    """``(value, status)`` or ``(value, status, detail)`` from ``run_one``.
+
+    The optional third item carries why a step was blocked; older callers and
+    auto-run steps keep answering with two items.
+    """
+    if len(result) >= 3:
+        value, status, detail = result[0], result[1], result[2]
+    else:
+        value, status = result[0], result[1]
+        detail = ""
+    return value, status, "" if detail is None else str(detail)
+
+
 async def run_steps(
     steps: Sequence[Step],
-    run_one: Callable[[Step], Awaitable[Tuple[str, str]]],
+    run_one: Callable[[Step], Awaitable[Tuple[Any, ...]]],
 ) -> List[StepOutcome]:
     """Run *steps* respecting their order, dependencies and opt-in.
 
-    *run_one* returns ``(text, status)``; status is ``DONE`` when the call
-    succeeded, ``FAILED`` when it raised, ``BLOCKED`` when the action policy
+    *run_one* returns ``(text, status)`` or ``(text, status, detail)``; status is ``DONE`` when
+    the call succeeded, ``FAILED`` when it raised, ``BLOCKED`` when the action policy
     refused it. Only ``DONE`` satisfies a dependency. A step that raises is
     recorded as ``FAILED``; a step whose dependency did not finish is
     ``SKIPPED`` with the reason and never invoked. Cancellation
@@ -202,8 +216,8 @@ async def run_steps(
             # Only the call itself counts as execution: everything above is
             # queueing in this batch, not work done for the caller.
             executed = time.perf_counter()
-            value, status = await run_one(step)
-            outcomes[index] = StepOutcome(step, status, value=value)
+            value, status, detail = _unpack_result(await run_one(step))
+            outcomes[index] = StepOutcome(step, status, value=value, detail=detail)
         except asyncio.CancelledError:
             outcomes[index] = StepOutcome(step, SKIPPED, detail="cancelled")
             raise
@@ -270,8 +284,8 @@ async def _run_sequential(
             continue
         started = time.perf_counter()
         try:
-            value, status = await run_one(step)
-            outcomes[index] = StepOutcome(step, status, value=value)
+            value, status, detail = _unpack_result(await run_one(step))
+            outcomes[index] = StepOutcome(step, status, value=value, detail=detail)
         except asyncio.CancelledError:
             outcomes[index] = StepOutcome(step, SKIPPED, detail="cancelled")
             raise

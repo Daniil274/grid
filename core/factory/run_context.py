@@ -90,13 +90,21 @@ class AutoRunToolContext:
     """Mock context that mimics SDK's ToolContext for direct tool invocation."""
 
     def __init__(
-        self, context: Any, tool_name: str = "", operator_configured: bool = False
+        self,
+        context: Any,
+        tool_name: str = "",
+        operator_configured: bool = False,
+        tool_call_id: Optional[str] = None,
     ):
         self.context = context
         self.tool_name = tool_name
         # True only for calls taken verbatim from host configuration
         # (auto_run_tools); the action policy then runs them unjudged.
         self.operator_configured = operator_configured
+        # Identity of the host call for the trace and the action policy: a
+        # verdict for a setup step must reach its own row, not a same-named
+        # call of the model running beside it (core/factory/auto_run.py).
+        self.tool_call_id = tool_call_id
 
 @dataclass
 class GridRunContext:
@@ -145,6 +153,12 @@ class GridRunContext:
     parent_run_id: Optional[str] = (
         None  # The run that started this one (a delegated executor's caller)
     )
+    orchestrate_model_override: Optional[Any] = (
+        None  # Строгий manual-выбор чата для orchestrate (web_chat.model_preference)
+    )
+    tool_overrides: Dict[str, Dict[str, Any]] = field(
+        default_factory=dict
+    )  # Снимок хода: {инструмент: {поле: значение}} из tool_settings чата
     task_bindings: List[Dict[str, Any]] = field(
         default_factory=list
     )  # Tracker tasks this run claimed, settled when it ends (core.tracker_lifecycle)

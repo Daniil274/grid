@@ -725,6 +725,198 @@
   font-size: 11px;
 }
 
+/* -- поиск по сообщениям (sidebar.js → /api/chat/search) ------------------- */
+.chatSearch__scope {
+  width: calc(100% - 16px);
+  height: 28px;
+  margin: 4px 8px 8px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.chatSearch__scope:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.chatSearch__summary,
+.chatSearch__status,
+.chatSearch__fallback {
+  margin: 0;
+  padding: 6px 10px 4px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.chatSearch__fallback {
+  color: var(--text-2);
+}
+
+.chatSearch__notice {
+  margin: 4px 8px 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.chatSearch__notice--degraded {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.chatSearch__error {
+  margin: 6px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  font-size: 12px;
+}
+
+.chatSearch__errorText {
+  margin: 0 0 6px;
+  color: var(--text-2);
+  line-height: 1.4;
+}
+
+.chatSearch__retry {
+  padding: 3px 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.chatSearch__retry:hover,
+.chatSearch__retry:focus-visible {
+  background: var(--accent-soft);
+  outline: none;
+}
+
+.chatSearch__project {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.chatSearch__chat {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 10px 2px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chatSearch__chatTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chatSearch__chatAge {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--text-3);
+  font-weight: 400;
+  font-size: 11px;
+}
+
+.chatSearch__result {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  margin: 0 0 2px;
+  padding: 6px 10px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chatSearch__result:hover,
+.chatSearch__result:focus-visible {
+  background: var(--bg-2);
+  color: var(--text);
+}
+
+.chatSearch__result:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.chatSearch__result.is-active {
+  background: var(--accent-soft);
+}
+
+.chatSearch__meta {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.chatSearch__role {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.chatSearch__match {
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 10px;
+}
+
+.chatSearch__match[data-match="hybrid"] {
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
+.chatSearch__truncated {
+  color: var(--text-3);
+  font-style: italic;
+}
+
+.chatSearch__when {
+  margin-left: auto;
+}
+
+.chatSearch__snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.chatSearch__hit {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: var(--accent-soft);
+  color: inherit;
+}
+
 /* -- menus ----------------------------------------------------------------- */
 .railMenu {
   position: fixed;

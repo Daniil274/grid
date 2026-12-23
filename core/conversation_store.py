@@ -30,12 +30,17 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from core.crypto import EnvelopeCodec, Keyring, StoreType, parse_header
+from core.crypto import errors as crypto_errors
+from core.crypto.envelope import MAGIC as GRC2_MAGIC
 
 logger = logging.getLogger("grid.conversation_store")
 
@@ -44,6 +49,7 @@ COMPRESSED = 0x01
 SEALED = 0x02
 SUFFIX = ".grc"
 MANIFEST = "manifest.json"
+MIGRATE_TMP_SUFFIX = ".migrate.tmp"
 _KEY_ID_BYTES = 8
 _NONCE_BYTES = 12
 #: Seconds between attempts while writing fails (a full disk, say).
@@ -61,6 +67,14 @@ class KeyMissing(StoreError):
     """A sealed file whose key this server lacks: ``GRID_SECRETS_KEY`` is unset or
     names other keys. A configuration problem, not a damaged file - nothing is
     moved aside for it, and the store refuses to load until the key is back."""
+
+
+class DowngradeError(StoreError):
+    """Файл в старом формате GRC1/plaintext там, где включён GRC2.
+
+    Такое чтение разрешено только явным ``legacy_read=True`` (или через
+    ``migrate_legacy``); молчаливый откат на старый формат запрещён.
+    """
 
 
 class ConversationCodec:
@@ -93,7 +107,10 @@ class ConversationCodec:
             except (ValueError, TypeError):
                 material = secret.encode()
             keys.append(
-                HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"grid-conversations-v1").derive(material)
+                HKDF(
+                    algorithm=hashes.SHA256(), length=32, salt=None,
+                    info=b"grid-conversations-v1",
+                ).derive(material)
             )
         return cls(keys)
 
@@ -116,8 +133,21 @@ class ConversationCodec:
             raise StoreError("damaged, or not this conversation's file") from exc
 
 
-def pack(text: str, context_id: str, codec: Optional[ConversationCodec]) -> bytes:
-    """A conversation's JSON as the bytes of its file."""
+def pack(
+    text: str,
+    context_id: str,
+    codec: Optional[ConversationCodec],
+    *,
+    envelope_codec: Optional[EnvelopeCodec] = None,
+    rev: int = 1,
+) -> bytes:
+    """A conversation's JSON as the bytes of its file (GRC2 при envelope_codec)."""
+    if envelope_codec is not None:
+        return pack_grc2(text, context_id, envelope_codec, rev=rev)
+    return _pack_grc1(text, context_id, codec)
+
+
+def _pack_grc1(text: str, context_id: str, codec: Optional[ConversationCodec]) -> bytes:
     body = gzip.compress(text.encode("utf-8"), compresslevel=5)
     if codec is None:
         return MAGIC + bytes([COMPRESSED]) + body
@@ -125,8 +155,74 @@ def pack(text: str, context_id: str, codec: Optional[ConversationCodec]) -> byte
     return MAGIC + bytes([COMPRESSED | SEALED]) + codec.seal(body, context_id.encode())
 
 
-def unpack(blob: bytes, context_id: str, codec: Optional[ConversationCodec]) -> str:
-    """The JSON of a conversation file."""
+def pack_grc2(text: str, context_id: str, envelope_codec: EnvelopeCodec, *, rev: int = 1) -> bytes:
+    """Сериализовать разговор в конверт GRC2 (сжатый JSON внутри AEAD)."""
+    if not isinstance(rev, int) or isinstance(rev, bool) or rev < 0:
+        raise ValueError("rev must be a non-negative integer")
+    body = gzip.compress(text.encode("utf-8"), compresslevel=5)
+    return envelope_codec.seal(
+        store_type=StoreType.GRC,
+        scope_id=context_id,
+        record_id=None,
+        field=None,
+        plaintext=body,
+        rev=rev,
+    )
+
+
+def unpack_grc2(blob: bytes, context_id: str, envelope_codec: EnvelopeCodec) -> str:
+    """Открыть конверт GRC2; ошибки криптоядра переводятся в ошибки store."""
+    if blob[:4] != GRC2_MAGIC:
+        raise StoreError("not a GRC2 conversation file")
+    try:
+        body = envelope_codec.open(
+            blob,
+            store_type=StoreType.GRC,
+            scope_id=context_id,
+            record_id=None,
+            field=None,
+        )
+    except (
+        crypto_errors.KeyMissing,
+        crypto_errors.KeyDestroyed,
+        crypto_errors.RootKeyUnavailable,
+    ) as exc:
+        # Нет ROOT/DEK — конфигурационная проблема: останавливаем загрузку,
+        # а не прячем файл в .unreadable.
+        raise KeyMissing("GRC2 conversation requires a key this server does not have") from exc
+    except crypto_errors.CryptoError as exc:
+        raise StoreError("damaged, or not this conversation's file") from exc
+    try:
+        body = gzip.decompress(body)
+        return body.decode("utf-8")
+    except (OSError, EOFError, UnicodeDecodeError) as exc:
+        raise StoreError("damaged, or not this conversation's file") from exc
+
+
+def unpack(
+    blob: bytes,
+    context_id: str,
+    codec: Optional[ConversationCodec],
+    *,
+    envelope_codec: Optional[EnvelopeCodec] = None,
+    legacy_read: Optional[bool] = None,
+) -> str:
+    """The JSON of a conversation file (GRC2 при наличии EnvelopeCodec).
+
+    Без ``envelope_codec`` поведение полностью совместимо со старым GRC1 API.
+    С ``envelope_codec`` старые GRC1/plaintext читаются только при явном
+    ``legacy_read=True``; иначе — :class:`DowngradeError`.
+    """
+    if blob[:4] == GRC2_MAGIC:
+        if envelope_codec is None:
+            raise KeyMissing("GRC2 conversation requires an EnvelopeCodec")
+        return unpack_grc2(blob, context_id, envelope_codec)
+    if envelope_codec is not None and not legacy_read:
+        if blob[:4] == MAGIC:
+            raise DowngradeError(
+                "legacy GRC1/plaintext conversation is not allowed while GRC2 is active; "
+                "use legacy_read=True or migrate_legacy()"
+            )
     if blob[:4] != MAGIC or len(blob) < 5:
         raise StoreError("not a conversation file")
     flags, body = blob[4], blob[5:]
@@ -142,9 +238,30 @@ def unpack(blob: bytes, context_id: str, codec: Optional[ConversationCodec]) -> 
 class ConversationStore:
     """A directory of conversation files and the thread that writes them."""
 
-    def __init__(self, directory: Path, codec: Optional[ConversationCodec] = None) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        codec: Optional[ConversationCodec] = None,
+        *,
+        envelope_codec: Optional[EnvelopeCodec] = None,
+        keyring: Optional[Keyring] = None,
+        user_id: Optional[str] = None,
+        scope: str = "chat",
+        legacy_read: bool = False,
+    ) -> None:
         self.directory = Path(directory)
         self.codec = codec
+        if envelope_codec is not None and keyring is not None:
+            raise ValueError("pass either envelope_codec or keyring, not both")
+        if keyring is not None:
+            if not user_id:
+                raise ValueError("keyring injection requires user_id")
+            envelope_codec = EnvelopeCodec(keyring, user_id=user_id, scope=scope)
+        #: Кодек GRC2; при None стор работает в старом GRC1-режиме.
+        self.envelope_codec = envelope_codec
+        #: Явное разрешение читать legacy GRC1/plaintext в GRC2-режиме.
+        self.legacy_read = bool(legacy_read)
+        self._revs: Dict[str, int] = {}
         self._pending: OrderedDict[str, Optional[str]] = OrderedDict()
         self._checkpoints: deque[tuple[str, str, dict, Future[None]]] = deque()
         self._manifest: Optional[dict] = None
@@ -187,7 +304,18 @@ class ConversationStore:
         path = self.path_of(context_id)
         if not path.is_file():
             return None
-        return unpack(path.read_bytes(), context_id, self.codec)
+        return self._unpack(path.read_bytes(), context_id)
+
+    def _unpack(self, blob: bytes, context_id: str) -> str:
+        """Разобрать файл с учётом режима store (GRC2 или legacy)."""
+        legacy = self.legacy_read if self.envelope_codec is not None else True
+        return unpack(
+            blob,
+            context_id,
+            self.codec,
+            envelope_codec=self.envelope_codec,
+            legacy_read=legacy,
+        )
 
     def read_one(self, context_id: str) -> Optional[str]:
         """One conversation's JSON, read without touching the others.
@@ -203,7 +331,7 @@ class ConversationStore:
         """
         try:
             return self.read(context_id)
-        except KeyMissing:
+        except (KeyMissing, DowngradeError):
             raise
         except (StoreError, OSError, EOFError, ValueError) as exc:
             self.quarantine(context_id, exc)
@@ -288,12 +416,15 @@ class ConversationStore:
         found: Dict[str, str] = {}
         damaged = []
         locked = []
+        downgraded = []
         for path in sorted(self.directory.glob(f"*{SUFFIX}")):
             context_id = path.name[: -len(SUFFIX)]
             try:
-                found[context_id] = unpack(path.read_bytes(), context_id, self.codec)
+                found[context_id] = self._unpack(path.read_bytes(), context_id)
             except KeyMissing:
                 locked.append(path.name)
+            except DowngradeError:
+                downgraded.append(path.name)
             except (StoreError, OSError, EOFError, ValueError) as exc:
                 damaged.append((path, context_id, exc))
         if locked:
@@ -301,6 +432,12 @@ class ConversationStore:
                 f"{len(locked)} conversation file(s) in {self.directory} are sealed with a key this "
                 f"server does not have (first: {locked[0]}). Set GRID_SECRETS_KEY to the key they were "
                 "written with - a rotated key goes after the new one, comma-separated."
+            )
+        if downgraded:
+            raise DowngradeError(
+                f"{len(downgraded)} conversation file(s) in {self.directory} use legacy GRC1/plaintext "
+                f"while GRC2 is active (first: {downgraded[0]}); set legacy_read=True or run "
+                "migrate_legacy()"
             )
         for path, context_id, exc in damaged:
             kept = path.with_name(path.name + ".unreadable")
@@ -434,8 +571,16 @@ class ConversationStore:
                 if context_id is not None:
                     if text is None:
                         self.path_of(context_id).unlink(missing_ok=True)
+                        self._revs.pop(context_id, None)
                     else:
-                        self._write(self.path_of(context_id), pack(text, context_id, self.codec))
+                        if self.envelope_codec is not None:
+                            # rev растёт при каждой перезаписи, чтобы не
+                            # переиспользовать одноразовый ключ записи.
+                            rev = self._next_rev(context_id)
+                            data = pack_grc2(text, context_id, self.envelope_codec, rev=rev)
+                        else:
+                            data = pack(text, context_id, self.codec)
+                        self._write(self.path_of(context_id), data)
                 if manifest is not None and (checkpoint is None or not self.exists):
                     self._write(self.directory / MANIFEST, json.dumps(manifest).encode("utf-8"))
                 if checkpoint is not None:
@@ -489,14 +634,185 @@ class ConversationStore:
             os.fsync(out.fileno())
         os.replace(partial, path)
 
+    def _next_rev(self, context_id: str) -> int:
+        """Следующая монотонная ревизия для GRC2-файла разговора."""
+        rev = self._revs.get(context_id, 0)
+        path = self.path_of(context_id)
+        try:
+            if path.is_file():
+                blob = path.read_bytes()
+                if blob[:4] == GRC2_MAGIC:
+                    header, _ciphertext = parse_header(blob)
+                    rev = max(rev, header.rev)
+        except Exception:
+            # Повреждённый/старый файл не мешает выбрать новую ревизию:
+            # запись всё равно заменит его атомарно.
+            pass
+        rev += 1
+        self._revs[context_id] = rev
+        return rev
 
-def export_legacy(directory: Path, target: Path, codec: Optional[ConversationCodec]) -> int:
+    def migrate_legacy(
+        self,
+        *,
+        codec: Optional[ConversationCodec] = None,
+        legacy_read: bool = True,
+    ) -> "MigrationReport":
+        """Явно мигрировать GRC1/plaintext-файлы этого store в GRC2.
+
+        Идемпотентно: уже корректные GRC2-файлы пропускаются. Перед заменой
+        исходника временный GRC2-файл проходит roundtrip-проверку и fsync;
+        после ``os.replace`` синхронизируется каталог.
+        """
+        if self.envelope_codec is None:
+            raise ValueError("GRC2 migration requires an injected EnvelopeCodec")
+        if not self.flush(durable=True):
+            raise StoreError("conversation store could not be flushed before migration")
+        report = migrate_legacy(
+            self.directory,
+            envelope_codec=self.envelope_codec,
+            codec=self.codec if codec is None else codec,
+            legacy_read=legacy_read,
+        )
+        for context_id in report.migrated:
+            self._revs.pop(context_id, None)
+        return report
+
+
+@dataclass(frozen=True)
+class MigrationReport:
+    """Итог миграции: что переписано, что уже было GRC2, какие tmp убраны."""
+
+    migrated: Tuple[str, ...] = ()
+    skipped: Tuple[str, ...] = ()
+    removed_temp: Tuple[str, ...] = ()
+
+
+def _fsync_directory(path: Path) -> None:
+    """Синхронизировать каталог после атомарной замены файла."""
+    if os.name != "posix":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_durable(path: Path, data: bytes) -> None:
+    """Записать файл с fsync содержимого (без rename)."""
+    with open(path, "wb") as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def migrate_legacy(
+    directory: Path,
+    *,
+    envelope_codec: EnvelopeCodec,
+    codec: Optional[ConversationCodec] = None,
+    legacy_read: bool = True,
+) -> MigrationReport:
+    """Атомарно и идемпотентно перевести ``*.grc`` каталога на GRC2.
+
+    Явный legacy-режим: функция сама читает GRC1/plaintext (через ``codec``
+    для запечатанных GRC1 и без ключа для compressed-only), затем для каждого
+    файла:
+
+    1. шифрует JSON в GRC2 (rev=1);
+    2. пишет во временный ``*.grc.migrate.tmp`` с fsync;
+    3. проверяет roundtrip (открывает tmp тем же EnvelopeCodec и сравнивает
+       с исходным текстом) — только после этого заменяет исходный файл;
+    4. ``os.replace`` + fsync каталога + контрольное чтение результата.
+
+    Сбой до ``os.replace`` оставляет исходный legacy-файл нетронутым, а tmp
+    убирается (или подчищается при следующем запуске). Сбой после replace
+    оставляет уже проверенный GRC2, поэтому повторный запуск идемпотентно
+    пропустит его.
+    """
+    if envelope_codec is None:
+        raise ValueError("migrate_legacy requires an EnvelopeCodec")
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise StoreError(f"{directory} is not a conversation store directory")
+
+    migrated: list = []
+    skipped: list = []
+    removed_temp: list = []
+
+    # Подчистить хвосты прошлого crash-resume (недописанные/проверенные tmp).
+    for tmp in sorted(directory.glob(f"*{SUFFIX}{MIGRATE_TMP_SUFFIX}")):
+        context_id = tmp.name[: -len(f"{SUFFIX}{MIGRATE_TMP_SUFFIX}")]
+        try:
+            tmp.unlink()
+        except OSError:
+            logger.warning("Could not remove stale migration temp %s", tmp.name)
+        else:
+            removed_temp.append(context_id)
+
+    for path in sorted(directory.glob(f"*{SUFFIX}")):
+        context_id = path.name[: -len(SUFFIX)]
+        blob = path.read_bytes()
+        if blob[:4] == GRC2_MAGIC:
+            # Уже GRC2: проверяем целостность и привязку, не перезаписываем.
+            unpack_grc2(blob, context_id, envelope_codec)
+            skipped.append(context_id)
+            continue
+        # Явное чтение legacy-формата (GRC1/plaintext).
+        text = unpack(
+            blob,
+            context_id,
+            codec,
+            envelope_codec=envelope_codec,
+            legacy_read=legacy_read,
+        )
+        data = pack_grc2(text, context_id, envelope_codec, rev=1)
+        tmp = path.with_name(path.name + MIGRATE_TMP_SUFFIX)
+        try:
+            _write_durable(tmp, data)
+            # Проверка ДО замены/удаления исходника.
+            if unpack_grc2(tmp.read_bytes(), context_id, envelope_codec) != text:
+                raise StoreError(f"migration roundtrip verification failed for {context_id}")
+            os.replace(tmp, path)
+            _fsync_directory(directory)
+            # Контрольное чтение уже на месте (после durable replace).
+            if unpack_grc2(path.read_bytes(), context_id, envelope_codec) != text:
+                raise StoreError(f"migration post-verify failed for {context_id}")
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        migrated.append(context_id)
+
+    return MigrationReport(
+        migrated=tuple(migrated),
+        skipped=tuple(skipped),
+        removed_temp=tuple(removed_temp),
+    )
+
+
+def export_legacy(
+    directory: Path,
+    target: Path,
+    codec: Optional[ConversationCodec],
+    *,
+    envelope_codec: Optional[EnvelopeCodec] = None,
+    legacy_read: bool = False,
+) -> int:
     """Write the store's conversations as the old single file (``conversations.json``).
 
     The way back to a build without the store: that build reads *target* where
     it kept its conversations. Returns how many conversations were written.
     """
-    store = ConversationStore(Path(directory), codec)
+    store = ConversationStore(
+        Path(directory),
+        codec,
+        envelope_codec=envelope_codec,
+        legacy_read=legacy_read,
+    )
     if not store.exists:
         raise StoreError(f"{directory} holds no conversation store ({MANIFEST} is missing)")
     manifest, found = store.read_all()

@@ -431,6 +431,10 @@ class Config:
         """Return validated optional memory settings."""
         return self.config.memory
 
+    def get_search_config(self):
+        """Return validated hybrid chat search settings."""
+        return self.config.search
+
     def memory_location(
         self, *, tenant_id: Optional[str] = None, root: Optional[str] = None, db_path: Optional[str] = None
     ):
@@ -456,7 +460,7 @@ class Config:
 
     def create_memory_manager(
         self, *, tenant_id: Optional[str] = None, force: bool = False, root: Optional[str] = None,
-        db_path: Optional[str] = None,
+        db_path: Optional[str] = None, codec: Optional[Any] = None,
     ):
         """Create a host-bound manager; callers own its lifetime and cache.
 
@@ -480,7 +484,7 @@ class Config:
         return MemoryManager.from_config(MemoryConfig(
             workspace_root=root, backend=settings.backend if settings.enabled else "sqlite",
             db_path=path, tenant_id=identity, tencent=gateway,
-        ))
+        ), codec=codec)
 
     # Working directory methods
     def get_working_directory(self) -> str:

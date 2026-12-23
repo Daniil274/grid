@@ -93,12 +93,17 @@ class ModelProvider:
         return self._runtime_support.is_reasoning_model_name(model_name)
 
     def settings(
-        self, model_config: Any, parallel_tool_calls: bool = False
+        self, model_config: Any, parallel_tool_calls: bool = False, effort: Optional[str] = None
     ) -> ModelSettings:
         """Build ModelSettings from model config, applying reasoning overrides if configured.
 
         ``parallel_tool_calls`` lets the model emit several calls in one response;
         they are still executed one after another by the serial pipeline.
+
+        ``effort`` — строгий ручной выбор чата (web_chat.model_preference):
+        заданный уровень побеждает каталожный ``reasoning.effort`` и
+        ``reasoning.enabled: false``, потому что его выбрал пользователь
+        именно для этого хода.
 
         Config examples:
           reasoning: {effort: "none"}    → SDK-native reasoning_effort (OpenAI)
@@ -114,7 +119,7 @@ class ModelProvider:
         sdk_reasoning: Optional[Reasoning] = None
         extra_body: Dict[str, Any] = {}
 
-        effort = reasoning_cfg.get("effort")
+        effort = effort if effort is not None else reasoning_cfg.get("effort")
         if effort is not None:
             # SDK-native: sent as reasoning_effort=<effort> in the API call
             sdk_reasoning = Reasoning(effort=effort)

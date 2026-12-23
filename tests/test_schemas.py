@@ -276,12 +276,12 @@ class TestAgentLoggingConfig:
     def test_agent_logging_config_defaults(self):
         """Test AgentLoggingConfig with default values."""
         config = AgentLoggingConfig()
-        
-        assert config.enabled is True
-        assert config.level == "full"
-        assert config.save_prompts is True
-        assert config.save_conversations is True
-        assert config.save_executions is True
+
+        assert config.enabled is False
+        assert config.level == "redacted"
+        assert config.save_prompts is False
+        assert config.save_conversations is False
+        assert config.save_executions is False
     
     def test_agent_logging_config_custom(self):
         """Test AgentLoggingConfig with custom values."""

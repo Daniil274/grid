@@ -1,5 +1,6 @@
 """The web chat's reasoning trace: recording, streaming, and legacy upgrades."""
 
+import json
 from types import SimpleNamespace
 
 from agents import RawResponsesStreamEvent, RunItemStreamEvent
@@ -1321,3 +1322,147 @@ def test_an_old_stored_set_up_step_is_read_by_its_explicit_subtitle():
     # Only a tool row with exactly that subtitle: not a model's call that
     # happens to say something similar, nor another kind of step.
     assert "startup" not in steps[2]
+
+
+def _init_row(h, bead):
+    """The init_tool row whose INPUT names *bead*."""
+    for step in h.steps():
+        if step.get("tool") == "beads_update" and bead in str(step.get("detail") or ""):
+            return step
+    raise AssertionError(f"no init_tool row for {bead}")
+
+
+def test_two_init_tools_with_one_tool_name_keep_their_own_rows_and_approvals():
+    """Parallel executors' init_tools with the same name and different beads
+    must not share a row, a badge or an approval."""
+    h = Harness()
+    h.observer.tool_call_started(
+        "init", "beads_update", {"id": "bead-a", "claim": True}, call_id="init:a"
+    )
+    h.observer.tool_call_started(
+        "init", "beads_update", {"id": "bead-b", "claim": True}, call_id="init:b"
+    )
+    h.observer.handle_policy_event(
+        {
+            "tool": "beads_update", "decision": "review", "rule": "policy_check",
+            "awaiting": True, "approval_id": "ap-a", "source": "validator",
+            "call_id": "init:a",
+        }
+    )
+    row_a, row_b = _init_row(h, "bead-a"), _init_row(h, "bead-b")
+    assert row_a["policy"]["approval_id"] == "ap-a"
+    assert row_a["policy"]["label"] == "Waiting for you"
+    assert not row_b.get("policy")
+
+    # Allow on A turns its card into «Allowed by you» and never touches B.
+    h.observer.handle_policy_event(
+        {
+            "tool": "beads_update", "decision": "allow", "rule": "policy_check",
+            "source": "user", "call_id": "init:a",
+        }
+    )
+    row_a, row_b = _init_row(h, "bead-a"), _init_row(h, "bead-b")
+    assert row_a["policy"]["label"] == "Allowed by you"
+    assert not row_a["policy"].get("approval_id")
+    assert not row_b.get("policy")
+
+    # B waits and is declined; A's card stays allowed.
+    h.observer.handle_policy_event(
+        {
+            "tool": "beads_update", "decision": "review", "rule": "policy_check",
+            "awaiting": True, "approval_id": "ap-b", "source": "validator",
+            "call_id": "init:b",
+        }
+    )
+    h.observer.handle_policy_event(
+        {
+            "tool": "beads_update", "decision": "deny", "rule": "policy_check",
+            "source": "user", "call_id": "init:b",
+        }
+    )
+    row_a, row_b = _init_row(h, "bead-a"), _init_row(h, "bead-b")
+    assert row_b["policy"]["label"] == "Declined by you"
+    assert not row_b["policy"].get("approval_id")
+    assert row_a["policy"]["label"] == "Allowed by you"
+
+    # Finishing B first closes B's row with B's blocked answer, A's with A's ok.
+    h.observer.tool_call_finished(
+        "init", "beads_update",
+        json.dumps({"status": "blocked", "rule": "declined", "next_step": "ask"}),
+        call_id="init:b",
+    )
+    h.observer.tool_call_finished(
+        "init", "beads_update", json.dumps({"ok": True, "id": "bead-a"}),
+        call_id="init:a",
+    )
+    row_a, row_b = _init_row(h, "bead-a"), _init_row(h, "bead-b")
+    assert row_b["status"] == "error" and row_b["policy"]["label"] == "Declined by you"
+    assert row_a["status"] == "done"
+    assert "bead-a" in json.dumps(row_a["result_payload"])
+    assert "review_timeout" not in json.dumps(row_b["result_payload"])
+
+
+def test_an_unbound_approval_badge_never_lands_on_a_later_call():
+    """A queued "Waiting for you" without a call id is not reusable."""
+    h = Harness()
+    h.observer.handle_policy_event(
+        {
+            "tool": "beads_update", "decision": "review", "rule": "policy_check",
+            "awaiting": True, "approval_id": "ap-old", "source": "validator",
+        }
+    )
+    h.feed(tool_called("beads_update", "call-new", '{"id": "bead-new", "claim": true}'))
+    (row,) = h.steps()
+    assert not row.get("policy")
+
+
+def test_a_review_timeout_rule_reaches_the_init_tool_row_badge():
+    """The terminal refusal is bound by call id and carries the actual rule."""
+    h = Harness()
+    h.observer.tool_call_started(
+        "init", "beads_update", {"id": "bead-a", "claim": True}, call_id="init:t"
+    )
+    h.observer.handle_policy_event(
+        {
+            "tool": "beads_update", "decision": "review", "rule": "policy_check",
+            "awaiting": True, "approval_id": "ap-t", "source": "validator",
+            "call_id": "init:t",
+        }
+    )
+    h.observer.handle_policy_event(
+        {
+            "tool": "beads_update", "decision": "deny", "rule": "policy_check",
+            "source": "no_answer", "call_id": "init:t",
+        }
+    )
+    h.observer.handle_policy_event(
+        {
+            "tool": "beads_update", "decision": "deny", "rule": "review_timeout",
+            "source": "validator", "reasons": ["a claim outside the plan"],
+            "call_id": "init:t",
+        }
+    )
+    (row,) = h.steps()
+    assert row["policy"]["label"] == "Not answered"
+    assert row["policy"]["decision"] == "deny"
+    assert "review_timeout" in row["policy"]["title"]
+    assert not row["policy"].get("approval_id")
+    assert h.observer.policy_blocks == 1
+
+
+def test_an_early_nested_failure_is_not_overwritten_by_a_later_success():
+    """A PreparationFailed executor block stays red after tool_output arrives."""
+    h = Harness()
+    h.feed(tool_called("orchestrate", "call-orch", '{"task": "x"}'))
+    child = h.observer.nested(
+        "Executor · [strong]", call_id="call-orch",
+        author_key="exec", author_label="Executor", tool_name="orchestrate",
+    )
+    child.finish(error="❌ orchestrate: init_tools did not finish (rule: review_timeout)")
+    assert h.steps()[0]["status"] == "error"
+    # A late successful finish() must not reopen a closed failed block.
+    child.finish()
+    assert h.steps()[0]["status"] == "error"
+    # Nor may the tool output of the orchestrate call turn it green.
+    h.feed(tool_output("call-orch", "❌ orchestrate: init_tools did not finish"))
+    assert h.steps()[0]["status"] == "error"

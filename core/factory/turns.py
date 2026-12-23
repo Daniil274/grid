@@ -525,6 +525,8 @@ class TurnRunner:
         run_id: Optional[str] = None,
         parent_run_id: Optional[str] = None,
         task_bindings: Optional[List[Dict[str, Any]]] = None,
+        orchestrate_model_override: Optional[Any] = None,
+        tool_overrides: Optional[Any] = None,
     ) -> RunOutcome:
         """Run an Agent instance in its own session: its answer and what it took.
 
@@ -588,6 +590,13 @@ class TurnRunner:
             # A caller that already made a claim for this run (an executor's
             # preparation) hands its list over, so one finally settles both.
             task_bindings=list(task_bindings or []),
+            # Снимок tool_settings вызывающего хода: вложенный orchestrate
+            # наследует manual-выбор и generic-значения, как обещано в _run_turn.
+            orchestrate_model_override=orchestrate_model_override,
+            tool_overrides={
+                k: (dict(v) if isinstance(v, dict) else v)
+                for k, v in (tool_overrides or {}).items()
+            },
         )
         # While the run lives, the tasks it holds stay its own even through a
         # long model turn; the finally below stops it before settling.
@@ -1330,6 +1339,10 @@ class TurnRunner:
         stream_observer: Optional[Any] = None,
         turn_id: Optional[str] = None,
         edit_of: Optional[str] = None,
+        model_override: Optional[Any] = None,
+        orchestrate_override: Optional[Any] = None,
+        chain_override: Optional[Any] = None,
+        tool_overrides: Optional[Any] = None,
     ) -> str:
         """Run an agent on a message within a conversation and return its answer.
 
@@ -1366,6 +1379,10 @@ class TurnRunner:
             stream_observer=stream_observer,
             turn_id=turn_id,
             edit_of=edit_of,
+            model_override=model_override,
+            orchestrate_override=orchestrate_override,
+            chain_override=chain_override,
+            tool_overrides=tool_overrides,
         )
 
     async def continue_agent(
@@ -1378,6 +1395,10 @@ class TurnRunner:
         user_id: Optional[str] = None,
         stream_observer: Optional[Any] = None,
         turn_id: Optional[str] = None,
+        model_override: Optional[Any] = None,
+        orchestrate_override: Optional[Any] = None,
+        chain_override: Optional[Any] = None,
+        tool_overrides: Optional[Any] = None,
     ) -> str:
         """Continue the interrupted turn *context_id* ends with - the Continue button.
 
@@ -1394,6 +1415,10 @@ class TurnRunner:
             user_id=user_id,
             stream_observer=stream_observer,
             turn_id=turn_id,
+            model_override=model_override,
+            orchestrate_override=orchestrate_override,
+            chain_override=chain_override,
+            tool_overrides=tool_overrides,
         )
 
     def steer(self, context_id: str, message: SteerMessage) -> bool:
@@ -1594,6 +1619,10 @@ class TurnRunner:
         use_active_context: bool = False,
         turn_id: Optional[str] = None,
         edit_of: Optional[str] = None,
+        model_override: Optional[Any] = None,
+        orchestrate_override: Optional[Any] = None,
+        chain_override: Optional[Any] = None,
+        tool_overrides: Optional[Any] = None,
     ) -> Tuple[str, str, bool]:
         """One request and answer of the conversation.
 
@@ -1670,7 +1699,15 @@ class TurnRunner:
             session_log = self._record_invocation(agent_key, active_context_id, user_id, shown_message)
             user_id = user_id or self.context_manager.get_metadata("user_id", context_id=active_context_id)
 
-            agent = await self.create_agent(agent_key, context_path)
+            # Строгий manual-выбор чата: override пробрасывается и в повторы
+            # за битыми tool-call-ами (_run_turn_with_corrections держит options).
+            agent = await self.create_agent(
+                agent_key,
+                context_path,
+                model_override=model_override,
+                # Manual всегда главнее: замороженная цепочка — только для Auto.
+                chain_override=chain_override if model_override is None else None,
+            )
             self._report_skipped_models(observer, getattr(agent, "_grid_skipped_models", None))
             agent_config = self.config.get_agent(agent_key)
             agent_input = (
@@ -1690,6 +1727,13 @@ class TurnRunner:
                 # The turn is a run of its own: a task its model claims belongs
                 # to it, and is settled when the turn ends (core.tracker_lifecycle).
                 run_id=new_run_id("turn"),
+                # Предпочтение orchestrate чата: наследует и вложенный orchestrate.
+                orchestrate_model_override=orchestrate_override,
+                # Снимок generic tool_settings хода (тот же снимок, что очередь).
+                tool_overrides={
+                    k: (dict(v) if isinstance(v, dict) else v)
+                    for k, v in (tool_overrides or {}).items()
+                },
             )
             # Keep the tasks this turn claims live through a long model run;
             # the finally stops it before settling them.

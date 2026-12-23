@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Callable, Iterable, Optional, Sequence
 
-from core.action_policy import is_policy_block
+from core.action_policy import is_policy_block, policy_block_payload
 from core.context import is_tool_result
 from core.interruption import COMPACTED_TYPE, CONTINUATION_TYPE, INTERRUPTED_TYPE
 from core.run_stream import (
@@ -1006,6 +1006,76 @@ _POLICY_SOURCES = {
     "no_answer": "no answer in time",
 }
 
+#: Terminal policy refusals: events with these rules close a call, and the
+#: trace still has to say why (rule=review_timeout is "Not answered", not
+#: just an empty error row).
+_TERMINAL_POLICY_LABELS = {
+    "review_timeout": "Not answered",
+    "declined": "Declined by you",
+    "policy_review": "Policy: review",
+    "policy_unavailable": "Policy unavailable",
+    "policy_filter": "Blocked by filter",
+    "run_stopped": "Run stopped",
+    "invalid_call": "Invalid call",
+    "missing_trusted_task": "Missing trusted task",
+    "action_size_limit": "Action too large",
+    "attempt_limit": "Attempt limit",
+    "turn_attempt_limit": "Turn attempt limit",
+    "delegation_depth": "Delegation depth",
+    "mcp_effect_not_configured": "Effect not configured",
+}
+
+
+def _terminal_policy_label(rule: str, source: str, decision: str) -> str:
+    """The short badge text for a refused call, by rule and source."""
+    if rule == "review_timeout" or source == "no_answer":
+        return "Not answered"
+    if source == "user" and decision != "allow":
+        return "Declined by you"
+    if source == "filter" and rule == "policy_filter":
+        return "Blocked by filter"
+    return _TERMINAL_POLICY_LABELS.get(rule, "Policy: deny" if decision == "deny" else "Policy unavailable")
+
+
+def _terminal_policy_badge(
+    tool: str,
+    rule: str,
+    decision: str,
+    *,
+    source: str = "",
+    reasons: Any = None,
+    filter_name: Any = None,
+) -> dict[str, Any]:
+    """Badge fields for a terminal refusal (no approval buttons on it)."""
+    if rule == "policy_unavailable":
+        decision = "unavailable"
+    tone = "warning" if rule == "policy_review" else "critical"
+    title_parts = [tool or "tool"]
+    if filter_name:
+        title_parts.append(f"filter: {filter_name}")
+    if rule:
+        title_parts.append(f"rule: {rule}")
+    if source:
+        title_parts.append(_POLICY_SOURCES.get(source, source))
+    if isinstance(reasons, list) and reasons:
+        title_parts.append(", ".join(str(reason) for reason in reasons))
+    policy: dict[str, Any] = {
+        "decision": decision,
+        "label": _terminal_policy_label(rule, source, decision),
+        "title": " · ".join(title_parts),
+        "rule": rule,
+    }
+    return {"tone": tone, "policy": policy}
+
+
+def _blocked_result_badge(tool: str, payload: Optional[dict]) -> Optional[dict[str, Any]]:
+    """Badge for a blocked tool result when no policy event reached the row."""
+    if not isinstance(payload, dict) or payload.get("status") != "blocked":
+        return None
+    rule = str(payload.get("rule") or "policy_block")
+    decision = "unavailable" if rule == "policy_unavailable" else "deny"
+    return _terminal_policy_badge(tool, rule, decision)
+
 
 class WebStreamObserver:
     """Feed a :class:`TraceRecorder` and an answer-token sink from one stream."""
@@ -1102,6 +1172,11 @@ class WebStreamObserver:
         # The model the turn started on: the ``from`` of its answer's chip when
         # the answer came from another key.
         self._first_model_key: Optional[str] = None
+        # Фактическая атрибуция потока хода (провайдер/метка ключа/усилие):
+        # пишется там же, где _model_key, читается снимком ответа.
+        self._model_provider: str = ""
+        self._model_label: str = ""
+        self._model_effort: Optional[str] = None
         # A nested view (``nested``) narrates a sub-agent: its model is never
         # the answer's, so it names no chip and keeps no answer model of its
         # own - it reads the turn's.
@@ -1109,6 +1184,9 @@ class WebStreamObserver:
         self._answer_view = self
         # Rows of tools the host ran itself (auto_run_tools, init_tools), oldest first per tool.
         self._host_calls: dict[str, deque[Step]] = {}
+        # The same rows by call id: a policy verdict for one init_tool must
+        # land on its own row, not on a same-named call beside it.
+        self._host_calls_by_id: dict[str, Step] = {}
 
     @property
     def policy_blocks(self) -> int:
@@ -1325,6 +1403,8 @@ class WebStreamObserver:
         child._pending_by_call = self._pending_by_call
         child._pending_policies = self._pending_policies
         child._tool_names = self._tool_names
+        child._host_calls = self._host_calls
+        child._host_calls_by_id = self._host_calls_by_id
         child._held = self._held
         child._plan = self._plan
         child._plan_calls = self._plan_calls
@@ -1439,7 +1519,9 @@ class WebStreamObserver:
         A call held for the user carries its approval id, so the row offers
         Allow and Decline; the gate's next event for the call replaces it.
         """
-        if event.get("rule") != "policy_check":
+        rule = str(event.get("rule") or "")
+        if rule != "policy_check":
+            self._attach_terminal_policy_event(event, rule)
             return
         decision = str(event.get("decision") or "unavailable")
         if decision not in {"allow", "review", "deny", "unavailable"}:
@@ -1523,6 +1605,46 @@ class WebStreamObserver:
             return
         self._recorder.update(step, **badge)
 
+    def _attach_terminal_policy_event(self, event: dict[str, Any], rule: str) -> None:
+        """Show why a call was finally refused (review_timeout, declined…).
+
+        The gate's ``_deny`` closes the call: the badge carries the rule and
+        no approval id. It is bound only by the call id (or, without one, to
+        an already running row of that tool); a terminal refusal is never
+        queued for a later call of the same tool.
+        """
+        decision = str(event.get("decision") or "deny")
+        if decision not in {"deny", "unavailable"}:
+            return
+        badge = _terminal_policy_badge(
+            str(event.get("tool") or ""),
+            rule,
+            decision,
+            source=str(event.get("source") or ""),
+            reasons=event.get("reasons"),
+            filter_name=event.get("filter"),
+        )
+        tool = str(event.get("tool") or "")
+        call_id = event.get("call_id")
+        if isinstance(call_id, str) and call_id:
+            step = self._calls_by_id.get(call_id)
+            if step is None:
+                self._pending_by_call[call_id] = badge
+            else:
+                self._recorder.update(step, **badge)
+            return
+        step = next(
+            (
+                candidate
+                for candidate in self._calls_in_order
+                if candidate.status is StepStatus.RUNNING
+                and self._tool_names.get(candidate.id) == tool
+            ),
+            None,
+        )
+        if step is not None:
+            self._recorder.update(step, **badge)
+
     # -- tools the host runs (auto_run_tools, init_tools) -------------------
     def tool_call_started(
         self, agent_key: Optional[str], tool_name: str, arguments: Any = None,
@@ -1548,6 +1670,12 @@ class WebStreamObserver:
             input_payload=normalize_payload(arguments, role="input", tool=name),
         )
         self._host_calls.setdefault(name, deque()).append(step)
+        # The id lets a policy verdict for this exact host call reach this row
+        # even while a same-named model call runs next to it.
+        self._tool_names[step.id] = name
+        if call_id:
+            self._host_calls_by_id[call_id] = step
+            self._calls_by_id[call_id] = step
 
     def tool_call_finished(
         self, agent_key: Optional[str], tool_name: Optional[str], output: Any = "",
@@ -1556,7 +1684,20 @@ class WebStreamObserver:
         """Close that row; a failure or a policy refusal is shown as an error."""
         name = str(tool_name or "tool")
         waiting = self._host_calls.get(name)
-        step = waiting.popleft() if waiting else None
+        # A call identified by its own id closes its own row; the name FIFO is
+        # only the fallback for callers that predate ids (parallel init_tools
+        # of two executors use the same tool name with different arguments).
+        step = None
+        if call_id:
+            step = self._host_calls_by_id.pop(call_id, None)
+            self._calls_by_id.pop(call_id, None)
+            if step is not None and waiting:
+                for index, item in enumerate(waiting):
+                    if item is step:
+                        del waiting[index]
+                        break
+        if step is None and waiting:
+            step = waiting.popleft()
         text = output if isinstance(output, str) else str(output if output is not None else "")
         blocked = is_policy_block(text)
         payload = normalize_payload(output, tool=name)
@@ -1564,8 +1705,23 @@ class WebStreamObserver:
         # memory tool's soft `{"error": ...}`) is an error even without a prefix.
         failed = blocked or bool(payload.get("is_error")) or text.lstrip().startswith(("❌", "Error", "error:"))
         status = StepStatus.ERROR if failed else StepStatus.DONE
-        if blocked:
+        # A terminal policy event may already have counted this refusal; a
+        # blocked result without one is counted here so the held badge stays
+        # one per call.
+        already_refused = bool(
+            step is not None and isinstance(step.policy, dict)
+            and step.policy.get("decision") in {"deny", "unavailable"}
+            and not step.policy.get("awaiting")
+        )
+        if blocked and not already_refused:
             self._held[0] += 1
+        badge: dict[str, Any] = {}
+        if blocked and step is not None:
+            # Even if the policy event was missed, the refusal payload keeps
+            # the rule (review_timeout, declined…) and the row must show it.
+            found = _blocked_result_badge(name, policy_block_payload(text))
+            if found is not None:
+                badge = found
         # The typed payload already carries this text: keep it once.
         raw = output if isinstance(output, str) else ""
         body = "" if redundant_with_payload(raw, payload) else summarize(output)
@@ -1573,9 +1729,12 @@ class WebStreamObserver:
             self._recorder.note(
                 StepKind.TOOL, tool_title(name, None) or name, tool=name, body=body,
                 result_payload=payload, status=status, parent_id=self._parent_id,
+                **badge,
             )
             return
-        self._recorder.close(step, body=body, result_payload=payload, status=status)
+        if call_id:
+            self._tool_names.pop(step.id, None)
+        self._recorder.close(step, body=body, result_payload=payload, status=status, **badge)
 
     def _note_failures(self, failures: Sequence[Any], *, same_model: bool) -> None:
         """Show the failed attempts of this turn as one warn step.
@@ -1624,7 +1783,11 @@ class WebStreamObserver:
         from agents import RawResponsesStreamEvent, RunItemStreamEvent
 
         try:
-            from core.fallback_model import selected_model_key, take_selected_model_failures
+            from core.fallback_model import (
+                selected_model_info,
+                selected_model_key,
+                take_selected_model_failures,
+            )
 
             model_key = selected_model_key()
             # Drain on every event: a failed key of the model that is
@@ -1646,13 +1809,27 @@ class WebStreamObserver:
                 and isinstance(event, RawResponsesStreamEvent)
             ):
                 previous = self._model_key
+                info = selected_model_info() or {}
                 if self._first_model_key is None:
                     self._first_model_key = model_key
                 self._model_key = model_key
+                self._model_provider = info.get("provider") or ""
+                self._model_label = info.get("label") or ""
+                # Усилие — этого кандидата: поток без усилия его не наследует.
+                self._model_effort = info.get("effort") or None
                 if self._emit_event is not None and previous != model_key:
                     # ``from`` is the model the turn started on, or the one that
                     # failed this request: the page shows a switch, not a label.
-                    self._emit_event({"type": "model", "key": model_key, "from": previous})
+                    # provider/label/effort — только когда поток их назвал:
+                    # голый ключ кадра не меняет.
+                    frame: dict[str, Any] = {"type": "model", "key": model_key, "from": previous}
+                    if self._model_provider:
+                        frame["provider"] = self._model_provider
+                    if self._model_label:
+                        frame["label"] = self._model_label
+                    if self._model_effort:
+                        frame["effort"] = self._model_effort
+                    self._emit_event(frame)
             if isinstance(event, RawResponsesStreamEvent):
                 return self._on_raw_event(event, agent_key)
             if isinstance(event, RunItemStreamEvent):
@@ -1667,13 +1844,22 @@ class WebStreamObserver:
         ``{"key", "from"}``: the model of the turn's own stream, and the one
         it started on when the answer came from another key. None before the
         turn's stream named a model. A nested view answers for its turn.
+        Фактическая атрибуция добавляется только когда поток её назвал
+        (``provider``/``label``/``effort``), как в живом model-кадре.
         """
         view = self._answer_view
         key = view._model_key
         if key is None:
             return None
         origin = view._first_model_key
-        return {"key": key, "from": origin if origin != key else None}
+        answer: dict[str, Any] = {"key": key, "from": origin if origin != key else None}
+        if view._model_provider:
+            answer["provider"] = view._model_provider
+        if view._model_label:
+            answer["label"] = view._model_label
+        if view._model_effort:
+            answer["effort"] = view._model_effort
+        return answer
 
     # -- tool calls being written -----------------------------------------
     def _writing_key(self, item_id: Any, data: Any) -> tuple:
@@ -1896,7 +2082,20 @@ class WebStreamObserver:
         badge = self._pending_by_call.pop(call_id, None) if call_id else None
         if badge is None:
             waiting = self._pending_policies.get(tool_name)
-            badge = waiting.popleft() if waiting else None
+            # A request for the user's approval names one call: applying it to
+            # another same-named call would offer dead Allow/Decline buttons.
+            while waiting:
+                candidate = waiting.popleft()
+                policy = candidate.get("policy") if isinstance(candidate, dict) else None
+                if isinstance(policy, dict) and policy.get("approval_id"):
+                    logger.debug(
+                        "dropping an unbound approval badge for %s (%s)",
+                        tool_name,
+                        policy.get("title"),
+                    )
+                    continue
+                badge = candidate
+                break
         if badge is not None:
             self._recorder.update(step, **badge)
         if call_id:
@@ -1932,6 +2131,10 @@ class WebStreamObserver:
             if result_payload.get("is_error")
             else StepStatus.DONE
         )
+        if step is not None and step.status is StepStatus.ERROR:
+            # An early failure (the executor could not be prepared) is final:
+            # the later tool output text must not turn the block green.
+            status = StepStatus.ERROR
         if step is None:
             # Output without a matching call (resumed run, auto-run tool): still
             # worth showing, just without a duration.

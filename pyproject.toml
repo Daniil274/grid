@@ -72,6 +72,11 @@ voice = [
     "numpy>=1.24.0",
     "soundfile>=0.12.1",
 ]
+# Ускорение dense-канала поиска по чатам (точный cosine по матрице векторов).
+# Необязательно: без numpy поиск работает, но dense-скан идёт на Python.
+search = [
+    "numpy>=1.26",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",

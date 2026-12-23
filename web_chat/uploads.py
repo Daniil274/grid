@@ -43,10 +43,16 @@ not act on a Windows host's paths (utils.confined_fs).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
+import json
 import os
 import re
+import secrets
 import stat
+import struct
 import unicodedata
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Optional
@@ -65,6 +71,586 @@ UPLOADS_DIR = "uploads"
 CHUNK = 1024 * 1024
 #: Multipart framing around the files, allowed on top of their bytes.
 OVERHEAD_BYTES = 64 * 1024
+
+# ---------------------------------------------------------------------------
+# Граница открытого текста
+#
+# Живой workspace (включая ``uploads/``) остаётся plaintext-by-design: его
+# читают и пишут инструменты агентов, а маршрут скачивания отдаёт байты файла
+# как есть. Шифровать его «прозрачно» нельзя, не сломав агентов.
+#
+# Холодные/архивные копии (вне живого workspace) создаются только явным
+# opt-in вызовом через :class:`ChunkedBlobCodec` / :class:`ColdBlobStore`:
+# chunked AEAD (GRC2 на каждый chunk) + самодостаточный зашифрованный
+# manifest с AAD-привязкой к blob_id, store_type, индексу и ревизии chunk.
+#
+# Adapter API для внешних композиций (space._to_trash, web_chat.export и т.п.):
+#   codec = EnvelopeCodec(keyring, user_id=..., scope="store")
+#   cold = ColdBlobStore(cold_dir, codec, store_type=StoreType.UPLOADS)
+#   cold.put_file("trash/<kind>/<name>", archive_path)   # только ciphertext
+#   cold.get_file("trash/<kind>/<name>", restore_path)
+#   cleanup_stale_parts(cold_dir, older_than=ttl)        # уборка .part/.tmp
+# Для checkpoint-архивов — Checkpoints.export_archive/open_archive(codec=...).
+# ---------------------------------------------------------------------------
+
+#: Магия и версия контейнера chunked-blob.
+BLOB_MAGIC = b"GRB1"
+BLOB_VERSION = 1
+#: Заголовок: magic (4) | version (1) | flags (1) | reserved (2).
+BLOB_HEADER = struct.Struct(">4sBBH")
+BLOB_HEADER_BYTES = BLOB_HEADER.size
+#: Хвост: длина зашифрованного manifest (u32 BE).
+BLOB_FOOTER_BYTES = 4
+BLOB_DEFAULT_CHUNK = 1024 * 1024
+BLOB_MAX_CHUNK = 64 * 1024 * 1024
+BLOB_MAX_CHUNKS = 1_000_000
+BLOB_FORMAT = "grid-chunked-blob"
+BLOB_MANIFEST_RECORD = "manifest"
+BLOB_MANIFEST_FIELD = "manifest"
+BLOB_CHUNK_FIELD = "chunk"
+BLOB_PART_SUFFIX = ".part"
+BLOB_TMP_SUFFIX = ".tmp"
+
+
+class BlobError(ValueError):
+    """Повреждённый или недопустимый защищённый blob; без утечки plaintext."""
+
+
+def _blob_temp_path(destination: Path) -> Path:
+    """Скрытое имя ``.part`` рядом с *destination* для атомарной записи."""
+    return destination.parent / f".{destination.name}.{uuid.uuid4().hex}{BLOB_PART_SUFFIX}"
+
+
+def _fsync_directory(path: Path) -> None:
+    """Сделать rename/создание имени в каталоге *path* durable (best effort)."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def cleanup_stale_parts(
+    directory: Path, *, older_than: float = 0.0, now: Optional[float] = None
+) -> int:
+    """Убрать ``*.part``/``*.tmp``, оставшиеся от прерванных записей.
+
+    *older_than*: 0 — удалить все подходящие файлы, иначе только старше
+    указанного возраста в секундах. Симлинки и каталоги не трогаются.
+    Возвращает число удалённых файлов.
+    """
+    import time as _time
+
+    directory = Path(directory)
+    current = _time.time() if now is None else float(now)
+    removed = 0
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return 0
+    for entry in entries:
+        name = entry.name
+        if not name.endswith((BLOB_PART_SUFFIX, BLOB_TMP_SUFFIX)):
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            continue
+        if older_than > 0 and current - info.st_mtime < older_than:
+            continue
+        try:
+            os.unlink(entry.path)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+class ChunkedBlobCodec:
+    """Chunked AEAD-кодек холодных блобов поверх :class:`EnvelopeCodec`.
+
+    Формат самодостаточен и не требует внешнего ledger:
+
+        [8B header][chunk_0 GRC2]...[chunk_{n-1} GRC2][manifest GRC2][u32 len]
+
+    * каждый chunk — отдельный GRC2-конверт с ``scope_id=blob_id``,
+      ``record_id=f"chunk:{index}"``, ``field="chunk"`` и уникальной ``rev``
+      контейнера (случайная база | index, не переиспользуется при повторной
+      записи того же blob_id); привязку индекса держит ``record_id``;
+      перестановка/дублирование/подмена chunk ломают AAD-привязку;
+    * manifest зашифрован тем же кодеком (``record_id="manifest"``,
+      ``field="manifest"``, уникальная ``rev``) и содержит размер chunk, число chunk, полный
+      размер, sha256 plaintext и таблицу ``offset/length``;
+    * ``seal_file``/``open_file`` пишут только во временный ``.part`` с
+      последующим ``os.replace`` и fsync каталога; при сбое временный файл
+      удаляется.
+
+    Это opt-in для архивных копий. Живой workspace не шифруется.
+    """
+
+    def __init__(
+        self,
+        codec: Any,
+        *,
+        store_type: int,
+        chunk_size: int = BLOB_DEFAULT_CHUNK,
+        max_chunks: int = BLOB_MAX_CHUNKS,
+    ) -> None:
+        if not hasattr(codec, "seal") or not hasattr(codec, "open"):
+            raise TypeError("codec must provide seal() and open() (EnvelopeCodec)")
+        if isinstance(store_type, bool) or not isinstance(store_type, int) or not (1 <= store_type <= 255):
+            raise ValueError("store_type must be an integer in 1..255")
+        self.codec = codec
+        self.store_type = store_type
+        self.chunk_size = self._check_chunk_size(chunk_size)
+        self.max_chunks = int(max_chunks)
+        if self.max_chunks <= 0:
+            raise ValueError("max_chunks must be positive")
+
+    @staticmethod
+    def _check_chunk_size(chunk_size: Optional[int]) -> int:
+        if chunk_size is None:
+            return BLOB_DEFAULT_CHUNK
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int):
+            raise ValueError("chunk_size must be an integer")
+        if not (1 <= chunk_size <= BLOB_MAX_CHUNK):
+            raise ValueError(f"chunk_size must be in 1..{BLOB_MAX_CHUNK}")
+        return chunk_size
+
+    @staticmethod
+    def _check_blob_id(blob_id: Any) -> str:
+        if not isinstance(blob_id, str) or not blob_id or "\0" in blob_id:
+            raise ValueError("blob_id must be a non-empty string without NUL")
+        if len(blob_id) > 512:
+            raise ValueError("blob_id is too long")
+        return blob_id
+
+    @staticmethod
+    def _fresh_rev(low: int = 0) -> int:
+        """Уникальная rev: случайная 31-битная база контейнера | low.
+
+        Повторный seal того же blob_id/индекса получает другую ревизию, поэтому
+        одноразовый ключ записи (MK выводится из rev) не переиспользуется.
+        """
+        return (secrets.randbits(31) << 32) | (int(low) & 0xFFFFFFFF)
+
+    # -- отдельные записи (также используются chunked uploads) ----------------
+    def seal_chunk(
+        self, blob_id: str, index: int, data: bytes, *, rev: Optional[int] = None
+    ) -> bytes:
+        """Зашифровать один chunk с привязкой к blob_id и индексу."""
+        blob_id = self._check_blob_id(blob_id)
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ValueError("chunk index must be a non-negative integer")
+        if index >= self.max_chunks:
+            raise BlobError("too many chunks")
+        return self.codec.seal(
+            store_type=self.store_type,
+            scope_id=blob_id,
+            record_id=f"chunk:{index}",
+            field=BLOB_CHUNK_FIELD,
+            plaintext=bytes(data),
+            rev=self._fresh_rev(index) if rev is None else rev,
+        )
+
+    def open_chunk(self, blob_id: str, index: int, blob: bytes) -> bytes:
+        """Расшифровать chunk и проверить его привязку/порядковый номер."""
+        blob_id = self._check_blob_id(blob_id)
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ValueError("chunk index must be a non-negative integer")
+        return self.codec.open(
+            blob,
+            store_type=self.store_type,
+            scope_id=blob_id,
+            record_id=f"chunk:{index}",
+            field=BLOB_CHUNK_FIELD,
+        )
+
+    def seal_manifest(
+        self, blob_id: str, raw: bytes, *, rev: Optional[int] = None
+    ) -> bytes:
+        """Зашифровать manifest (привязан к blob_id и store_type)."""
+        blob_id = self._check_blob_id(blob_id)
+        return self.codec.seal(
+            store_type=self.store_type,
+            scope_id=blob_id,
+            record_id=BLOB_MANIFEST_RECORD,
+            field=BLOB_MANIFEST_FIELD,
+            plaintext=bytes(raw),
+            rev=self._fresh_rev(0xFFFFFFFF) if rev is None else rev,
+        )
+
+    def open_manifest(self, blob_id: str, blob: bytes) -> bytes:
+        """Расшифровать manifest и проверить привязку."""
+        blob_id = self._check_blob_id(blob_id)
+        return self.codec.open(
+            blob,
+            store_type=self.store_type,
+            scope_id=blob_id,
+            record_id=BLOB_MANIFEST_RECORD,
+            field=BLOB_MANIFEST_FIELD,
+        )
+
+    # -- запись/чтение --------------------------------------------------------
+    def _seal_into(self, out: Any, reader: Any, blob_id: str, chunk_size: int) -> dict[str, Any]:
+        out.write(BLOB_HEADER.pack(BLOB_MAGIC, BLOB_VERSION, 0, 0))
+        offset = BLOB_HEADER_BYTES
+        digest = hashlib.sha256()
+        chunks: list[dict[str, int]] = []
+        total = 0
+        index = 0
+        # Одна случайная база ревизий на контейнер: повторная запись того же
+        # blob_id не переиспользует MK ни для одного chunk/manifest.
+        rev_base = secrets.randbits(31) << 32
+        while True:
+            piece = reader.read(chunk_size)
+            if not piece:
+                break
+            if index >= self.max_chunks:
+                raise BlobError("too many chunks")
+            envelope = self.seal_chunk(
+                blob_id, index, piece, rev=rev_base | (index & 0xFFFFFFFF)
+            )
+            out.write(envelope)
+            chunks.append({"index": index, "offset": offset, "length": len(envelope)})
+            offset += len(envelope)
+            total += len(piece)
+            digest.update(piece)
+            index += 1
+        manifest = {
+            "format": BLOB_FORMAT,
+            "version": BLOB_VERSION,
+            "blob_id": blob_id,
+            "store_type": self.store_type,
+            "chunk_size": chunk_size,
+            "chunk_count": len(chunks),
+            "plaintext_size": total,
+            "plaintext_sha256": digest.hexdigest(),
+            "chunks": chunks,
+        }
+        raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        sealed = self.seal_manifest(blob_id, raw, rev=rev_base | 0xFFFFFFFF)
+        out.write(sealed)
+        out.write(struct.pack(">I", len(sealed)))
+        return {
+            **manifest,
+            "manifest_offset": offset,
+            "manifest_length": len(sealed),
+            "file_size": offset + len(sealed) + BLOB_FOOTER_BYTES,
+        }
+
+    def seal_file(
+        self, source: Path, destination: Path, *, blob_id: str, chunk_size: Optional[int] = None
+    ) -> dict[str, Any]:
+        """Зашифровать файл *source* в *destination* атомарно (``.part`` -> rename)."""
+        blob_id = self._check_blob_id(blob_id)
+        size = self._check_chunk_size(chunk_size if chunk_size is not None else self.chunk_size)
+        source = Path(source)
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temp = _blob_temp_path(destination)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(temp, flags, 0o600)
+        try:
+            try:
+                out = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with out:
+                with open(source, "rb") as reader:
+                    summary = self._seal_into(out, reader, blob_id, size)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, destination)
+            _fsync_directory(destination.parent)
+            return summary
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+
+    def seal_bytes(self, data: bytes, *, blob_id: str, chunk_size: Optional[int] = None) -> bytes:
+        """Зашифровать байты в самодостаточный контейнер (для небольших копий)."""
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("data must be bytes")
+        blob_id = self._check_blob_id(blob_id)
+        size = self._check_chunk_size(chunk_size if chunk_size is not None else self.chunk_size)
+        out = io.BytesIO()
+        self._seal_into(out, io.BytesIO(bytes(data)), blob_id, size)
+        return out.getvalue()
+
+    def _read_container(self, f: Any, blob_id: str) -> dict[str, Any]:
+        f.seek(0, io.SEEK_END)
+        size = f.tell()
+        if size < BLOB_HEADER_BYTES + BLOB_FOOTER_BYTES:
+            raise BlobError("blob is truncated")
+        f.seek(0)
+        head = f.read(BLOB_HEADER_BYTES)
+        if len(head) != BLOB_HEADER_BYTES:
+            raise BlobError("blob header is truncated")
+        magic, version, flags, reserved = BLOB_HEADER.unpack(head)
+        if magic != BLOB_MAGIC:
+            raise BlobError("unknown blob magic")
+        if version != BLOB_VERSION:
+            raise BlobError("unsupported blob version")
+        if flags != 0 or reserved != 0:
+            raise BlobError("unsupported blob flags")
+        f.seek(size - BLOB_FOOTER_BYTES)
+        raw_len = f.read(BLOB_FOOTER_BYTES)
+        if len(raw_len) != BLOB_FOOTER_BYTES:
+            raise BlobError("blob footer is truncated")
+        manifest_len = struct.unpack(">I", raw_len)[0]
+        if manifest_len <= 0 or manifest_len > size - BLOB_HEADER_BYTES - BLOB_FOOTER_BYTES:
+            raise BlobError("invalid manifest length")
+        manifest_offset = size - BLOB_FOOTER_BYTES - manifest_len
+        if manifest_offset < BLOB_HEADER_BYTES:
+            raise BlobError("manifest overlaps blob header")
+        f.seek(manifest_offset)
+        sealed = f.read(manifest_len)
+        if len(sealed) != manifest_len:
+            raise BlobError("manifest is truncated")
+        raw = self.open_manifest(blob_id, sealed)
+        try:
+            manifest = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise BlobError("invalid blob manifest") from None
+        if not isinstance(manifest, dict):
+            raise BlobError("invalid blob manifest")
+        self._validate_manifest(manifest, blob_id, manifest_offset)
+        return manifest
+
+    def _validate_manifest(self, manifest: dict[str, Any], blob_id: str, manifest_offset: int) -> None:
+        if manifest.get("format") != BLOB_FORMAT or manifest.get("version") != BLOB_VERSION:
+            raise BlobError("unsupported manifest format")
+        if manifest.get("blob_id") != blob_id:
+            raise BlobError("manifest blob_id mismatch")
+        if manifest.get("store_type") != self.store_type:
+            raise BlobError("manifest store_type mismatch")
+        chunk_size = manifest.get("chunk_size")
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not (
+            1 <= chunk_size <= BLOB_MAX_CHUNK
+        ):
+            raise BlobError("invalid manifest chunk_size")
+        total = manifest.get("plaintext_size")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise BlobError("invalid manifest plaintext_size")
+        digest = manifest.get("plaintext_sha256")
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise BlobError("invalid manifest digest")
+        try:
+            int(digest, 16)
+        except ValueError:
+            raise BlobError("invalid manifest digest") from None
+        chunks = manifest.get("chunks")
+        count = manifest.get("chunk_count")
+        if not isinstance(chunks, list) or isinstance(count, bool) or not isinstance(count, int):
+            raise BlobError("invalid manifest chunk table")
+        expected_count = (total + chunk_size - 1) // chunk_size if total else 0
+        if count != expected_count or len(chunks) != count:
+            raise BlobError("manifest chunk count mismatch")
+        cursor = BLOB_HEADER_BYTES
+        for expected_index, entry in enumerate(chunks):
+            if not isinstance(entry, dict):
+                raise BlobError("invalid manifest chunk entry")
+            if entry.get("index") != expected_index:
+                raise BlobError("manifest chunk order mismatch")
+            offset = entry.get("offset")
+            length = entry.get("length")
+            if (
+                isinstance(offset, bool)
+                or not isinstance(offset, int)
+                or isinstance(length, bool)
+                or not isinstance(length, int)
+                or offset != cursor
+                or length <= 0
+            ):
+                raise BlobError("manifest chunk layout mismatch")
+            cursor += length
+        if cursor != manifest_offset:
+            raise BlobError("manifest offset mismatch")
+
+    def _decrypt_into(self, f: Any, manifest: dict[str, Any], blob_id: str, sink: Any) -> None:
+        chunk_size = manifest["chunk_size"]
+        total = manifest["plaintext_size"]
+        digest = hashlib.sha256()
+        written = 0
+        for entry in manifest["chunks"]:
+            index = entry["index"]
+            f.seek(entry["offset"])
+            blob = f.read(entry["length"])
+            if len(blob) != entry["length"]:
+                raise BlobError("blob chunk is truncated")
+            plain = self.open_chunk(blob_id, index, blob)
+            expected = min(chunk_size, total - index * chunk_size)
+            if len(plain) != expected:
+                raise BlobError("blob chunk length mismatch")
+            digest.update(plain)
+            written += len(plain)
+            if sink is not None:
+                sink.write(plain)
+        if written != total or digest.hexdigest() != manifest["plaintext_sha256"]:
+            raise BlobError("blob digest mismatch")
+
+    def open_file(
+        self, source: Path, destination: Optional[Path] = None, *, blob_id: str
+    ) -> dict[str, Any]:
+        """Проверить и расшифровать blob.
+
+        Если *destination* задан, plaintext пишется атомарно (``.part`` ->
+        rename); при любом сбое временный файл удаляется и цель не появляется.
+        """
+        blob_id = self._check_blob_id(blob_id)
+        source = Path(source)
+        with open(source, "rb") as f:
+            manifest = self._read_container(f, blob_id)
+            if destination is None:
+                self._decrypt_into(f, manifest, blob_id, None)
+                return manifest
+            destination = Path(destination)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temp = _blob_temp_path(destination)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(temp, flags, 0o600)
+            try:
+                try:
+                    out = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with out:
+                    self._decrypt_into(f, manifest, blob_id, out)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(temp, destination)
+                _fsync_directory(destination.parent)
+                return manifest
+            except BaseException:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+                raise
+
+    def open_bytes(self, blob: bytes, *, blob_id: str) -> bytes:
+        """Расшифровать контейнер из памяти."""
+        if not isinstance(blob, (bytes, bytearray, memoryview)):
+            raise TypeError("blob must be bytes")
+        blob_id = self._check_blob_id(blob_id)
+        f = io.BytesIO(bytes(blob))
+        manifest = self._read_container(f, blob_id)
+        out = io.BytesIO()
+        self._decrypt_into(f, manifest, blob_id, out)
+        return out.getvalue()
+
+    def manifest_of(self, source: Path, *, blob_id: str) -> dict[str, Any]:
+        """Прочитать и проверить зашифрованный manifest без расшифровки chunk."""
+        blob_id = self._check_blob_id(blob_id)
+        with open(Path(source), "rb") as f:
+            return self._read_container(f, blob_id)
+
+
+class ColdBlobStore:
+    """Opt-in хранилище холодных блобов вне живого workspace.
+
+    Имя файла — ``sha256(blob_id).blob``; сам ``blob_id`` лежит внутри
+    зашифрованного manifest. Plaintext-дублей (включая data-URL) здесь не
+    создаётся: только ciphertext-контейнеры.
+    """
+
+    def __init__(
+        self,
+        directory: Path,
+        codec: Any,
+        *,
+        store_type: Optional[int] = None,
+        chunk_size: int = BLOB_DEFAULT_CHUNK,
+    ) -> None:
+        from core.crypto import StoreType
+
+        self.directory = Path(directory)
+        if isinstance(codec, ChunkedBlobCodec):
+            self.blob_codec = codec
+        else:
+            self.blob_codec = ChunkedBlobCodec(
+                codec,
+                store_type=StoreType.UPLOADS if store_type is None else store_type,
+                chunk_size=chunk_size,
+            )
+
+    def path_for(self, blob_id: str) -> Path:
+        blob_id = ChunkedBlobCodec._check_blob_id(blob_id)
+        return self.directory / (hashlib.sha256(blob_id.encode("utf-8")).hexdigest() + ".blob")
+
+    def put_bytes(self, blob_id: str, data: bytes) -> Path:
+        """Атомарно положить зашифрованный blob из памяти."""
+        destination = self.path_for(blob_id)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        container = self.blob_codec.seal_bytes(data, blob_id=blob_id)
+        temp = _blob_temp_path(destination)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(temp, flags, 0o600)
+        try:
+            try:
+                out = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with out:
+                out.write(container)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, destination)
+            _fsync_directory(destination.parent)
+            return destination
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+
+    def put_file(self, blob_id: str, source: Path) -> Path:
+        """Атомарно зашифровать файл *source* в холодное хранилище."""
+        destination = self.path_for(blob_id)
+        self.blob_codec.seal_file(Path(source), destination, blob_id=blob_id)
+        return destination
+
+    def get_bytes(self, blob_id: str) -> bytes:
+        """Прочитать и расшифровать blob из памяти."""
+        source = self.path_for(blob_id)
+        with open(source, "rb") as f:
+            manifest = self.blob_codec._read_container(f, blob_id)
+            out = io.BytesIO()
+            self.blob_codec._decrypt_into(f, manifest, blob_id, out)
+            return out.getvalue()
+
+    def get_file(self, blob_id: str, destination: Path) -> dict[str, Any]:
+        """Расшифровать blob атомарно в *destination*."""
+        return self.blob_codec.open_file(self.path_for(blob_id), Path(destination), blob_id=blob_id)
+
+    def exists(self, blob_id: str) -> bool:
+        return self.path_for(blob_id).is_file()
+
+    def delete(self, blob_id: str) -> None:
+        try:
+            self.path_for(blob_id).unlink()
+        except FileNotFoundError:
+            pass
+
+    def cleanup(self, *, older_than: float = 0.0) -> int:
+        """Убрать оставшиеся ``.part``/``.tmp`` этого хранилища."""
+        return cleanup_stale_parts(self.directory, older_than=older_than)
 
 
 #: Raster image magic bytes we are willing to serve inline, and their types.
@@ -335,7 +921,13 @@ def _free_name(existing: set[str], name: str) -> str:
 
 
 async def save_upload(
-    workspace: Path, upload: UploadFile, uploads: Uploads, *, max_bytes: int, quota_bytes: int
+    workspace: Path,
+    upload: UploadFile,
+    uploads: Uploads,
+    *,
+    max_bytes: int,
+    quota_bytes: int,
+    cold_store: Optional[ColdBlobStore] = None,
 ) -> dict[str, Any]:
     """Write one uploaded file into ``uploads/``; what it became.
 
@@ -368,13 +960,26 @@ async def save_upload(
             pass
         raise
     path = f"{uploads.prefix}/{name}" if uploads.prefix else name
-    return {
+    result: dict[str, Any] = {
         "path": path,
         "name": name,
         "bytes": written,
         "type": upload.content_type or "application/octet-stream",
         "url": download_url(path),
     }
+    if cold_store is not None:
+        # Opt-in архивная копия вне живого workspace: только шифртекст.
+        blob_id = f"workspace-upload/{path}"
+        try:
+            cold_store.put_file(blob_id, workspace / path)
+        except BaseException:
+            try:
+                uploads.unlink(name)
+            except OSError:
+                pass
+            raise
+        result["cold_blob"] = blob_id
+    return result
 
 
 def download_url(path: str) -> str:
@@ -477,7 +1082,11 @@ def locate(space: Any, context: Optional[str], path: Optional[str]) -> tuple[Pat
 
 
 def register_upload_routes(
-    api: APIRouter, current_space: Callable[..., Any], policy: Callable[[], Any]
+    api: APIRouter,
+    current_space: Callable[..., Any],
+    policy: Callable[[], Any],
+    *,
+    cold_store: Optional[ColdBlobStore] = None,
 ) -> None:
     # Serialize quota checks and filename allocation in each user's workspace.
     locks: dict[Path, asyncio.Lock] = {}
@@ -562,6 +1171,7 @@ def register_upload_routes(
                                     uploads,
                                     max_bytes=max_bytes,
                                     quota_bytes=limits.quota_mb * 1024 * 1024,
+                                    cold_store=cold_store,
                                 )
                             )
                     except BaseException:
@@ -572,6 +1182,8 @@ def register_upload_routes(
                                 uploads.unlink(item["name"])
                             except FileNotFoundError:
                                 pass
+                            if cold_store is not None and item.get("cold_blob"):
+                                cold_store.delete(item["cold_blob"])
                         raise
         except UploadError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None

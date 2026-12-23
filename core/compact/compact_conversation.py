@@ -156,7 +156,10 @@ async def _call_llm_for_summary(
         model=model,
         messages=api_messages,
         max_tokens=max_tokens,
-        temperature=0.0,
+        # No temperature: several providers (kimi-k3.x) accept only
+        # temperature=1 and reject 0.0 outright, which used to kill the
+        # summary candidate entirely. The provider default is fine for a
+        # summary, and chat-path models here set no temperature of their own.
     )
 
     return response.choices[0].message.content or ""

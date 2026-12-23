@@ -19,6 +19,7 @@ import { createActivityView } from "./activity.js";
 import { renderUiBlock } from "./ui-block.js";
 import { copyText, toast } from "./toast.js";
 import { paintAuthorBadge } from "./author.js";
+import { actualModel, finalModelText, modelChipTitle } from "./model-choice.js";
 
 // No assistant entry: an unnamed assistant replica is an unknown author,
 // never "Grid" (ui/author.js); user and system bubbles name their role.
@@ -185,6 +186,9 @@ function contextSize(tokens) {
  * @param {?{key: string, from: ?string}} [options.answerModel] assistant messages
  *   only: the model that answered the turn as the server stored it with the
  *   answer (`message.answer_model`), the chip the live "model" frames showed
+ * @param {?object} [options.modelSelection] assistant messages only: the stored
+ *   selection snapshot (`message.model_selection`): mode, requested/resolved key,
+ *   chain, skipped models, chosen key, provider/label and effort
  * @param {boolean} [options.childMessagesOutside] assistant messages only:
  *   draw a sub-agent's explicit public messages as prose outside its work
  *   block (the default) instead of as lines inside that block
@@ -196,7 +200,7 @@ export function createMessage({
   onRetry, onContinueInNewChat, onRestore, kind = null, compaction = null, context = null, images = [], messageId = null, versions = null,
   checkpoint = null, events = [], executionMode = "segmented", onExecutionModeToggle = null,
   ui = [], origin = null, onUiSave = null, onUiSubmit = null, contextTokens = null, readOnly = false,
-  answerModel = null, durationMs = null, childMessagesOutside = true, onChildMessagesOutsideToggle = null,
+  answerModel = null, modelSelection = null, durationMs = null, childMessagesOutside = true, onChildMessagesOutsideToggle = null,
 }) {
   if (kind === "continuation") return createContinuationMarker({ timestamp });
   if (kind === "compaction") return createCompactionMarker({ timestamp, compaction });
@@ -511,13 +515,25 @@ export function createMessage({
   // activity above cannot leave the closing text looking like theirs.
   // Painted only ever from the turn's own author, never from an event.
   const finalAuthorNode = isAssistant ? h("span.msg__author.msg__finalAuthor") : null;
+  // Подпись финала подписывает не только автора: рядом — фактическая модель
+  // этого хода (chosen из снимка/answer_model либо живой кадр), когда сервер
+  // её назвал. Автор остаётся отдельным бейджем: его текст не меняется.
+  const finalModelNode = isAssistant ? h("span.msg__finalModel") : null;
+  const finalSignNode = isAssistant ? h("div.msg__finalSign", {}, finalAuthorNode, finalModelNode) : null;
   // The signature shows only directly above an actual final text: while the
   // turn is still waiting (or the answer came back empty) there is no text
   // for it to sign, so it stays hidden instead of floating orphaned.
   let finalAuthorResolved = { name: "", key: "" };
+  let knownModel = null;
   const refreshFinalAuthor = () => {
     if (!finalAuthorNode) return;
     finalAuthorNode.hidden = !(finalAuthorResolved.name && text.trim());
+    if (finalModelNode) {
+      finalModelNode.textContent = finalModelText(knownModel);
+      finalModelNode.title = modelChipTitle(knownModel);
+      finalModelNode.hidden = !(knownModel && text.trim());
+    }
+    if (finalSignNode) finalSignNode.hidden = Boolean(finalAuthorNode.hidden && finalModelNode?.hidden);
   };
   if (finalAuthorNode) {
     finalAuthorResolved = paintAuthorBadge(finalAuthorNode, author || ROLE_LABEL[role] || "", authorKey);
@@ -537,21 +553,30 @@ export function createMessage({
   // one the chain fell back to (core.fallback_model). A switch is shown, not
   // hidden: the reader sees which model actually read their picture.
   const modelNode = h("span.msg__model", { hidden: true });
-  const setModel = (key, from = null) => {
-    const name = typeof key === "string" ? key.trim() : "";
-    const switched = Boolean(name && from && from !== name);
-    modelNode.hidden = !name;
-    modelNode.textContent = name;
-    modelNode.classList.toggle("is-switched", switched);
-    modelNode.title = !name
-      ? ""
-      : switched
-        ? `Answered by ${name} after ${from} could not take this request`
-        : `The model that answered this turn: ${name}`;
+  // Совместимость: setModel(key, from) — старый вызов; объект — живой кадр
+  // целиком (key/from/provider/label/effort), второй объект — снимок
+  // model_selection. Чип показывает ключ как раньше, детали — в заголовке.
+  const setModel = (keyOrModel, details = null) => {
+    let answer = null;
+    let selection = details && typeof details === "object" ? details : null;
+    if (typeof keyOrModel === "string") {
+      if (keyOrModel.trim()) {
+        answer = { key: keyOrModel.trim(), from: typeof details === "string" ? details : null };
+      }
+    } else if (keyOrModel && typeof keyOrModel === "object") {
+      answer = keyOrModel;
+      if (!selection) selection = keyOrModel;
+    }
+    knownModel = actualModel(answer, selection);
+    modelNode.hidden = !knownModel;
+    modelNode.textContent = knownModel?.key ?? "";
+    modelNode.classList.toggle("is-switched", Boolean(knownModel?.from));
+    modelNode.title = modelChipTitle(knownModel);
+    refreshFinalAuthor();
   };
   // A stored answer names its model again: a reload shows the chip the live
   // frames showed, a switch included.
-  if (answerModel?.key) setModel(answerModel.key, answerModel.from ?? null);
+  if (answerModel?.key || modelSelection) setModel(answerModel ?? null, modelSelection);
   // "‹ 2/3 ›": the versions of an edited message, each in its own branch.
   const switcher = h("span.msg__versions");
   let currentVersions = null;
@@ -605,7 +630,7 @@ export function createMessage({
     revisionLines,
     originLine,
     activity?.el,
-    finalAuthorNode,
+    finalSignNode,
     isAssistant ? null : gallery,
     isAssistant ? null : fileList,
     body,
@@ -727,7 +752,7 @@ export function createMessage({
       showCheckpoint(next);
     },
 
-    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens, answerModel: nextAnswerModel, author: nextAuthor, authorKey: nextAuthorKey, durationMs: nextDurationMs }) {
+    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens, answerModel: nextAnswerModel, modelSelection: nextModelSelection, author: nextAuthor, authorKey: nextAuthorKey, durationMs: nextDurationMs }) {
       storedId = nextId ?? storedId;
       // A block shown during the live turn could not reach the server yet;
       // now that the answer has an id its buttons and saves can work.
@@ -740,7 +765,7 @@ export function createMessage({
       // A reconnect redraws nothing twice: the activity view dedupes by step.
       if (nextEvents?.length) activity?.apply(nextEvents);
       if (nextContextTokens) setContextTokens(nextContextTokens);
-      if (nextAnswerModel?.key) setModel(nextAnswerModel.key, nextAnswerModel.from ?? null);
+      if (nextAnswerModel?.key || nextModelSelection) setModel(nextAnswerModel ?? null, nextModelSelection ?? null);
       // The stored total replaces the frozen page count of a settled turn.
       const storedDuration = knownDuration(nextDurationMs);
       if (storedDuration != null) finishTurnTimer(storedDuration);

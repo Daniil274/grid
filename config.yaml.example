@@ -42,7 +42,58 @@ settings:
     max_height: 1080  # Maximum height in pixels
     max_file_size_mb: 10  # Maximum file size in MB
     jpeg_quality: 85  # JPEG quality (1-100). 85 gives ~8k tokens, good for text
- 
+
+# Гибридный поиск по чатам в веб-интерфейсе (/user/grid).
+# Индекс производный: search.sqlite лежит в каталоге пользователя, его можно
+# удалить и перестроить. По умолчанию работает только лексический BM25 (FTS5);
+# dense-канал включается mode: hybrid и локальным (loopback) эмбеддером.
+search:
+  enabled: true
+  mode: "lexical"  # lexical | hybrid
+  embedding:
+    provider: null  # имя провайдера из providers: (только localhost/127.0.0.1/::1)
+    model: "local/multilingual-e5-small"
+    query_instruction: ""
+    dimensions: null
+    timeout_seconds: 0.4
+    batch_size: 32
+    max_chars: 4000
+    allow_external: false  # текст чатов наружу отправляется только явным opt-in
+  rerank:
+    enabled: false  # включать только после бенчмарка top-20 <= 500мс
+    provider: null
+    model: null
+    top_n: 20
+    timeout_seconds: 0.8
+  chunk_chars: 1200
+  chunk_max_chars: 1800
+  chunk_overlap: 0.15
+  max_message_chars: 32000
+  max_chunks_chat: 10000
+  max_chunks_user: 200000
+  index_max_mb: 256
+  max_dense_scan: 50000
+  dense_batch_size: 1024
+  dense_pure_max: 512
+  dense_min_similarity: 0.2
+  dense_only_min_similarity: 0.7
+  rate_burst: 10
+  rate_per_second: 5.0
+  rate_per_minute: 300
+  lexical_timeout_ms: 150
+  dense_timeout_ms: 400
+  rerank_timeout_ms: 800
+  query_timeout_ms: 1000
+  max_query_chars: 512
+  max_terms: 32
+  max_results: 50
+  max_offset: 200
+  snippet_chars: 320
+  query_cache_size: 256
+  query_cache_seconds: 300.0
+  debounce_seconds: 1.5
+  backfill_pause_seconds: 0.01
+
 # API Providers
 providers:
   # A Kimi Plus membership pays for Kimi Code, not for the Open Platform: the

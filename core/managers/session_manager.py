@@ -30,11 +30,17 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tupl
 from agents import SQLiteSession
 
 from core.context_budget import item_tokens
+from core.crypto import EnvelopeCodec, StoreType
 
 logger = logging.getLogger("grid.session_manager")
 
 #: How many sessions one manager keeps open; the rest are closed (the history stays on disk).
 MAX_CACHED_SESSIONS = 32
+
+#: Текстовый префикс конверта GRC2; строки без него — legacy JSON.
+_ENC_PREFIX = "g2:"
+#: Поле конверта для message_data (входит в AAD).
+_CRYPTO_FIELD = "message"
 
 
 def agent_session_id(agent_key: str, context_id: str, namespace: Optional[str] = None) -> str:
@@ -95,7 +101,18 @@ class FileSQLiteSession(SQLiteSession):
         "PRAGMA mmap_size=0",
     )
 
-    def __init__(self, session_id: str, db_path: str) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        db_path: str,
+        *,
+        codec: Optional[EnvelopeCodec] = None,
+        scope_id: Optional[str] = None,
+    ) -> None:
+        #: Opt-in кодек GRC2; при None поведение полностью прежнее (plaintext).
+        self._codec = codec
+        #: Привязка к контексту/сессии в AAD (scope_id конверта).
+        self._crypto_scope_id = scope_id or session_id
         #: Serializes everything this session does with the file: one connection,
         #: many threads (asyncio.to_thread workers, tool threads).
         self._db_lock = threading.RLock()
@@ -103,6 +120,56 @@ class FileSQLiteSession(SQLiteSession):
         #: ``(rows, newest row id, tokens)`` as last counted (token_estimate_and_count).
         self._tokens_cache: Optional[Tuple[int, int, int]] = None
         super().__init__(session_id=session_id, db_path=db_path)
+
+    # -- opt-in GRC2 (шифрование message_data на диске) -----------------------
+
+    def _record_id(self, row_id: int, session_id: Optional[str] = None) -> str:
+        """record_id строки: сессия + id строки (уникален в scope)."""
+        return f"{session_id or self.session_id}:{int(row_id)}"
+
+    def _seal_item(
+        self,
+        row_id: int,
+        item: Any,
+        *,
+        session_id: Optional[str] = None,
+        scope_id: Optional[str] = None,
+    ) -> str:
+        """Зашифровать один элемент в ``g2:``-строку (rev=1, строка неизменяема)."""
+        plaintext = json.dumps(item).encode("utf-8")
+        return self._codec.seal_text(
+            store_type=StoreType.SESSIONS,
+            scope_id=scope_id or self._crypto_scope_id,
+            record_id=self._record_id(row_id, session_id),
+            field=_CRYPTO_FIELD,
+            plaintext=plaintext,
+            rev=1,
+        )
+
+    def _decode_row(self, row_id: int, message_data: Any) -> Optional[dict]:
+        """Расшифровать строку GRC2 или прочитать legacy JSON; None при отказе."""
+        text = message_data
+        encrypted = isinstance(text, str) and text.startswith(_ENC_PREFIX)
+        if encrypted:
+            if self._codec is None:
+                # Fail-closed: без кодека шифртекст не превращается в plaintext.
+                logger.error(
+                    "Encrypted session row %s/%s requires a codec", self.session_id, row_id
+                )
+                return None
+            try:
+                raw = self._codec.open_text(
+                    text,
+                    store_type=StoreType.SESSIONS,
+                    scope_id=self._crypto_scope_id,
+                    record_id=self._record_id(row_id),
+                    field=_CRYPTO_FIELD,
+                )
+                text = raw.decode("utf-8")
+            except Exception:  # noqa: BLE001 - повреждённая строка не ломает сессию
+                logger.exception("Unreadable session row %s/%s", self.session_id, row_id)
+                return None
+        return _json_item(text)
 
     # -- the connection --------------------------------------------------------
 
@@ -154,18 +221,22 @@ class FileSQLiteSession(SQLiteSession):
             connection = self._get_connection()
             if limit is None:
                 rows = connection.execute(
-                    f"SELECT message_data FROM {self.messages_table}"
+                    f"SELECT id, message_data FROM {self.messages_table}"
                     " WHERE session_id = ? ORDER BY id ASC",
                     (self.session_id,),
                 ).fetchall()
             else:
                 rows = connection.execute(
-                    f"SELECT message_data FROM {self.messages_table}"
+                    f"SELECT id, message_data FROM {self.messages_table}"
                     " WHERE session_id = ? ORDER BY id DESC LIMIT ?",
                     (self.session_id, int(limit)),
                 ).fetchall()
                 rows.reverse()
-        return [item for row in rows if (item := _json_item(row[0])) is not None]
+        return [
+            item
+            for row_id, message_data in rows
+            if (item := self._decode_row(row_id, message_data)) is not None
+        ]
 
     async def add_items(self, items: list) -> None:
         """Append *items* to the session."""
@@ -174,7 +245,8 @@ class FileSQLiteSession(SQLiteSession):
         await asyncio.to_thread(self._add_items, items)
 
     def _add_items(self, items: list) -> None:
-        payload = [(self.session_id, json.dumps(item)) for item in items]
+        # Для кэша токенов всегда держим plaintext JSON в памяти (не на диске).
+        plaintext_payload = [(self.session_id, json.dumps(item)) for item in items]
         with self._db_lock:
             connection = self._get_connection()
             with connection:
@@ -182,16 +254,32 @@ class FileSQLiteSession(SQLiteSession):
                     f"INSERT OR IGNORE INTO {self.sessions_table} (session_id) VALUES (?)",
                     (self.session_id,),
                 )
-                connection.executemany(
-                    f"INSERT INTO {self.messages_table} (session_id, message_data) VALUES (?, ?)",
-                    payload,
-                )
+                if self._codec is None:
+                    connection.executemany(
+                        f"INSERT INTO {self.messages_table} (session_id, message_data)"
+                        " VALUES (?, ?)",
+                        plaintext_payload,
+                    )
+                else:
+                    # Сначала пустая заглушка (без plaintext!), затем шифртекст с
+                    # record_id, выведенным из полученного id строки.
+                    for item in items:
+                        cursor = connection.execute(
+                            f"INSERT INTO {self.messages_table} (session_id, message_data)"
+                            " VALUES (?, ?)",
+                            (self.session_id, ""),
+                        )
+                        row_id = cursor.lastrowid
+                        connection.execute(
+                            f"UPDATE {self.messages_table} SET message_data = ? WHERE id = ?",
+                            (self._seal_item(row_id, item), row_id),
+                        )
                 connection.execute(
                     f"UPDATE {self.sessions_table} SET updated_at = CURRENT_TIMESTAMP"
                     " WHERE session_id = ?",
                     (self.session_id,),
                 )
-            self._note_appended(payload)
+            self._note_appended(plaintext_payload)
 
     def _note_appended(self, payload: list) -> None:
         """Keep the token count going from what was just written, not from a re-read."""
@@ -217,11 +305,11 @@ class FileSQLiteSession(SQLiteSession):
                 row = connection.execute(
                     f"DELETE FROM {self.messages_table} WHERE id = ("
                     f"SELECT id FROM {self.messages_table} WHERE session_id = ?"
-                    " ORDER BY id DESC LIMIT 1) RETURNING message_data",
+                    " ORDER BY id DESC LIMIT 1) RETURNING id, message_data",
                     (self.session_id,),
                 ).fetchone()
             self._tokens_cache = None
-        return _json_item(row[0]) if row else None
+        return self._decode_row(row[0], row[1]) if row else None
 
     async def clear_session(self) -> None:
         """Delete every item of the session."""
@@ -282,12 +370,14 @@ class FileSQLiteSession(SQLiteSession):
                 return cached[2], rows
             tokens = 0
             cursor = self._get_connection().execute(
-                f"SELECT message_data FROM {self.messages_table}"
+                f"SELECT id, message_data FROM {self.messages_table}"
                 " WHERE session_id = ? ORDER BY id ASC",
                 (self.session_id,),
             )
-            for (message_data,) in cursor:
-                tokens += _row_tokens(message_data)
+            for row_id, message_data in cursor:
+                item = self._decode_row(row_id, message_data)
+                if item is not None:
+                    tokens += item_tokens(item)
             self._tokens_cache = (rows, newest, tokens)
             return tokens, rows
 
@@ -300,10 +390,10 @@ class FileSQLiteSession(SQLiteSession):
                 (self.session_id, int(after_id or 0)),
             ).fetchall()
         found: List[Tuple[int, dict]] = []
-        for row in rows:
-            item = _json_item(row[1])
+        for row_id, message_data in rows:
+            item = self._decode_row(row_id, message_data)
             if item is not None:
-                found.append((int(row[0]), item))
+                found.append((int(row_id), item))
         return found
 
     def items_since(self, after_id: int) -> list:
@@ -325,13 +415,23 @@ class FileSQLiteSession(SQLiteSession):
         limit = -1 if stop is None else max(0, int(stop) - start)
         with self._db_lock:
             rows = self._get_connection().execute(
-                f"SELECT message_data FROM {self.messages_table}"
+                f"SELECT id, message_data FROM {self.messages_table}"
                 " WHERE session_id = ? ORDER BY id ASC LIMIT ? OFFSET ?",
                 (self.session_id, limit, start),
             ).fetchall()
-        return [item for row in rows if (item := _json_item(row[0])) is not None]
+        return [
+            item
+            for row_id, message_data in rows
+            if (item := self._decode_row(row_id, message_data)) is not None
+        ]
 
-    def copy_prefix_to(self, target_session_id: str, count: int) -> int:
+    def copy_prefix_to(
+        self,
+        target_session_id: str,
+        count: int,
+        *,
+        target_scope_id: Optional[str] = None,
+    ) -> int:
         """Make *target_session_id* hold this session's first *count* items.
 
         A conversation's fork (core.factory.sessions) copies a session's prefix
@@ -344,9 +444,23 @@ class FileSQLiteSession(SQLiteSession):
         if target == self.session_id:
             raise ValueError("A session cannot copy its prefix onto itself")
         count = max(0, int(count))
+        target_scope = target_scope_id or target
         with self._db_lock:
             connection = self._get_connection()
             with connection:
+                source_items: list[Any] = []
+                if self._codec is not None and count:
+                    # Расшифровать источник до удаления target (та же транзакция).
+                    rows = connection.execute(
+                        f"SELECT id, message_data FROM {self.messages_table}"
+                        " WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+                        (self.session_id, count),
+                    ).fetchall()
+                    for row_id, message_data in rows:
+                        item = self._decode_row(row_id, message_data)
+                        if item is None:
+                            raise ValueError("cannot decrypt session row for copy")
+                        source_items.append(item)
                 connection.execute(
                     f"DELETE FROM {self.messages_table} WHERE session_id = ?", (target,)
                 )
@@ -357,12 +471,35 @@ class FileSQLiteSession(SQLiteSession):
                     connection.execute(
                         f"INSERT INTO {self.sessions_table} (session_id) VALUES (?)", (target,)
                     )
-                    connection.execute(
-                        f"INSERT INTO {self.messages_table} (session_id, message_data)"
-                        f" SELECT ?, message_data FROM {self.messages_table}"
-                        " WHERE session_id = ? ORDER BY id ASC LIMIT ?",
-                        (target, self.session_id, count),
-                    )
+                    if self._codec is None:
+                        connection.execute(
+                            f"INSERT INTO {self.messages_table} (session_id, message_data)"
+                            f" SELECT ?, message_data FROM {self.messages_table}"
+                            " WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+                            (target, self.session_id, count),
+                        )
+                    else:
+                        # Новая привязка: scope/record_id цели (branch) и rev=1.
+                        for item in source_items:
+                            cursor = connection.execute(
+                                f"INSERT INTO {self.messages_table} (session_id, message_data)"
+                                " VALUES (?, ?)",
+                                (target, ""),
+                            )
+                            row_id = cursor.lastrowid
+                            connection.execute(
+                                f"UPDATE {self.messages_table} SET message_data = ?"
+                                " WHERE id = ?",
+                                (
+                                    self._seal_item(
+                                        row_id,
+                                        item,
+                                        session_id=target,
+                                        scope_id=target_scope,
+                                    ),
+                                    row_id,
+                                ),
+                            )
         return count
 
     # -- the same, off the event loop ------------------------------------------
@@ -388,8 +525,16 @@ class FileSQLiteSession(SQLiteSession):
     async def aitems_slice(self, start: int, stop: Optional[int] = None) -> list:
         return await asyncio.to_thread(self.items_slice, start, stop)
 
-    async def acopy_prefix_to(self, target_session_id: str, count: int) -> int:
-        return await asyncio.to_thread(self.copy_prefix_to, target_session_id, count)
+    async def acopy_prefix_to(
+        self,
+        target_session_id: str,
+        count: int,
+        *,
+        target_scope_id: Optional[str] = None,
+    ) -> int:
+        return await asyncio.to_thread(
+            self.copy_prefix_to, target_session_id, count, target_scope_id=target_scope_id
+        )
 
 
 def _call_outputs(items: Iterable[Any]) -> set:
@@ -578,6 +723,7 @@ class SessionManager:
         db_path: Optional[str] = None,
         max_cached: Optional[int] = MAX_CACHED_SESSIONS,
         idle_seconds: Optional[float] = None,
+        codec: Optional[EnvelopeCodec] = None,
     ) -> None:
         """Initialize SessionManager with an empty session cache.
 
@@ -590,6 +736,10 @@ class SessionManager:
         #: When each cached session was last asked for (time.monotonic).
         self._last_used: Dict[Tuple[str, str], float] = {}
         self._lock = threading.RLock()
+        #: Opt-in кодек GRC2: применяется только к сессиям, которые создаёт сам
+        #: менеджер (без пользовательской фабрики); фабрика получает codec сама.
+        self._codec = codec
+        self._custom_factory = session_factory is not None
         self._session_factory = session_factory or SQLiteSession
         self.namespace = namespace
         self.db_path = db_path
@@ -620,7 +770,15 @@ class SessionManager:
             session = self._agent_sessions.get(session_key)
             if session is None:
                 session_id = agent_session_id(agent_key, context_id, self.namespace)
-                session = self._session_factory(session_id)
+                if self._codec is not None and not self._custom_factory:
+                    session = FileSQLiteSession(
+                        session_id,
+                        self.db_path or ":memory:",
+                        codec=self._codec,
+                        scope_id=context_id,
+                    )
+                else:
+                    session = self._session_factory(session_id)
                 self._agent_sessions[session_key] = session
                 logger.debug(
                     "Created new session",
