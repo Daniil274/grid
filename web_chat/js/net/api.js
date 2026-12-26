@@ -178,6 +178,16 @@ export const api = {
     request(`/api/projects/${encodeURIComponent(projectId)}/share`, json("POST", body)),
   revokeProjectShare: (projectId) =>
     request(`/api/projects/${encodeURIComponent(projectId)}/share`, { method: "DELETE" }),
+  /**
+   * Инструкции проекта (ui/project-instructions.js): текст пользователя,
+   * действующий агентский текст, предложения на ревью и история ревизий.
+   * POST туда же: {base_revision, action, user_text?, proposal_id?,
+   * target_revision?}; 409 — ревизия на сервере уже другая.
+   */
+  projectInstructions: (projectId) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/instructions`, { cache: "no-store" }),
+  saveProjectInstructions: (projectId, body) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/instructions`, json("POST", body)),
   /** Attach a chat to a project, or detach it (`null`). */
   setConversationProject: (id, projectId) =>
     request(`/api/chat/conversations/${encodeURIComponent(id)}/project`, json("PUT", { project_id: projectId })),

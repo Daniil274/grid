@@ -187,6 +187,19 @@ def test_coder_config_gives_engineer_all_tools_and_general_purpose_read_only():
     assert not gp & {"project_ensure", "project_add_notes"}
 
 
+def test_both_coder_configs_register_project_instructions_propose_for_engineer():
+    import yaml
+
+    # Оба реальных шаблона: репозиторный пример и зеркало в .grid/config.
+    # Предложение регистрируем в обоих, иначе штатный инженер его не увидит;
+    # general_purpose остаётся без записи (предложение - write-инструмент).
+    for path in ("examples/coder/config.yaml", ".grid/config/examples/coder/config.yaml"):
+        document = yaml.safe_load(open(path, encoding="utf-8"))
+        assert "project_instructions_propose" in document["tools"], path
+        assert "project_instructions_propose" in document["agents"]["engineer"]["tools"], path
+        assert "project_instructions_propose" not in document["agents"]["general_purpose"]["tools"], path
+
+
 def test_standalone_agent_factory_has_no_project_store():
     # grid_mcp / agent_chat / evals build AgentFactory(config=...) with no space: no identity, no store.
     import inspect

@@ -67,6 +67,7 @@ class InstructionsBuilder:
         include_conversation_context: bool = True,
         include_path_context: bool = True,
         memory_section: Optional[str] = None,
+        project_instructions: Optional[str] = None,
     ) -> ModelContextAssembly:
         """Assemble the full model-facing prompt context for an agent."""
         sections = list(self._get_base_sections(agent_key))
@@ -85,6 +86,18 @@ class InstructionsBuilder:
 
         if self.platform_sections:
             sections.extend(self._platform_sections_for_this_run(self.platform_sections))
+
+        # Инструкции проекта владельца: снимок на ход выбирает фабрика
+        # (core.factory.turns), текст в debug не попадает (redact_in_debug).
+        # Стоит перед памятью: это постоянные правила проекта, а не
+        # историческая справка, которую память подаёт под рамкой UNTRUSTED.
+        if project_instructions:
+            sections.append(PromptSection(
+                key="project_instructions",
+                content=project_instructions,
+                scope="dynamic",
+                redact_in_debug=True,
+            ))
 
         try:
             settings = self.config.get_memory_config() if hasattr(self.config, "get_memory_config") else None

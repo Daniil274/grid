@@ -292,3 +292,240 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* -- инструкции проекта (js/ui/project-instructions.js) --------------------- */
+
+.projectInstructions {
+  width: min(760px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg-1);
+  color: var(--text);
+  box-shadow: var(--shadow-2);
+}
+
+.projectInstructions::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.projectInstructions__form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow: auto;
+  max-height: calc(100dvh - 72px);
+  padding-right: 2px;
+}
+
+.projectInstructions__heading {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.projectInstructions__subheading {
+  margin: 0 0 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.projectInstructions__hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.projectInstructions__section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.projectInstructions__revision {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.projectInstructions__status {
+  min-height: 16px;
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.projectInstructions__status[data-tone="error"] {
+  color: var(--danger);
+}
+
+.projectInstructions__editor {
+  width: 100%;
+  min-height: 110px;
+  resize: vertical;
+}
+
+.projectInstructions__editor.is-over {
+  border-color: var(--danger);
+}
+
+.projectInstructions__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.projectInstructions__counter.is-over {
+  color: var(--danger);
+}
+
+.projectInstructions__dirty {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.projectInstructions__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.projectInstructions__empty {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+.projectInstructions__card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  min-width: 0;
+}
+
+.projectInstructions__cardHead {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: baseline;
+}
+
+.projectInstructions__cardMeta {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.projectInstructions__reason {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.projectInstructions__badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* «До» — действующий агентский текст, «после» — предложение агента. */
+.projectInstructions__compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.projectInstructions__side {
+  margin: 0;
+  min-width: 0;
+}
+
+.projectInstructions__sideLabel {
+  color: var(--text-3);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.projectInstructions__pre {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: var(--bg-1);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.projectInstructions__texts summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+
+.projectInstructions__texts .projectInstructions__pre {
+  margin-bottom: 8px;
+}
+
+.projectInstructions__cardActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.projectInstructions__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.projectInstructions__actions .projectInstructions__reload {
+  margin-right: auto;
+}
+
+@media (max-width: 640px) {
+  .projectInstructions {
+    width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    padding: 14px;
+  }
+
+  .projectInstructions__form {
+    max-height: calc(100dvh - 44px);
+  }
+
+  .projectInstructions__compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .projectInstructions__actions {
+    justify-content: stretch;
+  }
+
+  .projectInstructions__actions .btn {
+    flex: 1 1 auto;
+  }
+
+  .projectInstructions__actions .projectInstructions__reload {
+    margin-right: 0;
+  }
+}

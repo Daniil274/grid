@@ -1,0 +1,124 @@
+"""API инструкций проекта для владельца: два блока, предложения, история.
+
+``GET  /api/projects/{project_id}/instructions``
+``POST /api/projects/{project_id}/instructions`` — тело
+``{base_revision, action, user_text?, proposal_id?, target_revision?}``,
+где ``action`` — ``save`` (только пользовательский блок), ``accept`` /
+``reject`` (предложение агента), ``restore`` (откат к ревизии новой
+ревизией). Ответ — полное состояние; хранилище и правила CAS живут в
+:mod:`web_chat.project_instructions`.
+
+Роуты действуют только в пространстве идентифицированного владельца
+(``current_space``): чужой ``project_id`` в чужом пространстве не виден и
+отвечает 404, гостевые/публичные ссылки сюда не ведут.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from web_chat.project_instructions import (
+    InstructionsArchived,
+    InstructionsConflict,
+    InstructionsError,
+    InstructionsNotFound,
+    InstructionsUnavailable,
+    InstructionsValidationError,
+    ProposalNotFound,
+    apply_action,
+    is_available,
+    read_state,
+)
+
+logger = logging.getLogger("grid.web_chat.project_instructions_api")
+
+__all__ = [
+    "InstructionsActionRequest",
+    "ProjectInstructionsActionRequest",
+    "register_project_instructions_routes",
+    "register_instructions_routes",
+    "register_project_instruction_routes",
+    "is_available",
+]
+
+
+class InstructionsActionRequest(BaseModel):
+    """Одно действие над инструкциями проекта.
+
+    ``base_revision`` обязателен у всех действий: это CAS, устаревшая
+    ревизия получает 409 и ничего не меняет. Поля по действию: ``save`` —
+    ``user_text``; ``accept``/``reject`` — ``proposal_id``; ``restore`` —
+    ``target_revision``. ``agent_text`` здесь нет намеренно: агентский блок
+    меняется только утверждением предложения целиком.
+    """
+
+    base_revision: int = Field(ge=0)
+    action: Literal["save", "accept", "reject", "restore"]
+    user_text: Optional[str] = None
+    proposal_id: Optional[str] = None
+    target_revision: Optional[int] = Field(default=None, ge=0)
+
+
+#: Совместимое имя схемы (проект — в пути, а не в теле).
+ProjectInstructionsActionRequest = InstructionsActionRequest
+
+
+def _http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, ProposalNotFound):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, InstructionsNotFound):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, (InstructionsArchived, InstructionsConflict)):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, InstructionsUnavailable):
+        return HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, (InstructionsValidationError, InstructionsError)):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def register_project_instructions_routes(api: APIRouter, current_space: Any) -> None:
+    """Подключить инструкции проекта к *api*; каждое действие — от владельца."""
+    if not callable(current_space):
+        raise TypeError("current_space dependency is required")
+
+    @api.get("/api/projects/{project_id}/instructions")
+    async def get_project_instructions(
+        project_id: str, space: Any = Depends(current_space)
+    ) -> JSONResponse:
+        try:
+            return JSONResponse(read_state(space, project_id))
+        except Exception as exc:  # noqa: BLE001 - ошибки хранилища мапятся честно
+            if isinstance(exc, InstructionsError):
+                raise _http_error(exc) from None
+            raise
+
+    @api.post("/api/projects/{project_id}/instructions")
+    async def act_on_project_instructions(
+        project_id: str, body: InstructionsActionRequest, space: Any = Depends(current_space)
+    ) -> JSONResponse:
+        try:
+            state = apply_action(
+                space,
+                project_id,
+                action=body.action,
+                base_revision=body.base_revision,
+                user_text=body.user_text,
+                proposal_id=body.proposal_id,
+                target_revision=body.target_revision,
+            )
+        except Exception as exc:  # noqa: BLE001 - ошибки хранилища мапятся честно
+            if isinstance(exc, InstructionsError):
+                raise _http_error(exc) from None
+            raise
+        return JSONResponse(state)
+
+
+#: Короткий алиас для мест регистрации вне server.py.
+register_instructions_routes = register_project_instructions_routes
+register_project_instruction_routes = register_project_instructions_routes

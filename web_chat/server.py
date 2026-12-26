@@ -758,6 +758,11 @@ class WebChatServer:
 
         # The projects: the hierarchy over the user's conversations.
         register_project_routes(api, self.current_space, self.project_share_store)
+        from web_chat.project_instructions_api import register_project_instructions_routes
+
+        # Инструкции проекта: пользовательский блок владельца и агентский
+        # блок только через утверждение предложения (CAS, история ревизий).
+        register_project_instructions_routes(api, self.current_space)
         from web_chat.map_api import register_map_routes
 
         # The visual GRID: one project as a map - its place, tasks, chats and results.

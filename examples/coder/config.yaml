@@ -323,6 +323,12 @@ tools:
   project_add_notes:
     type: "function"
     description: "Add shared context to a project's notes without silently replacing existing notes (mode if_empty or append)."
+  project_instructions_propose:
+    type: "function"
+    description: "Propose replacing a GRID project's agent instructions block whole (max 4000 characters) for the owner to approve in the UI. Applies nothing now and never writes the owner's own instructions text."
+    prompt_addition: |
+      `project_instructions_propose(project_id, base_revision, content, reason="")`
+      content — новый агентский блок целиком (не дельта), не длиннее 4000 символов; base_revision — ревизия из секции инструкций текущего хода. Устаревшая ревизия вернёт ошибку конфликта, и ничего не применится; автора и проект определяет хост, не аргументы модели.
   # ── Lazy: the user's background tasks, from a chat ──
   lazy_catalog:
     type: "function"
@@ -473,6 +479,7 @@ agents:
       - project_get
       - project_ensure
       - project_add_notes
+      - project_instructions_propose
       - lazy_catalog
       - lazy_list
       - lazy_get

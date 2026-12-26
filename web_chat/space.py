@@ -100,7 +100,7 @@ from web_chat.deployment import Deployment, isolation_enabled
 from web_chat.entitlements import Entitlement, OwnCredentials, UserCredentials
 from web_chat.limits import TurnCounter, TurnLimits
 from web_chat.personal_agents import PersonalAgentError, PersonalAgents, PersonalAgentStore
-from web_chat.projects import ProjectStore
+from web_chat.projects import ProjectNotFound, ProjectStore, ProjectUnavailable
 from web_chat.search.service import SearchService
 from web_chat.search.store import SearchStore
 from web_chat import push
@@ -1009,6 +1009,12 @@ class UserSpace:
         # A chat remembers at its own level, its project's and the user's (core.factory.memory),
         # in a file beside the workspace that the agents' commands cannot open.
         factory.memory_scopes = self.memory_scopes
+        # Инструкции проекта владельца: снимок на ход и предложение агента
+        # читает только этот хост (trusted binding); у гостевых пространств
+        # привязка та же владельческая, но гостевой чат (created_by_guest
+        # в metadata его корня) резолвится в None - секция туда не попадает.
+        factory.project_instructions_snapshot = self.project_instructions_for_context
+        factory.project_instructions_propose = self.propose_project_instructions
         # Protected mode: memory content/payload and agent sessions are written
         # as GRC2 through the space's shared codecs (opt-in; None = legacy).
         if self.encryption is not None:
@@ -1219,6 +1225,127 @@ class UserSpace:
         if project is not None:
             scopes["project"] = (project.id, project.title)
         return scopes
+
+    def _project_instructions_module(self):
+        """Модуль инструкций проекта, если он подключён и доступен этому пространству.
+
+        Сам модуль делает соседняя часть (web_chat.project_instructions);
+        пока его нет или is_available(space) ложно, проектных инструкций у
+        пространства нет - и это не ошибка хода.
+        """
+        try:
+            import web_chat.project_instructions as module
+        except Exception:  # noqa: BLE001 - модуль соседней части может ещё отсутствовать
+            return None
+        try:
+            if not module.is_available(self):
+                return None
+        except Exception:  # noqa: BLE001 - недоступность не должна ронять ход
+            logger.warning("Project instructions module unavailable", exc_info=True)
+            return None
+        return module
+
+    def _is_guest_created_context(self, context_id: Optional[str]) -> bool:
+        """Чат создан гостем публичной ссылки проекта, а не владельцем.
+
+        Реальная маркировка гостевого чата: ``create_topic`` в
+        web_chat.project_share_api открывает контекст в пространстве
+        владельца и ставит ему в metadata ``created_by_guest`` с именем
+        гостя. Ветки такого чата наследуют корень, поэтому проверяем
+        корень ветки и сам контекст. Одно гостевое сообщение в чате
+        владельца маркировкой не является: чат от этого не становится
+        гостевым, и ход владельца в нём идёт обычным порядком.
+        """
+        if not context_id:
+            return False
+        try:
+            if not self.conversations.has_context(context_id):
+                return False
+            root = self.conversations.branch_root(context_id)
+            for marked in (root, context_id):
+                metadata = self.conversations.get_context_metadata(marked)
+                if str(metadata.get("created_by_guest") or "").strip():
+                    return True
+        except Exception:  # noqa: BLE001 - не смогли проверить: не считаем гостем по ошибке
+            return False
+        return False
+
+    def _project_instructions_project_id(self, context_id: Optional[str]) -> Optional[str]:
+        # Тот же резолв проекта, что в memory_scopes: по метаданным чата,
+        # и только среди проектов этого пространства (чужой id не резолвится).
+        if not context_id or not self.conversations.has_context(context_id):
+            return None
+        # Гостевой чат живёт в пространстве владельца и несёт его project_id,
+        # но инструкции владельца в гостевую ветку не идут.
+        if self._is_guest_created_context(context_id):
+            return None
+        root = self.conversations.branch_root(context_id)
+        metadata = self.conversations.get_context_metadata(context_id)
+        project_id = self.conversations.get_context_metadata(root).get("project_id") or metadata.get("project_id")
+        project = self.project_store.get(project_id) if project_id and SPACE_ID.fullmatch(str(project_id)) else None
+        return project.id if project is not None else None
+
+    def project_instructions_for_context(self, context_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Снимок {"revision","user_text","agent_text"} проекта чата для одного хода.
+
+        Только чаты владельца этого пространства: контекста в пространстве
+        нет, чат создан гостем (created_by_guest у корня ветки) или чужой
+        project_id не находится в сторе - во всех случаях None, и секция
+        в промпт не добавляется.
+        """
+        module = self._project_instructions_module()
+        if module is None:
+            return None
+        project_id = self._project_instructions_project_id(context_id)
+        if project_id is None:
+            return None
+        state = module.read_state(self, project_id)
+        if not isinstance(state, dict):
+            return None
+        # Ходу нужны только текущие тексты и ревизия: proposals и history
+        # (все прошлые тексты) в фабрику и дальше не тащим.
+        return {
+            "revision": state.get("revision"),
+            "user_text": state.get("user_text") or "",
+            "agent_text": state.get("agent_text") or "",
+        }
+
+    def propose_project_instructions(
+        self, project_id: str, *, base_revision, content: str, reason: str, author_agent: str,
+        context_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Предложение агента по полной замене агентского блока проекта.
+
+        Автор строит хост из доверенного контекста запуска, а не из
+        аргументов модели; пользовательский текст этим путём не пишется -
+        его меняет только владелец через свой интерфейс модуля.
+        context_id хода (если хост его знает) отличает гостевую ветку:
+        из чата, созданного гостем, предложений не принимаем.
+        """
+        if self._is_guest_created_context(context_id):
+            raise ProjectUnavailable("Project instructions are not available in a guest chat")
+        module = self._project_instructions_module()
+        if module is None:
+            raise ProjectUnavailable("Project instructions are not available in this session")
+        if self.project_store.get(project_id) is None:
+            raise ProjectNotFound("Project not found")
+        author = "agent:" + (str(author_agent).strip() or "engineering")
+        result = module.propose(
+            self, project_id, base_revision=base_revision, content=content, reason=reason, author=author
+        )
+        # propose() модуля возвращает полное состояние с history и pending
+        # предложениями; агенту в ответ идут только статус, ревизия и id
+        # его предложения - тексты ревизий в результат инструмента не пишем.
+        if not isinstance(result, dict):
+            return {"status": "proposed"}
+        out: Dict[str, Any] = {"status": "proposed"}
+        if result.get("revision") is not None:
+            out["revision"] = result["revision"]
+        proposals = result.get("proposals") or []
+        if proposals and isinstance(proposals[-1], dict) and proposals[-1].get("id"):
+            out["proposal_id"] = proposals[-1]["id"]
+            out["pending_proposals"] = len(proposals)
+        return out
 
     # -- what goes with a chat or a project ------------------------------------
     def chat_space_ids(self, context_ids: List[str]) -> set:

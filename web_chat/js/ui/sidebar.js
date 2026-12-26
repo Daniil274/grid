@@ -28,6 +28,7 @@ import { dayBucket, plural, shortStamp } from "../lib/format.js";
 import { ICONS } from "./icons.js";
 import { openProjectDialog } from "./project-dialog.js";
 import { openProjectShareDialog } from "./project-share-dialog.js";
+import { openProjectInstructionsDialog } from "./project-instructions.js";
 import { api } from "../net/api.js";
 
 const BUCKET_ORDER = ["Today", "Yesterday", "This week", "This month", "Earlier"];
@@ -904,6 +905,8 @@ export function createConversationList({
       { label: "Rename and describe", icon: ICONS.edit, run: () => openEdit(project) },
       // A whole project shared by a link: files, media, chats.
       { label: "Share project…", icon: ICONS.share, run: () => openProjectShareDialog({ project }) },
+      // Инструкции проекта: текст пользователя, агентские правила, ревью и история.
+      { label: "Project instructions…", icon: ICONS.edit, run: () => openProjectInstructionsDialog({ project }) },
       { label: "Tasks of the project", icon: ICONS.check, href: `/tasks?project=${encodeURIComponent(project.id)}` },
       "-",
       onUpdateProject && {

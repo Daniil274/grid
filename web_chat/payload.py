@@ -45,7 +45,7 @@ def _blocks(value: Any) -> bool:
 # other tools may legitimately return an `error` field as data.
 _SOFT_ERROR_TOOLS = {
     "memory_recall", "memory_overview", "memory_remember", "memory_forget",
-    "project_list", "project_get", "project_ensure", "project_add_notes",
+    "project_list", "project_get", "project_ensure", "project_add_notes", "project_instructions_propose",
 }
 
 # The tracker tools answer in four shapes, only one of which is typed for

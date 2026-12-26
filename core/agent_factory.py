@@ -127,6 +127,13 @@ class AgentFactory(
     #: The memory levels a chat has besides the user's (core.factory.memory):
     #: ``memory_scopes(context_id)`` -> {"chat": key, "project": key}. None: the user's only.
     memory_scopes: Optional[Callable[[Optional[str]], Dict[str, str]]] = None
+    #: Снимок инструкций проекта владельца на ход: ``project_instructions_snapshot(context_id)``
+    #: -> {"revision", "user_text", "agent_text"} | None. Ставит только хост
+    #: (web_chat.space); None: секция в промпт не добавляется (гости, CLI).
+    project_instructions_snapshot: Optional[Callable[[Optional[str]], Optional[Dict[str, Any]]]] = None
+    #: Предложение агента по замене агентского блока проекта; ставит хост,
+    #: автор строит хост. None: инструмент предложения недоступен.
+    project_instructions_propose: Optional[Callable[..., Dict[str, Any]]] = None
     #: Protected-mode GRC2 codec for memory content/payload (None = legacy plaintext).
     memory_codec: Any = None
     #: Protected-mode GRC2 codec for agent SDK sessions (None = legacy plaintext).

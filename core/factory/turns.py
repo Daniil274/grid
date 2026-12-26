@@ -10,6 +10,7 @@ conversation can fork before an edited message.
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import inspect
 import logging
@@ -839,12 +840,84 @@ class TurnRunner:
             Logger("agent_factory").log_verbose(f"USER INPUT: {agent_key}", message)
         return token
 
+    def _per_turn_agent(self, agent: Any) -> Any:
+        """Отдельный экземпляр агента на ход - кеш фабрики ход не мутирует.
+
+        ``create_agent`` возвращает кешированный экземпляр агента, общий
+        для всех чатов пространства. Установка ``instructions`` со снимком
+        инструкций проекта этого хода на нём протекала бы в ходы других
+        чатов (а при параллельных ходах - затирала чужой снимок до запуска
+        модели). Поэтому ход сразу после создания работает с мелким
+        клоном, и лишь на него встают инструкции хода.
+
+        ``Agent.clone`` - это ``dataclasses.replace``: динамические
+        ``_grid_*`` атрибуты (ключ агента, пропущенные модели,
+        ручной override), которые фабрика ставит уже после построения,
+        он теряет, а ходу они нужны - переносим их вручную. Агенты без
+        ``clone`` (лёгкие заглушки в тестах) клонируем ``copy.copy``.
+        """
+        clone = getattr(agent, "clone", None)
+        if callable(clone):
+            try:
+                turn_agent = clone()
+            except Exception:  # noqa: BLE001 - заглушка с чужим clone: мелкий снимок словаря
+                return copy.copy(agent)
+            try:
+                own = vars(turn_agent)
+                for key, value in vars(agent).items():
+                    if key not in own:
+                        own[key] = value
+            except TypeError:
+                pass
+            return turn_agent
+        return copy.copy(agent)
+
+    def project_instructions_section(self, context_id: Optional[str]) -> Optional[str]:
+        """Снимок инструкций проекта чата на этот ход - одна секция промпта.
+
+        Текст даёт только доверенная привязка хоста
+        (``factory.project_instructions_snapshot``, ставит web_chat.space);
+        без неё, у гостя или при пустых блоках секции нет. Снимок берётся
+        один раз на ход здесь, в память и в историю он не пишется: правка
+        проекта применится со следующего хода, а общий кешированный агент
+        между чатами не меняется: секция собирается в строку хода и встаёт
+        в instructions отдельного экземпляра хода (_per_turn_agent).
+        """
+        provider = getattr(self, "project_instructions_snapshot", None)
+        if not callable(provider):
+            return None
+        try:
+            state = provider(context_id)
+        except Exception:
+            # Без текстов в логе: содержимое проекта в диагностику не пишем.
+            logger.warning("Project instructions unavailable", exc_info=True)
+            return None
+        if not isinstance(state, dict):
+            return None
+        user_text = state.get("user_text") or ""
+        agent_text = state.get("agent_text") or ""
+        if not isinstance(user_text, str) or not isinstance(agent_text, str):
+            return None
+        parts: List[str] = []
+        if user_text.strip():
+            parts.append("Инструкции владельца проекта:\n" + user_text.strip())
+        if agent_text.strip():
+            parts.append("Инструкции агента проекта:\n" + agent_text.strip())
+        if not parts:
+            return None
+        revision = state.get("revision")
+        revision_line = ""
+        if isinstance(revision, int) or (isinstance(revision, str) and revision.strip().isdigit()):
+            revision_line = "Ревизия: " + str(revision) + "\n"
+        prefix = "Блок владельца приоритетнее агентского при противоречии.\n\n" if len(parts) > 1 else ""
+        return "## Инструкции проекта\n" + revision_line + prefix + "\n\n".join(parts)
     def _prepare_instructions(
         self,
         agent_key: str,
         context_path: Optional[str],
         include_transcript: bool,
         memory_section: Optional[str] = None,
+        project_instructions: Optional[str] = None,
     ) -> str:
         """Assemble the agent's instructions and record exactly what was sent."""
         assembly = self.instructions_builder.assemble_model_context(
@@ -853,15 +926,28 @@ class TurnRunner:
             include_conversation_context=include_transcript,
             include_path_context=True,
             memory_section=memory_section,
+            project_instructions=project_instructions,
         )
         instructions = assembly.instructions
         self.context_manager.set_metadata("last_context_assembly", assembly.to_debug_payload())
+        # Секции с redact_in_debug (инструкции проекта владельца) текстом
+        # ни в metadata, ни в лог не попадают: там только длина. Полный
+        # текст уходит одним ходом только модели, в память не пишется.
+        shown_parts: List[str] = []
+        for section in assembly.sections:
+            if not section.content or not section.content.strip():
+                continue
+            if section.redact_in_debug:
+                shown_parts.append("[" + section.key + " redacted: " + str(len(section.content)) + " chars]")
+            else:
+                shown_parts.append(section.content.strip())
+        shown_instructions = "\n\n".join(shown_parts)
         # Shown by the context inspector and by the review evidence, which
         # present it as the prompt of the latest answer: after a switch that
         # must be the running agent's prompt, never the first agent's.
-        self.context_manager.set_metadata("agent_instructions", instructions)
+        self.context_manager.set_metadata("agent_instructions", shown_instructions)
         if agent_key not in self._logged_agents:
-            Logger("agent_factory").log_verbose(f"FULL PROMPT STARTUP: {agent_key}", instructions)
+            Logger("agent_factory").log_verbose(f"FULL PROMPT STARTUP: {agent_key}", shown_instructions)
             self._logged_agents.add(agent_key)
         return instructions
 
@@ -1708,6 +1794,10 @@ class TurnRunner:
                 # Manual всегда главнее: замороженная цепочка — только для Auto.
                 chain_override=chain_override if model_override is None else None,
             )
+            # Отдельный экземпляр на ход ДО установки инструкций (и до
+            # преамбулы): снимок проекта этого чата не должен оказаться
+            # на общем кешированном агенте других чатов.
+            agent = self._per_turn_agent(agent)
             self._report_skipped_models(observer, getattr(agent, "_grid_skipped_models", None))
             agent_config = self.config.get_agent(agent_key)
             agent_input = (
@@ -1776,8 +1866,12 @@ class TurnRunner:
             )
             # What memory knows about this request, picked by meaning (core.factory.memory).
             memory_section = await self.memory_prompt_section(active_context_id, message)
+            # Инструкции проекта владельца: снимок на этот ход (lazy идёт
+            # этим же основным ходом по своему чату с project_id в metadata).
+            project_instructions = self.project_instructions_section(active_context_id)
             agent.instructions = self._prepare_instructions(
                 agent_key, context_path, include_transcript, memory_section=memory_section,
+                project_instructions=project_instructions,
             )
 
             # Claimed right before the request is stored, after the last await,

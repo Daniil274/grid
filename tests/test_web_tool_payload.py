@@ -125,6 +125,16 @@ def test_memory_soft_errors_are_errors_without_reclassifying_other_tools():
     assert not normalize_payload(failure, role="input", tool="memory_recall")["is_error"]
 
 
+def test_project_instructions_propose_soft_errors_are_errors():
+    # Как остальные project_*: {"error": ...} предложения - отказ, а не данные;
+    # успешное (усечённое) состояние без error ошибкой не помечается.
+    failure = {"error": "Project instructions are archived: nothing was proposed", "code": "archived"}
+    assert normalize_payload(failure, tool="project_instructions_propose")["is_error"]
+    assert normalize_payload(failure, tool="server.project_instructions_propose")["is_error"]
+    ok = {"revision": 3, "proposal_id": "prop_1", "proposals": [{"id": "prop_1"}]}
+    assert not normalize_payload(ok, tool="project_instructions_propose")["is_error"]
+
+
 def test_beads_failures_are_errors_within_the_tracker_only():
     # bd 1.3 prints its failures as text; the tracker tools pass them through.
     failure = "❌ Error listing beads: boom"

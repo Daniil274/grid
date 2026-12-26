@@ -12,6 +12,7 @@ Work list-first: ``project_list``, then ``project_ensure`` only for what is miss
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from typing import Any, Dict
@@ -128,11 +129,83 @@ async def project_add_notes(
     return await asyncio.to_thread(_run, context, add)
 
 
+#: Полная замена агентского блока одним предложением: длиннее не принимаем -
+#: это переписываемый целиком снимок правил, а не дельта и не журнал.
+PROJECT_INSTRUCTIONS_CONTENT_LIMIT = 4000
+
+
+def _factory(context: Any):
+    return getattr(getattr(context, "context", None), "factory", None) or get_current_factory()
+
+
+def _run_proposal(context: Any, operation) -> str:
+    try:
+        return json.dumps(operation(_factory(context)), ensure_ascii=False)
+    except ProjectError as exc:
+        return _failure(getattr(exc, "code", "invalid"), str(exc))
+    except Exception as exc:  # noqa: BLE001 - без путей и трейсов наружу
+        code = getattr(exc, "code", None)
+        if isinstance(code, str) and code:
+            # Сообщения модуля инструкций текстов проекта не содержат
+            # (только kind и номера ревизий), но режем длину на всякий случай.
+            return _failure(code, str(exc)[:200])
+        logger.error("Project instructions proposal failed: %s", type(exc).__name__)
+        return _failure("unavailable", "Project instructions proposal unavailable")
+
+
+@function_tool
+async def project_instructions_propose(
+    context: RunContextWrapper, project_id: str, base_revision: int, content: str, reason: str = ""
+) -> str:
+    """Предложить владельцу полную замену агентского блока инструкций проекта.
+
+    content - новый агентский блок целиком (не правка и не добавка), не
+    длиннее 4000 символов; base_revision - ревизия из секции инструкций
+    текущего хода: если владелец успел изменить инструкции, вернётся
+    конфликт, а не перезапись. Это только предложение под подтверждение
+    владельца: сейчас ничего не применяется, и пользовательский текст
+    проекта этот инструмент не пишет и не меняет.
+    """
+    if len(content or "") > PROJECT_INSTRUCTIONS_CONTENT_LIMIT:
+        return _failure("invalid", "Project instructions content exceeds 4000 characters")
+    if not str(project_id).strip():
+        return _failure("invalid", "project_id is required")
+
+    def propose(factory):
+        binding = getattr(factory, "project_instructions_propose", None)
+        if not callable(binding):
+            raise ProjectUnavailable("Project instructions are not available in this session")
+        # Автор - из доверенного контекста запуска хоста, не из аргументов
+        # модели: модель не может подписать предложение чужим именем.
+        run_ctx = getattr(context, "context", None)
+        author_agent = getattr(run_ctx, "agent_id", None) or getattr(run_ctx, "agent_key", None) or "engineering"
+        kwargs: dict[str, Any] = {
+            "base_revision": base_revision, "content": content,
+            "reason": reason, "author_agent": str(author_agent),
+        }
+        # Хост может знать контекст хода и по нему отличать гостевую ветку
+        # (web_chat.space отклоняет предложение из чата, созданного гостем);
+        # привязки без этого параметра зовём по-прежнему.
+        try:
+            parameters = inspect.signature(binding).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "context_id" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+        ):
+            kwargs["context_id"] = getattr(run_ctx, "context_id", None)
+        result = binding(str(project_id), **kwargs)
+        return result if isinstance(result, dict) else {"result": str(result)}
+
+    return await asyncio.to_thread(_run_proposal, context, propose)
+
+
 PROJECT_TOOLS = {
     "project_list": project_list,
     "project_get": project_get,
     "project_ensure": project_ensure,
     "project_add_notes": project_add_notes,
+    "project_instructions_propose": project_instructions_propose,
 }
 TOOL_ISOLATION = {name: WORKSPACE for name in PROJECT_TOOLS}
 TOOL_EFFECTS = {
@@ -140,4 +213,5 @@ TOOL_EFFECTS = {
     "project_get": effects.read(untrusted=True),
     "project_ensure": effects.write(),
     "project_add_notes": effects.write(),
+    "project_instructions_propose": effects.write(),
 }

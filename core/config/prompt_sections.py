@@ -16,18 +16,23 @@ class PromptSection:
     key: str
     content: str
     scope: PromptScope = "dynamic"
+    #: Текст секции нельзя светить в debug-выгрузках (например, инструкции
+    #: проекта владельца): в отладочные данные уходит только её длина.
+    redact_in_debug: bool = False
 
     def to_debug_dict(self) -> Dict[str, Any]:
-        return {
+        debug: Dict[str, Any] = {
             "key": self.key,
             "scope": self.scope,
             "length": len(self.content),
-            "preview": self.content[:240],
+        }
+        if not self.redact_in_debug:
+            debug["preview"] = self.content[:240]
             # The inspector is a local, read-only debugging surface.  Preserve
             # the source section as well as its compact list preview so opening
             # a section can show what was actually sent to the model.
-            "content": self.content,
-        }
+            debug["content"] = self.content
+        return debug
 
 
 @dataclass(frozen=True)

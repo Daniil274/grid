@@ -8,6 +8,7 @@
 | `project_get(project_id)` | один проект вместе с общими заметками |
 | `project_ensure(title, parent_id="", description="")` | создаёт проект, только если под тем же родителем нет проекта с таким названием (без учёта регистра и лишних пробелов); иначе возвращает существующий (`created=false`) и ничего не перезаписывает |
 | `project_add_notes(project_id, text, mode="if_empty")` | `if_empty`: пишет, только если заметки пусты (то же самое — no-op, другое — ошибка `conflict`); `append`: дописывает, если текста там ещё нет |
+| `project_instructions_propose(project_id, base_revision, content, reason="")` | предлагает владельцу полную замену агентского блока инструкций проекта (до 4000 символов); сейчас ничего не применяет и `user_text` не трогает — подробнее [Инструкции проекта](project-instructions.md) |
 
 ## Порядок работы
 
@@ -29,12 +30,15 @@
 ## Активация
 
 Код подхватывается реестром `tools/function_tools.py` автоматически, но агент получает инструменты только из
-конфигурации системы (`examples/coder/config.yaml`: `engineer` — все четыре, `general_purpose` — `list`/`get`).
+конфигурации системы (в обоих шаблонах — `examples/coder/config.yaml` и `.grid/config/examples/coder/config.yaml`:
+`engineer` — все пять, `general_purpose` — только `project_list`/`project_get`).
+`project_instructions_propose` — write-инструмент, поэтому его намеренно нет у read-oriented `general_purpose`.
 Работающий сервер и уже открытые сессии держат старые модули и конфиги: нужен перезапуск сервера и новый чат.
 
 ## Источники factory и идентичность
 
 - Веб-чат (`web_chat.space.UserSpace._build_factory`) — единственный путь, где `factory.project_store` задан: хранилище принадлежит пространству аутентифицированного пользователя. Провайдер модели (OpenCode, Claude Code CLI, API) на это не влияет: инструменты работают внутри того же factory.
+- Там же задаются trusted binding инструкций проекта (`project_instructions_snapshot` / `project_instructions_propose`): снимок на ход и предложение по агентскому блоку доступны только этому пути; у автономных factory их нет, как нет и `project_store`. Детали и гостевое отсечение — [Инструкции проекта](project-instructions.md).
 - Автономные factory (`grid_mcp.build_supervisor`, `agent_chat`, `core/system_evaluation`) контекста пользователя не имеют: `project_store=None`, инструменты отвечают `unavailable`. user_id не угадывается и не принимается от модели. Штатной trusted runtime identity у MCP-сервера нет; её нужно вводить отдельным решением.
 - Ошибка записи (OSError) -> `unavailable`; в лог пишутся только имя файла и тип ошибки, без пути и содержимого.
 
