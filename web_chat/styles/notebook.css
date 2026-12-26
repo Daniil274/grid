@@ -1,0 +1,55 @@
+/* Панель блокнота в композере (ui/notebook.js): лист рядом с текстом, миниатюра свёрнутого листа и почти полноэкранный режим на телефоне. Панель телефона заканчивается ВЫШЕ композера (--composer-height): Stop и Send остаются видимыми и доступными, лист их не перекрывает. */
+.notebook { display: block; }
+.notebook__sheet[hidden], .notebook__panel[hidden] { display: none; }
+.notebook__sheet { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; margin: 0 0 8px; padding: 6px 6px 6px 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-2); }
+.notebook__thumb { display: inline-flex; align-items: center; gap: 8px; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--text-2); cursor: pointer; font-size: 12px; }
+.notebook__thumbImg { flex: none; width: 56px; height: 40px; border: 1px solid var(--line); border-radius: 6px; background: #fff; object-fit: cover; }
+.notebook__thumbLabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notebook__thumb:hover { color: var(--text); }
+.notebook__thumb:focus-visible, .notebook__tool:focus-visible, .notebook__done:focus-visible, .notebook__remove:focus-visible, .notebook__width:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.notebook__remove { flex: none; }
+.notebook__panel { display: grid; gap: 10px; margin: 0 0 10px; padding: 10px; border: 1px solid var(--line-strong); border-radius: var(--radius-md); background: var(--bg-1); box-shadow: var(--shadow-2); }
+.notebook__toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.notebook__tool[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.notebook__tool:disabled { opacity: 0.45; cursor: default; }
+.notebook__spacer { flex: 1 1 auto; }
+/* Ползунок ширины активного инструмента: компактный, но с местом на касание;
+   на узком экране переносится на свою строку и тянется, а не сжимается в нитку. */
+.notebook__widthControl { display: inline-flex; align-items: center; gap: 6px; flex: 0 1 172px; min-width: 118px; }
+.notebook__widthControl[hidden] { display: none; }
+.notebook__width { flex: 1 1 auto; min-width: 64px; accent-color: var(--accent); cursor: pointer; }
+.notebook__widthValue { flex: none; min-width: 24px; color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.notebook__scroll { height: min(46vh, 420px); min-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius-sm); background: #fff; overscroll-behavior: contain; }
+.notebook__canvas { display: block; width: 100%; height: min(62vh, 560px); min-height: 340px; background: #fff; }
+@media (max-width: 720px) {
+  .notebook__panel { position: fixed; z-index: 60; left: 8px; right: 8px; top: max(8px, env(safe-area-inset-top)); bottom: calc(var(--composer-height, 96px) + 12px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; margin: 0; }
+  .notebook__panel[hidden] { display: none; }
+  .notebook__scroll { flex: 1 1 auto; height: auto; min-height: 0; }
+  .notebook__canvas { height: 100%; min-height: min(64dvh, 560px); }
+  .notebook__tool { min-width: 44px; min-height: 44px; }
+  /* На телефоне тулбар может занять две строки: кнопки по 44px, ползунок —
+     на всю оставшуюся ширину своей строки, с высотой касания 44px. */
+  .notebook__widthControl { flex: 1 1 148px; max-width: 240px; }
+  .notebook__width { min-height: 44px; }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  .notebook__panel { position: fixed; z-index: 60; left: 8px; right: 8px; top: max(6px, env(safe-area-inset-top)); bottom: calc(var(--composer-height, 64px) + 10px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; margin: 0; }
+  .notebook__panel[hidden] { display: none; }
+  /* В коротком ландшафте вторая строка тулбара крадёт высоту у листа:
+     ползунок здесь уже и не растёт, чтобы кнопки с ним влезли в одну строку. */
+  .notebook__widthControl { flex: 0 1 128px; }
+  .notebook__scroll { flex: 1 1 auto; height: auto; min-height: 0; }
+  .notebook__canvas { height: 100%; min-height: 220px; }
+}
+/* Полноэкранный режим (логика в ui/notebook.js): настоящий Fullscreen API —
+   псевдокласс :fullscreen, запасной полнооконный — класс --fullscreen.
+   Вся панель на экране: тулбар сверху (кнопка выхода всегда доступна, как и
+   остальные инструменты), лист растягивается на оставшуюся ширину и высоту,
+   отступы — по safe-area устройства. z-index выше штатных слоёв (макс. 70):
+   композер и панели не должны всплывать поверх листа. */
+.notebook__panel--fullscreen, .notebook__panel:fullscreen { position: fixed; inset: 0; z-index: 120; display: flex; flex-direction: column; margin: 0; border: 0; border-radius: 0; padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); background: var(--bg-1); box-sizing: border-box; }
+.notebook__panel--fullscreen[hidden] { display: none; }
+.notebook__panel--fullscreen .notebook__scroll, .notebook__panel:fullscreen .notebook__scroll { flex: 1 1 auto; height: auto; min-height: 0; }
+.notebook__panel--fullscreen .notebook__canvas, .notebook__panel:fullscreen .notebook__canvas { height: 100%; min-height: 0; }
+/* Кнопка выхода в fullscreen — удобная цель касания и на десктопе. */
+.notebook__panel--fullscreen .notebook__fullscreen, .notebook__panel:fullscreen .notebook__fullscreen { min-width: 44px; min-height: 44px; }

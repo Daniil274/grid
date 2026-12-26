@@ -75,6 +75,11 @@ export class ChatController {
     // must treat the turn as live rather than orphan it.
     this._connecting = false;
     this._activeTurn = null;
+    // Сообщения, отправленные во время работы агента и ещё не принятые
+    // сервером (пара кадров delivery+queue, см. `_bind`). Записывается каждое
+    // такое сообщение, даже без колбэков: кадры идут по порядку отправки, и
+    // чужое сообщение не должно подтверждать лист блокнота.
+    this._sendAcks = [];
     // Agents whose tool problems were already announced on this page.
     this._warnedAgents = new Set();
     // The chat being loaded: a newer pick aborts it, and a late answer for a
@@ -358,25 +363,105 @@ export class ChatController {
 
   /**
    * @param {string} rawText
-   * @param {{spoken?: boolean, images?: string[]}} [options] `spoken` marks a
+   * @param {{spoken?: boolean, images?: string[], delivery?: ?string, audio?: ?string,
+   *   onAccepted?: Function, onRefused?: Function}} [options] `spoken` marks a
    *   dictated turn, which is the only kind that reads its answer aloud without
    *   being asked to; `images` and `audio` are attachment data URLs.
+   *   `onAccepted`/`onRefused` - ожидание принятия именно этого сообщения
+   *   (блокнот): accepted - сервер взял сообщение (`routed` нового хода или
+   *   delivery+queue во время работы), refused - отказ или неопределённый
+   *   исход; черновик вызывающего в этом случае не трогается.
    */
-  async send(rawText, { spoken = false, images = [], delivery = null, audio = null } = {}) {
-    if (this._store.get().compacting) return;
+  async send(rawText, { spoken = false, images = [], delivery = null, audio = null, onAccepted = null, onRefused = null } = {}) {
+    if (this._store.get().compacting) {
+      this._ackCallback(onRefused, { reason: "compacting", contextId: this._store.get().contextId });
+      return;
+    }
     const text = rawText?.trim() ?? "";
-    if (!text && !images.length && !audio) return;
+    if (!text && !images.length && !audio) {
+      this._ackCallback(onRefused, { reason: "empty", contextId: this._store.get().contextId });
+      return;
+    }
     if (this.isStreaming) {
       if (audio) {
         toast("Wait for the current turn before sending audio.", { tone: "error" });
+        this._ackCallback(onRefused, { reason: "audio-while-streaming", contextId: this._store.get().contextId });
         return;
       }
       // The agent is working: the server delivers the message now, at the
       // agent's next step or after the turn; `delivery` null lets it decide.
-      if (!this._connection?.send(text, this._selection(), images, null, delivery, audio)) this._lostTurn();
+      const entry = {
+        contextId: this._store.get().contextId,
+        // Видимый текст (без блока Attached files): именно его показывает
+        // очередь сервера (web_chat/delivery.py), и по нему идёт точное
+        // сопоставление при принятии.
+        text: visibleRequestText(text),
+        imagesCount: images.length,
+        deliveryId: null, done: false, accepted: false, onAccepted, onRefused,
+      };
+      if (!this._connection?.send(text, this._selection(), images, null, delivery, audio)) {
+        this._refuseSend(entry, { reason: "not-sent" });
+        this._lostTurn();
+        return;
+      }
+      this._sendAcks.push(entry);
       return;
     }
-    await this._begin({ text, spoken, images, audio });
+    try {
+      await this._begin({ text, spoken, images, audio, onAccepted, onRefused });
+    } catch (error) {
+      // Ход не создан вовсе (не открылся чат): вызывающему с ожиданием
+      // принятия ошибка показывается тостом, черновик остаётся как был.
+      if (!onRefused) throw error;
+      this._ackCallback(onRefused, { reason: "failed", contextId: this._store.get().contextId, error: error?.message ?? "" });
+      toast(error?.message || "The message could not be sent.", { tone: "error" });
+    }
+  }
+
+  /** Вызвать колбэк принятия так, чтобы его ошибка не ломала ход. */
+  _ackCallback(callback, info) {
+    if (!callback) return;
+    try { callback(info); } catch (error) { console.warn("Message acceptance callback failed", error); }
+  }
+
+  /** Принятие записано: ровно один колбэк, ровно один раз. */
+  _acceptSend(entry, info = {}) {
+    if (!entry || entry.done) return;
+    entry.done = true;
+    entry.accepted = true;
+    this._sendAcks = this._sendAcks.filter((candidate) => candidate !== entry);
+    this._ackCallback(entry.onAccepted, { contextId: entry.contextId, ...info });
+  }
+
+  /** Отказ или неопределённый исход: черновик вызывающего не трогается. */
+  _refuseSend(entry, info = {}) {
+    if (!entry || entry.done) return;
+    entry.done = true;
+    entry.accepted = false;
+    this._sendAcks = this._sendAcks.filter((candidate) => candidate !== entry);
+    this._ackCallback(entry.onRefused, { contextId: entry.contextId, ...info });
+  }
+
+  /** Точно ли позиция очереди - это отправленное сообщение: серверный id (если delivery уже назвал его), видимый текст и число картинок. */
+  _sendMatches(entry, item) {
+    return Boolean(item)
+      && (!entry.deliveryId || entry.deliveryId === item.id)
+      && visibleRequestText(item.text) === entry.text
+      && (item.images?.length ?? 0) === entry.imagesCount;
+  }
+
+  /**
+   * Завершить ожидания отправок контекста (конец хода, уход с экрана):
+   * принятым считается только то, что точно нашлось в очереди сервера по
+   * delivery id; остальное - отказ/неопределённость, черновик цел.
+   */
+  _finishStreamAcks(contextId, info = {}) {
+    const queue = this._store.get().queue ?? [];
+    for (const entry of [...this._sendAcks].filter((candidate) => candidate.contextId === contextId)) {
+      const item = entry.deliveryId ? queue.find((candidate) => candidate.id === entry.deliveryId) : null;
+      if (item && this._sendMatches(entry, item)) this._acceptSend(entry, { ...info, via: "queue" });
+      else this._refuseSend(entry, { ...info, reason: info.reason ?? "unconfirmed" });
+    }
   }
 
   /** Send a waiting message right away. */
@@ -762,7 +847,7 @@ export class ChatController {
   }
 
   /** Start a turn: `text` null is Continue. */
-  async _begin({ text, spoken, images, audio = null, editOf = null }) {
+  async _begin({ text, spoken, images, audio = null, editOf = null, onAccepted = null, onRefused = null }) {
     this.stopSpeaking();
 
     if (!this._store.get().contextId) await this.startConversation();
@@ -802,6 +887,13 @@ export class ChatController {
       // and `received` bracket window W1 - the send is on its way to the
       // turn registry until the first frame of the run comes back.
       request: text, resumes: text === null, sent: true, received: false,
+      // Принятие отправки с листом блокнота: routed именно этого хода (кадр
+      // приходит только на его сокете) - сервер взял сообщение, ход ещё
+      // работает. Без колбэков ожидания нет (правка, повтор, Continue).
+      ack: (onAccepted || onRefused) ? {
+        contextId, text: visibleRequestText(text ?? ""), imagesCount: images?.length ?? 0,
+        onAccepted, onRefused, done: false, accepted: false,
+      } : null,
     };
     this._activeTurn = turn;
     // A turn that starts now owns the screen: an earlier answer is neither
@@ -1291,6 +1383,11 @@ export class ChatController {
     // transition - even for the very chat being opened again (A -> B -> A) -
     // is older than the screen and must not be drawn.
     this._syncSeq += 1;
+    // Ход уходит с экрана, не дождавшись принятия: исход отправки с листом
+    // неопределён - ожидание снимаем, черновик того контекста не стираем.
+    const detached = this._activeTurn;
+    if (detached?.ack) this._refuseSend(detached.ack, { contextId: detached.contextId, reason: "detached", uncertain: true });
+    if (detached) this._finishStreamAcks(detached.contextId, { reason: "detached", uncertain: true });
     if (!this._activeTurn && !this._connection) return;
     this._connection?.close();
     this._connection = null;
@@ -1465,7 +1562,13 @@ export class ChatController {
         message.setText(content);
         this._transcript.follow();
       }))
-      .on("routed", live(({ agent_name: agentName, author_key: authorKey, system, agent }) => message.setAuthor(agentName, authorKey || (system && agent ? system + "/" + agent : ""))))
+      .on("routed", live(({ agent_name: agentName, author_key: authorKey, system, agent }) => {
+        message.setAuthor(agentName, authorKey || (system && agent ? system + "/" + agent : ""));
+        // Принятие отправки с листом: кадр несёт только маршрут, но приходит
+        // он на сокете именно того хода, который начал отправку (live выше
+        // отсекает чужие), а контекст записи сверяем с ходом.
+        if (turn.ack && turn.ack.contextId === turn.contextId) this._acceptSend(turn.ack, { via: "routed" });
+      }))
       // The model that actually answers this turn. A request the first model
       // cannot take (a picture it does not see, a route that fails) is served by
       // the next one: the switch is shown instead of leaving the answer's model
@@ -1485,11 +1588,28 @@ export class ChatController {
       }))
       // A message sent while the agent works: how it is delivered, the queue,
       // and - delivered at a step - its place in the thread.
-      .on("delivery", ({ delivery, decided_by: decidedBy }) => {
+      .on("delivery", ({ id, delivery, decided_by: decidedBy }) => {
         const how = { now: "The agent stops and takes it now", next_step: "The agent reads it at its next step", after_turn: "It waits until the agent finishes" }[delivery];
         toast(decidedBy === "user" ? how : `${how} (decided: ${decidedBy})`, { timeout: 4000 });
+        // Сервер первым называет принятую позицию id; записи ожидания идут
+        // по порядку отправки, поэтому id достаётся самой ранней без id.
+        // Окончательное подтверждение - следующий кадр queue по этому id.
+        if (id && this._connection === connection) {
+          const entry = this._sendAcks.find((candidate) => !candidate.deliveryId);
+          if (entry) entry.deliveryId = id;
+        }
       })
-      .on("queue", ({ items }) => this._store.set({ queue: items }))
+      .on("queue", ({ items }) => {
+        this._store.set({ queue: items });
+        // Принятие сообщения во время работы агента: позиция с id из кадра
+        // delivery И точно совпадающие видимый текст и число картинок.
+        // Несовпадение оставляет черновик нетронутым (исход неопределён).
+        for (const item of items ?? []) {
+          if (!item?.id) continue;
+          const entry = this._sendAcks.find((candidate) => candidate.deliveryId === item.id);
+          if (entry && this._sendMatches(entry, item)) this._acceptSend(entry, { via: "delivery", delivery: item.delivery });
+        }
+      })
       .on("policy_review", ({ ok }) => {
         if (!ok) toast("This request is no longer waiting for an answer.", { tone: "error" });
       })
@@ -1502,8 +1622,16 @@ export class ChatController {
         if (this._connection !== connection) return;
         this._applyExecutionTarget(state);
       })
-      .on("steered", live(({ text, images }) => {
+      .on("steered", live(({ id, text, images }) => {
         this._transcript.addBefore(message, { role: "user", content: text, images: images ?? [], timestamp: Date.now() });
+        // Сообщение дочитано на шаге: серверный id той же позиции очереди -
+        // принятие без ожидания кадра queue. Без id сверяемся по содержимому
+        // только для записей, ещё не получивших id из delivery.
+        const entry = id
+          ? this._sendAcks.find((candidate) => candidate.deliveryId === id)
+            ?? this._sendAcks.find((candidate) => !candidate.deliveryId && this._sendMatches(candidate, { id, text, images }))
+          : null;
+        if (entry) this._acceptSend(entry, { via: "steered" });
       }))
       // An image the model generated, shown as soon as it arrives.
       .on("image", liveContent(({ url }) => {
@@ -1692,6 +1820,12 @@ export class ChatController {
         request: this._transcript.requestOf(turn.message) ?? null,
       };
     }
+    // Непринятая отправка с листом к концу хода: ожидание снимается как
+    // отказ (исход неопределён без кадра done), черновик не стирается.
+    // Сообщения во время работы - последний шанс точно найти их в очереди
+    // сервера по delivery id, иначе тоже отказ.
+    if (turn.ack) this._refuseSend(turn.ack, { contextId: turn.contextId, uncertain: !turn.done, reason: turn.failed ? "failed" : "unconfirmed" });
+    this._finishStreamAcks(turn.contextId, { uncertain: !turn.done });
     turn.onSettled?.();
     // The user's own counts may have moved; the page refreshes its badge.
     // `answer` is true only for a turn that ended with something to read: a

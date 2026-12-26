@@ -15,6 +15,12 @@
  *
  * Continue appears while the conversation ends with a turn that stopped early
  * and can still be resumed (`store.resumable`).
+ *
+ * A notebook sheet (ui/notebook.js, hooked in via `attachNotebook`) joins the
+ * message as one more image, but unlike typed text it is not cleared on
+ * submit: the draft stays on screen until the chat controller reports the
+ * message accepted (`routed`, or the delivery/queue pair) for exactly this
+ * send. A refusal or an uncertain outcome leaves everything in place to retry.
  */
 
 import { h, icon } from "../lib/dom.js";
@@ -50,6 +56,14 @@ export function createComposer({
   // Pending entries reserve a place immediately, including across overlapping drops.
   let attachments = [];
   let nextId = 0;
+  // Хук блокнота (attachNotebook) и ожидание принятия его отправки: пока
+  // сервер не подтвердил именно это сообщение, лист и текст не очищаются,
+  // а повторный Send отключён (Stop при этом остаётся доступным).
+  let notebookHooks = null;
+  let notebookPending = false;
+  const textListeners = new Set();
+  const notifyText = () => { for (const listener of [...textListeners]) listener(input.value); };
+  const sheetPresent = () => Boolean(notebookHooks?.hasSheet?.());
   const uploads = () => store.get().uploads ?? { enabled: false, max_file_mb: 32768, max_files: 10 };
   const count = (kind) => attachments.filter((item) => item.kind === kind).length;
 
@@ -76,7 +90,7 @@ export function createComposer({
   const stopLabel = [...stopButton.childNodes].find((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim())
     ?? stopButton.appendChild(document.createTextNode("Stop"));
 
-  const hasContent = () => Boolean(input.value.trim()) || attachments.length > 0;
+  const hasContent = () => Boolean(input.value.trim()) || attachments.length > 0 || sheetPresent();
   const pending = () => attachments.some((item) => item.pending);
 
   const syncButtons = ({ streaming, stopping, resumable, restartPending, compacting, transcribing = false }) => {
@@ -100,7 +114,7 @@ export function createComposer({
       ? "The agent is finishing its current step - click to stop it right now"
       : "Stop after the current step";
     stopButton.setAttribute("aria-label", stopping ? "Stop now" : "Stop after the current step");
-    sendButton.disabled = transcribing || restartPending || compacting || pending() || !hasContent();
+    sendButton.disabled = transcribing || restartPending || compacting || pending() || notebookPending || !hasContent();
     continueButton.disabled = Boolean(restartPending || compacting);
     continueButton.hidden = recording || transcribing || streaming || !resumable;
     attachButton.disabled = count("image") >= MAX_IMAGES && (!uploads().enabled || count("file") >= uploads().max_files);
@@ -210,20 +224,65 @@ export function createComposer({
   };
 
   const submit = () => {
-    if (store.get().restartPending || store.get().compacting || pending() || !hasContent()) return;
+    if (notebookPending || store.get().restartPending || store.get().compacting || pending() || !hasContent()) return;
     const text = withFiles(input.value.trim(), attachments.filter((item) => item.kind === "file"));
-    const images = attachments.filter((item) => item.kind === "image").map((item) => item.url);
+    const trayImages = attachments.filter((item) => item.kind === "image").map((item) => item.url);
+    // Лист блокнота - та же штатная картинка сообщения, только созданная на
+    // месте; лимит картинок у сообщения общий, и превышение не отправляет
+    // ничего (черновик остаётся на экране).
+    const sheet = notebookHooks?.sheetImage?.() ?? null;
+    const images = sheet ? [...trayImages, sheet] : trayImages;
+    if (images.length > MAX_IMAGES) {
+      toast(`A message can carry at most ${MAX_IMAGES} images.`, { tone: "error" });
+      return;
+    }
     const delivery = store.get().streaming && !deliverySelect.hidden && deliverySelect.value !== "auto" ? deliverySelect.value : null;
-    input.value = "";
-    attachments = [];
-    resize();
-    renderTray();
-    onSend(text, images, delivery);
+    // С листом или с вложениями текст/вложения/штрихи НЕ очищаются здесь:
+    // контроллер чата вызовет onAccepted только на сигнале принятия именно
+    // этого сообщения (routed - для нового хода, delivery+queue - для
+    // сообщения во время работы агента), а onRefused - при отказе или
+    // неопределённом исходе. Тогда блокнот сам снимет ровно то, что было
+    // отправлено и с тех пор не изменилось.
+    //
+    // Чисто текстовая отправка без листа и вложений поле очищает сразу
+    // (привычный вид), но принятие всё равно идёт через те же колбэки:
+    // локальный черновик блокнота снимает только onAccepted, а onRefused
+    // возвращает отправленный текст, если поле с тех пор не трогали.
+    const keepUntilAccepted = Boolean(sheet) || attachments.length > 0;
+    const ack = notebookHooks?.beginSend?.({
+      text: input.value,
+      attachmentIds: attachments.map((item) => item.id),
+      imagesCount: images.length,
+      immediateClear: !keepUntilAccepted,
+    }) ?? null;
+    if (sheet && !ack) return;
+    if (!ack) {
+      input.value = "";
+      attachments = [];
+      resize();
+      renderTray();
+      onSend(text, images, delivery);
+      return;
+    }
+    notebookPending = true;
+    const settled = (callback) => (info) => {
+      notebookPending = false;
+      try { callback?.(info); } finally { sync(); }
+    };
+    const ackCallbacks = { onAccepted: settled(ack.onAccepted), onRefused: settled(ack.onRefused) };
+    if (!keepUntilAccepted) {
+      input.value = "";
+      attachments = [];
+      resize();
+    }
+    sync();
+    onSend(text, images, delivery, ackCallbacks);
   };
 
   input.addEventListener("input", () => {
     resize();
     sync();
+    notifyText();
   });
 
   // Key events do not identify a soft keyboard. On touch-primary devices,
@@ -327,12 +386,60 @@ export function createComposer({
       input.value = value ?? "";
       resize();
       sync();
+      notifyText();
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
     },
 
     get value() {
       return input.value;
+    },
+
+    /** Подключить панель блокнота (ui/notebook.js); лист идёт картинкой в сообщении. */
+    attachNotebook(hooks) {
+      notebookHooks = hooks;
+      sync();
+    },
+
+    /** Слушатель текста: обычный ввод, диктовка и setValue (чипы, правка, черновик). */
+    onTextChange(listener) {
+      textListeners.add(listener);
+      return () => textListeners.delete(listener);
+    },
+
+    /**
+     * Очистить поле, только если оно всё ещё в точности равно отправленному
+     * тексту (поздняя правка во время отправки не теряется).
+     * @returns {boolean} очищено ли поле
+     */
+    clearTextIfMatches(text) {
+      if (input.value !== text) return false;
+      input.value = "";
+      resize();
+      sync();
+      return true;
+    },
+
+    /** Очистить поле без перехвата фокуса (смена чата, применение черновика). */
+    clearValue() {
+      input.value = "";
+      resize();
+      sync();
+    },
+
+    /** Заменить текст без фокуса и уведомления слушателей (применение черновика блокнота). */
+    replaceValue(value) {
+      input.value = value ?? "";
+      resize();
+      sync();
+    },
+
+    /** Убрать из лотка вложения, уже принятые сервером (принятие отправки с листом). */
+    removeAttachments(ids) {
+      const drop = new Set(ids ?? []);
+      if (!drop.size) return;
+      attachments = attachments.filter((item) => !drop.has(item.id));
+      renderTray();
     },
   };
 }

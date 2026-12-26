@@ -25,6 +25,7 @@ import { SettingsDrawer } from "./settings/drawer.js";
 import { createRoutePicker } from "./ui/route-picker.js";
 import { createTargetPicker } from "./ui/target-picker.js";
 import { createComposer } from "./ui/composer.js";
+import { createNotebookPanel } from "./ui/notebook.js";
 import { createModelMenu } from "./ui/model-menu.js";
 import { createPolicySwitch } from "./ui/policy-switch.js";
 import { createQueueTray } from "./ui/queue.js";
@@ -313,9 +314,26 @@ async function boot() {
     fileInput: $("#composer-files"),
     tray: $("#composer-tray"),
     store,
-    onSend: (text, images, delivery) => chat.send(text, { images, delivery }),
+    // Блокнот ждёт принятия именно этого сообщения (routed нового хода или
+    // delivery+queue во время работы). Колбэки пробрасываются и для обычной
+    // текстовой отправки, иначе локальный черновик разойдётся с отправленным.
+    onSend: (text, images, delivery, ack = null) => chat.send(text, {
+      images,
+      delivery,
+      onAccepted: ack?.onAccepted ?? null,
+      onRefused: ack?.onRefused ?? null,
+    }),
     onStop: () => chat.stop(),
     onContinue: () => chat.continueTurn(),
+  });
+
+  // Панель блокнота: лист уезжает обычной картинкой, но черновик (текст +
+  // штрихи) снимается только по принятию сообщения контроллером чата.
+  createNotebookPanel({
+    container: $("#notebook"),
+    openButton: $("#notebook-open"),
+    store,
+    composer,
   });
 
   // Меню модели создаётся ниже; запись звука гасит его через эту ссылку.

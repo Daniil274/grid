@@ -32,6 +32,7 @@
   <link rel="stylesheet" href="/static/styles/targets.css">
   <link rel="stylesheet" href="/static/styles/share.css">
   <link rel="stylesheet" href="/static/styles/perf.css">
+  <link rel="stylesheet" href="/static/styles/notebook.css">
 </head>
 <body>
   <div class="app">
@@ -256,6 +257,7 @@
       <footer class="composerWrap">
         <div class="composer">
           <div class="queueTray" id="queue-tray" hidden></div>
+          <div class="notebook" id="notebook"></div>
           <div class="composer__tray" id="composer-tray" hidden></div>
           <label class="visuallyHidden" for="composer-input">Message</label>
           <textarea id="composer-input" class="composer__input" rows="1" placeholder="Message Grid…" enterkeyhint="enter"></textarea>
@@ -271,6 +273,7 @@
               <div class="composerTools__panel" id="composer-tools-panel" role="group" aria-label="Message options">
                 <span class="composerTools__heading">Message options</span>
                 <input id="composer-files" type="file" multiple hidden>
+                <button class="composerTools__action" id="notebook-open" type="button" title="Notebook: draw a sheet and attach it to the message" aria-label="Notebook" data-icon="notebook">Notebook</button>
                 <button class="composerTools__action" id="attach" type="button" title="Attach files (or paste / drop them)" aria-label="Attach files" data-icon="attach">Attach files</button>
                 <button class="composerTools__action composer__compact" id="compact-context" type="button" data-icon="compact" title="Summarize the agent context to free token space. Chat history stays visible." aria-label="Compact context" disabled><span class="compactLabel">Compact context</span></button>
                 <label class="composerTools__setting" for="policy-filter" id="policy-filter-setting">
