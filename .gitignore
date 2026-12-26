@@ -112,6 +112,30 @@ ocr_cache/
 *.db-journal
 # Agent runtime state (trace database) written into the working directory
 .grid/
+# В корне публикуем только штатные шаблоны, без данных и локальных настроек.
+!/.grid/
+/.grid/**
+!/.grid/config/
+!/.grid/config/routing.yaml
+!/.grid/config/catalog/
+!/.grid/config/catalog/models.yaml
+!/.grid/config/catalog/providers.yaml
+!/.grid/config/deploy/
+!/.grid/config/deploy/routing.yaml
+!/.grid/config/policies/
+!/.grid/config/policies/action-policy.yaml
+!/.grid/config/examples/
+!/.grid/config/examples/*/
+!/.grid/config/examples/coder/config.yaml
+!/.grid/config/examples/context-review/config.yaml
+!/.grid/config/examples/coordinator-pipeline/config.yaml
+!/.grid/config/examples/system-admin/config.yaml
+!/.grid/config/examples/system-builder/config.yaml
+!/.grid/config/examples/video-editor/config.yaml
+!/.grid/config/examples/windows-computer-use/config.yaml
+!/.grid/config/examples/coder/action-policy.yaml
+!/.grid/config/examples/coordinator-pipeline/action-policy.yaml
+!/.grid/config/examples/system-builder/action-policy.yaml
 # Generated JSON lives under the runtime directories below. Source manifests
 # and package metadata must stay visible to Git.
 examples/*/data/

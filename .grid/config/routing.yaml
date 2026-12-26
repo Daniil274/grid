@@ -1,0 +1,131 @@
+# Grid system catalog for automatic routing.
+#
+# agent_chat.py started without --agent/--config reads this file: every user
+# message is sent to the best-fitting system below (chosen by its description)
+# and then to the best agent of that system (chosen by the agents' description
+# fields in the system's own config). Agents with `routable: false` are skipped.
+#
+# The administrator system (examples/system-admin) is deliberately absent: it
+# changes Grid and runs only in the workshop container, never against this copy.
+#
+# A shared server runs deploy/routing.yaml instead: this catalog without the
+# systems that act on the host.
+
+# Policy gate. Enabled here, it governs every system the router picks, using the
+# router's own provider credentials for the validator. See ACTION_POLICY.md.
+settings:
+  action_policy:
+    policy_file: policies/action-policy.yaml
+    mode: "enforce"
+    validator:
+      model: policy
+      # The whole judgment, retry included; one request is bounded by the
+      # model's request_timeout below.
+      timeout_seconds: 22
+      max_attempts: 2
+      retry_backoff_seconds: 0.25
+      max_concurrency: 4
+      circuit_failure_threshold: 3
+      circuit_cooldown_seconds: 15
+
+      
+
+# Context compaction for every routed system (core/context_budget.py): the base
+# each system's own `compact` section refines field by field. A system names
+# its compactable tools there; one without a section runs on this base. The
+# threshold leaves room for the model's answer (its max_tokens) on top of
+# buffer_tokens, which covers instructions and tool schemas: with a 40k window
+# and 8k answers, sessions are compacted past ~24k (40k - 4k summary reserve -
+# 8k answer - 4k buffer).
+compact:
+  enabled: true
+  summary_max_output_tokens: 4000
+  auto:
+    enabled: true
+    max_output_tokens_for_summary: 4000
+    buffer_tokens: 4000
+    max_consecutive_failures: 3
+  micro:
+    enabled: true
+    preserve_last_n: 4
+
+providers_file: catalog/providers.yaml
+models_file: catalog/models.yaml
+
+providers:
+  use: [openrouter]
+  refine:
+    openrouter:
+      timeout: 60
+      max_retries: 2
+
+models:
+  use: [router, policy]
+
+routing:
+  model: router
+  api: decisions
+  default_system: engineering
+  # Systems created from the web chat's systems page (core/system_store.py):
+  # the published ones are routed next to the ones listed below.
+  systems_dir: systems
+  systems:
+    engineering:
+      config: examples/coder/config.yaml
+      description: >-
+        The default choice. Hands-on software engineering in a code repository:
+        write, fix, debug, refactor and review code, run tests, shell commands and
+        git, explore a codebase. Also all internet research (news, prices,
+        documentation, comparisons summarized with sources) and general questions
+        and conversation. Pick for any concrete coding task up to a single feature.
+    pipeline:
+      config: examples/coordinator-pipeline/config.yaml
+      description: >-
+        Large multi-stage projects that need planning and delegation: a new
+        subsystem, a big feature or a migration across many files, where the work
+        is split into tracked tasks for researcher, executor and verifier agents.
+        Not for quick fixes or single-file changes.
+    video:
+      config: examples/video-editor/config.yaml
+      description: >-
+        Working with video files and footage (mp4, mov, clips): inspect footage,
+        detect scenes, annotate, cut and join clips, add subtitles, build cutlists
+        and edit lists, render previews and final versions, and quality-check
+        rendered output.
+    desktop:
+      config: examples/windows-computer-use/config.yaml
+      description: >-
+        Controlling this Windows computer through its GUI like a person: open
+        and use applications, click, type, press hotkeys, switch windows, fill
+        forms in programs. Pick when the task must be done on screen.
+    builder:
+      config: examples/system-builder/config.yaml
+      # Each user builds in their own store; admins curate the shared store.
+      admins_only: false
+      description: >-
+        Creating a new Grid system for this server, or changing a draft of one:
+        design its agents, write its config, prompts and skills, write new tools
+        for it with tests, and leave it as a draft for its owner to try and activate. Only for
+        making systems, never for using them.
+
+# What users of a server with accounts may build (web_chat/personal_agents.py,
+# web_chat/user_systems.py): agents of their own, and systems of several of them
+# handing work to each other - each agent derived from a template listed here,
+# with the template's tools or fewer. The systems page (/systems) is where users
+# build systems and offer them to the admins.
+personal_agents:
+  enabled: true
+  templates:
+    engineering: [engineer, general_purpose, web_spider]
+  max_agents: 20
+  max_systems: 5
+  max_system_members: 6
+
+# Voice in the web chat. Routing across systems, the chat reads this section
+# from the catalog, not from a system's config. decision_model tells a finished
+# spoken turn from a pause, an interruption or noise; it must be a Decisions
+# model from `models` above.
+voice:
+  # Voice (speech in, answers read aloud, spoken commands) is off; true turns it on.
+  enabled: false
+  decision_model: router

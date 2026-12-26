@@ -1,0 +1,123 @@
+# Grid system catalog of a shared server with accounts (deploy/grid-web-chat.service).
+#
+# The same as ../routing.yaml, less the systems that act on the host machine:
+# desktop drives the server's own GUI (and works only on Windows), and the
+# video tools run ffmpeg on the host, so a server with accounts withholds them
+# (utils/tool_isolation.py). The administrator system is absent, as there.
+# Keep the other sections in step with ../routing.yaml; tests/test_deploy_routing.py
+# checks. Paths are relative to this file.
+
+# Policy gate. Enabled here, it governs every system the router picks, using the
+# router's own provider credentials for the validator. See ACTION_POLICY.md.
+settings:
+  action_policy:
+    policy_file: ../policies/action-policy.yaml
+    mode: "enforce"
+    validator:
+      model: policy
+      # The whole judgment, retry included; one request is bounded by the
+      # model's request_timeout below.
+      timeout_seconds: 22
+      max_attempts: 2
+      retry_backoff_seconds: 0.25
+      max_concurrency: 4
+      circuit_failure_threshold: 3
+      circuit_cooldown_seconds: 15
+
+      
+
+# Context compaction for every routed system (core/context_budget.py): the base
+# each system's own `compact` section refines field by field. A system names
+# its compactable tools there; one without a section runs on this base. With a
+# 40k window and 8k answers, requests stay under 26k (40k - 4k summary reserve -
+# 10k buffer).
+compact:
+  enabled: true
+  summary_max_output_tokens: 4000
+  auto:
+    enabled: true
+    max_output_tokens_for_summary: 4000
+    buffer_tokens: 4000
+    max_consecutive_failures: 3
+  micro:
+    enabled: true
+    preserve_last_n: 4
+
+providers_file: ../catalog/providers.yaml
+models_file: ../catalog/models.yaml
+
+providers:
+  use: [openrouter]
+  refine:
+    openrouter:
+      timeout: 60
+      max_retries: 2
+
+models:
+  use: [router, policy]
+
+routing:
+  model: router
+  api: decisions
+  default_system: engineering
+  # Systems created from the web chat's systems page (core/system_store.py):
+  # the published ones are routed next to the ones listed below.
+  systems_dir: ../systems
+  systems:
+    engineering:
+      config: ../examples/coder/config.yaml
+      description: >-
+        The default choice. Hands-on software engineering in a code repository:
+        write, fix, debug, refactor and review code, run tests, shell commands and
+        git, explore a codebase. Also all internet research (news, prices,
+        documentation, comparisons summarized with sources) and general questions
+        and conversation. Pick for any concrete coding task up to a single feature.
+    pipeline:
+      config: ../examples/coordinator-pipeline/config.yaml
+      description: >-
+        Large multi-stage projects that need planning and delegation: a new
+        subsystem, a big feature or a migration across many files, where the work
+        is split into tracked tasks for researcher, executor and verifier agents.
+        Not for quick fixes or single-file changes.
+    builder:
+      config: ../examples/system-builder/config.yaml
+      # Each user builds in their own store; admins curate the shared store.
+      admins_only: false
+      description: >-
+        Creating a new Grid system for this server, or changing a draft of one:
+        design its agents, write its config, prompts and skills, write new tools
+        for it with tests, and leave it as a draft for its owner to try and activate. Only for
+        making systems, never for using them.
+
+# What users of a server with accounts may build (web_chat/personal_agents.py,
+# web_chat/user_systems.py): agents of their own, and systems of several of them
+# handing work to each other - each agent derived from a template listed here,
+# with the template's tools or fewer. The systems page (/systems) is where users
+# build systems and offer them to the admins.
+personal_agents:
+  enabled: true
+  templates:
+    engineering: [engineer, general_purpose, web_spider]
+  max_agents: 20
+  # Systems of the user's own. A user's own version of a catalog preset
+  # (Copy-on-Write: a built system with override_of) does not count against it.
+  max_systems: 5
+  max_system_members: 6
+
+# Voice in the web chat. Routing across systems, the chat reads this section
+# from the catalog, not from a system's config. decision_model tells a finished
+# spoken turn from a pause, an interruption or noise; it must be a Decisions
+# model from `models` above.
+voice:
+  # Voice (speech in, answers read aloud, spoken commands) is off; true turns it on.
+  enabled: true
+  decision_model: policy
+  stt:
+    provider: openrouter
+    model: microsoft/mai-transcribe-2
+    backend: provider
+  tts:
+    provider: openrouter
+    backend: openrouter
+    model: x-ai/grok-voice-tts-1.0
+    voice: eve
