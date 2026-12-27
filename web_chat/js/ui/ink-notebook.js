@@ -8,12 +8,18 @@
  *   notebook.setTool("pen" | "eraser" | "strokeEraser" | "hand");
  *   notebook.setPenWidth(1..16);        // ширина без нажимной вариации, по умолчанию 3
  *   notebook.setEraserWidth(2..80);     // диаметр обоих ластиков, по умолчанию 28
+ *   notebook.setBackground(imgOrNull);  // декодированная картинка под разметкой
+ *   notebook.setColor(cssHex);          // цвет новых штрихов, по умолчанию тёмный
+ *   notebook.setShowOriginal(boolean);  // показывать ли фон на холсте (не в экспорте)
+ *   notebook.setBackgroundPending(bool);// фон ещё декодируется: перо/ластики ждут, Рука работает
+ *   notebook.setZoom(1..5);             // масштаб листа; notebook.getZoom()
  *   notebook.setDrawWithTouch(boolean); // совместимость: по умолчанию true, палец
  *                                       // рисует/стирает везде, кроме режима hand
  *   notebook.undo(); notebook.redo();   // true, если состояние изменилось
  *   notebook.refresh();                 // перемерить canvas и перерисовать
  *   notebook.toImage();                 // JPEG data URL или null (пусто)
  *   notebook.toImage({ maxSide });      // например миниатюра: { maxSide: 320 }
+ *   notebook.toImageForStrokes(s, opts);// экспорт чужого листа, активный не тронут
  *   notebook.cancelStroke();            // отбросить текущий штрих/ластик
  *   notebook.destroy();                 // снять слушатели (дополнительно)
  *
@@ -30,9 +36,12 @@
  * зафиксирован и при pointercancel/cancelStroke просто исчезает.
  *
  * Канонический формат штриха (то, что возвращают getStrokes/onChange):
- *   { points: [{ x, y, w }, ...] }
- * Координаты — в логических пикселях холста (CSS-пиксели его содержимого),
- * w — уже вычисленная ширина точки. setStrokes терпим к внешним формам:
+ *   { points: [{ x, y, w }, ...], color?: "#rrggbb" }
+ * Координаты без фона — в логических пикселях холста (CSS-пиксели его
+ * содержимого), с фоном — в пикселях изображения. Цвет пишется в штрих
+ * только если отличается от тёмного по умолчанию: старые штрихи без color
+ * совместимы и рисуются тёмным. w — уже вычисленная ширина точки.
+ * setStrokes терпим к внешним формам:
  * массив точек как сам штрих, { pts: [...] }, точки { x, y, pressure },
  * { x, y, width }, массивы [x, y, w?] и параллельные { x: [], y: [], w: [] }.
  *
@@ -69,6 +78,19 @@
  * и длинной стороной не больше min(maxSide, 2048). Поэтому один и тот же вызов
  * годится и для отправки листа, и для миниатюры ({ maxSide: 256 }): при
  * уменьшении ширина линии не опускается ниже одного пикселя результата.
+ *
+ * Фон и масштаб: setBackground(decodedImageOrNull) кладёт под штрихи всю
+ * картинку целиком (contain: пропорции сохранены, по краям возможны поля
+ * холста), нарисовать пером вне картинки нельзя, ластики по-прежнему
+ * действуют только на штрихи. Координаты при этом — пиксели изображения и
+ * не зависят от resize/fullscreen/zoom (1..5, setZoom/getZoom; два пальца
+ * на холсте тоже масштабируют). setShowOriginal(false) лишь прячет фон при
+ * просмотре. Экспорт с фоном — всегда полный кадр изображения с пометками
+ * независимо от показа оригинала; без штрихов экспорт по-прежнему null.
+ * toImageForStrokes(strokes, options) экспортирует произвольный лист (для
+ * неактивных листов при нескольких листах) и не трогает активные штрихи,
+ * историю undo/redo и текущий жест. Опция options.background (картинка или
+ * null) задаёт фон только этого экспорта, фон активного холста не меняется.
  */
 
 export const PEN_MIN_WIDTH = 1;
@@ -81,6 +103,9 @@ export const ERASER_WIDTH_MIN = 2;
 export const ERASER_WIDTH_MAX = 80;
 export const ERASER_WIDTH_DEFAULT = 28;
 export const INK_EXPORT_MAX_SIDE = 2048;
+export const ZOOM_MIN = 1;
+export const ZOOM_MAX = 5;
+export const ZOOM_DEFAULT = 1;
 
 const INK_COLOR = "#1f242b";
 const EXPORT_BACKGROUND = "#ffffff";
@@ -119,6 +144,21 @@ function positive(value) {
 
 function clampWidth(value) {
   return Math.min(20, Math.max(0.5, value));
+}
+
+/** Цвет штриха из css-hex (#rgb/#rgba/#rrggbb/#rrggbbaa); прочее — не цвет. */
+function validInkColor(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed) ? trimmed : null;
+}
+
+/** Размер декодированной картинки одним объектом; null, если размера нет. */
+function imageSizeOf(source) {
+  if (!source || typeof source !== "object") return null;
+  const width = positive(source.naturalWidth) || positive(source.width) || positive(source.videoWidth);
+  const height = positive(source.naturalHeight) || positive(source.height) || positive(source.videoHeight);
+  return width > 0 && height > 0 ? { width, height } : null;
 }
 
 /** Одна сохранённая точка из внешней формы; null, если координат нет. */
@@ -163,15 +203,23 @@ export function normalizeStrokes(input) {
       const point = normalizePoint(rawPoint, fallbackWidth);
       if (point) points.push(point);
     }
-    if (points.length) strokes.push({ points });
+    if (points.length) {
+      const stroke = { points };
+      const color = rawStroke && typeof rawStroke === "object" && !Array.isArray(rawStroke)
+        ? validInkColor(rawStroke.color) : null;
+      if (color) stroke.color = color;
+      strokes.push(stroke);
+    }
   }
   return strokes;
 }
 
 function cloneStrokes(strokes) {
-  return strokes.map((stroke) => ({
-    points: stroke.points.map((point) => ({ x: point.x, y: point.y, w: point.w })),
-  }));
+  return strokes.map((stroke) => {
+    const copy = { points: stroke.points.map((point) => ({ x: point.x, y: point.y, w: point.w })) };
+    if (stroke.color) copy.color = stroke.color;
+    return copy;
+  });
 }
 
 /** Расстояние от точки до отрезка — основа попадания ластика. */
@@ -304,7 +352,11 @@ function cutStrokeByEraserSegment(stroke, e1, e2, radius) {
   let current = null;
   let changed = false;
   const finish = () => {
-    if (current && current.length) fragments.push({ points: current });
+    if (current && current.length) {
+      const fragment = { points: current };
+      if (stroke.color) fragment.color = stroke.color;
+      fragments.push(fragment);
+    }
     current = null;
   };
   const pushPoint = (point) => {
@@ -353,6 +405,16 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
   let drawWithTouch = true;
   let penWidth = PEN_WIDTH_DEFAULT;
   let eraserWidth = ERASER_WIDTH_DEFAULT;
+  // Картинка под разметкой, её показ только в просмотре и масштаб листа.
+  let background = null; // { source, width, height } в пикселях изображения
+  let showOriginal = true;
+  // Фон уже обещан панелью, но ещё не декодирован: рисовать нельзя (штрихи
+  // легли бы в чужие координаты без трансформе картинки), Рука разрешена.
+  // Успешный setBackground этот флаг снимает сам.
+  let backgroundPending = false;
+  let zoom = ZOOM_DEFAULT;
+  let currentColor = INK_COLOR;
+  let pinch = null; // два пальца: { aId, bId, points: Map, startDistance, startZoom }
   let destroyed = false;
   let strokes = [];
   let undoStack = [];
@@ -360,6 +422,10 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
   let active = null;
   let logicalWidth = positive(canvas.clientWidth) || positive(canvas.width) || 300;
   let logicalHeight = positive(canvas.clientHeight) || positive(canvas.height) || 150;
+  // Неувеличенный (zoom=1) размер листа в CSS-пикселях; refresh его хранит,
+  // чтобы при скрытой панели не мерить размер по backing store.
+  let baseWidth = logicalWidth;
+  let baseHeight = logicalHeight;
   // Какие оси листа движок сам растянул inline-стилем под дальние штрихи:
   // только их refresh() и снимает перед очередным замером естественного размера.
   let appliedSheetWidth = false;
@@ -381,7 +447,23 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     };
   }
 
-  function logicalPoint(event) {
+  // Трансформ из координат штрихов в отображаемый лист: с фоном картинка
+  // вписана целиком (contain, по центру), без фона просто масштаб зума.
+  function strokeTransform(displayWidth = logicalWidth, displayHeight = logicalHeight) {
+    if (background) {
+      const scale = Math.min(displayWidth / background.width, displayHeight / background.height);
+      return {
+        scaleX: scale,
+        scaleY: scale,
+        offsetX: (displayWidth - background.width * scale) / 2,
+        offsetY: (displayHeight - background.height * scale) / 2,
+      };
+    }
+    return { scaleX: zoom, scaleY: zoom, offsetX: 0, offsetY: 0 };
+  }
+
+  // Точка события в отображаемых CSS-пикселях листа (до обратного трансформе).
+  function displayPoint(event) {
     const rect = readRect();
     const scaleX = rect.width > 0 ? logicalWidth / rect.width : 1;
     const scaleY = rect.height > 0 ? logicalHeight / rect.height : 1;
@@ -396,6 +478,23 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     }
     if (x === null || y === null) return null;
     return { x: round2(x), y: round2(y) };
+  }
+
+  // Точка события в координатах штрихов (пиксели изображения с фоном).
+  function logicalPoint(event) {
+    const point = displayPoint(event);
+    if (!point) return null;
+    const transform = strokeTransform();
+    if (!(transform.scaleX > 0) || !(transform.scaleY > 0)) return point;
+    return {
+      x: round2((point.x - transform.offsetX) / transform.scaleX),
+      y: round2((point.y - transform.offsetY) / transform.scaleY),
+    };
+  }
+
+  // Пером за пределами картинки рисовать нельзя (ластик это не ограничивает).
+  function pointOutsideImage(point) {
+    return Boolean(background && (0 > point.x || point.x > background.width || 0 > point.y || point.y > background.height));
   }
 
   // Ширина точки события: нажим действует только у настоящего пера и не
@@ -432,10 +531,11 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
   }
 
   // Один штрих: круглые концы, ширина сегмента — средняя по его концам.
-  function drawStroke(target, points, minUserWidth = 0) {
+  function drawStroke(target, points, minUserWidth = 0, color = null) {
     if (!points.length || !target) return;
-    target.strokeStyle = INK_COLOR;
-    target.fillStyle = INK_COLOR;
+    const ink = validInkColor(color) || INK_COLOR;
+    target.strokeStyle = ink;
+    target.fillStyle = ink;
     target.lineCap = "round";
     target.lineJoin = "round";
     if (points.length === 1) {
@@ -462,8 +562,26 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     const scaleY = backingHeight / logicalHeight;
     try { if (typeof context.setTransform === "function") context.setTransform(scaleX, 0, 0, scaleY, 0, 0); } catch { return; }
     try { context.clearRect(0, 0, logicalWidth, logicalHeight); } catch { return; }
-    for (const stroke of strokes) drawStroke(context, stroke.points);
-    if (active?.mode === "pen") drawStroke(context, active.points);
+    const transform = strokeTransform();
+    if (background && showOriginal && typeof context.drawImage === "function") {
+      try {
+        context.drawImage(
+          background.source,
+          transform.offsetX, transform.offsetY,
+          background.width * transform.scaleX, background.height * transform.scaleY,
+        );
+      } catch { /*картинка не отрисовалась — штрихи важнее*/ }
+    }
+    try {
+      if (typeof context.setTransform === "function") {
+        context.setTransform(
+          scaleX * transform.scaleX, 0, 0, scaleY * transform.scaleY,
+          transform.offsetX * scaleX, transform.offsetY * scaleY,
+        );
+      }
+    } catch { return; }
+    for (const stroke of strokes) drawStroke(context, stroke.points, 0, stroke.color);
+    if (active?.mode === "pen") drawStroke(context, active.points, 0, active.color);
   }
 
   function notify() {
@@ -505,6 +623,7 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
 
   function pointerAllowed(event, mode) {
     if (mode === "hand") return true;
+    if (backgroundPending) return false;
     if (event?.pointerType === "touch") return drawWithTouch;
     return true;
   }
@@ -541,9 +660,47 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     return [event];
   }
 
+  function pinchDistance() {
+    if (!pinch) return 0;
+    const a = pinch.points.get(pinch.aId);
+    const b = pinch.points.get(pinch.bId);
+    return a && b ? Math.hypot(b.x - a.x, b.y - a.y) : 0;
+  }
+
+  function endPinch() {
+    if (!pinch) return;
+    const ids = [pinch.aId, pinch.bId];
+    pinch = null;
+    for (const id of ids) releasePointer(id);
+  }
+
+  // Второй палец: текущий жест отменяется, дальше только масштаб.
+  function startPinch(event) {
+    const firstId = active.pointerId;
+    const first = {
+      x: active.lastClientX ?? active.startClientX ?? 0,
+      y: active.lastClientY ?? active.startClientY ?? 0,
+    };
+    discardActive();
+    const points = new Map();
+    points.set(firstId, first);
+    points.set(event.pointerId, { x: finiteNumber(event.clientX) ?? 0, y: finiteNumber(event.clientY) ?? 0 });
+    pinch = { aId: firstId, bId: event.pointerId, points, startDistance: 0, startZoom: zoom };
+    pinch.startDistance = pinchDistance();
+    capturePointer(firstId);
+    capturePointer(event.pointerId);
+  }
+
   function onPointerDown(event) {
     if (destroyed || !event) return;
-    if (event.isPrimary === false) return;
+    if (pinch) {
+      if (event.pointerType === "pen" && event.isPrimary !== false) endPinch();
+      else return;
+    }
+    if (event.isPrimary === false) {
+      if (event.pointerType === "touch" && active?.pointerType === "touch" && active.mode !== "hand") startPinch(event);
+      return;
+    }
     if (active?.pointerType === "touch" && event.pointerType === "pen") discardActive();
     if (active) return;
     const mode = resolveMode(event);
@@ -552,6 +709,7 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     const clientX = finiteNumber(event.clientX);
     const clientY = finiteNumber(event.clientY);
     if (mode !== "hand" && point === null) return;
+    if (mode === "pen" && point && pointOutsideImage(point)) return;
     if (mode === "hand" && (clientX === null || clientY === null)) return;
     if (mode !== "hand") { try { event.preventDefault?.(); } catch { /*не критично*/ } }
     active = {
@@ -562,8 +720,11 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
       baseline: null,
       erased: false,
       lastEraserPoint: null,
+      color: currentColor,
       startClientX: clientX ?? 0,
       startClientY: clientY ?? 0,
+      lastClientX: clientX ?? 0,
+      lastClientY: clientY ?? 0,
       startScrollLeft: finiteNumber(scrollArea?.scrollLeft) ?? 0,
       startScrollTop: finiteNumber(scrollArea?.scrollTop) ?? 0,
     };
@@ -582,7 +743,20 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
   }
 
   function onPointerMove(event) {
-    if (destroyed || !matchesActive(event)) return;
+    if (destroyed || !event) return;
+    if (pinch) {
+      if (!pinch.points.has(event.pointerId)) return;
+      const pinchX = finiteNumber(event.clientX);
+      const pinchY = finiteNumber(event.clientY);
+      if (pinchX === null || pinchY === null) return;
+      pinch.points.set(event.pointerId, { x: pinchX, y: pinchY });
+      const distance = pinchDistance();
+      if (pinch.startDistance > 0 && distance > 0) setZoom(pinch.startZoom * distance / pinch.startDistance);
+      return;
+    }
+    if (!matchesActive(event)) return;
+    active.lastClientX = finiteNumber(event.clientX) ?? active.lastClientX;
+    active.lastClientY = finiteNumber(event.clientY) ?? active.lastClientY;
     if (active.mode === "hand") {
       if (active.pointerType === "touch" || !scrollArea) return;
       const x = finiteNumber(event?.clientX);
@@ -600,6 +774,7 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
       const point = logicalPoint(item);
       if (!point) continue;
       if (active.mode === "pen") {
+        if (pointOutsideImage(point)) continue;
         const last = active.points[active.points.length - 1];
         if (last && MIN_POINT_DISTANCE > Math.hypot(point.x - last.x, point.y - last.y)) continue;
         active.points.push({ x: point.x, y: point.y, w: widthForEvent(item) });
@@ -616,7 +791,9 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
   // там нулевое, а лишняя точка на месте отпускания дала бы ложный кончик.
   // Для ластика точка отпускания завершает траекторию между редкими событиями.
   function onPointerUp(event) {
-    if (destroyed || !matchesActive(event)) return;
+    if (destroyed || !event) return;
+    if (pinch && pinch.points.has(event.pointerId)) { endPinch(); return; }
+    if (!matchesActive(event)) return;
     if (isEraserMode(active.mode)) {
       const upPoint = logicalPoint(event);
       if (upPoint) {
@@ -629,7 +806,9 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     releasePointer(finished.pointerId);
     if (finished.mode === "pen" && finished.points.length > 0) {
       const baseline = strokes;
-      strokes = [...strokes, { points: finished.points.map((point) => ({ x: point.x, y: point.y, w: point.w })) }];
+      const committed = { points: finished.points.map((point) => ({ x: point.x, y: point.y, w: point.w })) };
+      if (finished.color && finished.color !== INK_COLOR) committed.color = finished.color;
+      strokes = [...strokes, committed];
       pushHistory(baseline);
       ensureSheetCoversStrokes();
       render();
@@ -647,20 +826,28 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
   }
 
   function onPointerCancel(event) {
-    if (!destroyed && matchesActive(event)) discardActive();
+    if (destroyed) return;
+    if (pinch && pinch.points.has(event?.pointerId)) { endPinch(); return; }
+    if (matchesActive(event)) discardActive();
   }
 
   function onLostPointerCapture(event) {
-    if (!destroyed && matchesActive(event)) discardActive();
+    if (destroyed) return;
+    if (pinch && pinch.points.has(event?.pointerId)) { endPinch(); return; }
+    if (matchesActive(event)) discardActive();
   }
 
-  // Границы всех точек с половиной их ширины (активный штрих пера тоже
-  // считается: на момент refresh он уже часть листа). null — лист пуст.
+  // Границы всех точек с половиной их ширины; активный штрих пера тоже
+  // считается: на момент refresh он уже часть листа. null — лист пуст.
+  // maxPointX/Y — те же максимумы по центрам без полуширины: ими проверяется
+  // настоящий выход за картинку, чтобы линия впритык к краю лист не растягивала.
   function currentSheetBounds() {
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
+    let maxPointX = -Infinity;
+    let maxPointY = -Infinity;
     let found = false;
     const visit = (points) => {
       for (const point of points) {
@@ -669,12 +856,14 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
         minY = Math.min(minY, point.y - half);
         maxX = Math.max(maxX, point.x + half);
         maxY = Math.max(maxY, point.y + half);
+        maxPointX = Math.max(maxPointX, point.x);
+        maxPointY = Math.max(maxPointY, point.y);
         found = true;
       }
     };
     for (const stroke of strokes) visit(stroke.points);
     if (active?.mode === "pen") visit(active.points);
-    return found ? { minX, minY, maxX, maxY } : null;
+    return found ? { minX, minY, maxX, maxY, maxPointX, maxPointY } : null;
   }
 
   // Размер листа, при котором дальний край штрихов виден целиком и достижим
@@ -702,13 +891,14 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     } catch { /*лист без inline-размера просто берёт CSS-размер*/ }
   }
 
-  // Поставить inline-размер только по тем осям, где штрихи шире естественных.
-  function applySheetStyle(need, naturalWidth, naturalHeight) {
+  // Поставить inline-размер только по тем осям, где отображаемый лист
+  // (bounds или зум) шире естественного CSS-размера.
+  function applySheetStyle(naturalWidth, naturalHeight) {
     const style = canvas.style;
     if (!style || typeof style !== "object") return;
     try {
-      if (need.width > naturalWidth) { style.width = Math.ceil(logicalWidth) + "px"; appliedSheetWidth = true; }
-      if (need.height > naturalHeight) { style.height = Math.ceil(logicalHeight) + "px"; appliedSheetHeight = true; }
+      if (logicalWidth > naturalWidth) { style.width = Math.ceil(logicalWidth) + "px"; appliedSheetWidth = true; }
+      if (logicalHeight > naturalHeight) { style.height = Math.ceil(logicalHeight) + "px"; appliedSheetHeight = true; }
     } catch { /*лист без inline-размера просто берёт CSS-размер*/ }
   }
 
@@ -723,8 +913,17 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
       if (appliedSheetWidth || appliedSheetHeight) refresh();
       return;
     }
+    if (background) {
+      if (bounds.maxPointX > background.width || bounds.maxPointY > background.height) {
+        const transform = strokeTransform();
+        const needWidth = transform.offsetX + bounds.maxX * transform.scaleX + SHEET_EDGE_PADDING;
+        const needHeight = transform.offsetY + bounds.maxY * transform.scaleY + SHEET_EDGE_PADDING;
+        if (needWidth > logicalWidth + 0.5 || needHeight > logicalHeight + 0.5) refresh();
+      }
+      return;
+    }
     const need = sheetNeed(bounds);
-    if (need.width > logicalWidth + 0.5 || need.height > logicalHeight + 0.5) refresh();
+    if (need.width > baseWidth + 0.5 || need.height > baseHeight + 0.5) refresh();
   }
 
   // Перемерить холст и перерисовать те же сохранённые координаты. Сначала
@@ -738,13 +937,31 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     if (destroyed) return;
     clearAppliedSheetStyle();
     const rect = readRect();
-    const naturalWidth = rect.width > 0 ? rect.width : positive(canvas.width) || 300;
-    const naturalHeight = rect.height > 0 ? rect.height : positive(canvas.height) || 150;
+    const naturalWidth = rect.width > 0 ? rect.width : baseWidth || 300;
+    const naturalHeight = rect.height > 0 ? rect.height : baseHeight || 150;
     const bounds = currentSheetBounds();
-    const need = bounds ? sheetNeed(bounds) : { width: 0, height: 0 };
-    logicalWidth = Math.max(naturalWidth, need.width);
-    logicalHeight = Math.max(naturalHeight, need.height);
-    applySheetStyle(need, naturalWidth, naturalHeight);
+    baseWidth = naturalWidth;
+    baseHeight = naturalHeight;
+    if (background) {
+      // Лист остаётся естественным размером вьюпорта, а картинка вписывается
+      // целиком; расширяемся только ради штрихов вне самой картинки.
+      if (bounds) {
+        const naturalTransform = strokeTransform(naturalWidth, naturalHeight);
+        if (bounds.maxPointX > background.width) {
+          baseWidth = Math.max(baseWidth, naturalTransform.offsetX + bounds.maxX * naturalTransform.scaleX + SHEET_EDGE_PADDING);
+        }
+        if (bounds.maxPointY > background.height) {
+          baseHeight = Math.max(baseHeight, naturalTransform.offsetY + bounds.maxY * naturalTransform.scaleY + SHEET_EDGE_PADDING);
+        }
+      }
+    } else if (bounds) {
+      const need = sheetNeed(bounds);
+      baseWidth = Math.max(baseWidth, need.width);
+      baseHeight = Math.max(baseHeight, need.height);
+    }
+    logicalWidth = baseWidth * zoom;
+    logicalHeight = baseHeight * zoom;
+    applySheetStyle(naturalWidth, naturalHeight);
     const rawDpr = finiteNumber(view?.devicePixelRatio) ?? finiteNumber(globalThis.devicePixelRatio);
     const dpr = rawDpr !== null && rawDpr > 0 ? Math.min(3, Math.max(0.5, rawDpr)) : 1;
     backingWidth = Math.max(1, Math.min(MAX_BACKING_SIZE, Math.round(logicalWidth * dpr)));
@@ -756,15 +973,62 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     render();
   }
 
-  // Экспорт: векторная перерисовка с обрезкой по штрихам и белым фоном.
-  function toImage(options = {}) {
+  // Экспорт заданных штрихов: с фоном — полный кадр картинки с пометками,
+  // без фона — прежняя обрезка по штрихам и белым фоном. Ничего не меняет
+  // в состоянии блокнота, поэтому годится и для неактивных листов.
+  function exportStrokesToImage(exportStrokes, options = {}) {
     const opts = typeof options === "number" ? { maxSide: options } : options && typeof options === "object" ? options : {};
     let requested = finiteNumber(opts.maxSide ?? opts.maxDimension ?? opts.maxSize);
     if (requested === null || !(requested > 0)) requested = INK_EXPORT_MAX_SIDE;
     const maxSide = Math.max(1, Math.min(INK_EXPORT_MAX_SIDE, Math.floor(requested)));
     const rawQuality = finiteNumber(opts.quality);
     const quality = rawQuality === null ? DEFAULT_EXPORT_QUALITY : Math.min(1, Math.max(0.05, rawQuality));
-    const exportStrokes = active?.mode === "pen" ? [...strokes, { points: active.points }] : strokes;
+    // Фон этого экспорта: по умолчанию текущий холста, options.background
+    // переопределяет его только здесь (null — экспорт вообще без фона).
+    let exportBackground = background;
+    if (Object.prototype.hasOwnProperty.call(opts, "background")) {
+      if (!opts.background) exportBackground = null;
+      else {
+        const size = imageSizeOf(opts.background);
+        if (size) exportBackground = { source: opts.background, width: size.width, height: size.height };
+      }
+    }
+    if (exportBackground) {
+      if (!exportStrokes.length) return null;
+      const hasPoints = exportStrokes.some((stroke) => stroke.points && stroke.points.length > 0);
+      if (!hasPoints) return null;
+      const scale = Math.min(maxSide / exportBackground.width, maxSide / exportBackground.height, EXPORT_MAX_UPSCALE);
+      if (!(scale > 0) || !Number.isFinite(scale)) return null;
+      const outWidth = Math.max(1, Math.min(maxSide, Math.round(exportBackground.width * scale)));
+      const outHeight = Math.max(1, Math.min(maxSide, Math.round(exportBackground.height * scale)));
+      const scaleX = outWidth / exportBackground.width;
+      const scaleY = outHeight / exportBackground.height;
+      const minScale = Math.min(scaleX, scaleY);
+      const minUserWidth = minScale > 0 && 1 > minScale ? 1 / minScale : 0;
+      let doc = null;
+      try { doc = canvas.ownerDocument || globalThis.document || null; } catch { doc = null; }
+      if (!doc || typeof doc.createElement !== "function") return null;
+      let exportCanvas = null;
+      let exportContext = null;
+      try {
+        exportCanvas = doc.createElement("canvas");
+        exportCanvas.width = outWidth;
+        exportCanvas.height = outHeight;
+        exportContext = exportCanvas.getContext ? exportCanvas.getContext("2d") : null;
+      } catch { return null; }
+      if (!exportCanvas || !exportContext) return null;
+      try {
+        if (typeof exportContext.setTransform === "function") exportContext.setTransform(1, 0, 0, 1, 0, 0);
+        exportContext.fillStyle = EXPORT_BACKGROUND;
+        exportContext.fillRect(0, 0, outWidth, outHeight);
+        if (typeof exportContext.drawImage === "function") {
+          exportContext.drawImage(exportBackground.source, 0, 0, outWidth, outHeight);
+        }
+        if (typeof exportContext.setTransform === "function") exportContext.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+        for (const stroke of exportStrokes) drawStroke(exportContext, stroke.points, minUserWidth, stroke.color);
+        return exportCanvas.toDataURL("image/jpeg", quality);
+      } catch { return null; }
+    }
     if (!exportStrokes.length) return null;
     let minX = Infinity;
     let minY = Infinity;
@@ -808,9 +1072,23 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
       exportContext.fillStyle = EXPORT_BACKGROUND;
       exportContext.fillRect(0, 0, outWidth, outHeight);
       if (typeof exportContext.setTransform === "function") exportContext.setTransform(scaleX, 0, 0, scaleY, -x0 * scaleX, -y0 * scaleY);
-      for (const stroke of exportStrokes) drawStroke(exportContext, stroke.points, minUserWidth);
+      for (const stroke of exportStrokes) drawStroke(exportContext, stroke.points, minUserWidth, stroke.color);
       return exportCanvas.toDataURL("image/jpeg", quality);
     } catch { return null; }
+  }
+
+  // Активный лист: сохранённые штрихи плюс текущий черновик пера.
+  function toImage(options = {}) {
+    const exportStrokes = active?.mode === "pen"
+      ? [...strokes, { points: active.points, color: active.color }]
+      : strokes;
+    return exportStrokesToImage(exportStrokes, options);
+  }
+
+  // Произвольный лист без переключения активного: вход нормализуется в копию,
+  // активные штрихи, undo/redo и текущий жест не трогаются.
+  function toImageForStrokes(input, options = {}) {
+    return exportStrokesToImage(normalizeStrokes(input), options);
   }
 
   function setStrokes(input) {
@@ -862,6 +1140,83 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
 
   function getEraserWidth() {
     return eraserWidth;
+  }
+
+  // Декодированная картинка (Image/ImageBitmap/canvas по naturalWidth/width):
+  // null снимает фон. Негодный источник игнорируем, прежний фон остаётся.
+  // Смена фона отменяет текущий жест, чтобы точки не смешали две системы.
+  function setBackground(source) {
+    if (!source) {
+      if (!background) return null;
+      discardActive();
+      background = null;
+      refresh();
+      return null;
+    }
+    const size = imageSizeOf(source);
+    if (!size) return background ? background.source : null;
+    // Годный фон прибыл — ожидание декода окончено в обеих ветках ниже.
+    backgroundPending = false;
+    if (background && background.source === source) {
+      // Тот же источник повторно (например, переоткрытие редактора): холст
+      // мог быть сброшен скрытой панелью или resize, поэтому перемеряем и
+      // перерисовываем фон сразу, а не молча выходим — иначе drawImage
+      // повторится только со следующим штрихом.
+      background.width = size.width;
+      background.height = size.height;
+      refresh();
+      return source;
+    }
+    discardActive();
+    background = { source, width: size.width, height: size.height };
+    refresh();
+    return source;
+  }
+
+  // Цвет новых штрихов из css-hex; негодное значение игнорируем.
+  function setColor(value) {
+    const color = validInkColor(value);
+    if (color) currentColor = color;
+    return currentColor;
+  }
+
+  function getColor() {
+    return currentColor;
+  }
+
+  // Только просмотр: экспорт с фоном всегда идёт с оригиналом и пометками.
+  function setShowOriginal(value) {
+    showOriginal = Boolean(value);
+    render();
+    return showOriginal;
+  }
+
+  // Фон ещё декодируется (панель честно знает это до setBackground): до его
+  // прихода перо и ластики не начинают жест, Рука прокручивает как обычно.
+  function setBackgroundPending(value) {
+    backgroundPending = Boolean(value);
+    return backgroundPending;
+  }
+
+  function getBackgroundPending() {
+    return backgroundPending;
+  }
+
+  function getShowOriginal() {
+    return showOriginal;
+  }
+
+  // Масштаб листа клампится в 1..5; координаты штрихов не меняются.
+  function setZoom(value) {
+    const next = finiteNumber(value);
+    if (next === null) return zoom;
+    zoom = round2(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next)));
+    refresh();
+    return zoom;
+  }
+
+  function getZoom() {
+    return zoom;
   }
 
   // Совместимость со старой панелью: касание включено по умолчанию,
@@ -929,6 +1284,7 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    endPinch();
     discardActive();
     try { canvas.removeEventListener?.("pointerdown", onPointerDown); } catch { /*список слушателей недоступен*/ }
     try { canvas.removeEventListener?.("pointermove", onPointerMove); } catch { /*список слушателей недоступен*/ }
@@ -949,11 +1305,21 @@ export function createInkNotebook({ canvas, scrollArea = null, onChange = null }
     getPenWidth,
     setEraserWidth,
     getEraserWidth,
+    setBackground,
+    setColor,
+    getColor,
+    setShowOriginal,
+    getShowOriginal,
+    setBackgroundPending,
+    getBackgroundPending,
+    setZoom,
+    getZoom,
     setDrawWithTouch,
     undo,
     redo,
     refresh,
     toImage,
+    toImageForStrokes,
     cancelStroke,
     destroy,
   };

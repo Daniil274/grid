@@ -475,3 +475,197 @@ test("падающий onError не ломает сохранение и чте�
   assert.equal(await store.save("ctx", { text: "тоже жив", strokes: [] }), true);
   assert.deepEqual(await store.load("ctx"), { text: "тоже жив", strokes: [] });
 });
+
+test("documents: несколько документов проходят roundtrip с произвольными полями и изоляцией клонов", async () => {
+  const fake = createFakeIndexedDB();
+  const errors = [];
+  const store = makeStore(fake, { errors });
+  const documents = [
+    {
+      id: "sheet-1",
+      strokes: [[{ x: 1, y: 2 }]],
+      source: "data:image/png;base64,AAA",
+      includeOriginal: true,
+      title: "Первый",
+      meta: { tags: ["a"] },
+    },
+    { id: "sheet-2", strokes: [], source: null, includeOriginal: false },
+    { id: 3, strokes: [[{ x: 9 }]], extraNested: { deep: [1, { v: 2 }] } },
+  ];
+  const expected = {
+    text: "текст",
+    strokes: [[{ x: 1, y: 2 }]],
+    documents: structuredClone(documents),
+  };
+  assert.equal(await store.save("ctx-1", { text: "текст", strokes: [[{ x: 1, y: 2 }]], documents }), true);
+  // Правки исходных объектов и массива после save в черновик не попадают.
+  documents[0].strokes[0][0].x = 999;
+  documents[0].meta.tags.push("b");
+  documents[1].includeOriginal = true;
+  documents.push({ id: "sheet-4", strokes: [] });
+
+  // Перезагрузка: новый экземпляр читает именно запись базы, а не RAM-кэш.
+  const reopened = makeStore(fake, { errors });
+  const loaded = await reopened.load("ctx-1");
+  assert.deepEqual(loaded, expected);
+  assert.equal(loaded.documents[0].source, "data:image/png;base64,AAA");
+  assert.equal(loaded.documents.length, 3);
+  // Правки результата load сохранённое тоже не портят.
+  loaded.documents[0].strokes[0][0].x = 42;
+  loaded.documents[2].extraNested.deep[1].v = 42;
+  loaded.text = "подмена";
+  assert.deepEqual(await reopened.load("ctx-1"), expected);
+  assert.equal(errors.length, 0);
+  // В записи базы рядом с прежними text/strokes лежит и documents.
+  const raw = fake.records();
+  assert.equal(raw.length, 1);
+  assert.equal(raw[0].v, 1);
+  assert.equal(raw[0].documents.length, 3);
+  assert.equal(raw[0].documents[0].includeOriginal, true);
+});
+
+test("documents: legacy-запись без documents читается без ключа, пустой массив с ключом", async () => {
+  const fake = createFakeIndexedDB();
+  const store = makeStore(fake, {});
+  assert.equal(await store.save("ctx", { text: "старый", strokes: [[1]] }), true);
+  const raw = fake.records();
+  assert.equal(raw.length, 1);
+  assert.equal(raw[0].v, 1);
+  assert.equal("documents" in raw[0], false, "legacy-запись не получает нового поля");
+
+  const reopened = makeStore(fake, {});
+  const legacy = await reopened.load("ctx");
+  assert.deepEqual(legacy, { text: "старый", strokes: [[1]] });
+  assert.equal("documents" in legacy, false, "load legacy-черновика без ключа documents");
+
+  // Запись с документами, из которой поле убрали (формат до расширения),
+  // новым кодом читается как прежний черновик.
+  assert.equal(
+    await store.save("ctx-docs", { text: "с листами", strokes: [], documents: [{ id: "a", strokes: [] }] }),
+    true,
+  );
+  const rawDocs = fake.records().find((record) => record.contextId === "ctx-docs");
+  assert.ok(rawDocs.documents, "в новой записи documents лежит рядом с text/strokes");
+  delete rawDocs.documents;
+  const stripped = await makeStore(fake, {}).load("ctx-docs");
+  assert.deepEqual(stripped, { text: "с листами", strokes: [] });
+  assert.equal("documents" in stripped, false);
+
+  // Пустой массив — документы переданы: ключ на месте и в записи, и в load.
+  assert.equal(await store.save("ctx-empty", { text: "пусто", strokes: [], documents: [] }), true);
+  const emptyLoaded = await makeStore(fake, {}).load("ctx-empty");
+  assert.deepEqual(emptyLoaded, { text: "пусто", strokes: [], documents: [] });
+  assert.equal("documents" in emptyLoaded, true);
+
+  // Следующая запись без documents снова становится legacy во всех смыслах.
+  assert.equal(await store.save("ctx-empty", { text: "снова legacy", strokes: [] }), true);
+  const againLegacy = await makeStore(fake, {}).load("ctx-empty");
+  assert.deepEqual(againLegacy, { text: "снова legacy", strokes: [] });
+  assert.equal("documents" in againLegacy, false);
+});
+
+test("documents: quota — RAM отдаёт новые документы, база прежние; чаты и scope не пересекаются", async () => {
+  const fake = createFakeIndexedDB();
+  const errors = [];
+  const alice = makeStore(fake, { scope: "alice", errors });
+  const v1 = { id: "a", strokes: [[1]], source: "data:image/png;base64,AAA", includeOriginal: true };
+  assert.equal(await alice.save("chat-1", { text: "v1", strokes: [], documents: [v1] }), true);
+  assert.equal(
+    await alice.save("chat-2", { text: "другой чат", strokes: [], documents: [{ id: "b", strokes: [[2]] }] }),
+    true,
+  );
+
+  fake.control.failNextPut = true;
+  const v2Documents = [
+    { id: "a", strokes: [[9]], source: "data:image/png;base64,BBB", includeOriginal: false },
+    { id: "c", strokes: [] },
+  ];
+  assert.equal(await alice.save("chat-1", { text: "v2 только RAM", strokes: [], documents: v2Documents }), true);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].error.code, "storage-error");
+  assert.deepEqual(
+    [errors[0].details.operation, errors[0].details.contextId, errors[0].details.fallback],
+    ["save", "chat-1", "memory"],
+  );
+  assert.deepEqual(await alice.load("chat-1"), { text: "v2 только RAM", strokes: [], documents: v2Documents });
+
+  // После перезагрузки видна прежняя запись базы, второй чат не тронут.
+  const aliceAgain = makeStore(fake, { scope: "alice" });
+  assert.deepEqual(await aliceAgain.load("chat-1"), { text: "v1", strokes: [], documents: [v1] });
+  assert.deepEqual(await aliceAgain.load("chat-2"), {
+    text: "другой чат",
+    strokes: [],
+    documents: [{ id: "b", strokes: [[2]] }],
+  });
+
+  // Другой владелец тот же чат не видит и своей записью его не затирает.
+  const bob = makeStore(fake, { scope: "bob" });
+  assert.equal(await bob.load("chat-1"), null);
+  assert.equal(
+    await bob.save("chat-1", { text: "bob", strokes: [], documents: [{ id: "z", strokes: [] }] }),
+    true,
+  );
+  assert.deepEqual(await bob.load("chat-1"), { text: "bob", strokes: [], documents: [{ id: "z", strokes: [] }] });
+  assert.deepEqual(await makeStore(fake, { scope: "alice" }).load("chat-1"), {
+    text: "v1",
+    strokes: [],
+    documents: [v1],
+  });
+});
+
+test("documents: невалидные документы отклоняют save и не трогают сохранённый черновик", async () => {
+  const fake = createFakeIndexedDB();
+  const errors = [];
+  const store = makeStore(fake, { errors });
+  const workingDocuments = [{ id: "ok", strokes: [[1]] }];
+  assert.equal(await store.save("ctx", { text: "рабочий", strokes: [], documents: workingDocuments }), true);
+
+  const badDocuments = [
+    "не массив",
+    null,
+    [null],
+    [["массив вместо объекта"]],
+    [{ id: "a", strokes: [] }, { id: "a", strokes: [] }],
+    [{ id: "", strokes: [] }],
+    [{ id: "a", strokes: "не массив" }],
+    [{ id: "a", source: 42 }],
+    [{ id: "a", includeOriginal: "да" }],
+    [{ id: "a", strokes: [() => {}] }],
+    [{ id: "a", extra: () => {} }],
+  ];
+  for (const documents of badDocuments) {
+    assert.equal(
+      await store.save("ctx", { text: "плохой", strokes: [], documents }),
+      false,
+      "невалидные documents отклонены",
+    );
+  }
+  assert.deepEqual(await store.load("ctx"), { text: "рабочий", strokes: [], documents: workingDocuments });
+  assert.ok(errors.length > 0, "отказы уведомлены");
+  assert.ok(errors.every((entry) => entry.error.code === "invalid-argument"));
+
+  // Документ без id — произвольный объект данных, стор его принимает.
+  const noIdDocuments = [{ strokes: [[3]], source: "data:image/png;base64,CCC" }];
+  assert.equal(await store.save("ctx-2", { text: "без id", strokes: [], documents: noIdDocuments }), true);
+  assert.deepEqual(await store.load("ctx-2"), { text: "без id", strokes: [], documents: noIdDocuments });
+});
+
+test("documents: битая запись с документами — load null с уведомлением, запись можно перезаписать", async () => {
+  const fake = createFakeIndexedDB();
+  const store = makeStore(fake, {});
+  assert.equal(
+    await store.save("ctx", { text: "хороший", strokes: [], documents: [{ id: "a", strokes: [] }] }),
+    true,
+  );
+  const raw = fake.records();
+  assert.equal(raw.length, 1);
+  raw[0].documents = [{ id: "a", strokes: "бито" }];
+
+  const errors = [];
+  const reopened = makeStore(fake, { errors });
+  assert.equal(await reopened.load("ctx"), null);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].error.code, "corrupt-record");
+  assert.equal(await reopened.save("ctx", { text: "восстановленный", strokes: [] }), true);
+  assert.deepEqual(await reopened.load("ctx"), { text: "восстановленный", strokes: [] });
+});

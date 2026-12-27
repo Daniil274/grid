@@ -1,20 +1,49 @@
 /**
- * Панель блокнота в композере: рукописный лист (ui/ink-notebook.js) рядом с
- * текстом, миниатюра свёрнутого листа и устойчивый черновик
- * (lib/notebook-drafts.js) по владельцу и чату.
+ * Панель блокнота в композере: рукописные листы (ui/ink-notebook.js) рядом с
+ * текстом, независимые миниатюры свёрнутых листов в штатной ленте вложений
+ * композера и устойчивый черновик (lib/notebook-drafts.js) по владельцу и чату.
+ *
+ * Модель данных — список документов черновика:
+ *   { id, strokes, source, includeOriginal }
+ * `source` — dataURL картинки-основания (null у чистого листа),
+ * `includeOriginal` — идти ли оригиналу парой к разметке при отправке
+ * (по умолчанию явно выключено). Декодированная картинка живёт только в
+ * памяти панели (кэш по id): в стор и в payload уходит dataURL, а
+ * `sheetImages()` движка синхронна и не может декодировать сама.
+ *
+ * Отдельного обзора у панели нет: в покое редактор свёрнут, а листы и
+ * размеченные картинки видны только миниатюрами в штатной ленте вложений
+ * композера рядом с файлами (хук `traySheets()`; карандаш слева открывает
+ * правку документа, крестик справа удаляет именно этот документ). Редактор
+ * одного документа (инструменты, цвет, масштаб, глаз для оригинала, опция
+ * «Вместе с оригиналом», Cancel и Done) открывается по «+ → Блокнот»
+ * (всегда новый лист) и карандашом миниатюры. У документа с
+ * картинкой-основанием оригинал виден в редакторе сразу при открытии,
+ * до первого штриха; глаз лишь переключает его показ (экспорт не меняет). Done
+ * сохраняет правку документа, сворачивает редактор и НЕ отправляет сообщение;
+ * отправка одна — штатная кнопка композера.
  *
  * Связи с остальным приложением - только через композер и стор:
- * - лист уходит обычным image payload сообщения (хуки `attachNotebook` у
+ * - листы уходят обычными image payload сообщения (хуки `attachNotebook` у
  *   композера), но композер не очищает текст/вложения/штрихи до принятия;
  * - принятие сообщает контроллер чата (`routed` нового хода или
  *   delivery+queue во время работы, точно по этому сообщению): тогда
  *   снимается ровно отправленное и только если с тех пор не изменилось -
- *   поздние правки текста, штрихов и вложений переживают отправку;
+ *   поздние правки текста, листов и вложений переживают отправку;
  * - отказ или неопределённый исход ничего не стирают: всё остаётся для
  *   повторной отправки;
- * - черновик (текст + штрихи) пишется в IndexedDB по scope = пользователь и
- *   contextId = чат; обычные вложения лотка после перезагрузки не
+ * - черновик (текст + документы; legacy-поле `strokes` — зеркало активного
+ *   листа для старого формата) пишется в IndexedDB по scope = пользователь
+ *   и contextId = чат; обычные вложения лотка после перезагрузки не
  *   обещаются и не восстанавливаются.
+ *
+ * Входы в редактор изображения:
+ * - карандаш готовой картинки лотка (композер зовёт `editAttachment`);
+ * - карандаш картинки в истории (событие document `grid:annotate-image`,
+ *   detail.src — по нему создаётся НОВЫЙ документ, сообщение не трогается).
+ * Внешний URL в payload не уходит никогда: картинку сначала декодируем и
+ * превращаем в собственный dataURL (для внешних — через canvas, что без
+ * CORS честно падает), ошибка загрузки ничего не создаёт и не теряет.
  *
  * Защита поздней загрузки: загрузка черновика привязана к поколению
  * контекста и счётчику правок. Ответ, пришедший после смены чата, смены
@@ -39,6 +68,78 @@ function scopeOf(user) {
   return id === null || id === undefined || id === "" ? null : String(id);
 }
 
+let docSeq = 0;
+
+/** Устойчивый id документа листа: уникален в сессии, в сторе сохраняется. */
+function nextDocId() {
+  docSeq += 1;
+  return `doc-${docSeq.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/**
+ * Нужен ли картинке CORS-режим `crossOrigin="anonymous"` при декодировании.
+ * data:/blob: и same-origin источники (включая относительные авторизованные
+ * `/api/workspace/files/…`, которые браузер грузит с куками как обычную
+ * картинку) обходятся без него: CORS-режим на своём origin только мешает —
+ * без заголовка Access-Control-Allow-Origin такой загрузки может отказать,
+ * а canvas same-origin и без того чистый. Чужой origin получает `anonymous`:
+ * без CORS тот честно не даст снять собственную dataURL-копию.
+ */
+export function imageCrossOriginFor(src, pageOrigin = globalThis.location?.origin) {
+  if (typeof src !== "string" || !src) return "anonymous";
+  if (/^(?:data|blob):/i.test(src)) return null;
+  try {
+    const url = new URL(src, pageOrigin || "http://localhost");
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (!pageOrigin) {
+      // Origin страницы неизвестен (не браузер): относительный адрес —
+      // заведомо свой, абсолютный считаем чужим.
+      const relative = !/^[a-z][a-z0-9+.-]*:/i.test(src) && !src.startsWith("//");
+      return relative ? null : "anonymous";
+    }
+    return url.origin === pageOrigin ? null : "anonymous";
+  } catch {
+    return "anonymous";
+  }
+}
+
+/**
+ * Браузерная загрузка картинки: декодировать и вернуть собственную копию.
+ * dataURL возвращается как есть (он уже внутри браузера), внешняя картинка
+ * рисуется в canvas и снимается своим dataURL — чужой URL в стор и payload
+ * не попадает, а без CORS canvas честно отказывает в toDataURL.
+ */
+async function defaultDecodeImage(src) {
+  const image = new Image();
+  const crossOrigin = imageCrossOriginFor(src);
+  if (crossOrigin) image.crossOrigin = crossOrigin;
+  await new Promise((resolve, reject) => {
+    image.onload = resolve;
+    image.onerror = () => reject(new Error("Image failed to load"));
+    image.src = src;
+  });
+  if (!image.naturalWidth) throw new Error("Image has no size");
+  if (typeof src === "string" && src.startsWith("data:")) return { image, dataUrl: src };
+  const canvas = document.createElement("canvas");
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Canvas is unavailable");
+  context.drawImage(image, 0, 0);
+  return { image, dataUrl: canvas.toDataURL("image/jpeg", 0.92) };
+}
+
+// Цвета пера панели: первый — штатный тёмный цвет движка (#1f242b в
+// ink-notebook.js), остальные — ходовая редакционная палитра. Цвет —
+// настройка панели, не документа: применяется ко всем новым штрихам.
+const PEN_COLORS = [
+  { hex: "#1f242b", label: "Default" },
+  { hex: "#d92d20", label: "Red" },
+  { hex: "#175cd3", label: "Blue" },
+  { hex: "#067647", label: "Green" },
+  { hex: "#dc6803", label: "Orange" },
+];
+
 export function createNotebookPanel({
   container,
   openButton = null,
@@ -46,22 +147,12 @@ export function createNotebookPanel({
   composer,
   createInk = createInkNotebook,
   createDraftStore = createNotebookDraftStore,
+  decodeImage = defaultDecodeImage,
   debounceMs = 250,
 }) {
-  // -- DOM: миниатюра свёрнутого листа и раскрытая панель -------------------
-  const thumbImg = h("img.notebook__thumbImg", { alt: "Notebook sheet" });
-  const thumbButton = h(
-    "button.notebook__thumb",
-    { type: "button", title: "Open notebook", "aria-label": "Open notebook" },
-    thumbImg,
-    h("span.notebook__thumbLabel", { text: "Notebook" }),
-  );
-  const removeButton = h(
-    "button.iconBtn.notebook__remove",
-    { type: "button", title: "Remove notebook sheet", "aria-label": "Remove notebook sheet" },
-    icon(ICONS.close, { size: 14 }),
-  );
-  const sheetRow = h("div.notebook__sheet", { hidden: true }, thumbButton, removeButton);
+  // -- DOM: редактор одного документа ----------------------------------------
+  // Миниатюр в контейнере панели больше нет: в покое листы рендерит штатный
+  // лоток композера (хук traySheets ниже), здесь живёт только редактор.
 
   const canvas = h("canvas.notebook__canvas", { "aria-label": "Notebook sheet" });
   const scrollArea = h("div.notebook__scroll", {}, canvas);
@@ -94,6 +185,54 @@ export function createNotebookPanel({
   widthSlider.step = "1";
   widthSlider.value = "3";
   const widthControl = h("label.notebook__widthControl", {}, widthSlider, widthValue);
+
+  // Палитра пера: свотчи-кружки, активный подсвечен aria-pressed. Класс не
+  // notebook__tool — это не инструмент, а настройка пера.
+  let penColor = PEN_COLORS[0].hex;
+  const colorButtons = PEN_COLORS.map(({ hex, label }) => {
+    const button = h(
+      "button.notebook__color",
+      { type: "button", title: `Pen colour: ${label}`, "aria-label": `Pen colour ${label}`, "aria-pressed": "false", dataset: { color: hex } },
+    );
+    button.style.background = hex;
+    button.addEventListener("click", () => setPenColor(hex));
+    return button;
+  });
+  const colorControl = h("span.notebook__colors", { role: "group", "aria-label": "Pen colour" }, ...colorButtons);
+
+  // Масштаб листа: кнопки и подпись. Щипок двумя пальцами живёт в движке и
+  // меняет масштаб сам — подпись синхронизируем при открытии редактора и в
+  // onChange штрихов (см. syncZoomLabel).
+  const zoomValue = h("output.notebook__zoomValue", { "aria-hidden": "true" }, "100%");
+  const zoomOutButton = h(
+    "button.iconBtn.notebook__zoomBtn",
+    { type: "button", title: "Zoom out", "aria-label": "Zoom out" },
+    icon(ICONS.minus, { size: 18 }),
+  );
+  const zoomInButton = h(
+    "button.iconBtn.notebook__zoomBtn",
+    { type: "button", title: "Zoom in", "aria-label": "Zoom in" },
+    icon(ICONS.plus, { size: 18 }),
+  );
+  const zoomControl = h("span.notebook__zoom", {}, zoomOutButton, zoomValue, zoomInButton);
+
+  // Глаз: переключатель показа исходной картинки под разметкой (движок
+  // setShowOriginal переключает только просмотр, экспорт всегда с пометками).
+  // По умолчанию при открытии документа с источником глаз включён.
+  const eyeButton = h(
+    "button.iconBtn.notebook__eye",
+    { type: "button", title: "Show or hide the original", "aria-label": "Show or hide the original", "aria-pressed": "false" },
+    icon(ICONS.eye, { size: 18 }),
+  );
+
+  // Полноэкранный режим — кнопка тулбара редактора: заголовка с названием
+  // панели больше нет, и в покое панель скрыта целиком.
+  const fullscreenButton = h(
+    "button.iconBtn.notebook__fullscreen",
+    { type: "button", title: "Fullscreen notebook", "aria-label": "Fullscreen notebook", "aria-pressed": "false" },
+    icon(ICONS.fullscreen, { size: 18 }),
+  );
+
   const undoButton = h(
     "button.iconBtn.notebook__tool",
     { type: "button", title: "Undo", "aria-label": "Undo" },
@@ -104,13 +243,7 @@ export function createNotebookPanel({
     { type: "button", title: "Redo", "aria-label": "Redo" },
     icon(ICONS.redo, { size: 18 }),
   );
-  // Кнопка полноэкранного режима: одна на вход и выход, в активном режиме
-  // показывает уголки внутрь и "Exit fullscreen notebook" (см. syncFullscreenButton).
-  const fullscreenButton = h(
-    "button.iconBtn.notebook__fullscreen",
-    { type: "button", title: "Fullscreen notebook", "aria-label": "Fullscreen notebook", "aria-pressed": "false" },
-    icon(ICONS.fullscreen, { size: 18 }),
-  );
+  const cancelButton = h("button.btn.btn--xs.notebook__cancel", { type: "button" }, "Cancel");
   const doneButton = h("button.btn.btn--primary.btn--xs.notebook__done", { type: "button" }, "Done");
   const toolbar = h(
     "div.notebook__toolbar",
@@ -120,14 +253,41 @@ export function createNotebookPanel({
     toolButton("strokeEraser", "Eraser (whole stroke)", "strokeEraser"),
     toolButton("hand", "Hand (scroll the sheet)", "hand"),
     widthControl,
+    colorControl,
+    zoomControl,
+    eyeButton,
     undoButton,
     redoButton,
-    fullscreenButton,
     h("span.notebook__spacer", {}),
+    fullscreenButton,
+    cancelButton,
     doneButton,
   );
-  const panelEl = h("section.notebook__panel", { hidden: true, "aria-label": "Notebook" }, toolbar, scrollArea);
-  container.replaceChildren(sheetRow, panelEl);
+
+  // Опция документа «Вместе с оригиналом»: явно выключена по умолчанию.
+  // Живёт над листом редактора и действует только на документы с картинкой.
+  const withOriginalInput = h("input.notebook__withOriginalInput", { type: "checkbox" });
+  const withOriginalRow = h(
+    "label.notebook__withOriginalRow",
+    {},
+    withOriginalInput,
+    h("span.notebook__withOriginalLabel", {}, "With original"),
+  );
+
+  const editorView = h("div.notebook__editorView", { hidden: true }, toolbar, withOriginalRow, scrollArea);
+
+  // Ошибки пользователю (загрузка картинки, подготовка отправки) — одной
+  // строкой над редактором, без всплывающих тостов поверх листа. Строка
+  // живёт вне панели: ошибка загрузки должна быть видна и в покое, когда
+  // редактор свёрнут и панель скрыта.
+  const errorEl = h("div.notebook__error", { hidden: true, role: "alert" }, "");
+
+  const panelEl = h(
+    "section.notebook__panel",
+    { hidden: true, "aria-label": "Notebook" },
+    editorView,
+  );
+  container.replaceChildren(errorEl, panelEl);
 
   // -- Состояние -------------------------------------------------------------
   let ink = null;
@@ -141,6 +301,19 @@ export function createNotebookPanel({
   let strokeCount = 0;
   let canUndo = false;
   let canRedo = false;
+
+  // Документы текущего контекста и редакторское состояние.
+  let documents = []; // {id, strokes, source, includeOriginal}
+  let activeId = null; // документ, открытый в редакторе
+  let editorIsNew = false; // документ создан ради этой правки (Cancel удаляет)
+  let editorAttachment = null; // {id, src} лотка, забрать при Done через takeImage
+  let baseline = null; // снимок {strokes, includeOriginal} на момент открытия — для Cancel
+  const decodedCache = new Map(); // id -> декодированная картинка (не в стор)
+  const decodePending = new Set(); // id -> декод уже идёт (повторный вызов не дублирует)
+  // Показ оригинала в редакторе (только просмотр): открытие документа с
+  // картинкой включает его до первого штриха, глаз переключает вручную.
+  // Поздний декод документа применяет именно это состояние, а не наоборот.
+  let originalVisible = false;
 
   let scope = scopeOf(store.get().user);
   let drafts = null;
@@ -167,26 +340,109 @@ export function createNotebookPanel({
   });
   drafts = makeDrafts(scope);
 
-  // -- Миниатюра и кнопки истории ---------------------------------------------
-  function syncHistoryButtons() {
-    undoButton.disabled = !canUndo;
-    redoButton.disabled = !canRedo;
+  // -- Документы: помощники ---------------------------------------------------
+  const activeDocument = () => documents.find((doc) => doc.id === activeId) ?? null;
+
+  /** Штрихи документа сейчас: у открытого в редакторе — живьём из движка. */
+  function strokesOf(doc) {
+    return activeId === doc.id && ink ? ink.getStrokes() : doc.strokes;
   }
 
-  function updateThumb() {
-    sheetRow.hidden = !(strokeCount > 0) || openState;
-    if (strokeCount > 0 && ink) {
-      const url = ink.toImage({ maxSide: 256 });
-      if (url) {
-        thumbImg.src = url;
-        thumbImg.setAttribute("src", url);
-      }
+  /** Подмешать живые штрихи редактора в запись документа. */
+  function syncActiveStrokes() {
+    const doc = activeDocument();
+    if (doc && ink) doc.strokes = clone(ink.getStrokes());
+  }
+
+  /** Сериализуемый вид документа для стора/экспорта (без кэша картинок). */
+  function serializableDoc(doc) {
+    return {
+      id: doc.id,
+      strokes: clone(strokesOf(doc)),
+      source: typeof doc.source === "string" && doc.source ? doc.source : null,
+      includeOriginal: Boolean(doc.includeOriginal),
+    };
+  }
+
+  /** Документы, имеющие смысл вне редактора: есть пометки или картинка. */
+  function visibleDocuments() {
+    syncActiveStrokes();
+    return documents.filter((doc) => doc.strokes.length > 0 || doc.source);
+  }
+
+  /** Legacy-зеркало `strokes`: живой лист активного документа либо первый с пометками. */
+  function legacyStrokes() {
+    syncActiveStrokes();
+    const active = activeDocument();
+    if (active) return clone(active.strokes);
+    const first = documents.find((doc) => doc.strokes.length > 0);
+    return first ? clone(first.strokes) : [];
+  }
+
+  function documentsSnapshot() {
+    return visibleDocuments().map(serializableDoc);
+  }
+
+  /** Документы, которые уйдут в отправку: есть пометки (без пометок — пусто). */
+  function exportableDocuments() {
+    syncActiveStrokes();
+    return documents.filter((doc) => doc.strokes.length > 0);
+  }
+
+  function showError(message) {
+    errorEl.textContent = message ?? "";
+    errorEl.hidden = !message;
+  }
+
+  // -- Миниатюры ---------------------------------------------------------------
+  function previewFor(doc) {
+    try {
+      const url = ink?.toImageForStrokes?.(clone(strokesOf(doc)), {
+        background: decodedCache.get(doc.id) ?? null,
+        maxSide: 256,
+      });
+      if (url) return url;
+    } catch {
+      // Превью не обязано работать любой ценой: покажем исходник, если есть.
     }
+    return doc.source ?? null;
+  }
+
+  /**
+   * Миниатюры теперь рисует штатный лоток композера рядом с файлами:
+   * панель только просит композер перерисовать лоток (refreshTray), а
+   * сами элементы композер строит по хуку traySheets (см. ниже) текущими
+   * стилями вложений — карандаш слева, крестик справа. Отдельной ленты
+   * миниатюр у панели больше нет, и дублирующей отправки из неё тоже.
+   */
+  function renderThumbs() {
+    if (typeof composer.refreshTray === "function") composer.refreshTray();
+    else composer.refresh?.();
+  }
+
+  /**
+   * Данные миниатюр для лотка композера: каждый видимый документ — свой
+   * независимый лист (есть пометки или картинка-основание). Пока редактор
+   * открыт, миниатюр в лотке нет: лист и так перед глазами в редакторе.
+   * Документ без превью в лоток не попадает (битая картинка хуже, чем нет).
+   */
+  function sheetTrayItems() {
+    if (openState) return [];
+    const items = [];
+    for (const doc of visibleDocuments()) {
+      const src = previewFor(doc);
+      if (typeof src === "string" && src) items.push({ id: doc.id, src, name: `Notebook sheet ${items.length + 1}` });
+    }
+    return items;
   }
 
   // -- Черновик: снимок, сохранение, загрузка ----------------------------------
-  const snapshot = () => ({ text: composer.value ?? "", strokes: ink ? ink.getStrokes() : [] });
-  const isEmpty = (snap) => !snap.text.trim() && snap.strokes.length === 0;
+  const snapshot = () => ({
+    text: composer.value ?? "",
+    strokes: legacyStrokes(),
+    documents: documentsSnapshot(),
+  });
+  const isEmpty = (snap) => !snap.text.trim() && (snap.documents?.length ?? 0) === 0;
 
   function persist(ctx, store0, snap) {
     if (!ctx || !store0) return;
@@ -199,8 +455,8 @@ export function createNotebookPanel({
       void store0.clear(ctx);
       return;
     }
-    known.set(ctx, clone({ text: snap.text, strokes: snap.strokes }));
-    void store0.save(ctx, clone({ text: snap.text, strokes: snap.strokes }));
+    known.set(ctx, clone(snap));
+    void store0.save(ctx, clone(snap));
   }
 
   function flushSave() {
@@ -220,20 +476,129 @@ export function createNotebookPanel({
     scheduleSave();
   }
 
-  function clearPanel() {
+  /** Программные смены движка под applying: onChange не считает их правками. */
+  function applyInk(fn) {
     applying = true;
     try {
-      ink?.setStrokes([]);
-      if (composer.clearValue) composer.clearValue();
-      else composer.setValue?.("");
+      fn();
     } finally {
       applying = false;
     }
+  }
+
+  /** Нормализация документов из стора: битые элементы отбрасываются мягко. */
+  function normalizeDocuments(draft) {
+    if (Array.isArray(draft?.documents)) {
+      const out = [];
+      for (const raw of draft.documents) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const id = raw.id === undefined || raw.id === null || raw.id === "" ? nextDocId() : String(raw.id);
+        out.push({
+          id,
+          strokes: Array.isArray(raw.strokes) ? clone(raw.strokes) : [],
+          source: typeof raw.source === "string" && raw.source ? raw.source : null,
+          includeOriginal: Boolean(raw.includeOriginal),
+        });
+      }
+      return out;
+    }
+    // Legacy без documents: одиночный лист становится единственным документом.
+    if (Array.isArray(draft?.strokes) && draft.strokes.length > 0) {
+      return [{ id: nextDocId(), strokes: clone(draft.strokes), source: null, includeOriginal: false }];
+    }
+    return [];
+  }
+
+  /**
+   * Догрузить декодированную картинку документа в кэш (фон для экспорта).
+   * Идёт один декод на документ: повторные вызовы (загрузка черновика +
+   * открытие редактора) ждут тот же промис. Пока декод не приземлился,
+   * открытый редактор держит движок в backgroundPending — штрих до фона
+   * не ляжет в чужие координаты; ошибка декода блок снимает, чтобы лист
+   * не оказался мёртвым навсегда, а экспорт штатно откажет по готовности.
+   */
+  function ensureDecoded(doc) {
+    if (!doc.source || decodedCache.has(doc.id) || decodePending.has(doc.id)) return;
+    decodePending.add(doc.id);
+    // Синхронный бросок декодера — тот же отказ загрузки, а не падение панели.
+    void Promise.resolve()
+      .then(() => decodeImage(doc.source))
+      .then(({ image }) => {
+        if (!documents.some((candidate) => candidate.id === doc.id)) return;
+        decodedCache.set(doc.id, image);
+        renderThumbs();
+        if (activeId === doc.id) {
+          // Редактор открыт и картинка только что декодировалась: показать
+          // её сразу (состояние глаза на этот момент), не дожидаясь штриха.
+          ink?.setBackground?.(image);
+          ink?.setBackgroundPending?.(false);
+          ink?.setShowOriginal?.(originalVisible);
+          ink?.refresh?.();
+        }
+      })
+      .catch(() => {
+        // Фон не поднялся: превью покажет штрихи/исходник, а экспорт этого
+        // документа штатно откажет целиком, а не уйдёт голым оригиналом.
+        if (activeId === doc.id) ink?.setBackgroundPending?.(false);
+      })
+      // Сеттл в любом исходе: следующий ensureDecoded сможет повторить попытку.
+      .finally(() => {
+        decodePending.delete(doc.id);
+      });
+  }
+
+  /** Применить черновик к экрану (под applying). Редактор при этом закрыт. */
+  function applyDraft(draft, { keepCurrent = false } = {}) {
+    applyInk(() => {
+      if (!keepCurrent && composer.replaceValue) composer.replaceValue(draft?.text ?? "");
+      else if (!keepCurrent && composer.setValue) composer.setValue(draft?.text ?? "");
+      documents = normalizeDocuments(draft);
+      activeId = null;
+      editorIsNew = false;
+      editorAttachment = null;
+      baseline = null;
+      decodedCache.clear();
+      originalVisible = false;
+      ink?.setStrokes([]);
+      ink?.setBackground?.(null);
+      ink?.setBackgroundPending?.(false);
+      ink?.setShowOriginal?.(false);
+      ink?.setZoom?.(1);
+    });
+    for (const doc of documents) ensureDecoded(doc);
     strokeCount = 0;
     canUndo = false;
     canRedo = false;
     syncHistoryButtons();
-    updateThumb();
+    collapseEditor();
+  }
+
+  function clearDocuments() {
+    documents = [];
+    activeId = null;
+    editorIsNew = false;
+    editorAttachment = null;
+    baseline = null;
+    decodedCache.clear();
+  }
+
+  function clearPanel() {
+    applyInk(() => {
+      originalVisible = false;
+      ink?.setStrokes([]);
+      ink?.setBackground?.(null);
+      ink?.setBackgroundPending?.(false);
+      ink?.setShowOriginal?.(false);
+      ink?.setZoom?.(1);
+      if (composer.clearValue) composer.clearValue();
+      else composer.setValue?.("");
+    });
+    clearDocuments();
+    strokeCount = 0;
+    canUndo = false;
+    canRedo = false;
+    syncHistoryButtons();
+    collapseEditor();
   }
 
   /**
@@ -251,29 +616,21 @@ export function createNotebookPanel({
     void inst.load(ctx).then((draft) => {
       if (seq !== loadSeq || inst !== drafts || store.get().contextId !== ctx || editsVersion !== editsAt) return;
       if (!draft || keepCurrent) {
-        if (keepCurrent) scheduleSave();
+        if (keepCurrent) clearDocuments();
+        else clearPanel();
+        if (draft && keepCurrent) {
+          // Текст на экране чужой (префилл): черновик нового контекста
+          // пишется целиком на следующем сохранении, документы берём из стора.
+          documents = normalizeDocuments(draft);
+          for (const doc of documents) ensureDecoded(doc);
+          collapseEditor();
+        }
         return;
       }
-      applying = true;
-      try {
-        ink?.setStrokes(draft.strokes ?? []);
-        if (composer.replaceValue) composer.replaceValue(draft.text ?? "");
-        else composer.setValue?.(draft.text ?? "");
-      } finally {
-        applying = false;
-      }
-      strokeCount = ink ? ink.getStrokes().length : (draft.strokes?.length ?? 0);
-      canUndo = false;
-      canRedo = false;
-      syncHistoryButtons();
-      known.set(ctx, clone({ text: draft.text ?? "", strokes: draft.strokes ?? [] }));
-      updateThumb();
-      composer.refresh?.();
-    }).catch((error) => console.warn("Notebook draft load failed", error));
+      applyDraft(draft);
+    });
   }
 
-  // Переходы контекста/владельца: сначала сохранить уходящий снимок в его
-  // контекст и scope, только потом менять экран.
   function onScopeOrContext() {
     // Смена чата или владельца: полноэкранный режим не переживает переход,
     // панель остаётся обычной (черновик уходящего контекста пишется ниже).
@@ -282,26 +639,25 @@ export function createNotebookPanel({
     const newScope = scopeOf(state.user);
     const newCtx = state.contextId ?? null;
     if (newScope !== scope) {
-      const snap = snapshot();
-      // Только из безымянного RAM-only режима (scope ещё не узнали): экран
-      // уже названного владельца новому владельцу ни в коем случае не отдаём.
-      const sameCtx = scope === null && Boolean(currentCtx) && currentCtx === newCtx;
-      if (currentCtx) persist(currentCtx, drafts, snap);
+      const oldCtx = currentCtx;
+      const oldScope = scope;
+      loadSeq += 1;
       if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+      if (oldCtx) persist(oldCtx, drafts, { text: composer.value ?? "", strokes: legacyStrokes(), documents: documentsSnapshot() });
       scope = newScope;
       drafts = makeDrafts(scope);
-      known.clear();
-      loadSeq += 1;
-      currentCtx = newCtx;
-      // Тот же чат, а экран не пуст (scope узнали уже после ввода, стор был
-      // RAM-only): снимок уже записан в старый стор - сразу пишем его в новый
-      // и экран не трогаем, иначе правки до загрузки аккаунта потерялись бы.
-      if (sameCtx && !isEmpty(snap)) {
-        known.set(newCtx, clone({ text: snap.text, strokes: snap.strokes }));
-        void drafts.save(newCtx, clone({ text: snap.text, strokes: snap.strokes }));
+      if (oldScope === null && newCtx !== null && newCtx === oldCtx) {
+        // Владелец впервые уточнился (был временный безымянный RAM-scope
+        // до загрузки аккаунта): тот же чат, экран не трогаем — ни
+        // clearPanel, ни повторной загрузки. Снимок сразу уходит уже в
+        // пользовательский scope. Между двумя названными аккаунтами ниже
+        // работает обычный путь: чужой экран не переезжает.
+        persist(newCtx, drafts, snapshot());
         if (pendingSend && pendingSend.drafts !== drafts) pendingSend.drafts = drafts;
         return;
       }
+      currentCtx = newCtx;
+      if (pendingSend && pendingSend.drafts !== drafts) pendingSend.drafts = drafts;
       clearPanel();
       loadCurrent(newCtx);
       return;
@@ -320,7 +676,28 @@ export function createNotebookPanel({
     loadCurrent(newCtx, { keepCurrent });
   }
 
-  // -- Отправка: хук композера --------------------------------------------------
+  // -- Отправка: хуки композера -------------------------------------------------
+  /** Разметка одного документа целиком для отправки; null — пусто, throw — отказ. */
+  function exportMarked(doc) {
+    const strokes = strokesOf(doc);
+    if (!strokes.length) return null;
+    let url = null;
+    if (doc.source) {
+      // Документ с основой экспортируется ТОЛЬКО разметкой на фоне оригинала.
+      // Нет декодированной картинки — честный отказ всей отправки, а не
+      // подмена результата правки голым необработанным оригиналом.
+      const background = decodedCache.get(doc.id);
+      if (!background) throw new Error("A sheet image is not ready to send yet. Reopen it and try again.");
+      url = ink?.toImageForStrokes?.(clone(strokes), { background, maxSide: 2048 });
+    } else if (activeId === doc.id) {
+      url = ink?.toImage?.({ maxSide: 2048 });
+    } else {
+      url = ink?.toImageForStrokes?.(clone(strokes), { maxSide: 2048 });
+    }
+    if (!url) throw new Error("A notebook sheet could not be prepared for sending.");
+    return url;
+  }
+
   function acceptPending(info) {
     const pending = pendingSend;
     pendingSend = null;
@@ -328,34 +705,47 @@ export function createNotebookPanel({
     const ctx = info?.contextId ?? pending.contextId;
     // Контекст так и не появился: исход неопределён, ничего не стираем.
     if (!ctx) return;
-    const sameStrokes = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     if (ctx === currentCtx) {
-      const now = snapshot();
-      const strokesSame = sameStrokes(now.strokes, pending.strokes);
-      // Текст снимается, только если поле всё ещё ровно отправленное; попытка
-      // очищает его первой, чтобы scheduleSave ниже не вернул старое.
-      const textCleared = composer.clearTextIfMatches ? composer.clearTextIfMatches(pending.text) : false;
+      // Текст снимается, только если поле всё ещё ровно отправленное.
+      if (composer.clearTextIfMatches) composer.clearTextIfMatches(pending.text);
       composer.removeAttachments?.(pending.attachmentIds);
-      if (strokesSame) {
-        ink?.setStrokes([]);
+      // Снять ровно отправленные документы, неизменённые с момента отправки:
+      // поздние правки (в т.ч. пока редактор открыт) переживают принятие.
+      const sentById = new Map((pending.documents ?? []).map((doc) => [doc.id, doc]));
+      const kept = [];
+      for (const doc of documents) {
+        const sent = sentById.get(doc.id);
+        if (sent && same(serializableDoc(doc), sent)) {
+          decodedCache.delete(doc.id);
+          continue;
+        }
+        kept.push(doc);
+      }
+      documents = kept;
+      if (activeId && !documents.some((doc) => doc.id === activeId)) {
+        activeId = null;
+        editorIsNew = false;
+        editorAttachment = null;
+        baseline = null;
+        collapseEditor();
+      }
+      // Редактор закрыт — холст движка не источник правды (это список
+      // документов; холст перезагрузится при открытии): снятый принятием
+      // лист с холста убираем, иначе он выглядел бы неотправленным.
+      if (!activeId) {
+        applyInk(() => ink?.setStrokes([]));
         strokeCount = 0;
-        canUndo = false;
-        canRedo = false;
-        syncHistoryButtons();
       }
-      updateThumb();
-      if (strokesSame && textCleared) {
-        known.delete(ctx);
-        void pending.drafts?.clear(ctx);
-      } else {
-        // Поздние правки во время отправки: это уже другой черновик.
-        scheduleSave();
-      }
+      renderThumbs();
+      // Сохранить оставшееся (или очистить стор, если черновик пуст): решает
+      // persist по снимку; pendingSend уже сброшен, его защита не мешает.
+      scheduleSave();
     } else {
       // Контекст уже ушёл с экрана: сверяемся с его последним снимком.
       // Совпал - хранилище можно очистить; нет - там лежит более новый.
       const saved = known.get(ctx);
-      if (saved && saved.text === pending.text && sameStrokes(saved.strokes, pending.strokes)) {
+      if (saved && saved.text === pending.text && same(saved.documents ?? [], pending.documents ?? [])) {
         known.delete(ctx);
         void pending.drafts?.clear(ctx);
       }
@@ -364,7 +754,7 @@ export function createNotebookPanel({
   }
 
   /**
-   * Отказ или неопределённый исход отправки. Для листа и вложений всё уже
+   * Отказ или неопределённый исход отправки. Для листов и вложений всё уже
    * на экране - трогать нечего. Для обычной текстовой отправки поле было
    * очищено сразу в submit: возвращаем отправленное ровно тогда, когда с
    * тех пор ничего не напечатали и контекст остался тем же.
@@ -375,42 +765,111 @@ export function createNotebookPanel({
     if (!pending) return;
     const ctx = info?.contextId ?? pending.contextId;
     if (pending.immediateClear && ctx && ctx === currentCtx && isEmpty(snapshot())
-      && (pending.text.trim() || pending.strokes.length > 0)) {
-      applying = true;
-      try {
-        ink?.setStrokes(clone(pending.strokes));
+      && (pending.text.trim() || (pending.documents?.length ?? 0) > 0)) {
+      applyInk(() => {
+        documents = clone(pending.documents ?? []);
+        activeId = null;
+        editorIsNew = false;
+        editorAttachment = null;
+        baseline = null;
+        ink?.setStrokes([]);
+        ink?.setBackground?.(null);
         if (composer.replaceValue) composer.replaceValue(pending.text);
         else composer.setValue?.(pending.text);
-      } finally {
-        applying = false;
-      }
-      strokeCount = ink ? ink.getStrokes().length : pending.strokes.length;
+      });
+      for (const doc of documents) ensureDecoded(doc);
+      strokeCount = 0;
       canUndo = false;
       canRedo = false;
       syncHistoryButtons();
-      updateThumb();
-      known.set(ctx, clone({ text: pending.text, strokes: pending.strokes }));
+      collapseEditor();
+      known.set(ctx, clone({ text: pending.text, strokes: pending.strokes, documents: pending.documents }));
       scheduleSave();
     }
     composer.refresh?.();
   }
 
   const hooks = {
-    /** Есть ли лист (штрихи): композер тогда показывает Send и добавляет картинку. */
-    hasSheet: () => strokeCount > 0,
-    /** Лист штатным JPEG data URL целиком для отправки, или null, если пусто. */
-    sheetImage: () => (ink ? ink.toImage() : null),
+    /** Есть ли хоть один лист с пометками: композер показывает Send и добавляет картинки. */
+    hasSheet: () => exportableDocuments().length > 0,
+    hasInk: () => exportableDocuments().length > 0,
+    /** Первый готовый лист штатным data URL целиком для отправки, или null, если пусто. */
+    sheetImage: () => {
+      const [first] = exportableDocuments();
+      if (!first) return null;
+      try {
+        return exportMarked(first);
+      } catch {
+        return null;
+      }
+    },
+    /**
+     * Все листы для отправки: сначала обычные вложения добавит композер,
+     * здесь — только листы; пары «оригинал + разметка» помечены индексами
+     * оригиналов только у документов с включённой в редакторе опцией
+     * «Вместе с оригиналом». Ошибка подготовки любого листа бросает целиком:
+     * композер отказывает до beginSend, частично не уходит ничего.
+     */
+    sheetImages() {
+      const images = [];
+      const pairs = [];
+      for (const doc of exportableDocuments()) {
+        const marked = exportMarked(doc); // бросит при ошибке — и это правильно
+        if (doc.source && doc.includeOriginal) {
+          pairs.push(images.length);
+          images.push(doc.source);
+        }
+        images.push(marked);
+      }
+      return { images, pairs };
+    },
+    /**
+     * Миниатюры листов для штатного лотка композера: в покое каждый видимый
+     * документ — отдельная миниатюра рядом с файлами, пока редактор открыт —
+     * пусто (лист перед глазами). Композер рисует их текущими стилями
+     * вложений; отправка от миниатюр не зависит и идёт только sheetImages().
+     */
+    traySheets: () => sheetTrayItems(),
+    /** Карандаш миниатюры листа в лотке: открыть редактор этого документа. */
+    editSheet(id) {
+      const doc = documents.find((candidate) => candidate.id === id);
+      if (!doc) return;
+      openState = true;
+      panelEl.hidden = false;
+      openEditor(doc);
+    },
+    /** Крестик миниатюры листа в лотке: удалить именно этот документ. */
+    removeSheet(id) {
+      removeDocument(id);
+    },
+    /**
+     * Незавершённое редактирование запрещает отправку целиком: композер
+     * покажет свой тост, а Done/Cancel в редакторе сначала закроют правку.
+     * Строгое false сюда возвращаем только при открытом редакторе.
+     */
+    beforeSubmit: () => !activeId,
+    /**
+     * Карандаш готовой картинки лотка: оригинал сначала уходит в безопасную
+     * локальную копию, правка заменяет её в лотке только по Done (takeImage),
+     * а отмена оставляет картинку лотка как была.
+     */
+    editAttachment({ id, src } = {}) {
+      if (typeof src !== "string" || !src) return;
+      void addSourceDocument(src, { id, src });
+    },
     /**
      * Зафиксировать отправку: вернуть колбэки принятия контроллеру чата.
-     * Снапшот штрихов и экземпляр стора берутся здесь, чтобы принятие чистило
-     * именно отправленное и именно в том scope, где оно было сохранено.
+     * Снапшот документов и экземпляр стора берутся здесь, чтобы принятие
+     * чистило именно отправленное и именно в том scope, где оно сохранено.
      */
     beginSend(snap = {}) {
+      syncActiveStrokes();
       pendingSend = {
         contextId: store.get().contextId ?? null,
         drafts,
         text: snap.text ?? composer.value ?? "",
-        strokes: clone(ink ? ink.getStrokes() : []),
+        strokes: legacyStrokes(),
+        documents: documentsSnapshot(),
         attachmentIds: [...(snap.attachmentIds ?? [])],
         immediateClear: Boolean(snap.immediateClear),
       };
@@ -421,7 +880,216 @@ export function createNotebookPanel({
     },
   };
 
-  // -- Инструменты, панель, слушатели -------------------------------------------
+  // -- Редактор документа ---------------------------------------------------------
+  function showEditorUI() {
+    editorView.hidden = false;
+  }
+
+  /**
+   * Покой после редактора: панель скрыта целиком (и из fullscreen тоже
+   * выходим), редактор свёрнут, а листы видны только миниатюрами штатного
+   * лотка композера. Обзора с кнопками и сводкой больше нет.
+   */
+  function collapseEditor() {
+    leaveFullscreen();
+    openState = false;
+    editorView.hidden = true;
+    panelEl.hidden = true;
+    renderThumbs();
+  }
+
+  function syncHistoryButtons() {
+    undoButton.disabled = !canUndo;
+    redoButton.disabled = !canRedo;
+  }
+
+  function setPenColor(hex) {
+    penColor = hex;
+    ink?.setColor?.(hex);
+    syncColorButtons();
+  }
+
+  function syncColorButtons() {
+    for (const button of colorButtons) {
+      button.setAttribute("aria-pressed", String(button.dataset.color === penColor));
+    }
+  }
+
+  function syncZoomLabel() {
+    const zoom = ink?.getZoom?.();
+    zoomValue.textContent = Number.isFinite(zoom) ? `${Math.round(zoom * 100)}%` : "100%";
+  }
+
+  function stepZoom(delta) {
+    const current = ink?.getZoom?.();
+    const base = Number.isFinite(current) ? current : 1;
+    const next = Math.min(5, Math.max(1, Math.round((base + delta) * 100) / 100));
+    ink?.setZoom?.(next);
+    syncZoomLabel();
+  }
+
+  /** Глаз доступен только документу с картинкой-основанием. */
+  function syncEye() {
+    const doc = activeDocument();
+    eyeButton.disabled = !doc?.source;
+    eyeButton.setAttribute("aria-pressed", String(Boolean(doc?.source) && originalVisible));
+  }
+
+  function openEditor(doc, { isNew = false, attachment = null } = {}) {
+    if (activeId && activeId !== doc.id) syncActiveStrokes();
+    activeId = doc.id;
+    editorIsNew = isNew;
+    editorAttachment = attachment;
+    baseline = { strokes: clone(doc.strokes), includeOriginal: Boolean(doc.includeOriginal) };
+    showError(null);
+    showEditorUI();
+    // Сначала показать панель — только потом мерить холст и ставить фон:
+    // скрытый canvas мерится в ноль, и refresh() после открытия обязан
+    // перерисовать фон в настоящем размере, до любого штриха.
+    openState = true;
+    panelEl.hidden = false;
+    // Исходник виден сразу при открытии (глаз потом может его спрятать);
+    // если картинка ещё не декодировалась, состояние подхватит ensureDecoded.
+    originalVisible = Boolean(doc.source);
+    // Декод мог ещё не приземлиться (открыли черновик сразу после загрузки
+    // или прошлый декод упал): запустить/повторить его и до приземления
+    // держать перо на паузе, чтобы первый штрих не лёг раньше оригинала.
+    if (doc.source) ensureDecoded(doc);
+    applyInk(() => {
+      ink?.setStrokes(clone(doc.strokes));
+      ink?.setBackground?.(decodedCache.get(doc.id) ?? null);
+      ink?.setBackgroundPending?.(Boolean(doc.source) && !decodedCache.has(doc.id));
+      ink?.setShowOriginal?.(originalVisible);
+      ink?.setZoom?.(1);
+      ink?.setColor?.(penColor);
+    });
+    // Миниатюр в лотке на время редактора нет: лист перед глазами здесь.
+    // Перерисовка лотка — только после загрузки штрихов в холст: композер
+    // при sync зовёт hasInk(), а тот синхронизирует живые штрихи в активный
+    // документ; раньше этого момента холст ещё держит прежний лист и его
+    // штрихи попали бы в только что открытый документ.
+    renderThumbs();
+    withOriginalInput.checked = Boolean(doc.includeOriginal);
+    withOriginalInput.disabled = !doc.source;
+    strokeCount = doc.strokes.length;
+    canUndo = false;
+    canRedo = false;
+    syncHistoryButtons();
+    syncColorButtons();
+    syncZoomLabel();
+    syncEye();
+    ink?.refresh?.();
+    toolButtons.get(tool)?.focus?.();
+    composer.refresh?.();
+  }
+
+  /** Удалить документ из списка без следов (крестик миниатюры, пустая правка). */
+  function removeDocument(id) {
+    const wasActive = activeId === id;
+    if (wasActive) {
+      activeId = null;
+      editorIsNew = false;
+      editorAttachment = null;
+      baseline = null;
+    }
+    documents = documents.filter((doc) => doc.id !== id);
+    decodedCache.delete(id);
+    if (wasActive) applyInk(() => ink?.setStrokes([]));
+    if (wasActive) collapseEditor();
+    else renderThumbs();
+    noteEdit();
+    composer.refresh?.();
+  }
+
+  /**
+   * Завершить редактор: Done (commit=true) сохраняет штрихи документа, для
+   * картинки лотка с пометками забирает оригинал из лотка (takeImage), чтобы
+   * он не ушёл второй раз; пустая новая правка документ не оставляет.
+   * Cancel (commit=false) откатывает к baseline либо удаляет новый документ;
+   * takeImage при отмене не зовётся никогда — картинка лотка остаётся.
+   * Оба пути сворачивают редактор в покой: панель скрыта, лист виден только
+   * миниатюрой в лотке композера.
+   */
+  function finishEditor(commit) {
+    const doc = activeDocument();
+    if (!doc) {
+      collapseEditor();
+      return;
+    }
+    if (commit) {
+      syncActiveStrokes();
+      if (editorIsNew && doc.strokes.length === 0) {
+        documents = documents.filter((candidate) => candidate.id !== doc.id);
+        decodedCache.delete(doc.id);
+      } else if (editorAttachment) {
+        composer.takeImage?.(editorAttachment.id, editorAttachment.src);
+      }
+    } else if (editorIsNew) {
+      documents = documents.filter((candidate) => candidate.id !== doc.id);
+      decodedCache.delete(doc.id);
+    } else {
+      doc.strokes = clone(baseline?.strokes ?? doc.strokes);
+      doc.includeOriginal = Boolean(baseline?.includeOriginal);
+      applyInk(() => ink?.setStrokes(clone(doc.strokes)));
+      withOriginalInput.checked = Boolean(doc.includeOriginal);
+    }
+    activeId = null;
+    editorIsNew = false;
+    editorAttachment = null;
+    baseline = null;
+    strokeCount = activeDocument() ? ink?.getStrokes().length ?? 0 : 0;
+    collapseEditor();
+    composer.focus?.();
+    noteEdit();
+    composer.refresh?.();
+  }
+
+  /** Новый чистый лист: всегда пустой документ, без прошлого содержимого. */
+  function newSheet() {
+    const doc = { id: nextDocId(), strokes: [], source: null, includeOriginal: false };
+    documents.push(doc);
+    openState = true;
+    panelEl.hidden = false;
+    openEditor(doc, { isNew: true });
+  }
+
+  /**
+   * Создать документ из картинки по источнику: декодировать безопасно, при
+   * успехе открыть редактор. Ошибка загрузки или уход контекста во время неё
+   * не создают ничего и не теряют существующие листы.
+   */
+  async function addSourceDocument(src, attachment = null) {
+    const ctxAtStart = currentCtx;
+    const scopeAtStart = scope;
+    let decoded;
+    try {
+      decoded = await decodeImage(src);
+    } catch {
+      if (ctxAtStart === currentCtx && scopeAtStart === scope) {
+        // Панель ради ошибки не открываем: строка ошибки живёт вне неё и
+        // видна в покое, редактор и документы не трогаем.
+        showError("The image could not be loaded for editing. The original is untouched.");
+      }
+      return null;
+    }
+    if (!decoded || typeof decoded.dataUrl !== "string" || !decoded.dataUrl) {
+      showError("The image could not be loaded for editing. The original is untouched.");
+      return null;
+    }
+    // Контекст ушёл, пока грузили: чужую картинку в чужой чат не подмешиваем.
+    if (ctxAtStart !== currentCtx || scopeAtStart !== scope) return null;
+    const doc = { id: nextDocId(), strokes: [], source: decoded.dataUrl, includeOriginal: false };
+    documents.push(doc);
+    if (decoded.image) decodedCache.set(doc.id, decoded.image);
+    openState = true;
+    panelEl.hidden = false;
+    openEditor(doc, { isNew: true, attachment });
+    noteEdit();
+    composer.refresh?.();
+    return doc;
+  }
+
+  // -- Инструменты ------------------------------------------------------------------
   // Границы и подпись ползунка для активного инструмента; для руки ширины нет.
   function widthConfig() {
     if (tool === "pen") return { min: 1, max: 16, value: penWidth, label: "Pen width" };
@@ -545,7 +1213,7 @@ export function createNotebookPanel({
     if (!isApiFullscreen() && fsMode !== "api") enterCssFullscreen();
   }
 
-  // Покинуть полноэкранный режим любым путём: кнопка, Done (closePanel),
+  // Покинуть полноэкранный режим любым путём: кнопка, Close (closePanel),
   // смена чата/владельца. Для "api" лишь просим браузер выйти — fsMode сбросит
   // событие; для CSS снимаем класс сразу.
   function leaveFullscreen() {
@@ -585,24 +1253,28 @@ export function createNotebookPanel({
     refreshAfterResize();
   }
 
+  // -- Панель: открыть/закрыть, слушатели --------------------------------------
+  /**
+   * «+ → Блокнот» всегда новый чистый лист — существующие документы этим
+   * входом не открываются: их правка начинается карандашом миниатюры в
+   * штатном лотке композера. Публичный open() панели — тот же вход.
+   */
   function openPanel() {
-    if (openState) return;
-    openState = true;
-    panelEl.hidden = false;
-    updateThumb();
-    ink?.refresh?.();
-    toolButtons.get(tool)?.focus?.();
+    newSheet();
   }
 
   function closePanel() {
     if (!openState) return;
     // Сначала выйти из fullscreen, потом прятать панель: скрытый
     // fullscreen-элемент браузер всё равно выбросит из режима, но запрос
-    // выхода должен уйти, пока элемент ещё виден.
+    // выхода должен уйти, пока элемент ещё виден. Активный документ при этом
+    // не теряется: штрихи синхронизированы, и миниатюра в лотке снова
+    // открывает его карандашом.
+    syncActiveStrokes();
     leaveFullscreen();
     openState = false;
     panelEl.hidden = true;
-    updateThumb();
+    renderThumbs();
     composer.focus?.();
   }
 
@@ -612,27 +1284,35 @@ export function createNotebookPanel({
   widthSlider.addEventListener("change", onWidthInput);
   undoButton.addEventListener("click", () => ink?.undo());
   redoButton.addEventListener("click", () => ink?.redo());
+  zoomInButton.addEventListener("click", () => stepZoom(0.5));
+  zoomOutButton.addEventListener("click", () => stepZoom(-0.5));
+  // Глаз — переключатель показа оригинала: при открытии редактора он включён
+  // (см. openEditor), клик прячет/возвращает картинку только в просмотре.
+  // Экспорт от этого не зависит: разметка всегда идёт поверх оригинала.
+  eyeButton.addEventListener("click", () => {
+    if (eyeButton.disabled) return;
+    originalVisible = !originalVisible;
+    ink?.setShowOriginal?.(originalVisible);
+    syncEye();
+  });
+  withOriginalInput.addEventListener("change", () => {
+    const doc = activeDocument();
+    if (doc) doc.includeOriginal = Boolean(withOriginalInput.checked);
+    noteEdit();
+  });
   // Клик — пользовательский жест, из него вход в Fullscreen API разрешён.
   fullscreenButton.addEventListener("click", toggleFullscreen);
-  doneButton.addEventListener("click", closePanel);
-  thumbButton.addEventListener("click", openPanel);
-  removeButton.addEventListener("click", () => {
-    ink?.setStrokes([]);
-    strokeCount = 0;
-    canUndo = false;
-    canRedo = false;
-    syncHistoryButtons();
-    updateThumb();
-    noteEdit();
-    composer.refresh?.();
-  });
+  cancelButton.addEventListener("click", () => finishEditor(false));
+  doneButton.addEventListener("click", () => finishEditor(true));
   panelEl.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     // В CSS-полноэкранном режиме Escape сначала выходит из режима, панель
     // остаётся открытой, как после системного выхода из API-режима. В
     // API-режиме клавишу поглощает браузер и отвечает fullscreenchange;
-    // если же событие дошло до нас, closePanel сам выйдет из режима.
+    // если же событие дошло до нас, поведение — как вне режима: редактор
+    // откатывает правку и сворачивается, без редактора панель просто закрывается.
     if (fsMode === "css") leaveFullscreen();
+    else if (activeId) finishEditor(false);
     else closePanel();
   });
   openButton?.addEventListener("click", openPanel);
@@ -646,7 +1326,7 @@ export function createNotebookPanel({
         canUndo = Boolean(u);
         canRedo = Boolean(r);
         syncHistoryButtons();
-        updateThumb();
+        syncZoomLabel();
         noteEdit();
         composer.refresh?.();
       },
@@ -658,11 +1338,15 @@ export function createNotebookPanel({
   }
   setTool("pen");
   // setTool отправил ширину пера; ширину ластиков по умолчанию отдаём сразу,
-  // чтобы движок знал её ещё до первого переключения на ластик.
+  // чтобы движок знал её ещё до первого переключения на ластик. Цвет по
+  // умолчанию — тоже сразу, чтобы первый штрих не зависел от открытия палитры.
   ink?.setEraserWidth?.(eraserWidth);
+  ink?.setColor?.(penColor);
+  syncColorButtons();
   syncHistoryButtons();
+  collapseEditor();
 
-  composer.onTextChange?.(() => noteEdit());
+  composer.onTextChange?.(() => { noteEdit(); });
   store.watch(["contextId", "user"], onScopeOrContext);
   // Уход со страницы: успеть записать накопленный (дебаунсированный) снимок.
   if (typeof globalThis.addEventListener === "function") {
@@ -672,9 +1356,15 @@ export function createNotebookPanel({
     });
   }
   // Системные входы/выходы Fullscreen API (Escape, браузерный UI, жест):
-  // без этого слушателя кнопка показывала бы устаревшее состояние.
+  // без слушателя кнопка показывала бы устаревшее состояние.
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("fullscreenchange", onFullscreenChange);
+    // Карандаш картинки в истории: создаём новый документ поверх исходной
+    // картинки; само сообщение истории не меняется (контракт message.js).
+    document.addEventListener("grid:annotate-image", (event) => {
+      const src = event?.detail?.src;
+      if (typeof src === "string" && src) void addSourceDocument(src);
+    });
   }
 
   composer.attachNotebook?.(hooks);
@@ -685,6 +1375,11 @@ export function createNotebookPanel({
     close: closePanel,
     get isOpen() { return openState; },
     snapshot,
-    elements: { panelEl, sheetRow, thumbImg, canvas, scrollArea, toolbar, widthControl, widthSlider, widthValue, fullscreenButton },
+    elements: {
+      panelEl, canvas, scrollArea, toolbar,
+      widthControl, widthSlider, widthValue, fullscreenButton,
+      editorView, cancelButton, doneButton, eyeButton, withOriginalInput,
+      zoomValue, zoomInButton, zoomOutButton, colorButtons, errorEl,
+    },
   };
 }

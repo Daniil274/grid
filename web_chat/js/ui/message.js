@@ -119,6 +119,9 @@ function createBlockView(container, key) {
         decorateDiagrams(holder);
         decorateMath(holder);
         scopeWorkspaceLinks(holder);
+        // Карандаш — после scoping: клик читает src уже с ?context= текущего
+        // чата, иначе редактор открыл бы файл не из того workspace.
+        decorateInlineImages(holder);
         const nodes = [...holder.childNodes];
         for (const node of nodes) container.append(node);
         entries.push({ html: blocks[index], nodes });
@@ -218,9 +221,14 @@ export function createMessage({
   const body = h("div.msg__body");
   // Markdown images are rebuilt on every paint, so the zoom toggle is caught on
   // the stable container: a workspace image expands in place when clicked.
+  // Карандаш обёрнутой картинки сюда не попадает: его цель — кнопка, а не img,
+  // поэтому клик разметки картинку не разворачивает.
   body.addEventListener("click", (event) => {
-    if (event.target?.classList?.contains("msg__inlineImage")) {
-      event.target.classList.toggle("is-expanded");
+    const target = event.target;
+    if (target?.classList?.contains("msg__inlineImage")) {
+      target.classList.toggle("is-expanded");
+      const wrap = target.parentNode;
+      if (wrap?.classList?.contains("msg__inlineImageWrap")) wrap.classList.toggle("is-expanded");
     }
   });
   // One chronological stream owns both halves of the turn: every public
@@ -850,7 +858,7 @@ export function createMessage({
 
     /** Show an image the model generated, once. */
     addImage(url) {
-      if ([...gallery.children].some((node) => node.getAttribute("src") === url)) return;
+      if (Array.from(gallery.querySelectorAll("img")).some((node) => node.getAttribute("src") === url)) return;
       gallery.append(renderImage(url));
       gallery.hidden = false;
       root.classList.remove("is-waiting");
@@ -1113,13 +1121,74 @@ function renderFile({ name, url }) {
   );
 }
 
+// Карандаш у изображения: свой соседний элемент (не ребёнок img), поэтому
+// клик по нему не разворачивает картинку, а клик по картинке по-прежнему
+// разворачивает её на месте. Исходник читается в момент клика и уходит в
+// событии как атрибут, не как разрешённое браузером свойство .src: для
+// галереи это переданный url как есть, для markdown-картинки — уже scoped
+// после scopeWorkspaceLinks src с ?context= текущего чата.
+function annotateImageButton(getSrc) {
+  const edit = h(
+    "button.attachment__edit",
+    {
+      type: "button",
+      title: "Annotate image",
+      "aria-label": "Annotate image",
+      on: {
+        click: () => {
+          edit.dispatchEvent(new CustomEvent("grid:annotate-image", {
+            bubbles: true,
+            detail: { src: getSrc() },
+          }));
+        },
+      },
+    },
+    icon(ICONS.pen, { size: 12 }),
+  );
+  return edit;
+}
+
 function renderImage(url) {
-  return h("img.msg__image", {
+  const wrap = h("span.msg__imageWrap");
+  const image = h("img.msg__image", {
     src: url,
     alt: "Image",
     loading: "lazy",
-    on: { click: (event) => event.currentTarget.classList.toggle("is-expanded") },
+    on: {
+      click: () => {
+        image.classList.toggle("is-expanded");
+        wrap.classList.toggle("is-expanded");
+      },
+    },
   });
+  wrap.append(image, annotateImageButton(() => url));
+  return wrap;
+}
+
+/** Где сервер раздаёт файлы workspace; markdown показывает только их. */
+const WORKSPACE_FILES = "/api/workspace/files/";
+
+/**
+ * Карандаш у markdown-картинок тела сообщения: оборачивает каждую показанную
+ * inline-картинку workspace в свою обёртку с кнопкой разметки.
+ *
+ * Markdown-рендерер внешних картинок не показывает вовсе (lib/markdown.js),
+ * но префикс проверяем ещё раз: произвольной внешней загрузке редактора
+ * здесь взяться неоткуда. Картинки вне тела сообщения (трейс, карточки,
+ * страницы файлов и задач) сюда не попадают — там нет обработчика клика,
+ * и мёртвые кнопки не нужны. Декоратор идемпотентен: уже обёрнутая картинка
+ * пропускается.
+ */
+export function decorateInlineImages(container) {
+  for (const image of container.querySelectorAll("img")) {
+    if (!image.classList?.contains("msg__inlineImage")) continue;
+    if (!image.getAttribute("src")?.startsWith(WORKSPACE_FILES)) continue;
+    const parent = image.parentNode;
+    if (!parent || parent.classList?.contains("msg__inlineImageWrap")) continue;
+    const wrap = h("span.msg__inlineImageWrap", {}, annotateImageButton(() => image.getAttribute("src")));
+    image.replaceWith(wrap);
+    wrap.append(image);
+  }
 }
 
 /** Where a carried-context seed says it came from, in the reader's words. */

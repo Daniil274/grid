@@ -5,8 +5,10 @@
  * Контракт:
  *
  *   const drafts = createNotebookDraftStore({ scope, onError });
- *   await drafts.save(contextId, { text, strokes }); // strokes — массив штрихов
- *   const draft = await drafts.load(contextId);      // { text, strokes } | null
+ *   await drafts.save(contextId, { text, strokes, documents });
+ *   // strokes — массив штрихов; documents — необязательный массив документов
+ *   const draft = await drafts.load(contextId);
+ *   // { text, strokes } | { text, strokes, documents } | null
  *   await drafts.clear(contextId);
  *
  * Свойства и гарантии:
@@ -38,14 +40,33 @@
  *   него проглатываются.
  * - Данные никогда не покидают браузер: ни сети, ни localStorage, ни других
  *   хранилищ — только IndexedDB (и RAM в fallback-режиме).
- * - Входные `strokes` клонируются при вызове `save`, а `load` возвращает
- *   свежий клон: дальнейшая мутация массивов вызывающим кодом не портит
- *   сохранённое содержимое. Возвращается только `{ text, strokes }`.
+ * - `documents` необязателен. Если передан (даже пустым массивом) — это
+ *   произвольный массив сериализуемых документов (листов): каждый элемент —
+ *   обычный объект с любыми полями (`id`, `strokes`, `source` с dataURL,
+ *   `includeOriginal` и др.), все поля сохраняются как есть. Стор схему
+ *   листа не навязывает, кроме общих правил элемента: `id` при наличии —
+ *   непустая строка или конечное число и уникален в массиве, а известные
+ *   поля `strokes`/`source`/`includeOriginal` при наличии имеют ожидаемые
+ *   типы (массив / строка или null / boolean).
+ * - Старый формат сохранён: запись в IndexedDB по-прежнему `v: 1`, поле
+ *   `documents` пишется только когда передано. Запись без него читается как
+ *   раньше, и `load` возвращает тогда `{ text, strokes }` без ключа
+ *   `documents`; старый код запись с `documents` тоже прочтёт по
+ *   `text`/`strokes`, проигнорировав новое поле.
+ * - Входные `strokes` и `documents` клонируются один раз при вызове `save`,
+ *   а `load` возвращает свежий клон: дальнейшая мутация массивов вызывающим
+ *   кодом не портит сохранённое содержимое. Длинные строки (dataURL
+ *   изображений) при этом не копируются: примитивы в JS неизменяемы и
+ *   переиспользуются как есть, клонируются только контейнеры (объекты и
+ *   массивы). Внутренняя RAM-копия уже сделанного снимка не дублирует его
+ *   второй раз, поэтому сохранение при каждом вводе не порождает лишних
+ *   копий изображений.
  *
  * Возвращаемые значения: `save`/`clear` разрешаются в `true`, если операция
  * применена (в IndexedDB или в RAM-fallback), и в `false`, если отказано
  * валидацией или операция устарела относительно более новой записи.
- * `load` разрешается в `{ text, strokes }` или `null`, если черновика нет.
+ * `load` разрешается в `{ text, strokes }` (legacy без документов),
+ * `{ text, strokes, documents }` или `null`, если черновика нет.
  *
  * Необязательные параметры для тестов — `indexedDB` (по умолчанию
  * `globalThis.indexedDB`) и `now` (по умолчанию `Date.now`, источник
@@ -98,14 +119,132 @@ function normalizeId(value) {
   return null;
 }
 
-/** Глубокий клон штрихов; неклонируемые значения бросают (отказ при сохранении). */
-function cloneStrokes(strokes) {
-  if (typeof structuredClone === "function") return structuredClone(strokes);
-  return JSON.parse(JSON.stringify(strokes));
+/**
+ * Глубокий клон сериализуемых данных (`strokes` и `documents`).
+ *
+ * Примитивы возвращаются как есть: строки (в том числе длинные dataURL
+ * изображений), числа, boolean, null и bigint неизменяемы, их «копия» —
+ * та же ссылка, и при каждом вводе перетаскивать мегабайты заново не нужно.
+ * Клонируются только контейнеры (массивы и обычные объекты). `seen`
+ * сохраняет общие ссылки и циклические связи внутри одного снимка и заодно
+ * не даёт одному и тому же поддереву клонироваться дважды.
+ * Неклонируемые значения (функции, символы) бросают TypeError — вызывающий
+ * превращает это в отказ `invalid-argument` при сохранении и в
+ * `corrupt-record` при чтении. Прочие объекты (Date, Map и т.п.) отдаём
+ * `structuredClone`, где он есть.
+ */
+function cloneSerializable(value, seen = new WeakMap()) {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint"
+  ) {
+    return value;
+  }
+  if (typeof value !== "object") {
+    throw new TypeError("Значение нельзя сохранить как сериализуемые данные черновика.");
+  }
+  if (seen.has(value)) return seen.get(value);
+  if (value instanceof Date) {
+    const copy = new Date(value.getTime());
+    seen.set(value, copy);
+    return copy;
+  }
+  if (Array.isArray(value)) {
+    const copy = new Array(value.length);
+    seen.set(value, copy);
+    let index = 0;
+    while (index !== value.length) {
+      if (index in value) copy[index] = cloneSerializable(value[index], seen);
+      index += 1;
+    }
+    return copy;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    const copy = proto === null ? Object.create(null) : {};
+    seen.set(value, copy);
+    for (const key of Object.keys(value)) {
+      copy[key] = cloneSerializable(value[key], seen);
+    }
+    return copy;
+  }
+  if (typeof structuredClone === "function") {
+    const copy = structuredClone(value);
+    seen.set(value, copy);
+    return copy;
+  }
+  const copy = JSON.parse(JSON.stringify(value));
+  seen.set(value, copy);
+  return copy;
 }
 
+/**
+ * Проверить массив документов листа. Бросает TypeError при нарушении:
+ * вызывающий сохраняет это как отказ при записи и как битую запись при
+ * чтении. Схема полей документа остаётся на стороне вызывающего: здесь
+ * только общие правила элемента (обычный объект, допустимый и уникальный
+ * `id` при наличии, ожидаемые типы известных полей `strokes`, `source`,
+ * `includeOriginal` при наличии). Остальные поля не проверяются по типу и
+ * сохраняются как есть — лишь бы клонировались (см. cloneSerializable).
+ */
+function validateDocuments(documents) {
+  if (!Array.isArray(documents)) {
+    throw new TypeError("documents должен быть массивом.");
+  }
+  const ids = new Set();
+  for (const doc of documents) {
+    if (doc === null) throw new TypeError("Документ должен быть объектом.");
+    if (typeof doc !== "object") throw new TypeError("Документ должен быть объектом.");
+    if (Array.isArray(doc)) throw new TypeError("Документ должен быть объектом.");
+    const docProto = Object.getPrototypeOf(doc);
+    if (docProto !== Object.prototype) {
+      if (docProto !== null) throw new TypeError("Документ должен быть обычным объектом.");
+    }
+    if (doc.id !== undefined) {
+      const isTextId = typeof doc.id === "string" ? doc.id.trim() !== "" : false;
+      const isNumberId = typeof doc.id === "number" ? Number.isFinite(doc.id) : false;
+      const isBigIntId = typeof doc.id === "bigint";
+      if (isTextId || isNumberId || isBigIntId) {
+        const key = String(doc.id);
+        if (ids.has(key)) throw new TypeError("У документов повторяющийся id.");
+        ids.add(key);
+      } else {
+        throw new TypeError("id документа должен быть непустой строкой или конечным числом.");
+      }
+    }
+    if (doc.strokes !== undefined) {
+      if (!Array.isArray(doc.strokes)) throw new TypeError("strokes документа должен быть массивом.");
+    }
+    if (doc.source !== undefined) {
+      if (doc.source !== null) {
+        if (typeof doc.source !== "string") throw new TypeError("source документа должен быть строкой или null.");
+      }
+    }
+    if (doc.includeOriginal !== undefined) {
+      if (typeof doc.includeOriginal !== "boolean") {
+        throw new TypeError("includeOriginal документа должен быть boolean.");
+      }
+    }
+  }
+}
+
+/**
+ * Клон черновика на границе `load`: один общий WeakMap на strokes и
+ * documents сохраняет их общие ссылки, строки не копируются (см.
+ * cloneSerializable). Legacy-черновик без documents клонируется без этого
+ * ключа.
+ */
 function cloneDraft(draft) {
-  return { text: draft.text, strokes: cloneStrokes(draft.strokes) };
+  const seen = new WeakMap();
+  const copy = { text: draft.text, strokes: cloneSerializable(draft.strokes, seen) };
+  if (draft.documents !== undefined) {
+    copy.documents = cloneSerializable(draft.documents, seen);
+  }
+  return copy;
 }
 
 /** Промис по запросу IndexedDB. */
@@ -244,11 +383,16 @@ export function createNotebookDraftStore(options = {}) {
     return JSON.stringify([scope, contextId]);
   }
 
-  /** Запомнить ревизию в RAM, если она не старше уже лежащей там. */
+  /**
+   * Запомнить ревизию в RAM, если она не старше уже лежащей там. Снимок не
+   * клонируется вновь: внутренние черновики никем не мутируются, а наружу
+   * отдаются только через cloneDraft на границе load, поэтому достаточно
+   * хранить сам снимок — вторая копия (с dataURL) на каждый save не нужна.
+   */
   function remember(contextId, rev, draft) {
     const current = memory.get(contextId);
     if (current && current.rev > rev) return;
-    memory.set(contextId, { rev, draft: draft ? cloneDraft(draft) : null });
+    memory.set(contextId, { rev, draft: draft ? draft : null });
   }
 
   /**
@@ -261,7 +405,18 @@ export function createNotebookDraftStore(options = {}) {
     if (typeof record.text !== "string" || !Array.isArray(record.strokes)) return null;
     if (typeof record.rev !== "number" || !Number.isFinite(record.rev)) return null;
     try {
-      return { rev: record.rev, draft: { text: record.text, strokes: cloneStrokes(record.strokes) } };
+      // Один клон на чтение записи: общий WeakMap сохраняет общие ссылки
+      // strokes/documents, строки dataURL при этом не копируются.
+      const seen = new WeakMap();
+      const draft = { text: record.text, strokes: cloneSerializable(record.strokes, seen) };
+      if (record.documents !== undefined) {
+        // Поле есть (даже пустой массив) — это не legacy: проверяем форму
+        // документов и кладём ключ рядом с text/strokes. Битые документы
+        // делают запись битой целиком, как и битые text/strokes.
+        validateDocuments(record.documents);
+        draft.documents = cloneSerializable(record.documents, seen);
+      }
+      return { rev: record.rev, draft };
     } catch {
       return null;
     }
@@ -336,6 +491,12 @@ export function createNotebookDraftStore(options = {}) {
       text: entry.draft.text,
       strokes: entry.draft.strokes,
     };
+    // documents пишется только когда передано: legacy-запись остаётся
+    // ровно прежней, а запись с документами старый код всё равно прочтёт
+    // по text/strokes (поле просто проигнорируется).
+    if (entry.draft.documents !== undefined) {
+      record.documents = entry.draft.documents;
+    }
     await requestResult(store.put(record, keyFor(contextId)));
     await completion;
     return { status: "written" };
@@ -462,27 +623,35 @@ export function createNotebookDraftStore(options = {}) {
       invalidArgument("save", null, "save требует непустой contextId.");
       return Promise.resolve(false);
     }
+    const hasDocuments = draft ? draft.documents !== undefined : false;
     if (
       !draft ||
       typeof draft !== "object" ||
       Array.isArray(draft) ||
       typeof draft.text !== "string" ||
-      !Array.isArray(draft.strokes)
+      !Array.isArray(draft.strokes) ||
+      (hasDocuments ? !Array.isArray(draft.documents) : false)
     ) {
-      invalidArgument("save", ctx, "save требует { text: string, strokes: Array }.");
+      invalidArgument("save", ctx, "save требует { text: string, strokes: Array, documents?: Array }.");
       return Promise.resolve(false);
     }
-    // Клонируем синхронно при вызове: последующие правки массива вызывающим
-    // кодом не должны менять то, что успеет записать очередь.
-    let strokes;
+    // Снимаем клон синхронно при вызове: последующие правки массивов
+    // вызывающим кодом не должны менять то, что успеет записать очередь.
+    // Общий WeakMap на strokes и documents сохраняет их общие ссылки;
+    // строки dataURL не копируются (см. cloneSerializable), поэтому такой
+    // снимок при каждом вводе не тащит изображения заново.
+    let snapshot;
     try {
-      strokes = cloneStrokes(draft.strokes);
+      if (hasDocuments) validateDocuments(draft.documents);
+      const seen = new WeakMap();
+      snapshot = { text: draft.text, strokes: cloneSerializable(draft.strokes, seen) };
+      if (hasDocuments) snapshot.documents = cloneSerializable(draft.documents, seen);
     } catch (error) {
-      const wrapped = asError(error, "invalid-argument", "strokes нельзя сохранить как есть.");
+      const wrapped = asError(error, "invalid-argument", "strokes/documents нельзя сохранить как есть.");
       notify(wrapped, { operation: "save", contextId: ctx, code: wrapped.code, fallback: null });
       return Promise.resolve(false);
     }
-    const entry = { rev: nextStamp(), draft: { text: draft.text, strokes } };
+    const entry = { rev: nextStamp(), draft: snapshot };
     return enqueue(() => saveOp(ctx, entry));
   }
 

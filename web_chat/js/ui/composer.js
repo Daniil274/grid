@@ -21,6 +21,15 @@
  * submit: the draft stays on screen until the chat controller reports the
  * message accepted (`routed`, or the delivery/queue pair) for exactly this
  * send. A refusal or an uncertain outcome leaves everything in place to retry.
+ * Finished sheets render in this same tray, next to the files, as ordinary
+ * attachment thumbnails (`traySheets()`): pencil on the left edits that
+ * sheet, cross on the right removes it. The panel has no overview and no
+ * send button of its own — sending stays here, exactly once.
+ * Several sheets join the same way (`sheetImages()`), optionally as
+ * original/markup pairs whose real positions the text then explains. A tray
+ * image's pencil hands the finished image to the panel (`editAttachment`);
+ * when the panel keeps it as its own document it takes it out of the tray
+ * (`takeImage`), so the original is not sent a second time from the tray.
  */
 
 import { h, icon } from "../lib/dom.js";
@@ -63,7 +72,12 @@ export function createComposer({
   let notebookPending = false;
   const textListeners = new Set();
   const notifyText = () => { for (const listener of [...textListeners]) listener(input.value); };
-  const sheetPresent = () => Boolean(notebookHooks?.hasSheet?.());
+  // Панель нового образца говорит hasInk() (чернила есть хотя бы на одном
+  // листе); прежняя hasSheet() остаётся запасным вариантом совместимости.
+  const sheetPresent = () =>
+    typeof notebookHooks?.hasInk === "function"
+      ? Boolean(notebookHooks.hasInk())
+      : Boolean(notebookHooks?.hasSheet?.());
   const uploads = () => store.get().uploads ?? { enabled: false, max_file_mb: 32768, max_files: 10 };
   const count = (kind) => attachments.filter((item) => item.kind === kind).length;
 
@@ -130,11 +144,47 @@ export function createComposer({
   };
 
   const renderTray = () => {
+    // Миниатюры готовых листов блокнота — в этом же лотке, рядом с файлами:
+    // панель отдаёт данные хуком traySheets(), а элементы здесь — штатные
+    // .attachment (карандаш слева, крестик справа), как у обычных картинок.
+    // Миниатюры только показывают листы: в отправку они не идут второй раз,
+    // источником картинок остаётся sheetImages() при submit.
+    const sheets = (() => {
+      try {
+        const items = notebookHooks?.traySheets?.();
+        return Array.isArray(items)
+          ? items.filter((item) => item && item.id != null && typeof item.src === "string" && item.src)
+          : [];
+      } catch {
+        return [];
+      }
+    })();
     tray.replaceChildren(
       ...attachments.map(({ id, kind, name, url, bytes, statusText, pending: loading }) =>
         h(
           kind === "image" && !loading ? "div.attachment" : "div.attachment.attachment--file",
           { "aria-busy": String(loading) },
+          // Карандаш — слева от миниатюры, крестик остаётся справа; сама
+          // миниатюра по-прежнему открывается обычным нажатием, поэтому у
+          // карандаша клик не всплывает к просмотру. Редактировать можно
+          // только готовую картинку и только если панель это умеет.
+          kind === "image" && !loading && typeof notebookHooks?.editAttachment === "function"
+            ? h(
+                "button.attachment__edit",
+                {
+                  type: "button",
+                  title: "Edit image",
+                  "aria-label": `Edit ${name}`,
+                  on: {
+                    click: (event) => {
+                      event?.stopPropagation?.();
+                      notebookHooks?.editAttachment?.({ id, src: url });
+                    },
+                  },
+                },
+                icon(ICONS.edit, { size: 12 }),
+              )
+            : null,
           kind === "image" && !loading
             ? h("img.attachment__img", { src: url, alt: name })
             : [icon(ICONS.file, { size: 22 }), h("div.attachment__info", {},
@@ -147,8 +197,43 @@ export function createComposer({
           ),
         ),
       ),
+      ...sheets.map(({ id, src, name }) => {
+        const label = typeof name === "string" && name ? name : "Notebook sheet";
+        return h(
+          "div.attachment",
+          {},
+          h(
+            "button.attachment__edit",
+            {
+              type: "button",
+              title: "Edit sheet",
+              "aria-label": `Edit ${label}`,
+              on: {
+                click: (event) => {
+                  event?.stopPropagation?.();
+                  notebookHooks?.editSheet?.(id);
+                },
+              },
+            },
+            icon(ICONS.edit, { size: 12 }),
+          ),
+          // Миниатюра листа, как раньше у панели, открывает редактор этого
+          // документа; у обычных вложений клик по миниатюре остаётся просмотром.
+          h("img.attachment__img", { src, alt: label, on: { click: () => notebookHooks?.editSheet?.(id) } }),
+          h(
+            "button.attachment__remove",
+            {
+              type: "button",
+              title: "Remove sheet",
+              "aria-label": `Remove ${label}`,
+              on: { click: () => notebookHooks?.removeSheet?.(id) },
+            },
+            icon(ICONS.close, { size: 12 }),
+          ),
+        );
+      }),
     );
-    tray.hidden = attachments.length === 0;
+    tray.hidden = attachments.length === 0 && sheets.length === 0;
     sync();
   };
 
@@ -223,19 +308,85 @@ export function createComposer({
     }
   };
 
+  /**
+   * Листы панели одним списком: новый sheetImages() -> {images, pairs} или
+   * прежний одиночный sheetImage(). pairs — нулевые индексы оригиналов
+   * внутри images (разметка — следующий элемент). Битый экспорт (не список,
+   * пустые/чужие элементы, исключение) — ошибка: отправка прекращается
+   * целиком, частично отправлять нельзя.
+   */
+  const collectSheetImages = () => {
+    if (typeof notebookHooks?.sheetImages === "function") {
+      const result = notebookHooks.sheetImages();
+      if (!result || !Array.isArray(result.images)
+        || result.images.some((image) => typeof image !== "string" || !image)) {
+        throw new Error("Notebook sheets could not be prepared for sending.");
+      }
+      if (result.pairs !== undefined && !Array.isArray(result.pairs)) {
+        throw new Error("Notebook sheets could not be prepared for sending.");
+      }
+      const pairs = [...new Set((result.pairs ?? []).filter(
+        (index) => Number.isInteger(index) && index >= 0 && result.images[index + 1] !== undefined,
+      ))].sort((a, b) => a - b);
+      return { images: [...result.images], pairs };
+    }
+    const sheet = notebookHooks?.sheetImage?.() ?? null;
+    if (sheet === null) return { images: [], pairs: [] };
+    if (typeof sheet !== "string" || !sheet) {
+      throw new Error("Notebook sheets could not be prepared for sending.");
+    }
+    return { images: [sheet], pairs: [] };
+  };
+
+  /** Пояснение парам с реальными (1-based) номерами в итоговом списке картинок. */
+  const pairNote = (trayCount, pairs) =>
+    pairs
+      .map((index) => {
+        const original = trayCount + index + 1;
+        return `Images ${original} and ${original + 1}: ${original} is the original, ${original + 1} is its marked-up copy.`;
+      })
+      .join("\n");
+
   const submit = () => {
     if (notebookPending || store.get().restartPending || store.get().compacting || pending() || !hasContent()) return;
-    const text = withFiles(input.value.trim(), attachments.filter((item) => item.kind === "file"));
+    // Незавершённое редактирование запрещает отправку целиком: панель
+    // держит оригинал у себя, и без этой проверки он ушёл бы без разметки.
+    // Блокирует только строгое false; исключение панели — тоже отказ.
+    let allowed;
+    try {
+      allowed = notebookHooks?.beforeSubmit?.();
+    } catch (error) {
+      toast(error?.message || "Editing could not be finished before sending.", { tone: "error" });
+      return;
+    }
+    if (allowed === false) {
+      toast("Finish editing the image before sending.", { tone: "error" });
+      return;
+    }
     const trayImages = attachments.filter((item) => item.kind === "image").map((item) => item.url);
-    // Лист блокнота - та же штатная картинка сообщения, только созданная на
-    // месте; лимит картинок у сообщения общий, и превышение не отправляет
-    // ничего (черновик остаётся на экране).
-    const sheet = notebookHooks?.sheetImage?.() ?? null;
-    const images = sheet ? [...trayImages, sheet] : trayImages;
+    // Листы блокнота - те же штатные картинки сообщения, только созданные
+    // на месте; лимит картинок общий, и превышение не отправляет ничего
+    // (черновик остаётся на экране). Ошибка экспорта — тоже полный отказ
+    // до beginSend и очистки, частично не отправляем.
+    let sheetData;
+    try {
+      sheetData = collectSheetImages();
+    } catch (error) {
+      toast(error?.message || "Notebook sheets could not be prepared for sending.", { tone: "error" });
+      return;
+    }
+    const images = [...trayImages, ...sheetData.images];
     if (images.length > MAX_IMAGES) {
       toast(`A message can carry at most ${MAX_IMAGES} images.`, { tone: "error" });
       return;
     }
+    // Пояснение парам ставим ДО блока withFiles: Attached files закрывает
+    // текст последним, иначе его разбор потерял бы список файлов.
+    const note = pairNote(trayImages.length, sheetData.pairs);
+    const text = withFiles(
+      [input.value.trim(), note].filter(Boolean).join("\n\n"),
+      attachments.filter((item) => item.kind === "file"),
+    );
     const delivery = store.get().streaming && !deliverySelect.hidden && deliverySelect.value !== "auto" ? deliverySelect.value : null;
     // С листом или с вложениями текст/вложения/штрихи НЕ очищаются здесь:
     // контроллер чата вызовет onAccepted только на сигнале принятия именно
@@ -248,14 +399,15 @@ export function createComposer({
     // (привычный вид), но принятие всё равно идёт через те же колбэки:
     // локальный черновик блокнота снимает только onAccepted, а onRefused
     // возвращает отправленный текст, если поле с тех пор не трогали.
-    const keepUntilAccepted = Boolean(sheet) || attachments.length > 0;
+    const keepUntilAccepted = sheetData.images.length > 0 || attachments.length > 0;
     const ack = notebookHooks?.beginSend?.({
       text: input.value,
       attachmentIds: attachments.map((item) => item.id),
       imagesCount: images.length,
+      sheetCount: sheetData.images.length,
       immediateClear: !keepUntilAccepted,
     }) ?? null;
-    if (sheet && !ack) return;
+    if (sheetData.images.length > 0 && !ack) return;
     if (!ack) {
       input.value = "";
       attachments = [];
@@ -379,6 +531,9 @@ export function createComposer({
 
   return {
     refresh: sync,
+    // Перерисовать лоток целиком (вложения + миниатюры листов блокнота):
+    // панель зовёт это, когда листы изменились в покое.
+    refreshTray: renderTray,
     focus: () => input.focus(),
 
     /** Prefill the composer - prompt chips and "edit message" both land here. */
@@ -398,7 +553,9 @@ export function createComposer({
     /** Подключить панель блокнота (ui/notebook.js); лист идёт картинкой в сообщении. */
     attachNotebook(hooks) {
       notebookHooks = hooks;
-      sync();
+      // Карандаш у готовой картинки появляется вместе с хуком редактирования,
+      // а миниатюры готовых листов — вместе с хуком traySheets.
+      renderTray();
     },
 
     /** Слушатель текста: обычный ввод, диктовка и setValue (чипы, правка, черновик). */
@@ -440,6 +597,31 @@ export function createComposer({
       if (!drop.size) return;
       attachments = attachments.filter((item) => !drop.has(item.id));
       renderTray();
+    },
+
+    /** Отправить сейчас; панель зовёт это по «Готово» (та же защита, что у кнопки). */
+    submit,
+
+    /**
+     * Забрать готовое изображение из лотка в документ панели: изображения
+     * панели уезжают листами, и оригинал не должен уйти второй раз из лотка.
+     * Синхронно и только при точном совпадении id и src: устаревший или
+     * чужой src лоток не трогает.
+     * @returns {boolean} забрано ли изображение
+     */
+    takeImage(id, src) {
+      const index = attachments.findIndex(
+        (item) => item.id === id && item.kind === "image" && !item.pending && item.url === src,
+      );
+      if (index === -1) return false;
+      attachments.splice(index, 1);
+      renderTray();
+      return true;
+    },
+
+    /** Сколько вложений сейчас в лотке (панель учитывает оставшиеся при «Готово»). */
+    attachmentCount() {
+      return attachments.length;
     },
   };
 }

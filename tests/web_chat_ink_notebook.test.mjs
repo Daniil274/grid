@@ -13,6 +13,7 @@ class FakeContext {
   constructor() {
     this.segments = [];
     this.arcsDrawn = [];
+    this.imagesDrawn = [];
     this.fillRects = [];
     this.clearRects = [];
     this.transforms = [];
@@ -32,6 +33,9 @@ class FakeContext {
   clearRect(x, y, width, height) { this.clearRects.push({ x, y, width, height }); }
   fillRect(x, y, width, height) {
     this.fillRects.push({ x, y, width, height, fillStyle: this.fillStyle, transform: this.currentTransform });
+  }
+  drawImage(image, x, y, width, height) {
+    this.imagesDrawn.push({ image, x, y, width, height });
   }
   beginPath() { this.path = []; this.pendingArc = null; }
   moveTo(x, y) { this.path = [{ x, y }]; }
@@ -867,6 +871,291 @@ test("ширина пера независима от нажима и ласти
   loaded.notebook.setPenWidth(12);
   loaded.notebook.setStrokes([{ points: [{ x: 1, y: 2 }, { x: 9, y: 2 }] }]);
   assert.deepEqual(widths(loaded.notebook.getStrokes()[0]), [PEN_DEFAULT_WIDTH, PEN_DEFAULT_WIDTH]);
+});
+
+test("фон contain: координаты в пикселях картинки стабильны при resize, перо вне картинки не рисует", () => {
+  const env = makeEnv();
+  const img = { width: 800, height: 400 };
+  env.notebook.setBackground(img);
+  // Вьюпорт 400x300, картинка 800x400: contain scale 0.5, поля по вертикали 50.
+  const drawn = env.context.imagesDrawn.at(-1);
+  assert.equal(drawn.image, img);
+  assert.deepEqual([drawn.x, drawn.y, drawn.width, drawn.height], [0, 50, 400, 200]);
+  const pen = { pointerType: "pen", pressure: 0.5, pointerId: 7 };
+  drawStroke(env, [[200, 150], [400, 250]], pen);
+  assert.deepEqual(env.notebook.getStrokes(), [
+    { points: [{ x: 400, y: 200, w: 4 }, { x: 800, y: 400, w: 4 }] },
+  ]);
+  // Полоса над картинкой: старт запрещён, движение туда пропускается.
+  drawStroke(env, [[200, 25], [300, 25]], pen);
+  assert.equal(env.notebook.getStrokes().length, 1);
+  drawStroke(env, [[200, 150], [200, 20], [300, 150]], pen);
+  assert.deepEqual(env.notebook.getStrokes()[1].points, [
+    { x: 400, y: 200, w: 4 },
+    { x: 600, y: 200, w: 4 },
+  ]);
+  const saved = env.notebook.getStrokes();
+  // Resize/fullscreen туда-обратно: картинка вписывается заново, штрихи те же.
+  env.canvas.rect = { left: 0, top: 0, width: 800, height: 600 };
+  env.canvas.clientWidth = 800;
+  env.canvas.clientHeight = 600;
+  env.notebook.refresh();
+  assert.deepEqual(env.notebook.getStrokes(), saved);
+  const drawnBig = env.context.imagesDrawn.at(-1);
+  assert.deepEqual([drawnBig.x, drawnBig.y, drawnBig.width, drawnBig.height], [0, 100, 800, 400]);
+  env.canvas.rect = { left: 100, top: 50, width: 400, height: 300 };
+  env.canvas.clientWidth = 400;
+  env.canvas.clientHeight = 300;
+  env.notebook.refresh();
+  assert.deepEqual(env.notebook.getStrokes(), saved);
+  // Снятие фона: штрихи остаются теми же числами, картинка больше не рисуется.
+  const drawnCount = env.context.imagesDrawn.length;
+  env.notebook.setBackground(null);
+  assert.equal(env.context.imagesDrawn.length, drawnCount);
+  assert.deepEqual(env.notebook.getStrokes(), saved);
+});
+
+test("zoom 1..5: лист растёт, координаты штрихов те же, Рука прокручивает увеличенный лист", () => {
+  const env = makeEnv({ scrollLeft: 0, scrollTop: 0 });
+  assert.equal(env.notebook.getZoom(), 1);
+  assert.equal(env.notebook.setZoom(2), 2);
+  assert.equal(env.notebook.getZoom(), 2);
+  assert.equal(env.canvas.style.width, "800px");
+  assert.equal(env.canvas.style.height, "600px");
+  assert.equal(env.canvas.width, 800);
+  drawStroke(env, [[50, 50], [150, 50]], { pointerType: "mouse", pressure: 0.5, pointerId: 1 });
+  assert.deepEqual(env.notebook.getStrokes()[0].points.map((p) => [p.x, p.y]), [[50, 50], [150, 50]]);
+  assert.equal(env.notebook.setZoom(0.5), 1);
+  assert.equal(env.canvas.style.width, undefined);
+  assert.equal(env.notebook.setZoom(99), 5);
+  assert.equal(env.canvas.width, 2000);
+  assert.equal(env.notebook.setZoom("junk"), 5);
+  assert.equal(env.notebook.setZoom(2), 2);
+  env.scrollArea.scrollWidth = 800;
+  env.scrollArea.scrollHeight = 600;
+  env.notebook.setTool("hand");
+  const mouse = { pointerType: "mouse", pressure: 0.5, pointerId: 1 };
+  send(env, "pointerdown", 350, 250, mouse);
+  send(env, "pointermove", 50, 50, mouse);
+  send(env, "pointerup", 50, 50, { ...mouse, pressure: 0 });
+  assert.ok(env.scrollArea.scrollLeft > 0);
+  assert.ok(env.scrollArea.scrollTop > 0);
+  assert.deepEqual(env.notebook.getStrokes()[0].points.map((p) => [p.x, p.y]), [[50, 50], [150, 50]]);
+});
+
+test("пинч двумя пальцами масштабирует и отменяет начатый палец-штрих", () => {
+  const env = makeEnv();
+  const touch1 = { pointerType: "touch", pressure: 0.5, pointerId: 1 };
+  const touch2 = { pointerType: "touch", pressure: 0.5, pointerId: 2, isPrimary: false };
+  send(env, "pointerdown", 100, 100, touch1);
+  send(env, "pointerdown", 200, 100, touch2);
+  assert.equal(env.notebook.getZoom(), 1);
+  send(env, "pointermove", 300, 100, touch2);
+  assert.equal(env.notebook.getZoom(), 2);
+  send(env, "pointermove", 50, 100, touch1);
+  assert.equal(env.notebook.getZoom(), 2.5);
+  send(env, "pointerup", 300, 100, touch2);
+  send(env, "pointerup", 50, 100, touch1);
+  assert.deepEqual(env.notebook.getStrokes(), []);
+  assert.equal(env.changes.length, 0);
+  drawStroke(env, [[10, 10], [60, 10]], touch1);
+  assert.deepEqual(env.notebook.getStrokes()[0].points.map((p) => [p.x, p.y]), [[10, 10], [60, 10]]);
+  assert.equal(env.changes.length, 1);
+});
+
+test("цвет: пишется в штрих, старые штрихи совместимы, фрагменты ластика и нажим с шириной", () => {
+  const env = makeEnv();
+  env.notebook.setStrokes([
+    { points: [{ x: 10, y: 10, w: 3 }, { x: 60, y: 10, w: 3 }] },
+    { points: [{ x: 10, y: 40, w: 3 }, { x: 60, y: 40, w: 3 }], color: "#00ff00" },
+  ]);
+  assert.deepEqual(env.notebook.getStrokes(), [
+    { points: [{ x: 10, y: 10, w: 3 }, { x: 60, y: 10, w: 3 }] },
+    { points: [{ x: 10, y: 40, w: 3 }, { x: 60, y: 40, w: 3 }], color: "#00ff00" },
+  ]);
+  assert.deepEqual(env.context.segments.slice(-2).map((s) => s.style), ["#1f242b", "#00ff00"]);
+  assert.equal(env.notebook.setColor("#ff0000"), "#ff0000");
+  assert.equal(env.notebook.getColor(), "#ff0000");
+  drawStroke(env, [[10, 80], [60, 80]], { pointerType: "mouse", pressure: 0.5, pointerId: 1 });
+  assert.deepEqual(env.notebook.getStrokes()[2], {
+    points: [{ x: 10, y: 80, w: 3 }, { x: 60, y: 80, w: 3 }],
+    color: "#ff0000",
+  });
+  assert.equal(env.notebook.setColor("red"), "#ff0000");
+  assert.equal(env.notebook.setColor("#12345"), "#ff0000");
+  env.notebook.setColor("#1f242b");
+  drawStroke(env, [[10, 100], [60, 100]], { pointerType: "mouse", pressure: 0.5, pointerId: 1 });
+  assert.deepEqual(env.notebook.getStrokes()[3], {
+    points: [{ x: 10, y: 100, w: 3 }, { x: 60, y: 100, w: 3 }],
+  });
+  // Регулировка ширины не ломает нажимную кривую S Pen.
+  env.notebook.setPenWidth(8);
+  env.notebook.setColor("#0000ff");
+  drawStroke(env, [[10, 120], [60, 120]], { pointerType: "pen", pressure: 0.5, pointerId: 3 });
+  assert.deepEqual(widths(env.notebook.getStrokes()[4]), [4, 4]);
+  assert.equal(env.notebook.getStrokes()[4].color, "#0000ff");
+  // Частичный ластик наследуют оба фрагмента красного штриха.
+  env.notebook.setTool("eraser");
+  const mouse = { pointerType: "mouse", pressure: 0.5, pointerId: 1 };
+  send(env, "pointerdown", 35, 80, mouse);
+  send(env, "pointerup", 35, 80, { ...mouse, pressure: 0 });
+  const redFragments = env.notebook.getStrokes().filter((s) => s.points[0].y === 80);
+  assert.deepEqual(redFragments, [
+    { points: [{ x: 10, y: 80, w: 3 }, { x: 19.5, y: 80, w: 3 }], color: "#ff0000" },
+    { points: [{ x: 50.5, y: 80, w: 3 }, { x: 60, y: 80, w: 3 }], color: "#ff0000" },
+  ]);
+  assert.equal(env.notebook.undo(), true);
+  assert.equal(env.notebook.getStrokes().filter((s) => s.points[0].y === 80).length, 1);
+});
+
+test("экспорт с фоном: полный кадр всегда с оригиналом и пометками, чистый лист — null", () => {
+  const env = makeEnv();
+  assert.equal(env.notebook.toImage(), null);
+  const img = { naturalWidth: 800, naturalHeight: 400 };
+  env.notebook.setBackground(img);
+  assert.equal(env.notebook.toImage(), null);
+  assert.equal(env.notebook.toImageForStrokes([]), null);
+  const inactive = env.notebook.toImageForStrokes([{ points: [{ x: 0, y: 0, w: 3 }, { x: 800, y: 400, w: 3 }] }]);
+  assert.ok(inactive.endsWith("FAKE-1600x800"));
+  const inactiveCanvas = env.doc.created.at(-1);
+  assert.deepEqual(inactiveCanvas.context.imagesDrawn.map((d) => [d.x, d.y, d.width, d.height]), [[0, 0, 1600, 800]]);
+  assert.deepEqual(inactiveCanvas.context.segments.map((s) => [s.x1, s.y1, s.x2, s.y2]), [[0, 0, 800, 400]]);
+  assert.deepEqual(env.notebook.getStrokes(), []);
+  env.notebook.setShowOriginal(false);
+  assert.equal(env.notebook.getShowOriginal(), false);
+  const drawnCount = env.context.imagesDrawn.length;
+  drawStroke(env, [[200, 150], [400, 250]], { pointerType: "pen", pressure: 0.5, pointerId: 7 });
+  assert.equal(env.context.imagesDrawn.length, drawnCount);
+  const url = env.notebook.toImage({ maxSide: 200 });
+  assert.ok(url.endsWith("FAKE-200x100"));
+  const exportCanvas = env.doc.created.at(-1);
+  assert.deepEqual(exportCanvas.context.imagesDrawn.map((d) => [d.x, d.y, d.width, d.height]), [[0, 0, 200, 100]]);
+  assert.deepEqual(exportCanvas.context.segments.map((s) => [s.x1, s.y1, s.x2, s.y2]), [[400, 200, 800, 400]]);
+  env.notebook.setShowOriginal(true);
+  assert.ok(env.context.imagesDrawn.length > drawnCount);
+  // Фон только для этого экспорта: активный фон холста не меняется.
+  const overrideImg = { width: 100, height: 50 };
+  const overrideUrl = env.notebook.toImageForStrokes(
+    [{ points: [{ x: 0, y: 0, w: 3 }, { x: 100, y: 50, w: 3 }] }],
+    { maxSide: 100, background: overrideImg },
+  );
+  assert.ok(overrideUrl.endsWith("FAKE-100x50"));
+  assert.equal(env.doc.created.at(-1).context.imagesDrawn.at(-1).image, overrideImg);
+  env.notebook.refresh();
+  assert.equal(env.context.imagesDrawn.at(-1).image, img);
+  env.notebook.setBackground(null);
+  assert.ok(env.notebook.toImage().endsWith("FAKE-864x464"));
+});
+
+test("фон при первом открытии и повторной установке того же источника: drawImage до штрихов", () => {
+  const env = makeEnv();
+  const img = { width: 800, height: 400 };
+
+  // Первое открытие: фон рисуется сразу, штрихов ещё нет.
+  env.notebook.setBackground(img);
+  assert.deepEqual(env.notebook.getStrokes(), []);
+  assert.equal(env.context.imagesDrawn.at(-1).image, img);
+
+  // Повторная установка того же источника (переоткрытие): холст перерисовывается,
+  // а не молчит до первого штриха.
+  const drawnCount = env.context.imagesDrawn.length;
+  env.notebook.setBackground(img);
+  assert.ok(env.context.imagesDrawn.length > drawnCount, "same-source setBackground redraws the background");
+  assert.equal(env.context.imagesDrawn.at(-1).image, img);
+  assert.deepEqual(env.notebook.getStrokes(), []);
+
+  // Последовательность панели при переоткрытии после скрытого показа:
+  // setBackground(тот же) + setShowOriginal(true) снова дают drawImage.
+  env.notebook.setShowOriginal(false);
+  const hiddenCount = env.context.imagesDrawn.length;
+  env.notebook.setBackground(img);
+  assert.equal(env.context.imagesDrawn.length, hiddenCount, "hidden original stays hidden until shown again");
+  env.notebook.setShowOriginal(true);
+  assert.ok(env.context.imagesDrawn.length > hiddenCount);
+  assert.equal(env.context.imagesDrawn.at(-1).image, img);
+});
+
+test("backgroundPending: перо и ластик ждут фон, Рука работает, setBackground снимает блок", () => {
+  const env = makeEnv();
+  const img = { width: 800, height: 400 };
+  const pen = { pointerType: "pen", pressure: 0.5, pointerId: 7 };
+
+  // Декод ещё не приземлился: штрих до фона не начинается.
+  assert.equal(env.notebook.setBackgroundPending(true), true);
+  assert.equal(env.notebook.getBackgroundPending(), true);
+  drawStroke(env, [[200, 150], [400, 250]], pen);
+  assert.deepEqual(env.notebook.getStrokes(), []);
+
+  // Ластик тоже ждёт, а Рука по-прежнему прокручивает.
+  env.notebook.setTool("eraser");
+  drawStroke(env, [[200, 150], [400, 250]], pen);
+  assert.deepEqual(env.notebook.getStrokes(), []);
+  env.notebook.setTool("hand");
+  drawStroke(env, [[200, 150], [100, 150]], pen);
+  assert.deepEqual(env.notebook.getStrokes(), []);
+
+  // Фон прибыл: блок снят самим setBackground, координаты — пиксели картинки.
+  env.notebook.setTool("pen");
+  env.notebook.setBackground(img);
+  assert.equal(env.notebook.getBackgroundPending(), false);
+  assert.equal(env.context.imagesDrawn.at(-1).image, img);
+  drawStroke(env, [[200, 150], [400, 250]], pen);
+  assert.deepEqual(env.notebook.getStrokes(), [
+    { points: [{ x: 400, y: 200, w: 4 }, { x: 800, y: 400, w: 4 }] },
+  ]);
+});
+
+test("экспорт неактивного листа не разрушает активные штрихи, undo и текущий жест", () => {
+  const env = makeEnv();
+  drawStroke(env, [[10, 10], [60, 10]], { pointerType: "mouse", pressure: 0.5, pointerId: 1 });
+  const active1 = env.notebook.getStrokes();
+  const other = [{ points: [{ x: 0, y: 0, w: 3 }, { x: 100, y: 50, w: 3 }] }];
+  const url = env.notebook.toImageForStrokes(other, { maxSide: 1000 });
+  assert.ok(url.endsWith("FAKE-264x164"));
+  assert.deepEqual(env.notebook.getStrokes(), active1);
+  assert.equal(env.changes.length, 1);
+  assert.equal(env.notebook.undo(), true);
+  assert.deepEqual(env.notebook.getStrokes(), []);
+  assert.equal(env.notebook.redo(), true);
+  assert.deepEqual(env.notebook.getStrokes(), active1);
+  const mouse = { pointerType: "mouse", pressure: 0.5, pointerId: 1 };
+  send(env, "pointerdown", 10, 50, mouse);
+  assert.equal(typeof env.notebook.toImageForStrokes(other), "string");
+  send(env, "pointermove", 60, 50, mouse);
+  send(env, "pointerup", 60, 50, { ...mouse, pressure: 0 });
+  assert.equal(env.notebook.getStrokes().length, 2);
+  assert.deepEqual(env.notebook.getStrokes()[1].points.map((p) => [p.x, p.y]), [[10, 50], [60, 50]]);
+  assert.equal(env.notebook.undo(), true);
+  assert.deepEqual(env.notebook.getStrokes(), active1);
+});
+
+test("ластики действуют на штрихи в координатах картинки, координаты от zoom на фоне не зависят", () => {
+  const env = makeEnv();
+  env.notebook.setBackground({ width: 800, height: 400 });
+  const original = [{ points: [{ x: 100, y: 100, w: 3 }, { x: 700, y: 100, w: 3 }] }];
+  env.notebook.setStrokes(original);
+  const mouse = { pointerType: "mouse", pressure: 0.5, pointerId: 1 };
+  env.notebook.setTool("eraser");
+  send(env, "pointerdown", 200, 100, mouse);
+  send(env, "pointerup", 200, 100, { ...mouse, pressure: 0 });
+  assert.deepEqual(env.notebook.getStrokes(), [
+    { points: [{ x: 100, y: 100, w: 3 }, { x: 384.5, y: 100, w: 3 }] },
+    { points: [{ x: 415.5, y: 100, w: 3 }, { x: 700, y: 100, w: 3 }] },
+  ]);
+  assert.equal(env.notebook.undo(), true);
+  assert.deepEqual(env.notebook.getStrokes(), original);
+  env.notebook.setTool("strokeEraser");
+  send(env, "pointerdown", 200, 100, mouse);
+  send(env, "pointerup", 200, 100, { ...mouse, pressure: 0 });
+  assert.deepEqual(env.notebook.getStrokes(), []);
+  assert.equal(env.notebook.undo(), true);
+  assert.deepEqual(env.notebook.getStrokes(), original);
+
+  const zoomed = makeEnv();
+  zoomed.notebook.setBackground({ width: 800, height: 400 });
+  zoomed.notebook.setZoom(2);
+  drawStroke(zoomed, [[100, 100], [200, 150]], { pointerType: "pen", pressure: 0.5, pointerId: 7 });
+  assert.deepEqual(zoomed.notebook.getStrokes()[0].points.map((p) => [p.x, p.y]), [[200, 100], [400, 200]]);
 });
 
 test("refresh при ресайзе меняет backing store, но не координаты штрихов", () => {

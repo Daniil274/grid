@@ -1059,6 +1059,20 @@
   outline: none;
 }
 
+/* Пока поле пусто (виден placeholder), нативный скроллбар textarea не нужен:
+ * при точной высоте строки он мог остаться тонкой полосой у правого края
+ * пустого ввода. Правило только на :placeholder-shown — как только введён
+ * текст, оно перестаёт совпадать, и длинный текст по-прежнему прокручивается
+ * внутри max-height. */
+.composer__input:placeholder-shown {
+  overflow: hidden;
+  scrollbar-width: none;
+}
+
+.composer__input:placeholder-shown::-webkit-scrollbar {
+  display: none;
+}
+
 /* The composer's own border is the field's focus ring: the wrapper IS the
    input field, so its border turns accent while you type. A second ring
    around the transparent textarea would cross the button row below it. */
@@ -1474,6 +1488,42 @@
   background: var(--danger);
 }
 
+/* Карандаш вложения: тот же круг 20px с тёмным фоном, что крестик
+ * .attachment__remove в composer (там он справа), но кнопка стоит слева —
+ * в лотке composer и в галерее сообщения (.msg__imageWrap). */
+.attachment__edit {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 62%);
+  color: #fff;
+  cursor: pointer;
+}
+
+.attachment__edit:hover {
+  background: var(--accent);
+}
+
+.attachment__edit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.msg__imageWrap {
+  position: relative;
+  display: block;
+  line-height: 0;
+}
+
 .msg__images {
   display: flex;
   flex-wrap: wrap;
@@ -1495,6 +1545,14 @@
   max-width: 100%;
   max-height: none;
   cursor: zoom-out;
+}
+
+/* Развёрнутая картинка занимает всю строку галереи: обёртка — flex-элемент,
+ * и без этого img с max-width:100% упирался бы в ширину самой обёртки. */
+.msg__imageWrap.is-expanded {
+  flex: 1 1 100%;
+  max-width: 100%;
+  max-height: none;
 }
 
 /* Images the assistant generated: under its answer, larger, left-aligned. */
@@ -1565,6 +1623,19 @@
 .msgFile__type {
   color: var(--text-3);
   font-size: 11px;
+}
+
+/* Обёртка markdown-картинки с карандашом (.attachment__edit из message.js):
+ * отступ переехал с самой картинки на обёртку, чтобы абсолютно
+ * позиционируемая кнопка встала точно в левый верхний угол изображения. */
+.msg__inlineImageWrap {
+  position: relative;
+  display: block;
+  margin: 8px 0;
+}
+
+.msg__inlineImageWrap .msg__inlineImage {
+  margin: 0;
 }
 
 /* A picture embedded in the prose with markdown (![alt](src)). It sits inside
