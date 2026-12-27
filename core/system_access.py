@@ -190,7 +190,10 @@ class SystemAccessBroker:
         """JSON result of a cross-system call; blocked or failed on refusal."""
         try:
             raw = self._check_context(source_factory, source, context)
-            return await self.delegate(source, system, task, raw)
+            return await self.delegate(
+                source, system, task, raw,
+                call_id=getattr(context, "tool_call_id", None),
+            )
         except SystemAccessDenied as exc:
             return self._blocked(str(exc))
         except Exception:  # noqa: BLE001 - don't expose config/provider failures
@@ -238,7 +241,7 @@ class SystemAccessBroker:
 
     async def delegate(
         self, source: str, target_system: str, task: str,
-        parent: GridRunContext,
+        parent: GridRunContext, call_id: str | None = None,
     ) -> str:
         self._check_context(parent.factory, source, RunContextWrapper(context=parent))
         if parent.run_control is not None and parent.run_control.stop_requested:
@@ -282,12 +285,17 @@ class SystemAccessBroker:
         )
         observer = parent.stream_observer
         if observer is not None and hasattr(observer, "nested"):
+            # call_id+tool_name привязывают блок именно к строке этого вызова:
+            # без них adoption работает только при единственной бегущей
+            # tool-строке и параллельные system_delegate расходятся с вызовами.
             observer = observer.nested(
                 f"{target_system}/{target}",
                 author_key=f"{target_system}/{target}",
                 # The badge shows the delegate's catalog name; the block
                 # title and the stable key keep the system/agent pair.
                 author_label=getattr(agent_config, "name", None) or target,
+                call_id=call_id,
+                tool_name="system_delegate",
             )
         child.stream_observer = observer
         # The target system's tools act where the caller's do: a delegated step

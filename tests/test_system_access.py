@@ -472,3 +472,34 @@ def test_coordinator_pipeline_config_has_no_system_access_tool_errors():
         issue.problem for issue in issues if issue.kind == CONFIG)
     assert "systems_list" not in config_problems
     assert "system_delegate" not in config_problems
+
+
+class _RecordingObserver:
+    """Fake stream observer: записывает вызовы nested(), больше ничего не делает."""
+
+    def __init__(self):
+        self.nested_calls = []
+
+    def nested(self, label, **kwargs):
+        self.nested_calls.append((label, kwargs))
+        return self
+
+    def finish(self, error=None):
+        pass
+
+
+async def test_delegate_threads_the_tool_call_id_into_the_nested_block(runtime):
+    # Дефект 2 (проброс): строка вызова system_delegate обязана получить свой
+    # call_id в nested(), иначе параллельные вызовы не привязываются к строкам.
+    observer = _RecordingObserver()
+    runtime.parent.stream_observer = observer
+    wrapper = SimpleNamespace(context=runtime.parent, tool_call_id="call-9")
+
+    await runtime.broker.delegate_from_tool(
+        runtime.factories["main"], "main", wrapper, "knowledge", "summarize",
+    )
+
+    [(label, kwargs)] = observer.nested_calls
+    assert label == "knowledge/reader"
+    assert kwargs["call_id"] == "call-9"
+    assert kwargs["tool_name"] == "system_delegate"
