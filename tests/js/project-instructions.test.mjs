@@ -55,7 +55,7 @@ const baseState = () => ({
   sections: [{ id: "s1", title: "Code" }],
   rules: [
     { ...RULE_R1 },
-    { id: "r2", section_id: "s1", title: "", content: "Comments in Russian", enabled: true, origin: "agent" },
+    { id: "r2", section_id: "s1", title: "", content: "Comments in Russian", enabled: true, origin: "agent", created_by: "agent:codex" },
     { id: "r3", section_id: "s1", title: "No tests", content: "Do not run tests", enabled: false, origin: "user" },
   ],
   proposals: [
@@ -63,7 +63,7 @@ const baseState = () => ({
       id: "pr1", operation: "update", rule_id: "r1",
       before: { ...RULE_R1 },
       after: { ...RULE_R1, title: "Be terse and clear", enabled: false, section_id: "s1" },
-      reason: "Missing clarity", author: "agent",
+      reason: "Missing clarity", author: "agent:codex",
     },
     {
       id: "pr2", operation: "create", rule_id: null,
@@ -107,6 +107,16 @@ const typeInto = (el, text) => {
   fire(el, "input");
 };
 const pressEnter = (el) => fire(el, "keydown", { key: "Enter" });
+const pressEscape = (el) => fire(el, "keydown", { key: "Escape" });
+const choose = (el, value) => {
+  el.value = value;
+  fire(el, "change");
+};
+// «+» у группы: открывает inline-ввод правила именно в этой группе.
+const openAddFor = (dialog, index) => {
+  dialog.findAll("instructionRegistry__addRuleBtn")[index].click();
+  return dialog.find("instructionRegistry__addInput");
+};
 
 test("loads the registry: general section first, one row per rule with author and state", async () => {
   const { dialog, calls } = await opened([baseState()]);
@@ -122,11 +132,23 @@ test("loads the registry: general section first, one row per rule with author an
     // Без заголовка ряд показывает первую строку текста правила.
     assert.match(openTitles[1], /Comments in Russian/);
     const origins = dialog.findAll("instructionRegistry__origin").map((n) => n.textContent);
-    assert.deepEqual(origins, ["User", "Agent", "User"]);
+    // Подпись происхождения, не последний редактор; имя агента — из created_by.
+    assert.deepEqual(origins, ["From you", "From an agent · codex", "From you"]);
+    // Одна строка на правило: ни превью второй строкой, ни текста состояния рядом.
+    assert.equal(dialog.findAll("instructionRegistry__rowPreview").length, 0);
+    assert.equal(dialog.findAll("instructionRegistry__state").length, 0);
+    assert.doesNotMatch(dialog.textContent, /agent:codex/);
     assert.ok(dialog.find("instructionRegistry__pendingBadge"));
     const switches = dialog.findAll("instructionRegistry__switch");
     assert.deepEqual(switches.map((s) => s.getAttribute("aria-checked")), ["true", "true", "false"]);
-    assert.match(dialog.find("instructionRegistry__proposalsBtn").textContent, /Proposals \(2\)/);
+    assert.equal(dialog.find("instructionRegistry__count").textContent, "2");
+    // Постоянных форм нет: ввод правила и группы появляются только по кнопкам.
+    assert.equal(dialog.findAll("instructionRegistry__addInput").length, 0);
+    assert.equal(dialog.find("instructionRegistry__groupForm").hidden, true);
+    assert.equal(dialog.findAll("instructionRegistry__addRuleBtn").length, 2);
+    const addGroup = dialog.find("instructionRegistry__addGroupBtn");
+    assert.match(addGroup.textContent, /Group/);
+    assert.equal(addGroup.hidden, false);
     // Экран списка виден, детали и предложения скрыты.
     assert.equal(screens(dialog)[0].hidden, false);
     assert.equal(screens(dialog)[1].hidden, true);
@@ -160,14 +182,17 @@ test("inline add on Enter creates a rule without a title, in the section of the 
   after.rules.push({ id: "r4", section_id: "s1", title: "", content: "New rule text", enabled: true, origin: "user" });
   const { dialog, calls } = await opened([baseState(), after]);
   try {
-    const adds = dialog.findAll("instructionRegistry__addInput");
-    assert.equal(adds.length, 2); // Общие и Code
+    // Постоянных полей нет: ввод открывает «+» именно у группы Code.
+    assert.equal(dialog.findAll("instructionRegistry__addInput").length, 0);
+    const addInput = openAddFor(dialog, 1);
+    assert.equal(addInput.dataset.focusKey, "add:s1");
+    assert.equal(document.activeElement?.dataset?.focusKey, "add:s1");
     // Пустой Enter ничего не отправляет.
-    pressEnter(adds[0]);
+    pressEnter(addInput);
     await tick();
     assert.deepEqual(posts(calls), []);
-    typeInto(adds[1], "New rule text");
-    pressEnter(adds[1]);
+    typeInto(addInput, "New rule text");
+    pressEnter(addInput);
     await tick();
     await tick();
     assert.equal(posts(calls).length, 1);
@@ -176,8 +201,8 @@ test("inline add on Enter creates a rule without a title, in the section of the 
     });
     assert.equal("title" in posts(calls)[0].body, false);
     assert.equal(rows(dialog).length, 4);
-    // Поле очищено, фокус вернулся в него же.
-    const fresh = dialog.findAll("instructionRegistry__addInput")[1];
+    // Форма осталась открытой, поле очищено, фокус вернулся в него же.
+    const fresh = dialog.find("instructionRegistry__addInput");
     assert.equal(fresh.value, "");
     assert.equal(document.activeElement?.dataset?.focusKey, "add:s1");
   } finally {
@@ -190,14 +215,23 @@ test("creating a section expands it and moves focus to its add field", async () 
   after.sections.push({ id: "s2", title: "Docs" });
   const { dialog, calls } = await opened([baseState(), after]);
   try {
+    // «+ Группа» открывает inline-ввод; постоянной формы раздела нет.
+    assert.equal(dialog.find("instructionRegistry__groupForm").hidden, true);
+    dialog.find("instructionRegistry__addGroupBtn").click();
+    assert.equal(dialog.find("instructionRegistry__groupForm").hidden, false);
+    assert.equal(document.activeElement?.dataset?.focusKey, "new-section");
     typeInto(dialog.find("instructionRegistry__newSectionTitle"), "Docs");
-    dialog.find("instructionRegistry__newSectionBtn").click();
+    dialog.find("instructionRegistry__createGroupBtn").click();
     await tick();
     await tick();
     assert.deepEqual(posts(calls)[0].body, { base_revision: 3, action: "create_section", title: "Docs" });
     const toggles = dialog.findAll("instructionRegistry__sectionToggle").map((n) => n.textContent);
     assert.ok(toggles.some((text) => /Docs/.test(text)));
     assert.equal(dialog.find("instructionRegistry__newSectionTitle").value, "");
+    // Новая группа открыта, inline-ввод правила — в ней, с фокусом.
+    assert.equal(dialog.find("instructionRegistry__groupForm").hidden, true);
+    assert.equal(dialog.findAll("instructionRegistry__addInput").length, 1);
+    assert.equal(dialog.find("instructionRegistry__addInput").dataset.focusKey, "add:s2");
     assert.equal(document.activeElement?.dataset?.focusKey, "add:s2");
   } finally {
     calls.restore();
@@ -232,9 +266,19 @@ test("detail is a separate screen; back keeps search, scroll, focus and the draf
     // Отдельный экран детали: список скрыт, видны заголовок и многострочный текст.
     assert.equal(screens(dialog)[0].hidden, true);
     assert.equal(screens(dialog)[1].hidden, false);
-    assert.equal(dialog.find("instructionRegistry__heading").textContent, "Be terse");
+    assert.equal(dialog.find("instructionRegistry__heading").textContent, "Instructions");
     assert.equal(dialog.find("instructionRegistry__title").value, "Be terse");
     assert.equal(dialog.find("instructionRegistry__editor").value, "Be terse in answers.");
+    // Происхождение пояснено без заявления «последний редактор» — и группа выбирается.
+    const provenance = dialog.find("instructionRegistry__provenance").textContent;
+    assert.match(provenance, /From you/);
+    assert.match(provenance, /not who edited it last/);
+    const select = dialog.find("instructionRegistry__sectionSelect");
+    assert.deepEqual(
+      select.childNodes.map((option) => option.getAttribute("value")),
+      ["", "s1"],
+    );
+    assert.equal(select.value, "");
     typeInto(dialog.find("instructionRegistry__editor"), "Edited draft text");
     assert.equal(dialog.find("instructionRegistry__dirty").hidden, false);
     assert.equal(dialog.isDirty(), true);
@@ -279,6 +323,34 @@ test("saving a rule posts update_rule with title and content and clears the draf
   }
 });
 
+test("choosing a group in detail marks a draft; save sends section_id only when changed", async () => {
+  const after = baseState();
+  after.revision = 4;
+  after.rules[0] = { ...RULE_R1, section_id: "s1" };
+  const { dialog, calls } = await opened([baseState(), after]);
+  try {
+    dialog.find("instructionRegistry__rowOpen").click();
+    const select = dialog.find("instructionRegistry__sectionSelect");
+    choose(select, "s1");
+    assert.equal(dialog.isDirty(), true);
+    assert.equal(dialog.find("instructionRegistry__dirty").hidden, false);
+    // Черновик группы переживает «Назад» так же, как текст.
+    dialog.find("instructionRegistry__back").click();
+    dialog.find("instructionRegistry__rowOpen").click();
+    assert.equal(dialog.find("instructionRegistry__sectionSelect").value, "s1");
+    dialog.find("instructionRegistry__save").click();
+    await tick();
+    await tick();
+    assert.deepEqual(posts(calls)[0].body, {
+      base_revision: 3, action: "update_rule", rule_id: "r1",
+      title: "Be terse", content: "Be terse in answers.", section_id: "s1",
+    });
+    assert.equal(dialog.isDirty(), false);
+  } finally {
+    calls.restore();
+  }
+});
+
 test("row switch toggles enabled via update_rule with only the enabled flag", async () => {
   const after = baseState();
   after.rules[1] = { ...after.rules[1], enabled: false };
@@ -291,8 +363,9 @@ test("row switch toggles enabled via update_rule with only the enabled flag", as
       base_revision: 3, action: "update_rule", rule_id: "r2", enabled: false,
     });
     assert.equal(dialog.findAll("instructionRegistry__switch")[1].getAttribute("aria-checked"), "false");
-    // Поля inline-добавления не остаются disabled после завершения действия.
-    assert.ok(dialog.findAll("instructionRegistry__addInput").every((el) => el.disabled === false));
+    // Кнопки создания снова доступны после завершения действия.
+    assert.equal(dialog.find("instructionRegistry__addGroupBtn").disabled, false);
+    assert.ok(dialog.findAll("instructionRegistry__addRuleBtn").every((el) => el.disabled === false));
   } finally {
     calls.restore();
   }
@@ -304,24 +377,39 @@ test("proposals screen compares only changed fields, point by point", async () =
     dialog.find("instructionRegistry__proposalsBtn").click();
     assert.equal(screens(dialog)[0].hidden, true);
     assert.equal(screens(dialog)[2].hidden, false);
-    assert.equal(dialog.find("instructionRegistry__heading").textContent, "Proposals");
+    assert.equal(dialog.find("instructionRegistry__proposalsHeading").textContent, "Proposals");
     const cards = dialog.findAll("instructionRegistry__card");
     assert.equal(cards.length, 2);
     // pr1: изменились заголовок, активность и раздел; текст тот же и не показан.
     assert.deepEqual(
       cards[0].findAll("instructionRegistry__diffLabel").map((n) => n.textContent),
-      ["Title", "Enabled", "Section"],
+      ["Title", "Enabled", "Group"],
     );
     assert.deepEqual(
       cards[0].findAll("instructionRegistry__pre").map((n) => n.textContent),
       ["Be terse", "Be terse and clear", "On", "Off", "General", "Code"],
     );
     assert.match(cards[0].textContent, /Missing clarity/);
-    assert.match(cards[0].textContent, /by agent/);
+    // Автор предложения — отдельной строкой и без сырого кода agent:name;
+    // происхождение текущего правила показано отдельно от автора предложения.
+    assert.equal(cards[0].findAll("instructionRegistry__proposalAuthor").length, 1);
+    assert.equal(
+      cards[0].find("instructionRegistry__proposalAuthor").textContent,
+      "Proposal author: agent · codex",
+    );
+    assert.equal(
+      cards[0].find("instructionRegistry__currentOrigin").textContent,
+      "Current rule: from you",
+    );
+    assert.doesNotMatch(cards[0].textContent, /agent:codex/);
     assert.match(cards[0].textContent, /Update/);
     // pr2: создание с нуля — «до» пусто.
     assert.match(cards[1].findAll("instructionRegistry__pre")[0].textContent, /\(none\)/);
     assert.match(cards[1].textContent, /Create/);
+    assert.equal(
+      cards[1].find("instructionRegistry__proposalAuthor").textContent,
+      "Proposal author: agent",
+    );
     // Назад из предложений возвращается к списку.
     dialog.find("instructionRegistry__back").click();
     assert.equal(screens(dialog)[0].hidden, false);
@@ -377,6 +465,10 @@ test("detail history is filtered to the rule; rollback asks first and posts hist
     await tick();
     assert.deepEqual(posts(declined.calls), []);
     assert.match(declined.dialog.find("instructionRegistry__historyList").textContent, /Updated/);
+    // Строка истории документа: действие, отдельный автор и превью версии.
+    assert.equal(declined.dialog.find("instructionRegistry__historyWhat").textContent, "Updated");
+    assert.equal(declined.dialog.find("instructionRegistry__historyAuthor").textContent, "by agent");
+    assert.match(declined.dialog.find("instructionRegistry__historyPreview").textContent, /Be terse in answers/);
   } finally {
     declined.calls.restore();
   }
@@ -488,11 +580,13 @@ test("archived registry shows a badge and disables editing controls", async () =
   const { dialog, calls } = await opened([state]);
   try {
     assert.equal(dialog.find("instructionRegistry__badge").hidden, false);
-    assert.ok(dialog.findAll("instructionRegistry__addInput").every((el) => el.disabled === true));
+    assert.equal(dialog.find("instructionRegistry__addGroupBtn").disabled, true);
+    assert.ok(dialog.findAll("instructionRegistry__addRuleBtn").every((el) => el.disabled === true));
     assert.ok(dialog.findAll("instructionRegistry__switch").every((el) => el.disabled === true));
     dialog.find("instructionRegistry__rowOpen").click();
     assert.equal(dialog.find("instructionRegistry__title").disabled, true);
     assert.equal(dialog.find("instructionRegistry__editor").disabled, true);
+    assert.equal(dialog.find("instructionRegistry__sectionSelect").disabled, true);
     assert.equal(dialog.find("instructionRegistry__save").disabled, true);
   } finally {
     calls.restore();
@@ -505,7 +599,8 @@ test("a failed load is a visible error and editing stays unavailable", async () 
     const status = dialog.find("instructionRegistry__status");
     assert.equal(status.dataset.tone, "error");
     assert.match(status.textContent, /boom/);
-    assert.ok(dialog.findAll("instructionRegistry__addInput").every((el) => el.disabled === true));
+    assert.equal(dialog.find("instructionRegistry__addGroupBtn").disabled, true);
+    assert.ok(dialog.findAll("instructionRegistry__addRuleBtn").every((el) => el.disabled === true));
   } finally {
     calls.restore();
   }
@@ -513,15 +608,25 @@ test("a failed load is a visible error and editing stays unavailable", async () 
 
 test("russian locale paints heading, sections and proposals in russian", async () => {
   assert.equal(pickInstructionsLocale("ru"), "ru");
-  assert.equal(projectInstructionsStrings("ru").heading, "Инструкции проекта");
+  assert.equal(projectInstructionsStrings("ru").heading, "Инструкции");
   const { dialog, calls } = await opened([baseState()], { locale: "ru" });
   try {
-    assert.equal(dialog.find("instructionRegistry__heading").textContent, "Инструкции проекта");
+    assert.equal(dialog.find("instructionRegistry__heading").textContent, "Инструкции");
     const toggles = dialog.findAll("instructionRegistry__sectionToggle").map((n) => n.textContent);
     assert.match(toggles[0], /Общие/);
-    assert.match(dialog.find("instructionRegistry__proposalsBtn").textContent, /Предложения \(2\)/);
-    assert.match(dialog.find("instructionRegistry__search").getAttribute("placeholder"), /Искать/);
+    assert.equal(dialog.find("instructionRegistry__count").textContent, "2");
+    assert.match(dialog.find("instructionRegistry__proposalsBtn").textContent, /Предложения/);
+    assert.match(dialog.find("instructionRegistry__addGroupBtn").textContent, /Группа/);
+    assert.deepEqual(
+      dialog.findAll("instructionRegistry__origin").map((n) => n.textContent),
+      ["От вас", "От агента · codex", "От вас"],
+    );
+    assert.match(dialog.find("instructionRegistry__search").getAttribute("placeholder"), /Поиск/);
     assert.match(dialog.find("instructionRegistry__status").textContent, /загружены/);
+    // Детали по-русски: пояснение происхождения без «последний редактор».
+    dialog.find("instructionRegistry__rowOpen").click();
+    assert.match(dialog.find("instructionRegistry__provenance").textContent, /не кто менял его последним/);
+    assert.equal(dialog.find("instructionRegistry__sectionSelect").childNodes[0].textContent, "Общие");
   } finally {
     calls.restore();
   }
@@ -545,6 +650,99 @@ test("a rule text over the server limit is an explicit error, not a request", as
   }
 });
 
+test("empty registry: '+ Group' stays visible and its inline input creates the first group", async () => {
+  const empty = { revision: 1, archived: false, sections: [], rules: [], proposals: [], history: [] };
+  const after = { ...empty, revision: 2, sections: [{ id: "s5", title: "Docs" }] };
+  const { dialog, calls } = await opened([empty, after]);
+  try {
+    assert.equal(rows(dialog).length, 0);
+    const addGroup = dialog.find("instructionRegistry__addGroupBtn");
+    assert.ok(addGroup);
+    assert.equal(addGroup.hidden, false);
+    dialog.find("instructionRegistry__addGroupBtn").click();
+    assert.equal(dialog.find("instructionRegistry__groupForm").hidden, false);
+    typeInto(dialog.find("instructionRegistry__newSectionTitle"), "Docs");
+    pressEnter(dialog.find("instructionRegistry__newSectionTitle"));
+    await tick();
+    await tick();
+    assert.deepEqual(posts(calls)[0].body, { base_revision: 1, action: "create_section", title: "Docs" });
+    // Группа открыта, фокус — на inline-вводе правила в ней.
+    assert.equal(dialog.find("instructionRegistry__addInput").dataset.focusKey, "add:s5");
+    assert.equal(document.activeElement?.dataset?.focusKey, "add:s5");
+    assert.equal(dialog.findAll("instructionRegistry__addRuleBtn").length, 2);
+  } finally {
+    calls.restore();
+  }
+});
+
+test("Escape closes the inline add form and returns focus to the group's '+'", async () => {
+  const { dialog, calls } = await opened([baseState()]);
+  try {
+    const input = openAddFor(dialog, 1);
+    assert.ok(input);
+    pressEscape(input);
+    assert.equal(dialog.findAll("instructionRegistry__addInput").length, 0);
+    assert.equal(document.activeElement?.dataset?.focusKey, "add-open:s1");
+    assert.deepEqual(posts(calls), []);
+  } finally {
+    calls.restore();
+  }
+});
+
+test("origin labels never invent: opaque agent ids and unknown origins stay out of the UI", async () => {
+  const state = baseState();
+  state.rules = [
+    {
+      id: "ra", section_id: null, title: "Agent rule", content: "Opaque creator.",
+      enabled: true, origin: "agent", created_by: "agent:31c104fa8d8a41569017f082935d1ac1",
+    },
+    {
+      id: "ru", section_id: null, title: "Mystery rule", content: "No origin field.",
+      enabled: true,
+    },
+  ];
+  state.proposals = [];
+  const { dialog, calls } = await opened([state]);
+  try {
+    assert.deepEqual(
+      dialog.findAll("instructionRegistry__origin").map((n) => n.textContent),
+      ["From an agent"],
+    );
+    assert.doesNotMatch(dialog.textContent, /31c104fa/);
+    // Деталь агентского правила: имя-код не показан, происхождение пояснено честно.
+    dialog.findAll("instructionRegistry__rowOpen")[0].click();
+    const agentProvenance = dialog.find("instructionRegistry__provenance").textContent;
+    assert.match(agentProvenance, /^From an agent\. This shows where/);
+    assert.doesNotMatch(agentProvenance, /31c104fa/);
+    dialog.find("instructionRegistry__back").click();
+    // Неизвестное происхождение: ни подписи в списке, ни выдуманного пояснения.
+    dialog.findAll("instructionRegistry__rowOpen")[1].click();
+    assert.match(
+      dialog.find("instructionRegistry__provenance").textContent,
+      /not specified; it does not say who edited it last/,
+    );
+  } finally {
+    calls.restore();
+  }
+});
+
+test("proposal author with an opaque id is shown generically, never as a technical code", async () => {
+  const state = baseState();
+  state.proposals[0] = { ...state.proposals[0], author: "agent:31c104fa8d8a41569017f082935d1ac1" };
+  const { dialog, calls } = await opened([state]);
+  try {
+    dialog.find("instructionRegistry__proposalsBtn").click();
+    const card = dialog.findAll("instructionRegistry__card")[0];
+    assert.equal(
+      card.find("instructionRegistry__proposalAuthor").textContent,
+      "Proposal author: agent",
+    );
+    assert.doesNotMatch(card.textContent, /31c104fa/);
+  } finally {
+    calls.restore();
+  }
+});
+
 test("wiring: menu opens the workspace; full-screen adaptive CSS; registry URL in api", () => {
   const sidebar = readFileSync(new URL("../../web_chat/js/ui/sidebar.js", import.meta.url), "utf8");
   assert.match(sidebar, /openProjectInstructionsDialog/);
@@ -560,6 +758,22 @@ test("wiring: menu opens the workspace; full-screen adaptive CSS; registry URL i
   assert.match(css, /instructionRegistry__row \{/);
   assert.match(css, /max-width: 640px/);
   assert.doesNotMatch(css, /projectInstructions__/);
+  // Одна ось документа и компактный switch прототипа (30×17).
+  assert.match(css, /\.instructionRegistry__content \{[^}]*min\(940px/s);
+  assert.match(css, /\.instructionRegistry__switch \{[^}]*width: 30px[^}]*height: 17px/s);
+  assert.match(css, /\.instructionRegistry__title \{[^}]*field-sizing: content/s);
+  assert.doesNotMatch(css, /instructionRegistry__rowPreview/);
+  assert.match(css, /instructionRegistry__provenance/);
+  assert.match(css, /instructionRegistry__sectionSelect/);
+  // На мобильной ширине прячутся подпись происхождения и превью истории,
+  // но кнопка «+ Группа» и поиск в тулбаре остаются видимыми.
+  const mobile = css.slice(css.indexOf("@media (max-width: 640px)"));
+  assert.match(mobile, /instructionRegistry__origin/);
+  assert.doesNotMatch(mobile, /addGroupBtn/);
+  assert.doesNotMatch(mobile, /display: none[^}]*addGroupBtn/s);
+  const js = readFileSync(new URL("../../web_chat/js/ui/project-instructions.js", import.meta.url), "utf8");
+  assert.doesNotMatch(js, /instructionRegistry__rowPreview/);
+  assert.match(js, /created_by/);
   const index = readFileSync(new URL("../../web_chat/index.html", import.meta.url), "utf8");
   assert.match(index, /styles\/projects\.css/);
   assert.doesNotMatch(index, /instructionRegistry/);

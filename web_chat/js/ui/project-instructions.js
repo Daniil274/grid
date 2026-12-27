@@ -20,8 +20,9 @@
  *     -> тот же объект; 409 — ревизия на сервере уже другая.
  */
 
-import { h, replace } from "../lib/dom.js";
+import { h, icon, replace } from "../lib/dom.js";
 import { api } from "../net/api.js";
+import { ICONS } from "./icons.js";
 
 // -- Локализация ---------------------------------------------------------------
 // В остальном UI общий i18n отсутствует, поэтому панель несёт свой словарь
@@ -30,19 +31,26 @@ import { api } from "../net/api.js";
 const STRINGS = {
   en: {
     title: (name) => `Project instructions${name ? ` — ${name}` : ""}`,
-    heading: "Project instructions",
+    heading: "Instructions",
     intro: "Rules this project follows. Changes apply from the next request in the main chat.",
     back: "Back",
+    allInstructions: "All instructions",
+    cancel: "Cancel",
+    create: "Create",
+    add: "Add",
+    group: "Group",
+    addRuleIn: (name) => `Add a rule to ${name}`,
+    appliesNext: "Changes apply from the next message",
     close: "Close",
     reload: "Reload",
     save: "Save",
     revert: "Revert changes",
     searchLabel: "Search rules",
-    searchPlaceholder: "Search by title or text…",
+    searchPlaceholder: "Search by title or text",
     general: "General",
     newSection: "New section",
-    newSectionPlaceholder: "Section title",
-    sectionTitleRequired: "Enter a section title.",
+    newSectionPlaceholder: "Group title",
+    sectionTitleRequired: "Enter a group title.",
     addSection: "Add section",
     addRule: "Add rule",
     addRulePlaceholder: "Add a rule and press Enter…",
@@ -51,8 +59,17 @@ const STRINGS = {
     none: "(none)",
     noRules: "No rules in this section yet.",
     noSearchResults: "Nothing matches the search.",
-    originUser: "User",
-    originAgent: "Agent",
+    originUser: "From you",
+    originAgent: "From an agent",
+    originAgentNamed: (name) => `From an agent · ${name}`,
+    provenanceUser: "From you. This shows where the rule came from — not who edited it last.",
+    provenanceAgent: (name) =>
+      `From an agent${name ? ` (${name})` : ""}. This shows where the rule came from — not who edited it last.`,
+    provenanceUnknown: "Where this rule came from is not specified; it does not say who edited it last.",
+    authorAgent: "agent",
+    authorAgentNamed: (name) => `agent · ${name}`,
+    authorYou: "you",
+    openRule: (name) => `Open rule: ${name}`,
     enabledOn: "On",
     enabledOff: "Off",
     toggleRule: (name, on) => `Turn “${name}” ${on ? "off" : "on"}`,
@@ -63,7 +80,11 @@ const STRINGS = {
     ruleContent: "Rule text",
     ruleContentPlaceholder: "What should hold in this project…",
     proposals: "Proposals",
-    proposalsHint: "Agent proposals. Only the changed fields are compared; accept or reject each one.",
+    proposalsHint:
+      "A proposal changes nothing until you accept it. Its author is shown separately from the rule it would change.",
+    proposalAuthor: (who) => `Proposal author: ${who}`,
+    currentOriginUser: "Current rule: from you",
+    currentOriginAgent: "Current rule: from an agent",
     noProposals: "No proposals waiting for review.",
     accept: "Accept",
     reject: "Reject",
@@ -73,8 +94,11 @@ const STRINGS = {
     fieldTitle: "Title",
     fieldContent: "Text",
     fieldEnabled: "Enabled",
-    fieldSection: "Section",
-    operations: { create: "Create", update: "Update", delete: "Delete", replace_block: "Block update" },
+    fieldSection: "Group",
+    operations: {
+      create: "Create", create_rule: "Create", update: "Update", update_rule: "Update",
+      delete: "Delete", archive_rule: "Archive", replace_block: "Block update",
+    },
     history: "History",
     historyHint: "Earlier versions of this rule. Rolling back replaces the current version.",
     noRuleHistory: "No history for this rule yet.",
@@ -108,19 +132,26 @@ const STRINGS = {
   },
   ru: {
     title: (name) => `Инструкции проекта${name ? ` — ${name}` : ""}`,
-    heading: "Инструкции проекта",
+    heading: "Инструкции",
     intro: "Правила этого проекта. Изменения применяются со следующего запроса основного чата.",
     back: "Назад",
+    allInstructions: "Все инструкции",
+    cancel: "Отмена",
+    create: "Создать",
+    add: "Добавить",
+    group: "Группа",
+    addRuleIn: (name) => `Добавить правило в «${name}»`,
+    appliesNext: "Изменения применятся со следующего сообщения",
     close: "Закрыть",
     reload: "Обновить",
     save: "Сохранить",
     revert: "Сбросить изменения",
     searchLabel: "Поиск правил",
-    searchPlaceholder: "Искать по названию или тексту…",
+    searchPlaceholder: "Поиск по названию или тексту",
     general: "Общие",
     newSection: "Новый раздел",
-    newSectionPlaceholder: "Название раздела",
-    sectionTitleRequired: "Введите название раздела.",
+    newSectionPlaceholder: "Название группы",
+    sectionTitleRequired: "Введите название группы.",
     addSection: "Добавить раздел",
     addRule: "Добавить правило",
     addRulePlaceholder: "Добавить правило и нажать Enter…",
@@ -129,8 +160,17 @@ const STRINGS = {
     none: "(нет)",
     noRules: "В этом разделе правил пока нет.",
     noSearchResults: "По поиску ничего не найдено.",
-    originUser: "Пользователь",
-    originAgent: "Агент",
+    originUser: "От вас",
+    originAgent: "От агента",
+    originAgentNamed: (name) => `От агента · ${name}`,
+    provenanceUser: "От вас. Подпись показывает, откуда правило появилось в реестре, а не кто менял его последним.",
+    provenanceAgent: (name) =>
+      `От агента${name ? ` ${name}` : ""}. Подпись показывает, откуда правило появилось в реестре, а не кто менял его последним.`,
+    provenanceUnknown: "Откуда появилось это правило, не указано; это не говорит, кто менял его последним.",
+    authorAgent: "агент",
+    authorAgentNamed: (name) => `агент · ${name}`,
+    authorYou: "вы",
+    openRule: (name) => `Открыть правило: ${name}`,
     enabledOn: "Включено",
     enabledOff: "Выключено",
     toggleRule: (name, on) => `${on ? "Выключить" : "Включить"} правило «${name}»`,
@@ -141,7 +181,11 @@ const STRINGS = {
     ruleContent: "Текст правила",
     ruleContentPlaceholder: "Что должно соблюдаться в этом проекте…",
     proposals: "Предложения",
-    proposalsHint: "Предложения агента. Сравниваются только изменившиеся поля; каждое можно принять или отклонить.",
+    proposalsHint:
+      "Предложение ничего не меняет, пока вы его не примете. Его автор показан отдельно от правила, которое оно изменит.",
+    proposalAuthor: (who) => `Автор предложения: ${who}`,
+    currentOriginUser: "Текущее правило: от вас",
+    currentOriginAgent: "Текущее правило: от агента",
     noProposals: "Нет предложений, ожидающих ревью.",
     accept: "Принять",
     reject: "Отклонить",
@@ -151,8 +195,11 @@ const STRINGS = {
     fieldTitle: "Заголовок",
     fieldContent: "Текст",
     fieldEnabled: "Активность",
-    fieldSection: "Раздел",
-    operations: { create: "Создание", update: "Изменение", delete: "Удаление", replace_block: "Замена блока" },
+    fieldSection: "Группа",
+    operations: {
+      create: "Создание", create_rule: "Создание", update: "Изменение", update_rule: "Изменение",
+      delete: "Удаление", archive_rule: "В архив", replace_block: "Замена блока",
+    },
     history: "История",
     historyHint: "Ранние версии этого правила. Откат заменяет текущую версию.",
     noRuleHistory: "Истории этого правила пока нет.",
@@ -239,7 +286,9 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
   let query = "";
   let listReturnFocusKey = null; // строка правила, куда вернуть фокус из детали
   const collapsed = new Set();
-  const drafts = new Map(); // ruleId -> {title, content}
+  let groupFormOpen = false; // inline-форма «+ Группа» открыта по кнопке, не постоянная
+  let openAddKey = null; // раздел, где открыт inline-ввод правила (по «+»), иначе null
+  const drafts = new Map(); // ruleId -> {title, content, section_id}
   const addDrafts = new Map(); // sectionKey -> текст inline-добавления
   const scrolls = { list: 0, detail: 0, proposals: 0 };
 
@@ -247,8 +296,46 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
   const sectionTitleOf = (id) =>
     id == null ? t.general : state.sections.find((section) => section.id === id)?.title ?? t.general;
   const displayTitle = (rule) => rule?.title?.trim() || firstLine(rule?.content) || t.untitled;
-  const originLabel = (origin) =>
-    origin === "agent" ? t.originAgent : origin === "user" ? t.originUser : String(origin ?? "");
+  // Происхождение правила (origin) — не последний редактор: подпись «От вас»/
+  // «От агента» берётся только из origin; имя — только из created_by вида
+  // agent:
+  // Непрозрачные технические пометки (длинные hex/uuid) именем не показываем.
+  const readableName = (raw) => {
+    const name = String(raw ?? "").trim();
+    if (!name || /[:/\\]/.test(name) || /^(?:[0-9a-f]{8,}(?:-[0-9a-f]{4,})*|[0-9a-f]{16,}|\d+)$/i.test(name)) return "";
+    return name;
+  };
+  const agentNameOf = (value) => {
+    const match = /^agent:(.+)$/.exec(String(value ?? "").trim());
+    return match ? readableName(match[1]) : "";
+  };
+  const originInfo = (rule) => {
+    if (!rule || (rule.origin !== "user" && rule.origin !== "agent")) return { kind: null, name: "" };
+    return { kind: rule.origin, name: rule.origin === "agent" ? agentNameOf(rule.created_by) : "" };
+  };
+  const originLabel = (rule) => {
+    const { kind, name } = originInfo(rule);
+    if (kind === "user") return t.originUser;
+    if (kind === "agent") return name ? t.originAgentNamed(name) : t.originAgent;
+    return "";
+  };
+  const provenanceText = (rule) => {
+    const { kind, name } = originInfo(rule);
+    if (kind === "user") return t.provenanceUser;
+    if (kind === "agent") return t.provenanceAgent(name);
+    return t.provenanceUnknown;
+  };
+  // Автор предложения/истории — отдельной строкой; технические коды не показываем.
+  const formatActor = (raw) => {
+    const value = String(raw ?? "").trim();
+    if (!value) return "";
+    const named = agentNameOf(value);
+    if (named) return t.authorAgentNamed(named);
+    if (/^agent:/.test(value)) return t.authorAgent;
+    if (value === "agent") return t.authorAgent;
+    if (value === "user") return t.authorYou;
+    return readableName(value);
+  };
   const pendingCountByRule = () => {
     const counts = new Map();
     for (const proposal of state.proposals) {
@@ -257,19 +344,25 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     return counts;
   };
   const ensureDraft = (rule) => {
-    if (!drafts.has(rule.id)) drafts.set(rule.id, { title: rule.title ?? "", content: rule.content ?? "" });
+    if (!drafts.has(rule.id)) {
+      drafts.set(rule.id, { title: rule.title ?? "", content: rule.content ?? "", section_id: rule.section_id ?? null });
+    }
     return drafts.get(rule.id);
   };
+  const draftMatchesRule = (draft, rule) =>
+    draft.title === (rule.title ?? "") &&
+    draft.content === (rule.content ?? "") &&
+    (draft.section_id ?? null) === (rule.section_id ?? null);
   const isRuleDirty = (rule) => {
     const draft = drafts.get(rule.id);
-    return Boolean(draft && (draft.title !== (rule.title ?? "") || draft.content !== (rule.content ?? "")));
+    return Boolean(draft && !draftMatchesRule(draft, rule));
   };
   const anyDirty = () => state.rules.some(isRuleDirty);
   // Черновик, совпадающий с сервером, больше не черновик; правило исчезло — черновик не нужен.
   const pruneDrafts = () => {
     for (const [id, draft] of [...drafts]) {
       const rule = ruleById(id);
-      if (!rule || (draft.title === (rule.title ?? "") && draft.content === (rule.content ?? ""))) {
+      if (!rule || draftMatchesRule(draft, rule)) {
         drafts.delete(id);
       }
     }
@@ -286,45 +379,58 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
   const showError = (text) => showText(text, "error");
   const showOk = (text) => showText(text, "");
 
-  const backBtn = h("button.btn.btn--ghost.instructionRegistry__back", {
-    type: "button", text: `← ${t.back}`, hidden: true, dataset: { focusKey: "back" },
-  });
-  const headingEl = h("h2.instructionRegistry__heading", {
-    text: t.heading, tabindex: "-1", dataset: { focusKey: "heading" },
-  });
+  // Верхняя панель прототипа: GRID / проект, справа — обновление и закрытие.
   const archivedBadge = h("span.instructionRegistry__badge", { text: t.archivedBadge, hidden: true });
-  const proposalsBtn = h("button.btn.btn--ghost.instructionRegistry__proposalsBtn", {
-    type: "button", text: t.proposals, dataset: { focusKey: "proposals-open" },
-  });
-  const reloadBtn = h("button.btn.btn--ghost.instructionRegistry__reload", {
-    type: "button", text: t.reload, dataset: { focusKey: "reload" },
-  });
-  const closeBtn = h("button.btn.btn--ghost.instructionRegistry__close", {
-    type: "button", text: "×", "aria-label": t.close, dataset: { focusKey: "close" },
-  });
+  const reloadBtn = h(
+    "button.iconBtn.instructionRegistry__reload",
+    { type: "button", "aria-label": t.reload, title: t.reload, dataset: { focusKey: "reload" } },
+    icon(ICONS.repeat, 16),
+  );
+  const closeBtn = h(
+    "button.iconBtn.instructionRegistry__close",
+    { type: "button", "aria-label": t.close, title: t.close, dataset: { focusKey: "close" } },
+    icon(ICONS.close, 16),
+  );
   const header = h(
     "header.instructionRegistry__header",
     {},
-    backBtn,
-    h(
-      "div.instructionRegistry__headingWrap",
-      {},
-      headingEl,
-      projectTitle ? h("p.instructionRegistry__project", { text: projectTitle }) : null,
-    ),
+    h("span.instructionRegistry__brand", { text: "GRID" }),
+    h("span.instructionRegistry__crumbSep", { text: "/", "aria-hidden": "true" }),
+    h("span.instructionRegistry__crumb", { text: projectTitle || t.heading, title: projectTitle }),
+    h("span.instructionRegistry__spacer", {}),
     archivedBadge,
-    proposalsBtn,
     reloadBtn,
     closeBtn,
   );
 
-  // Экран списка: поиск и создание раздела — статичны, перерендериваются только разделы.
-  const searchInput = h("input.control.instructionRegistry__search", {
+  const backLink = (label, className, focusKey) =>
+    h(
+      `button.${className}`,
+      { type: "button", dataset: { focusKey } },
+      h("span.instructionRegistry__backIcon", {}, icon(ICONS.chevron, 15)),
+      label,
+    );
+
+  // Экран списка: заголовок и тулбар статичны; постоянны только поиск и кнопки.
+  // Ввод группы и правила — inline, по нажатию кнопок, без постоянных форм.
+  const headingEl = h("h1.instructionRegistry__heading", {
+    text: t.heading, tabindex: "-1", dataset: { focusKey: "heading" },
+  });
+  const searchInput = h("input.instructionRegistry__search", {
     type: "search",
     placeholder: t.searchPlaceholder,
     "aria-label": t.searchLabel,
     dataset: { focusKey: "search" },
   });
+  const proposalsBtn = h("button.instructionRegistry__proposalsBtn", {
+    type: "button", dataset: { focusKey: "proposals-open" },
+  }, t.proposals);
+  const addGroupBtn = h(
+    "button.btn.btn--primary.instructionRegistry__addGroupBtn.instructionRegistry__newSectionBtn",
+    { type: "button", dataset: { focusKey: "add-group", mutation: "1" } },
+    icon(ICONS.plus, 14),
+    t.group,
+  );
   const sectionsBox = h("div.instructionRegistry__sections");
   const newSectionInput = h("input.control.instructionRegistry__newSectionTitle", {
     placeholder: t.newSectionPlaceholder,
@@ -332,31 +438,67 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     maxlength: String(MAX_TITLE_CHARS),
     dataset: { focusKey: "new-section" },
   });
-  const newSectionBtn = h("button.btn.btn--ghost.instructionRegistry__newSectionBtn", {
-    type: "button", text: t.addSection, dataset: { focusKey: "new-section-btn", mutation: "1" },
+  const newSectionBtn = h("button.btn.btn--primary.instructionRegistry__createGroupBtn", {
+    type: "button", text: t.create, dataset: { focusKey: "group-create", mutation: "1" },
   });
+  const cancelGroupBtn = h("button.btn.btn--ghost.instructionRegistry__cancelGroupBtn", {
+    type: "button", text: t.cancel, dataset: { focusKey: "group-cancel" },
+  });
+  const groupForm = h(
+    "div.instructionRegistry__groupForm",
+    { hidden: true },
+    newSectionInput,
+    newSectionBtn,
+    cancelGroupBtn,
+  );
   const listScreen = h(
     "section.instructionRegistry__screen",
     { "aria-label": t.heading },
-    h("p.instructionRegistry__hint", { text: t.intro }),
-    h("label.field.instructionRegistry__searchField", {}, searchInput),
-    sectionsBox,
     h(
-      "div.instructionRegistry__newSection",
+      "div.instructionRegistry__head",
       {},
-      h("h3.instructionRegistry__subheading", { text: t.newSection }),
-      h("div.instructionRegistry__newSectionRow", {}, newSectionInput, newSectionBtn),
+      headingEl,
+      h(
+        "div.instructionRegistry__toolbar",
+        {},
+        h(
+          "label.instructionRegistry__searchField",
+          {},
+          h("span.instructionRegistry__searchIcon", {}, icon(ICONS.search, 16)),
+          searchInput,
+        ),
+        proposalsBtn,
+        addGroupBtn,
+      ),
+      groupForm,
     ),
+    sectionsBox,
   );
 
-  // Экран одного правила: поля статичны (черновик в Map), история перерендеривается.
-  const titleInput = h("input.control.instructionRegistry__title", {
+  // Экран одного правила — документ: заголовок и текст без рамок форм,
+  // происхождение и выбор группы — отдельными строками под заголовком.
+  const backBtn = backLink(t.allInstructions, "instructionRegistry__back", "back");
+  const titleInput = h("textarea.instructionRegistry__title", {
+    rows: "1",
     placeholder: t.ruleTitlePlaceholder,
     "aria-label": t.ruleTitle,
     maxlength: String(MAX_TITLE_CHARS),
     dataset: { focusKey: "rule-title" },
   });
-  const contentInput = h("textarea.control.control--area.instructionRegistry__editor", {
+  const detailMeta = h("p.instructionRegistry__meta", { text: "" });
+  const detailDirty = h("span.instructionRegistry__dirty", { text: t.dirtyNote, hidden: true });
+  const pendingBtn = h(
+    "button.instructionRegistry__pending",
+    { type: "button", hidden: true, dataset: { focusKey: "pending-open" } },
+    t.viewProposal,
+    h("span.instructionRegistry__pendingIcon", {}, icon(ICONS.chevron, 13)),
+  );
+  const detailProvenance = h("p.instructionRegistry__provenance", { text: "" });
+  const sectionSelect = h("select.control.instructionRegistry__sectionSelect", {
+    "aria-label": t.group,
+    dataset: { focusKey: "rule-section" },
+  });
+  const contentInput = h("textarea.instructionRegistry__editor", {
     rows: 10,
     maxlength: String(MAX_RULE_CHARS),
     placeholder: t.ruleContentPlaceholder,
@@ -364,11 +506,7 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     spellcheck: "false",
     dataset: { focusKey: "rule-content" },
   });
-  const detailMeta = h("p.instructionRegistry__meta", { text: "" });
-  const detailDirty = h("span.instructionRegistry__dirty", { text: t.dirtyNote, hidden: true });
-  const pendingBtn = h("button.btn.btn--ghost.instructionRegistry__pending", {
-    type: "button", text: t.viewProposal, hidden: true, dataset: { focusKey: "pending-open" },
-  });
+  const detailNote = h("span.instructionRegistry__note", { text: t.appliesNext });
   const detailSaveBtn = h("button.btn.btn--primary.instructionRegistry__save", {
     type: "button", text: t.save, dataset: { focusKey: "rule-save", mutation: "1" },
   });
@@ -379,19 +517,33 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
   const detailScreen = h(
     "section.instructionRegistry__screen",
     { "aria-label": t.ruleContent, hidden: true },
-    h("label.field", {}, h("span.instructionRegistry__label", { text: t.ruleTitle }), titleInput),
-    h("label.field", {}, h("span.instructionRegistry__label", { text: t.ruleContent }), contentInput),
+    backBtn,
+    titleInput,
     h("div.instructionRegistry__detailMetaRow", {}, detailMeta, detailDirty),
-    h("div.instructionRegistry__detailActions", {}, pendingBtn, detailRevertBtn, detailSaveBtn),
+    pendingBtn,
+    detailProvenance,
+    h(
+      "label.field.instructionRegistry__groupField",
+      {},
+      h("span.instructionRegistry__label", { text: t.group }),
+      sectionSelect,
+    ),
+    contentInput,
+    h("div.instructionRegistry__detailActions", {}, detailNote, detailRevertBtn, detailSaveBtn),
+    h("hr.instructionRegistry__docRule", {}),
     h("h3.instructionRegistry__subheading", { text: t.history }),
-    h("p.instructionRegistry__hint", { text: t.historyHint }),
     historyBox,
   );
 
   const proposalsBox = h("div.instructionRegistry__proposalsList");
+  const proposalsHeadingEl = h("h2.instructionRegistry__proposalsHeading", {
+    text: t.proposals, tabindex: "-1", dataset: { focusKey: "proposals-heading" },
+  });
   const proposalsScreen = h(
     "section.instructionRegistry__screen",
     { "aria-label": t.proposals, hidden: true },
+    backLink(t.back, "instructionRegistry__proposalsBack", "proposals-back"),
+    proposalsHeadingEl,
     h("p.instructionRegistry__hint", { text: t.proposalsHint }),
     proposalsBox,
   );
@@ -406,10 +558,16 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
 
   // -- Состояния кнопок и фокус ------------------------------------------------
 
+  // Значение селекта группы: "" — «Общие» (section_id null).
+  const selectedSectionId = () => (sectionSelect.value ? String(sectionSelect.value) : null);
+
   const updateDetailUI = () => {
     const rule = ruleById(selectedRuleId);
     const dirty = Boolean(
-      rule && (titleInput.value !== (rule.title ?? "") || contentInput.value !== (rule.content ?? "")),
+      rule &&
+        (titleInput.value !== (rule.title ?? "") ||
+          contentInput.value !== (rule.content ?? "") ||
+          selectedSectionId() !== (rule.section_id ?? null)),
     );
     detailDirty.hidden = !dirty;
     detailSaveBtn.disabled = busy || !loaded || !dirty || state.archived;
@@ -418,7 +576,10 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
 
   const syncDisabled = () => {
     for (const button of dialog.querySelectorAll("button")) {
-      button.disabled = busy || (state.archived && button.dataset.mutation === "1");
+      // Мутирующие кнопки требуют загруженного состояния; навигация и
+      // «Обновить» остаются доступны, чтобы можно было повторить загрузку.
+      const mutation = button.dataset.mutation === "1";
+      button.disabled = busy || (mutation && (state.archived || !loaded));
     }
     // Inline-поля добавления создаются в renderList с disabled=busy; без
     // этого прохода они остались бы отключены после загрузки/действия.
@@ -428,6 +589,7 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     newSectionInput.disabled = busy || state.archived || !loaded;
     titleInput.disabled = busy || state.archived || !ruleById(selectedRuleId);
     contentInput.disabled = busy || state.archived || !ruleById(selectedRuleId);
+    sectionSelect.disabled = busy || state.archived || !ruleById(selectedRuleId);
     updateDetailUI();
   };
 
@@ -453,16 +615,24 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     el.focus?.();
     return true;
   };
+  // Фокус на заголовок текущего экрана, когда восстанавливать нечего.
+  const focusScreenHeading = () => {
+    if (view === "detail") titleInput.focus?.();
+    else if (view === "proposals") proposalsHeadingEl.focus?.();
+    else headingEl.focus?.();
+  };
 
   // -- Рендер ------------------------------------------------------------------
 
   const renderHeader = () => {
-    const selected = ruleById(selectedRuleId);
-    headingEl.textContent =
-      view === "detail" && selected ? displayTitle(selected) : view === "proposals" ? t.proposals : t.heading;
-    backBtn.hidden = view === "list";
     archivedBadge.hidden = !state.archived;
-    proposalsBtn.textContent = `${t.proposals} (${state.proposals.length})`;
+    proposalsBtn.textContent = "";
+    proposalsBtn.append(t.proposals);
+    if (state.proposals.length) {
+      proposalsBtn.append(
+        h("span.instructionRegistry__count", { text: String(state.proposals.length) }),
+      );
+    }
   };
 
   const matchesQuery = (rule, q) =>
@@ -474,15 +644,14 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
 
   const ruleRow = (rule, pending) => {
     const title = displayTitle(rule);
-    const preview = rule.title?.trim() ? firstLine(rule.content) : "";
     const openBtn = h(
       "button.instructionRegistry__rowOpen",
       {
         type: "button",
+        "aria-label": t.openRule(title),
         dataset: { focusKey: `open:${rule.id}` },
       },
       h("span.instructionRegistry__rowTitle", { text: title }),
-      preview ? h("span.instructionRegistry__rowPreview", { text: preview }) : null,
     );
     openBtn.addEventListener("click", () => openRule(rule.id));
     const toggle = h(
@@ -492,7 +661,6 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
         role: "switch",
         "aria-checked": String(rule.enabled),
         "aria-label": t.toggleRule(title, rule.enabled),
-        title: rule.enabled ? t.enabledOn : t.enabledOff,
         dataset: { focusKey: `toggle:${rule.id}`, mutation: "1" },
       },
       h("span.instructionRegistry__knob", {}),
@@ -506,20 +674,23 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
         `toggle:${rule.id}`,
       );
     });
+    const origin = originLabel(rule);
+    const meta = h(
+      "span.instructionRegistry__rowMeta",
+      {},
+      origin
+        ? h("span.instructionRegistry__origin", {
+            text: origin,
+            class: rule.origin === "agent" ? "is-agent" : "is-user",
+          })
+        : null,
+      pending ? h("span.instructionRegistry__pendingBadge", { text: t.pendingProposal }) : null,
+    );
     return h(
       "div.instructionRegistry__row",
-      { class: rule.enabled ? "" : "is-disabled" },
+      { class: rule.enabled ? "" : "is-off" },
       openBtn,
-      h(
-        "span.instructionRegistry__rowMeta",
-        {},
-        h("span.instructionRegistry__origin", {
-          text: originLabel(rule.origin),
-          class: rule.origin === "agent" ? "is-agent" : "is-user",
-        }),
-        h("span.instructionRegistry__state", { text: rule.enabled ? t.enabledOn : t.enabledOff }),
-        pending ? h("span.instructionRegistry__pendingBadge", { text: t.pendingProposal }) : null,
-      ),
+      meta.childNodes.length ? meta : null,
       toggle,
     );
   };
@@ -539,14 +710,19 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
       if (event?.key === "Enter") {
         event?.preventDefault?.();
         submit();
+      } else if (event?.key === "Escape") {
+        event?.preventDefault?.();
+        openAddKey = null;
+        renderList();
+        restoreFocus(`add-open:${key}`);
       }
     });
     const addBtn = h(
-      "button.btn.btn--ghost.instructionRegistry__addBtn",
+      "button.btn.btn--primary.instructionRegistry__addBtn",
       {
         type: "button",
-        text: "+",
-        "aria-label": t.addRule,
+        text: t.add,
+        "aria-label": t.addRuleIn(sectionTitleOf(sectionId)),
         dataset: { focusKey: `add-btn:${key}`, mutation: "1" },
       },
     );
@@ -575,9 +751,9 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
           "aria-expanded": String(!folded),
           dataset: { focusKey: `section-toggle:${group.key}` },
         },
-        h("span.instructionRegistry__chevron", { text: folded ? "▸" : "▾" }),
+        h("span.instructionRegistry__chevron", {}, icon(ICONS.chevronDown, 14)),
         h("span.instructionRegistry__sectionName", { text: group.title }),
-        h("span.instructionRegistry__sectionCount", { text: `(${visible.length})` }),
+        h("span.instructionRegistry__sectionCount", { text: String(visible.length) }),
       );
       toggle.addEventListener("click", () => {
         if (collapsed.has(group.key)) collapsed.delete(group.key);
@@ -586,14 +762,38 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
         renderList();
         restoreFocus(fk);
       });
+      // Плюс у каждой группы открывает inline-ввод правила в ней (не постоянная форма).
+      const plusBtn = h(
+        "button.iconBtn.instructionRegistry__addRuleBtn",
+        {
+          type: "button",
+          "aria-label": t.addRuleIn(group.title),
+          title: t.addRuleIn(group.title),
+          dataset: { focusKey: `add-open:${group.key}`, mutation: "1" },
+        },
+        icon(ICONS.plus, 16),
+      );
+      plusBtn.disabled = busy || state.archived || !loaded;
+      plusBtn.addEventListener("click", () => {
+        if (busy || state.archived || !loaded) return;
+        collapsed.delete(group.key);
+        openAddKey = openAddKey === group.key ? null : group.key;
+        renderList();
+        restoreFocus(openAddKey === group.key ? `add:${group.key}` : `add-open:${group.key}`);
+      });
       const bodyChildren = [];
       if (!visible.length) bodyChildren.push(h("p.instructionRegistry__empty", { text: t.noRules }));
       for (const rule of visible) bodyChildren.push(ruleRow(rule, pending.get(rule.id) ?? 0));
-      bodyChildren.push(addRuleForm(group.id, group.key));
+      if (openAddKey === group.key) bodyChildren.push(addRuleForm(group.id, group.key));
       const body = h("div.instructionRegistry__sectionBody", { hidden: folded || undefined }, ...bodyChildren);
       body.hidden = folded;
       rendered.push(
-        h("section.instructionRegistry__section", { "aria-label": group.title }, toggle, body),
+        h(
+          "section.instructionRegistry__section",
+          { "aria-label": group.title },
+          h("div.instructionRegistry__sectionHead", {}, toggle, plusBtn),
+          body,
+        ),
       );
     }
     replace(
@@ -669,19 +869,25 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
             [ruleText(entry.after), switchLine(entry.after)].filter(Boolean).join("\n"),
           ),
         );
+        // Строка истории документа: действие, отдельный автор (если читаем),
+        // превью версии и откат; полное сравнение — под «Показать версию».
+        const actor = entry.author ? formatActor(entry.author) : "";
+        const previewSource = entry.after ?? entry.before ?? null;
+        const preview = previewSource ? firstLine(previewSource.content || previewSource.title) : "";
         return h(
-          "article.instructionRegistry__card",
+          "article.instructionRegistry__historyEntry",
           {},
           h(
-            "div.instructionRegistry__cardHead",
+            "div.instructionRegistry__historyRow",
             {},
-            h("strong.instructionRegistry__actionName", {
-              text: t.actionLabels[entry.action] ?? String(entry.action ?? ""),
+            h("span.instructionRegistry__historyWhat", {
+              text: t.actionLabels[entry.action] ?? "",
             }),
-            entry.author ? h("span.instructionRegistry__cardMeta", { text: t.author(entry.author) }) : null,
+            actor ? h("span.instructionRegistry__historyAuthor", { text: t.author(actor) }) : null,
+            preview ? h("span.instructionRegistry__historyPreview", { text: `«${preview}»` }) : null,
+            restoreBtn,
           ),
           texts,
-          h("div.instructionRegistry__cardActions", {}, restoreBtn),
         );
       }),
     );
@@ -692,7 +898,10 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     if (!rule) {
       titleInput.value = "";
       contentInput.value = "";
+      sectionSelect.value = "";
+      replace(sectionSelect);
       detailMeta.textContent = "";
+      detailProvenance.textContent = "";
       pendingBtn.hidden = true;
       replace(historyBox, h("p.instructionRegistry__empty", { text: t.noRuleHistory }));
       updateDetailUI();
@@ -701,11 +910,17 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     const draft = drafts.get(rule.id);
     titleInput.value = draft ? draft.title : (rule.title ?? "");
     contentInput.value = draft ? draft.content : (rule.content ?? "");
-    detailMeta.textContent = metaLine([
-      sectionTitleOf(rule.section_id),
-      originLabel(rule.origin),
-      rule.enabled ? t.enabledOn : t.enabledOff,
-    ]);
+    // Группа правила: «Общие» (null) первым пунктом, дальше разделы сервера.
+    // Fake DOM не синхронизирует option.value с атрибутом — значение ставим селекту.
+    const currentSection = draft ? (draft.section_id ?? null) : (rule.section_id ?? null);
+    replace(
+      sectionSelect,
+      h("option", { value: "" }, t.general),
+      ...state.sections.map((section) => h("option", { value: String(section.id) }, section.title)),
+    );
+    sectionSelect.value = currentSection == null ? "" : String(currentSection);
+    detailMeta.textContent = rule.enabled ? t.enabledOn : t.enabledOff;
+    detailProvenance.textContent = provenanceText(rule);
     pendingBtn.hidden = !(pendingCountByRule().get(rule.id) > 0);
     renderHistory(rule);
     updateDetailUI();
@@ -773,6 +988,16 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
         const rule = ruleById(proposal.rule_id);
         const name = displayTitle(proposal.after ?? proposal.before ?? rule);
         const diffs = changedCompares(proposal.before ?? null, proposal.after ?? null);
+        // Автор предложения и происхождение текущего правила — разные строки:
+        // принятие предложения не делает его автора автором правила задним числом.
+        const actor = proposal.author ? formatActor(proposal.author) : "";
+        const operation = proposal.operation ? (t.operations[proposal.operation] ?? "") : "";
+        const currentOrigin =
+          rule?.origin === "user"
+            ? t.currentOriginUser
+            : rule?.origin === "agent"
+              ? t.currentOriginAgent
+              : "";
         return h(
           "article.instructionRegistry__card",
           {},
@@ -780,15 +1005,10 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
             "div.instructionRegistry__cardHead",
             {},
             h("strong.instructionRegistry__proposalName", { text: name }),
-            h("span.instructionRegistry__cardMeta", {
-              text: metaLine([
-                proposal.operation
-                  ? (t.operations[proposal.operation] ?? String(proposal.operation))
-                  : null,
-                proposal.author ? t.author(proposal.author) : null,
-              ]),
-            }),
+            operation ? h("span.instructionRegistry__cardMeta", { text: operation }) : null,
           ),
+          actor ? h("p.instructionRegistry__proposalAuthor", { text: t.proposalAuthor(actor) }) : null,
+          currentOrigin ? h("p.instructionRegistry__currentOrigin", { text: currentOrigin }) : null,
           proposal.reason ? h("p.instructionRegistry__reason", { text: proposal.reason }) : null,
           ...(diffs.length ? diffs : [h("p.instructionRegistry__empty", { text: t.noChanges })]),
           h("div.instructionRegistry__cardActions", {}, acceptBtn, rejectBtn),
@@ -828,7 +1048,7 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     syncDisabled();
     scroller.scrollTop = scrolls[view] || 0;
     if (focusKey) restoreFocus(focusKey);
-    else if (focusHeading) headingEl.focus?.();
+    else if (focusHeading) focusScreenHeading();
   };
 
   const openRule = (id) => {
@@ -863,7 +1083,9 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
             title: String(rule.title ?? ""),
             content: String(rule.content ?? ""),
             enabled: rule.enabled == null ? true : Boolean(rule.enabled),
-            origin: rule.origin ?? "user",
+            // Происхождение не выдумываем: нет поля — нет подписи в UI.
+            origin: typeof rule.origin === "string" ? rule.origin : null,
+            created_by: rule.created_by == null ? "" : String(rule.created_by),
           }))
         : [],
       proposals: Array.isArray(answer?.proposals) ? answer.proposals : [],
@@ -900,7 +1122,7 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     } finally {
       busy = false;
       syncDisabled();
-      if (fk && !restoreFocus(fk)) headingEl.focus?.();
+      if (fk && !restoreFocus(fk)) focusScreenHeading();
     }
   };
 
@@ -935,6 +1157,7 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
       showError(t.overLimit(MAX_RULE_CHARS));
       return;
     }
+    openAddKey = key;
     addDrafts.delete(key);
     const ok = await act(
       { action: "create_rule", section_id: sectionId, content: text },
@@ -967,9 +1190,12 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     const ok = await act({ action: "create_section", title }, t.sectionCreated, "new-section");
     if (!ok) return;
     newSectionInput.value = "";
+    groupFormOpen = false;
+    groupForm.hidden = true;
     const fresh = state.sections.find((section) => !known.has(String(section.id)));
     if (fresh) {
       collapsed.delete(sectionKeyOf(fresh.id));
+      openAddKey = sectionKeyOf(fresh.id);
       renderAll({ focusKey: `add:${sectionKeyOf(fresh.id)}` });
     }
   };
@@ -1044,11 +1270,30 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     if (event?.key === "Enter") {
       event?.preventDefault?.();
       void submitNewSection();
+    } else if (event?.key === "Escape") {
+      event?.preventDefault?.();
+      groupFormOpen = false;
+      groupForm.hidden = true;
+      addGroupBtn.focus?.();
     }
   });
   newSectionBtn.addEventListener("click", () => void submitNewSection());
+  // «+ Группа» всегда в тулбаре (и на пустом экране, и на мобильном):
+  // открывает inline-ввод; повторное нажатие закрывает форму.
+  addGroupBtn.addEventListener("click", () => {
+    if (busy || state.archived || !loaded) return;
+    groupFormOpen = !groupFormOpen;
+    groupForm.hidden = !groupFormOpen;
+    if (groupFormOpen) newSectionInput.focus?.();
+  });
+  cancelGroupBtn.addEventListener("click", () => {
+    groupFormOpen = false;
+    groupForm.hidden = true;
+    addGroupBtn.focus?.();
+  });
 
   backBtn.addEventListener("click", () => goBack());
+  dialog.querySelector(".instructionRegistry__proposalsBack")?.addEventListener("click", () => goBack());
   proposalsBtn.addEventListener("click", () => {
     if (busy) return;
     proposalsReturn = view;
@@ -1079,6 +1324,12 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     ensureDraft(rule).content = contentInput.value;
     updateDetailUI();
   });
+  sectionSelect.addEventListener("change", () => {
+    const rule = ruleById(selectedRuleId);
+    if (!rule) return;
+    ensureDraft(rule).section_id = selectedSectionId();
+    updateDetailUI();
+  });
   detailSaveBtn.addEventListener("click", async () => {
     const rule = ruleById(selectedRuleId);
     if (!rule || busy || state.archived) return;
@@ -1087,11 +1338,13 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
       updateDetailUI();
       return;
     }
-    const ok = await act(
-      { action: "update_rule", rule_id: rule.id, title: titleInput.value, content: contentInput.value },
-      t.saved,
-      "rule-save",
-    );
+    const body = {
+      action: "update_rule", rule_id: rule.id, title: titleInput.value, content: contentInput.value,
+    };
+    // Группа меняется только при явном выборе в детали; null = «Общие».
+    const nextSection = selectedSectionId();
+    if (nextSection !== (rule.section_id ?? null)) body.section_id = nextSection;
+    const ok = await act(body, t.saved, "rule-save");
     if (ok) {
       drafts.delete(rule.id);
       updateDetailUI();

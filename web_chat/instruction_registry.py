@@ -207,6 +207,8 @@ def _legacy_block_rules(project_id: str, origin: str, text: str) -> List[Dict[st
             "content": text,
             "enabled": True,
             "origin": origin,
+            # Происхождение legacy-правила неизвестно: имени не выдумываем.
+            "created_by": None,
         }
     ]
 
@@ -227,6 +229,12 @@ def _validate_pools(rules: List[Dict[str, Any]]) -> None:
             )
 
 
+def _agent_created_by(author: str) -> str:
+    """Доверенный автор создания правила агентом (с префиксом agent:)."""
+    clean = str(author).strip()
+    return clean if clean.startswith("agent:") else f"agent:{clean}"
+
+
 def _view(rule: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "id": rule["id"],
@@ -235,6 +243,22 @@ def _view(rule: Dict[str, Any]) -> Dict[str, Any]:
         "content": rule["content"],
         "enabled": bool(rule["enabled"]),
         "origin": rule["origin"],
+        "created_by": rule.get("created_by"),
+    }
+
+
+def _normalize_snapshot(snapshot: Any) -> Any:
+    """Снимок правила из хранилища к полному виду (старым данным created_by=None)."""
+    if not isinstance(snapshot, dict):
+        return snapshot
+    return {
+        "id": snapshot.get("id"),
+        "section_id": snapshot.get("section_id"),
+        "title": snapshot.get("title"),
+        "content": snapshot.get("content"),
+        "enabled": bool(snapshot.get("enabled", True)),
+        "origin": snapshot.get("origin"),
+        "created_by": snapshot.get("created_by"),
     }
 
 
@@ -246,6 +270,7 @@ def _synthetic_rule(content: str) -> Dict[str, Any]:
         "content": content,
         "enabled": True,
         "origin": "agent",
+        "created_by": None,
     }
 
 
@@ -319,6 +344,7 @@ def _load_rules(conn: sqlite3.Connection, codec: Optional[Any], project_id: str)
                 "content": str(payload.get("content") or ""),
                 "enabled": bool(payload.get("enabled", True)),
                 "origin": str(payload.get("origin") or "user"),
+                "created_by": payload.get("created_by"),
                 "_removed": bool(removed),
                 "_seq": int(seq),
                 "_crypto_rev": int(crypto_rev),
@@ -342,8 +368,8 @@ def _load_registry_proposals(
                 "id": pid,
                 "operation": operation,
                 "rule_id": rule_id,
-                "before": payload.get("before"),
-                "after": payload.get("after"),
+                "before": _normalize_snapshot(payload.get("before")),
+                "after": _normalize_snapshot(payload.get("after")),
                 "reason": str(payload.get("reason") or ""),
                 "author": str(payload.get("author") or ""),
                 "_created_at": created_at,
@@ -367,8 +393,8 @@ def _load_history(conn: sqlite3.Connection, codec: Optional[Any], project_id: st
                 "rule_id": rule_id,
                 "action": action,
                 "author": str(payload.get("author") or ""),
-                "before": payload.get("before"),
-                "after": payload.get("after"),
+                "before": _normalize_snapshot(payload.get("before")),
+                "after": _normalize_snapshot(payload.get("after")),
             }
         )
     return history
@@ -460,6 +486,7 @@ def _legacy_snapshot(rule_id: str, origin: str, text: str) -> Optional[Dict[str,
         "content": text,
         "enabled": True,
         "origin": origin,
+        "created_by": None,
     }
 
 
@@ -521,6 +548,7 @@ def _seal_rule(codec: Optional[Any], project_id: str, rule: Dict[str, Any], rev:
             "section_id": rule.get("section_id"),
             "enabled": bool(rule["enabled"]),
             "origin": rule["origin"],
+            "created_by": rule.get("created_by"),
             "created_at": _now(),
         },
         rev,
@@ -642,7 +670,9 @@ def _reconcile(
             seq += 1
             existing = next((r for r in rules if r["id"] == derived["id"]), None)
             if existing is not None:
+                preserved_created_by = existing.get("created_by")
                 existing.update(derived)
+                existing["created_by"] = preserved_created_by
                 _update_rule_row(conn, codec, project_id, existing, removed=False)
             else:
                 _insert_rule_row(conn, codec, project_id, derived)
@@ -730,6 +760,9 @@ def read_registry(space: Any, project_id: str) -> Dict[str, Any]:
                 ("agent", "agent_text", "agent_hash"),
             ):
                 if _hash(block_state[key]) != meta[hash_key]:
+                    preserved = {
+                        r["id"]: r.get("created_by") for r in rules if r["origin"] == origin
+                    }
                     rules = [r for r in rules if r["origin"] != origin]
                     seq = _next_seq(rules)
                     for derived_rule in _legacy_block_rules(project_id, origin, block_state[key]):
@@ -737,6 +770,8 @@ def read_registry(space: Any, project_id: str) -> Dict[str, Any]:
                         seq += 1
                         derived_rule["_removed"] = False
                         derived_rule["_crypto_rev"] = 1
+                        if derived_rule["id"] in preserved:
+                            derived_rule["created_by"] = preserved[derived_rule["id"]]
                         rules.append(derived_rule)
             proposals = _legacy_proposals_view(
                 conn, codec, project_id, _block_for(rules, "agent")
@@ -837,6 +872,7 @@ def apply_registry_action(
                 "content": new_content,
                 "enabled": True if checked_enabled is None else checked_enabled,
                 "origin": "user",
+                "created_by": "owner",
                 "_seq": _next_seq(rules),
                 "_removed": False,
                 "_crypto_rev": 1,
@@ -937,6 +973,7 @@ def apply_registry_action(
             "content": str(target.get("content") or ""),
             "enabled": bool(target.get("enabled", True)),
             "origin": str(target.get("origin") or "user"),
+            "created_by": target.get("created_by"),
         }
         _validate_pools([r for r in rules if r["id"] != restored["id"]] + [{**restored, "_removed": False}])
         if rule is None:
@@ -970,7 +1007,8 @@ def _accept(
     ).fetchone()
     if row is not None:
         payload = _unseal(codec, project_id, f"proposal:{proposal_id}", row[2], row[3])
-        before, after = payload.get("before"), payload.get("after")
+        before = _normalize_snapshot(payload.get("before"))
+        after = _normalize_snapshot(payload.get("after"))
         author = str(payload.get("author") or "")
         current = None
         current_rule = None
@@ -1003,6 +1041,9 @@ def _accept(
             current_rule = _find_rule(rules, str(after["id"])) if after else None
             if current_rule is not None and not current_rule["_removed"]:
                 raise InstructionsConflict("A rule with this id already exists")
+            if after and not after.get("created_by"):
+                # Создание сейчас: источник — автор принятого предложения.
+                after["created_by"] = _agent_created_by(author)
         _validate_pools([r for r in rules if r["id"] != after["id"]] + [{**after, "_removed": False}])
         conn.execute(
             "UPDATE registry_proposals SET status = 'accepted' WHERE id = ? AND project_id = ?",
@@ -1085,6 +1126,7 @@ def _accept(
         "content": content,
         "enabled": True,
         "origin": "agent",
+        "created_by": _agent_created_by(author),
         "_seq": _next_seq(rules),
         "_removed": False,
         "_crypto_rev": 1,
@@ -1161,6 +1203,7 @@ def propose_rule(
                 "content": new_content,
                 "enabled": True if checked_enabled is None else checked_enabled,
                 "origin": "agent",
+                "created_by": _agent_created_by(author_text),
             }
             target_id = after["id"]
             _validate_pools(rules + [{**after, "_removed": False}])

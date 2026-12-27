@@ -444,3 +444,142 @@ def test_archive_proposal_requires_existing_rule(space, project):
             space, project.id, base_revision=0, operation="archive_rule",
             rule_id="rule-ghost", author="agent:engineer", reason="устарело",
         )
+
+
+# -- created_by: достоверное происхождение создания -----------------------------------------
+
+
+def test_created_by_owner_create_and_owner_edit_preserves(client, project):
+    created = _post(client, project.id, base_revision=0, action="create_rule", content="моё правило").json()
+    rule = created["rules"][0]
+    assert rule["created_by"] == "owner"
+    updated = _post(
+        client, project.id, base_revision=created["revision"], action="update_rule",
+        rule_id=rule["id"], content="моё правило v2", enabled=False,
+    ).json()
+    assert updated["rules"][0]["created_by"] == "owner"
+    # Редактор в истории — конкретный владелец, создатель остаётся ролью owner.
+    assert updated["history"][-1]["author"] == "owner-1"
+    assert updated["history"][-1]["after"]["created_by"] == "owner"
+
+
+def test_created_by_agent_proposal_accept_and_owner_edit_preserves(space, client, project):
+    proposed = registry.propose_rule(
+        space, project.id, base_revision=0, operation="create_rule",
+        content="агентское правило", reason="r", author="agent:engineer",
+    )
+    proposal = proposed["proposals"][0]
+    assert proposal["author"] == "agent:engineer"
+    assert proposal["after"]["created_by"] == "agent:engineer"
+
+    accepted = _post(client, project.id, base_revision=0, action="accept", proposal_id=proposal["id"]).json()
+    rule = accepted["rules"][0]
+    # Согласование владельцем не подменяет создателя.
+    assert rule["created_by"] == "agent:engineer"
+    assert accepted["history"][-1]["author"] == "agent:engineer"
+
+    edited = _post(
+        client, project.id, base_revision=accepted["revision"], action="update_rule",
+        rule_id=rule["id"], content="отредактировано владельцем",
+    ).json()
+    assert edited["rules"][0]["created_by"] == "agent:engineer"
+    assert edited["history"][-1]["author"] == "owner-1"
+
+
+def test_created_by_agent_update_of_owner_rule_keeps_owner(space, client, project):
+    created = _post(client, project.id, base_revision=0, action="create_rule", content="v1").json()
+    rule_id = created["rules"][0]["id"]
+    proposed = registry.propose_rule(
+        space, project.id, base_revision=created["revision"], operation="update_rule",
+        rule_id=rule_id, content="v2 от агента", author="agent:engineer", reason="r",
+    )
+    proposal = proposed["proposals"][0]
+    assert proposal["before"]["created_by"] == "owner"
+    assert proposal["after"]["created_by"] == "owner"
+    accepted = _post(
+        client, project.id, base_revision=created["revision"], action="accept", proposal_id=proposal["id"]
+    ).json()
+    assert accepted["rules"][0]["content"] == "v2 от агента"
+    assert accepted["rules"][0]["created_by"] == "owner"
+    assert accepted["history"][-1]["author"] == "agent:engineer"
+
+
+def test_created_by_legacy_is_null_and_restore_does_not_invent(space, client, project):
+    _legacy_user(space, project.id, "первая версия")
+    _legacy_user(space, project.id, "вторая версия")
+    _legacy_agent(space, project.id, "агентская версия")
+    body = client.get(_reg(project.id)).json()
+    assert [rule["created_by"] for rule in body["rules"]] == [None, None]
+    assert all(entry["after"]["created_by"] is None for entry in body["history"] if entry["after"])
+
+    # Материализация первым POST и откат откатом имени не создают.
+    sectioned = _post(client, project.id, base_revision=body["revision"], action="create_section", title="S").json()
+    user_rule = next(r for r in sectioned["rules"] if r["origin"] == "user")
+    update_entry = next(
+        h for h in sectioned["history"]
+        if h["action"] == "update_rule" and h["rule_id"] == user_rule["id"]
+    )
+    restored = _post(
+        client, project.id, base_revision=sectioned["revision"], action="restore_rule",
+        history_id=update_entry["id"],
+    ).json()
+    restored_rule = next(r for r in restored["rules"] if r["id"] == user_rule["id"])
+    assert restored_rule["content"] == "первая версия"
+    assert restored_rule["created_by"] is None
+
+
+def test_created_by_legacy_accept_new_rule_and_inplace_update(space, client, project):
+    # Новое правило из legacy-предложения получает автора предложения.
+    state = instructions.read_state(space, project.id)
+    instructions.propose(
+        space, project.id, base_revision=state["revision"], content="Новый агент.",
+        reason="r", author="agent:engineer",
+    )
+    body = client.get(_reg(project.id)).json()
+    legacy_proposal = body["proposals"][0]
+    assert legacy_proposal["after"]["created_by"] is None
+    accepted = _post(
+        client, project.id, base_revision=body["revision"], action="accept", proposal_id=legacy_proposal["id"]
+    ).json()
+    agent_rule = next(r for r in accepted["rules"] if r["origin"] == "agent")
+    assert agent_rule["created_by"] == "agent:engineer"
+
+    # Единственное прежнее правило обновляется на месте: created_by не подменяется.
+    second = space.project_store.create("Второй")
+    _legacy_agent(space, second.id, "старый агентский текст")
+    rev2 = instructions.read_state(space, second.id)["revision"]
+    registry.apply_registry_action(space, second.id, action="create_section", base_revision=rev2, title="S")
+    state2 = instructions.read_state(space, second.id)
+    instructions.propose(
+        space, second.id, base_revision=state2["revision"], content="замена текста",
+        reason="r", author="agent:other",
+    )
+    body2 = client.get(_reg(second.id)).json()
+    accepted2 = _post(
+        client, second.id, base_revision=body2["revision"], action="accept",
+        proposal_id=body2["proposals"][0]["id"],
+    ).json()
+    agent_rule2 = next(r for r in accepted2["rules"] if r["origin"] == "agent")
+    assert agent_rule2["content"] == "замена текста"
+    assert agent_rule2["created_by"] is None
+
+
+def test_created_by_restore_preserves_agent_source(space, client, project):
+    proposed = registry.propose_rule(
+        space, project.id, base_revision=0, operation="create_rule",
+        content="v1", author="agent:engineer",
+    )
+    accepted = _post(
+        client, project.id, base_revision=0, action="accept", proposal_id=proposed["proposals"][0]["id"]
+    ).json()
+    rule_id = accepted["rules"][0]["id"]
+    updated = _post(
+        client, project.id, base_revision=accepted["revision"], action="update_rule",
+        rule_id=rule_id, content="v2",
+    ).json()
+    restored = _post(
+        client, project.id, base_revision=updated["revision"], action="restore_rule",
+        history_id=updated["history"][-1]["id"],
+    ).json()
+    assert restored["rules"][0]["content"] == "v1"
+    assert restored["rules"][0]["created_by"] == "agent:engineer"

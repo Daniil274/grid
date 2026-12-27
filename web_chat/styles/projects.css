@@ -293,9 +293,11 @@
   }
 }
 
+
 /* -- реестр инструкций проекта (js/ui/project-instructions.js) ---------------- */
-/* Полноэкранное рабочее пространство: dialog занимает весь вьюпорт на любой
-   ширине, экраны списка/детали/предложений переключаются внутри него. */
+/* Диалог на весь вьюпорт на любой ширине; внутри — отдельные экраны-документы:
+   список одной осью (940px), деталь документа и предложения. Цвета и шрифты —
+   только токены GRID (styles/tokens.css), поэтому темы не требуют правок. */
 
 .instructionRegistry {
   width: 100vw;
@@ -308,10 +310,20 @@
   border-radius: 0;
   background: var(--bg-1);
   color: var(--text);
+  font-family: var(--font);
 }
 
 .instructionRegistry::backdrop {
   background: rgb(0 0 0 / 45%);
+}
+
+.instructionRegistry [hidden] {
+  display: none !important;
+}
+
+.instructionRegistry :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .instructionRegistry__shell {
@@ -321,63 +333,63 @@
   min-height: 0;
 }
 
+/* Верхняя панель: GRID / проект, справа обновление и закрытие. */
 .instructionRegistry__header {
-  position: sticky;
-  top: 0;
-  z-index: 2;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 14px;
+  min-height: 46px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--bg-1);
 }
 
-.instructionRegistry__headingWrap {
-  flex: 1;
-  min-width: 0;
-}
-
-.instructionRegistry__heading {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.instructionRegistry__brand {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
   white-space: nowrap;
 }
 
-.instructionRegistry__heading:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.instructionRegistry__project {
-  margin: 2px 0 0;
+.instructionRegistry__crumbSep {
   color: var(--text-3);
-  font-size: 12px;
+  font-size: 13px;
+}
+
+.instructionRegistry__crumb {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.instructionRegistry__spacer {
+  flex: 1;
 }
 
 .instructionRegistry__badge {
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  padding: 2px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--bg-2);
+  color: var(--text-3);
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
 }
 
 .instructionRegistry__status {
-  min-height: 16px;
   margin: 0;
-  padding: 8px 16px 0;
+  padding: 8px 24px 0;
   color: var(--text-3);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
+}
+
+.instructionRegistry__status:empty {
+  display: none;
 }
 
 .instructionRegistry__status[data-tone="error"] {
@@ -391,13 +403,9 @@
 }
 
 .instructionRegistry__content {
-  width: min(880px, 100%);
+  width: min(940px, 100%);
   margin: 0 auto;
-  padding: 16px;
-}
-
-.instructionRegistry .btn {
-  min-height: 40px;
+  padding: 0 24px 64px;
 }
 
 .instructionRegistry__screen {
@@ -405,150 +413,218 @@
 }
 
 .instructionRegistry__hint {
-  margin: 0 0 12px;
+  margin: 0 0 14px;
+  max-width: 65ch;
   color: var(--text-3);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
 }
 
-.instructionRegistry__subheading {
-  margin: 18px 0 8px;
-  font-size: 13.5px;
-  font-weight: 600;
+/* -- список: заголовок, тулбар, секции ---------------------------------------- */
+
+.instructionRegistry__head {
+  padding-top: 34px;
 }
 
-.instructionRegistry__label {
-  display: block;
-  margin: 0 0 6px;
-  color: var(--text-2);
-  font-size: 12.5px;
-  font-weight: 600;
+.instructionRegistry__heading {
+  margin: 0;
+  font-size: 34px;
+  line-height: 1.12;
+  font-weight: 650;
+  letter-spacing: -0.01em;
 }
 
-/* Поля ввода — 16px: iOS не зумит при фокусе. */
-.instructionRegistry__search,
-.instructionRegistry__title,
-.instructionRegistry__addInput,
-.instructionRegistry__newSectionTitle {
-  font-size: 16px;
+.instructionRegistry__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 22px;
 }
 
 .instructionRegistry__searchField {
-  display: block;
-  margin-bottom: 14px;
-}
-
-.instructionRegistry__search,
-.instructionRegistry__title {
-  width: 100%;
-}
-
-.instructionRegistry__editor {
-  width: 100%;
-  min-height: 170px;
-  resize: vertical;
-  font-size: 16px;
-}
-
-.instructionRegistry__detailMetaRow {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  align-items: baseline;
-  margin: 8px 0 12px;
-}
-
-.instructionRegistry__meta {
-  margin: 0;
-  color: var(--text-3);
-  font-size: 12px;
-}
-
-.instructionRegistry__dirty {
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.instructionRegistry__detailActions {
-  display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
-  justify-content: flex-end;
-  margin-bottom: 6px;
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+  color: var(--text-3);
 }
 
-.instructionRegistry__detailActions .instructionRegistry__pending {
-  margin-right: auto;
+.instructionRegistry__searchField:focus-within {
+  border-color: var(--accent);
 }
 
-/* Список: разделы с кнопками сворачивания и по одному ряду на правило. */
+.instructionRegistry__searchIcon {
+  display: inline-flex;
+  flex: none;
+}
+
+.instructionRegistry__search {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+
+.instructionRegistry__search::placeholder {
+  color: var(--text-3);
+}
+
+.instructionRegistry__proposalsBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.instructionRegistry__proposalsBtn:hover {
+  color: var(--text);
+}
+
+.instructionRegistry__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.instructionRegistry .btn {
+  min-height: 38px;
+}
+
+.instructionRegistry__addGroupBtn {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Inline-ввод группы: появляется по «+ Группа», постоянной формы нет. */
+.instructionRegistry__groupForm {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.instructionRegistry__newSectionTitle {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+}
 
 .instructionRegistry__sections {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
+  margin-top: 26px;
+  padding-bottom: 8px;
 }
 
 .instructionRegistry__section {
   min-width: 0;
+  border-top: 1px solid var(--line);
+}
+
+.instructionRegistry__sectionHead {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .instructionRegistry__sectionToggle {
   display: flex;
+  flex: 1;
+  min-width: 0;
   align-items: center;
-  gap: 8px;
-  width: 100%;
+  gap: 9px;
   min-height: 44px;
-  padding: 8px 4px;
-  background: none;
-  border: none;
-  border-bottom: 1px solid var(--line);
+  padding: 13px 2px 11px;
+  border: 0;
+  background: transparent;
   color: var(--text);
   font: inherit;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 650;
   text-align: left;
   cursor: pointer;
 }
 
+.instructionRegistry__chevron {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-3);
+  transition: transform 150ms var(--ease);
+}
+
+.instructionRegistry__sectionToggle[aria-expanded="false"] .instructionRegistry__chevron {
+  transform: rotate(-90deg);
+}
+
+.instructionRegistry__sectionName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .instructionRegistry__sectionCount {
   color: var(--text-3);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 400;
 }
 
-.instructionRegistry__sectionBody {
-  padding-top: 10px;
+.instructionRegistry__addRuleBtn {
+  flex: none;
+  color: var(--text-2);
 }
 
+.instructionRegistry__addRuleBtn:hover {
+  background: var(--bg-3);
+  color: var(--text);
+}
+
+.instructionRegistry__sectionBody {
+  padding-bottom: 6px;
+}
+
+/* Одна строка на правило: заголовок, подпись происхождения, переключатель. */
 .instructionRegistry__row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 52px;
-  padding: 6px 10px;
-  margin-bottom: 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg-2);
+  gap: 14px;
+  padding: 10px 8px;
+  margin: 0 -8px;
+  border-radius: var(--radius-xs);
 }
 
-.instructionRegistry__row.is-disabled {
-  opacity: 0.6;
+.instructionRegistry__row:hover {
+  background: var(--bg-3);
 }
 
 .instructionRegistry__rowOpen {
   flex: 1;
   min-width: 0;
-  min-height: 44px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 4px 0;
-  background: none;
-  border: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--text);
   font: inherit;
   text-align: left;
@@ -556,73 +632,68 @@
 }
 
 .instructionRegistry__rowTitle {
-  max-width: 100%;
-  font-weight: 600;
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 15px;
+  font-weight: 500;
 }
 
-.instructionRegistry__rowPreview {
-  max-width: 100%;
+.instructionRegistry__row.is-off .instructionRegistry__rowTitle {
   color: var(--text-3);
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .instructionRegistry__rowMeta {
   display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 2px;
-  color: var(--text-3);
-  font-size: 11.5px;
+  flex: none;
+  align-items: center;
+  gap: 9px;
   white-space: nowrap;
 }
 
-.instructionRegistry__origin.is-agent {
-  color: var(--accent);
-  font-weight: 600;
+.instructionRegistry__origin {
+  color: var(--text-3);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .instructionRegistry__pendingBadge {
   color: var(--accent);
-  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .instructionRegistry__switch {
   position: relative;
-  flex: 0 0 auto;
-  width: 48px;
-  height: 30px;
+  flex: none;
+  width: 30px;
+  height: 17px;
   padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--bg-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-3);
   cursor: pointer;
+  transition: background 150ms var(--ease);
 }
 
 .instructionRegistry__switch[aria-checked="true"] {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--text-3);
 }
 
 .instructionRegistry__knob {
   position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 22px;
-  height: 22px;
+  top: 1px;
+  left: 1px;
+  width: 13px;
+  height: 13px;
   border-radius: 50%;
-  background: var(--text-3);
-  transition: transform 0.15s ease, background 0.15s ease;
+  background: var(--bubble-text);
+  transition: transform 150ms var(--ease);
 }
 
 .instructionRegistry__switch[aria-checked="true"] .instructionRegistry__knob {
-  transform: translateX(20px);
-  background: #fff;
+  transform: translateX(13px);
 }
 
 .instructionRegistry__switch:disabled {
@@ -630,85 +701,353 @@
   cursor: default;
 }
 
+.instructionRegistry__empty {
+  margin: 0;
+  padding: 8px 2px;
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+/* Inline-ввод правила в группе: появляется по «+» у группы. */
 .instructionRegistry__addRow {
   display: flex;
   gap: 8px;
-  margin-top: 2px;
+  padding: 4px 0 6px;
 }
 
 .instructionRegistry__addInput {
   flex: 1;
   min-width: 0;
-  min-height: 44px;
+  min-height: 38px;
+  font-size: 14px;
 }
 
 .instructionRegistry__addBtn {
-  min-width: 44px;
-  min-height: 44px;
-  font-size: 18px;
+  flex: none;
 }
 
-.instructionRegistry__newSection {
-  margin-top: 22px;
-  padding-top: 6px;
+/* -- деталь правила: документ на обеих ширинах ------------------------------- */
+
+.instructionRegistry__back,
+.instructionRegistry__proposalsBack {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 16px;
+  margin-left: -2px;
+  padding: 6px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.instructionRegistry__back:hover,
+.instructionRegistry__proposalsBack:hover {
+  color: var(--text);
+}
+
+.instructionRegistry__backIcon {
+  display: inline-flex;
+  transform: rotate(180deg);
+}
+
+.instructionRegistry__title {
+  display: block;
+  width: 100%;
+  margin: 14px 0 0;
+  padding: 2px 0 10px;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  background: transparent;
+  resize: none;
+  overflow: hidden;
+  field-sizing: content;
+  color: var(--text);
+  font: inherit;
+  font-size: 27px;
+  line-height: 1.25;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.instructionRegistry__title:hover {
+  border-bottom-color: var(--line-strong);
+}
+
+.instructionRegistry__title:focus {
+  outline: none;
+  border-bottom-color: var(--accent);
+}
+
+.instructionRegistry__title::placeholder {
+  color: var(--text-3);
+}
+
+.instructionRegistry__detailMetaRow {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.instructionRegistry__meta {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+.instructionRegistry__dirty {
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.instructionRegistry__pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.instructionRegistry__pending:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.instructionRegistry__pendingIcon {
+  display: inline-flex;
+}
+
+.instructionRegistry__provenance {
+  margin: 10px 0 0;
+  max-width: 65ch;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.instructionRegistry__groupField {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.instructionRegistry__label {
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.instructionRegistry__sectionSelect {
+  width: auto;
+  min-width: 180px;
+  min-height: 38px;
+}
+
+.instructionRegistry__editor {
+  display: block;
+  width: 100%;
+  min-height: 120px;
+  margin-top: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  resize: vertical;
+  field-sizing: content;
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.65;
+}
+
+.instructionRegistry__editor:focus {
+  outline: none;
+}
+
+.instructionRegistry__editor:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: var(--radius-xs);
+}
+
+.instructionRegistry__editor::placeholder {
+  color: var(--text-3);
+}
+
+.instructionRegistry__detailActions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.instructionRegistry__note {
+  margin-right: auto;
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+.instructionRegistry__detailActions .btn {
+  min-height: 36px;
+}
+
+.instructionRegistry__docRule {
+  margin: 34px 0 0;
+  border: 0;
   border-top: 1px solid var(--line);
 }
 
-.instructionRegistry__newSectionRow {
-  display: flex;
-  gap: 8px;
+.instructionRegistry__subheading {
+  margin: 18px 0 6px;
+  font-size: 16px;
+  font-weight: 650;
 }
 
-.instructionRegistry__newSectionTitle {
+/* История: строки документа, сравнение версии — под спойлером. */
+.instructionRegistry__historyList {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.instructionRegistry__historyEntry {
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.instructionRegistry__historyEntry:first-child {
+  border-top-color: transparent;
+}
+
+.instructionRegistry__historyRow {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 12px 2px;
+}
+
+.instructionRegistry__historyWhat {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.instructionRegistry__historyAuthor {
+  color: var(--text-3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.instructionRegistry__historyPreview {
   flex: 1;
   min-width: 0;
-  min-height: 44px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: 13px;
 }
 
-/* Карточки предложений и истории, точечное сравнение «до/после». */
+.instructionRegistry__historyRow .instructionRegistry__restore {
+  min-height: 0;
+  padding: 2px 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+  white-space: nowrap;
+}
 
-.instructionRegistry__proposalsList,
-.instructionRegistry__historyList {
+.instructionRegistry__historyRow .instructionRegistry__restore:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.instructionRegistry__texts {
+  min-width: 0;
+}
+
+.instructionRegistry__summary {
+  padding: 2px 2px 10px;
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+/* -- предложения: точечное сравнение «до/после» -------------------------------- */
+
+.instructionRegistry__proposalsHeading {
+  margin: 18px 0 6px;
+  font-size: 27px;
+  line-height: 1.25;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.instructionRegistry__proposalsList {
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
 }
 
-.instructionRegistry__empty {
-  margin: 0;
-  color: var(--text-3);
-  font-size: 12.5px;
-}
-
 .instructionRegistry__card {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
+  min-width: 0;
+  padding: 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--bg-2);
-  min-width: 0;
 }
 
 .instructionRegistry__cardHead {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 10px;
   align-items: baseline;
+  gap: 4px 10px;
+}
+
+.instructionRegistry__proposalName {
+  font-size: 15px;
 }
 
 .instructionRegistry__cardMeta {
-  margin: 0;
   color: var(--text-3);
   font-size: 12px;
 }
 
+.instructionRegistry__proposalAuthor {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.instructionRegistry__currentOrigin {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
 .instructionRegistry__reason {
   margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
 }
 
 .instructionRegistry__diff {
@@ -717,7 +1056,7 @@
 
 .instructionRegistry__diffLabel {
   margin: 0 0 6px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
 }
 
@@ -744,20 +1083,13 @@
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-xs);
-  background: var(--bg-1);
-  font-size: 12px;
+  background: var(--bg-inset);
+  font-size: 12.5px;
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 220px;
   overflow: auto;
-}
-
-.instructionRegistry__texts summary {
-  cursor: pointer;
-  padding: 8px 0;
-  color: var(--text-2);
-  font-size: 12.5px;
 }
 
 .instructionRegistry__cardActions {
@@ -766,27 +1098,72 @@
   gap: 8px;
 }
 
+/* На сенсорных экранах поля — 16px: iOS не зумит при фокусе. */
+@media (pointer: coarse) {
+  .instructionRegistry__search,
+  .instructionRegistry__addInput,
+  .instructionRegistry__newSectionTitle,
+  .instructionRegistry__sectionSelect {
+    font-size: 16px;
+  }
+}
+
 @media (max-width: 640px) {
   .instructionRegistry__content {
-    padding: 12px 10px 20px;
+    padding: 0 16px 48px;
   }
 
   .instructionRegistry__header {
+    padding: 6px 12px;
+  }
+
+  .instructionRegistry__head {
+    padding-top: 24px;
+  }
+
+  .instructionRegistry__heading {
+    font-size: 28px;
+  }
+
+  .instructionRegistry__toolbar {
     flex-wrap: wrap;
-    padding: 8px 10px;
+    margin-top: 18px;
+  }
+
+  /* Поиск на всю ширину; «Предложения» и «+ Группа» остаются видимы. */
+  .instructionRegistry__searchField {
+    flex: 1 1 100%;
+  }
+
+  .instructionRegistry__proposalsBtn {
+    margin-right: auto;
+  }
+
+  .instructionRegistry__origin,
+  .instructionRegistry__pendingBadge,
+  .instructionRegistry__historyPreview,
+  .instructionRegistry__note {
+    display: none;
+  }
+
+  .instructionRegistry__title {
+    font-size: 23px;
+  }
+
+  .instructionRegistry__editor {
+    font-size: 15px;
+  }
+
+  .instructionRegistry__sectionSelect {
+    flex: 1;
+    min-width: 0;
   }
 
   .instructionRegistry__compare {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .instructionRegistry__detailActions .btn,
   .instructionRegistry__cardActions .btn {
     flex: 1 1 auto;
-  }
-
-  .instructionRegistry__detailActions .instructionRegistry__pending {
-    margin-right: 0;
-    flex-basis: 100%;
   }
 }
