@@ -320,10 +320,10 @@ tools:
     description: "Add shared context to a project's notes without silently replacing existing notes (mode if_empty or append)."
   project_instructions_propose:
     type: "function"
-    description: "Propose replacing a GRID project's agent instructions block whole (max 4000 characters) for the owner to approve in the UI. Applies nothing now and never writes the owner's own instructions text."
+    description: "Propose one punctual change to a GRID project's agent instruction rules (create, update or archive a single rule, max 4000 characters per rule) for the owner to approve in the UI. Without operation it keeps the legacy whole-block proposal. Applies nothing now and never writes the owner's own instructions text."
     prompt_addition: |
-      `project_instructions_propose(project_id, base_revision, content, reason="")`
-      content — новый агентский блок целиком (не дельта), не длиннее 4000 символов; base_revision — ревизия из секции инструкций текущего хода. Устаревшая ревизия вернёт ошибку конфликта, и ничего не применится; автора и проект определяет хост, не аргументы модели.
+      `project_instructions_propose(project_id, base_revision, content="", reason="", operation="", rule_id="", title="", section_id="", enabled=None)`
+      operation=create_rule — новое правило (нужен content; section_id — id раздела из секции хода, пустой = «Общие»); operation=update_rule — правка одного правила по rule_id (передавайте только меняемые content/title/section_id/enabled); operation=archive_rule — предложить убрать одно правило по rule_id в архив. Без operation content — новый агентский блок целиком (прежняя форма), не длиннее 4000 символов. base_revision — ревизия из секции инструкций текущего хода: устаревшая ревизия вернёт ошибку конфликта, и ничего не применится; автора определяет хост, не аргументы модели.
   # ── Lazy: the user's background tasks, from a chat ──
   lazy_catalog:
     type: "function"

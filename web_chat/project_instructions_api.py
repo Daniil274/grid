@@ -34,12 +34,14 @@ from web_chat.project_instructions import (
     is_available,
     read_state,
 )
+from web_chat.instruction_registry import UNSET, apply_registry_action, read_registry
 
 logger = logging.getLogger("grid.web_chat.project_instructions_api")
 
 __all__ = [
     "InstructionsActionRequest",
     "ProjectInstructionsActionRequest",
+    "InstructionRegistryRequest",
     "register_project_instructions_routes",
     "register_instructions_routes",
     "register_project_instruction_routes",
@@ -66,6 +68,28 @@ class InstructionsActionRequest(BaseModel):
 
 #: Совместимое имя схемы (проект — в пути, а не в теле).
 ProjectInstructionsActionRequest = InstructionsActionRequest
+
+
+class InstructionRegistryRequest(BaseModel):
+    """Одно действие над реестром правил проекта.
+
+    ``section_id`` различает «не передан» (у update — без изменения) и явный
+    ``null`` («Общие»); остальные пропущенные поля у ``update_rule`` не
+    меняют правило. ``agent_text`` здесь нет: точечно агентское правило
+    меняется только утверждением предложения.
+    """
+
+    base_revision: int = Field(ge=0)
+    action: Literal[
+        "create_rule", "update_rule", "create_section", "accept", "reject", "restore_rule"
+    ]
+    rule_id: Optional[str] = None
+    section_id: Optional[str] = None
+    title: Optional[str] = None
+    content: Optional[str] = None
+    enabled: Optional[bool] = None
+    proposal_id: Optional[str] = None
+    history_id: Optional[str] = None
 
 
 def _http_error(exc: Exception) -> HTTPException:
@@ -111,6 +135,43 @@ def register_project_instructions_routes(api: APIRouter, current_space: Any) -> 
                 user_text=body.user_text,
                 proposal_id=body.proposal_id,
                 target_revision=body.target_revision,
+            )
+        except Exception as exc:  # noqa: BLE001 - ошибки хранилища мапятся честно
+            if isinstance(exc, InstructionsError):
+                raise _http_error(exc) from None
+            raise
+        return JSONResponse(state)
+
+
+    @api.get("/api/projects/{project_id}/instruction-registry")
+    async def get_instruction_registry(
+        project_id: str, space: Any = Depends(current_space)
+    ) -> JSONResponse:
+        try:
+            return JSONResponse(read_registry(space, project_id))
+        except Exception as exc:  # noqa: BLE001 - ошибки хранилища мапятся честно
+            if isinstance(exc, InstructionsError):
+                raise _http_error(exc) from None
+            raise
+
+    @api.post("/api/projects/{project_id}/instruction-registry")
+    async def act_on_instruction_registry(
+        project_id: str, body: InstructionRegistryRequest, space: Any = Depends(current_space)
+    ) -> JSONResponse:
+        section_id = body.section_id if "section_id" in body.model_fields_set else UNSET
+        try:
+            state = apply_registry_action(
+                space,
+                project_id,
+                action=body.action,
+                base_revision=body.base_revision,
+                rule_id=body.rule_id,
+                section_id=section_id,
+                title=body.title,
+                content=body.content,
+                enabled=body.enabled,
+                proposal_id=body.proposal_id,
+                history_id=body.history_id,
             )
         except Exception as exc:  # noqa: BLE001 - ошибки хранилища мапятся честно
             if isinstance(exc, InstructionsError):

@@ -134,6 +134,10 @@ class AgentFactory(
     #: Предложение агента по замене агентского блока проекта; ставит хост,
     #: автор строит хост. None: инструмент предложения недоступен.
     project_instructions_propose: Optional[Callable[..., Dict[str, Any]]] = None
+    #: Точечное предложение агента (create/update/archive одного правила
+    #: реестра); ставит хост, автор строит хост. None: точечные предложения
+    #: недоступны, остаётся прежний whole-block путь выше.
+    project_instructions_propose_rule: Optional[Callable[..., Dict[str, Any]]] = None
     #: Protected-mode GRC2 codec for memory content/payload (None = legacy plaintext).
     memory_codec: Any = None
     #: Protected-mode GRC2 codec for agent SDK sessions (None = legacy plaintext).

@@ -293,117 +293,395 @@
   }
 }
 
-/* -- инструкции проекта (js/ui/project-instructions.js) --------------------- */
+/* -- реестр инструкций проекта (js/ui/project-instructions.js) ---------------- */
+/* Полноэкранное рабочее пространство: dialog занимает весь вьюпорт на любой
+   ширине, экраны списка/детали/предложений переключаются внутри него. */
 
-.projectInstructions {
-  width: min(760px, calc(100vw - 32px));
-  max-height: calc(100dvh - 32px);
-  padding: 20px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+.instructionRegistry {
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
   background: var(--bg-1);
   color: var(--text);
-  box-shadow: var(--shadow-2);
 }
 
-.projectInstructions::backdrop {
+.instructionRegistry::backdrop {
   background: rgb(0 0 0 / 45%);
 }
 
-.projectInstructions__form {
+.instructionRegistry__shell {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  overflow: auto;
-  max-height: calc(100dvh - 72px);
-  padding-right: 2px;
+  height: 100dvh;
+  min-height: 0;
 }
 
-.projectInstructions__heading {
+.instructionRegistry__header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+}
+
+.instructionRegistry__headingWrap {
+  flex: 1;
+  min-width: 0;
+}
+
+.instructionRegistry__heading {
   margin: 0;
   font-size: 16px;
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.projectInstructions__subheading {
-  margin: 0 0 6px;
+.instructionRegistry__heading:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.instructionRegistry__project {
+  margin: 2px 0 0;
+  color: var(--text-3);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.instructionRegistry__badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.instructionRegistry__status {
+  min-height: 16px;
+  margin: 0;
+  padding: 8px 16px 0;
+  color: var(--text-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.instructionRegistry__status[data-tone="error"] {
+  color: var(--danger);
+}
+
+.instructionRegistry__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.instructionRegistry__content {
+  width: min(880px, 100%);
+  margin: 0 auto;
+  padding: 16px;
+}
+
+.instructionRegistry .btn {
+  min-height: 40px;
+}
+
+.instructionRegistry__screen {
+  min-width: 0;
+}
+
+.instructionRegistry__hint {
+  margin: 0 0 12px;
+  color: var(--text-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.instructionRegistry__subheading {
+  margin: 18px 0 8px;
   font-size: 13.5px;
   font-weight: 600;
 }
 
-.projectInstructions__hint {
-  margin: 0;
-  color: var(--text-3);
+.instructionRegistry__label {
+  display: block;
+  margin: 0 0 6px;
+  color: var(--text-2);
   font-size: 12.5px;
-  line-height: 1.5;
+  font-weight: 600;
 }
 
-.projectInstructions__section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
+/* Поля ввода — 16px: iOS не зумит при фокусе. */
+.instructionRegistry__search,
+.instructionRegistry__title,
+.instructionRegistry__addInput,
+.instructionRegistry__newSectionTitle {
+  font-size: 16px;
 }
 
-.projectInstructions__revision {
-  margin: 0;
-  color: var(--text-3);
-  font-size: 12px;
+.instructionRegistry__searchField {
+  display: block;
+  margin-bottom: 14px;
 }
 
-.projectInstructions__status {
-  min-height: 16px;
-  margin: 0;
-  color: var(--text-3);
-  font-size: 12.5px;
-  line-height: 1.5;
-}
-
-.projectInstructions__status[data-tone="error"] {
-  color: var(--danger);
-}
-
-.projectInstructions__editor {
+.instructionRegistry__search,
+.instructionRegistry__title {
   width: 100%;
-  min-height: 110px;
+}
+
+.instructionRegistry__editor {
+  width: 100%;
+  min-height: 170px;
   resize: vertical;
+  font-size: 16px;
 }
 
-.projectInstructions__editor.is-over {
-  border-color: var(--danger);
-}
-
-.projectInstructions__meta {
+.instructionRegistry__detailMetaRow {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 12px;
+  align-items: baseline;
+  margin: 8px 0 12px;
+}
+
+.instructionRegistry__meta {
+  margin: 0;
   color: var(--text-3);
   font-size: 12px;
 }
 
-.projectInstructions__counter.is-over {
-  color: var(--danger);
+.instructionRegistry__dirty {
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
 }
 
-.projectInstructions__dirty {
+.instructionRegistry__detailActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+
+.instructionRegistry__detailActions .instructionRegistry__pending {
+  margin-right: auto;
+}
+
+/* Список: разделы с кнопками сворачивания и по одному ряду на правило. */
+
+.instructionRegistry__sections {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.instructionRegistry__section {
+  min-width: 0;
+}
+
+.instructionRegistry__sectionToggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 4px;
+  background: none;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.instructionRegistry__sectionCount {
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.instructionRegistry__sectionBody {
+  padding-top: 10px;
+}
+
+.instructionRegistry__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+}
+
+.instructionRegistry__row.is-disabled {
+  opacity: 0.6;
+}
+
+.instructionRegistry__rowOpen {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 4px 0;
+  background: none;
+  border: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.instructionRegistry__rowTitle {
+  max-width: 100%;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.instructionRegistry__rowPreview {
+  max-width: 100%;
+  color: var(--text-3);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.instructionRegistry__rowMeta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.instructionRegistry__origin.is-agent {
   color: var(--accent);
   font-weight: 600;
 }
 
-.projectInstructions__list {
+.instructionRegistry__pendingBadge {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.instructionRegistry__switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 48px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-2);
+  cursor: pointer;
+}
+
+.instructionRegistry__switch[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.instructionRegistry__knob {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--text-3);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.instructionRegistry__switch[aria-checked="true"] .instructionRegistry__knob {
+  transform: translateX(20px);
+  background: #fff;
+}
+
+.instructionRegistry__switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.instructionRegistry__addRow {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.instructionRegistry__addInput {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+}
+
+.instructionRegistry__addBtn {
+  min-width: 44px;
+  min-height: 44px;
+  font-size: 18px;
+}
+
+.instructionRegistry__newSection {
+  margin-top: 22px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.instructionRegistry__newSectionRow {
+  display: flex;
+  gap: 8px;
+}
+
+.instructionRegistry__newSectionTitle {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+}
+
+/* Карточки предложений и истории, точечное сравнение «до/после». */
+
+.instructionRegistry__proposalsList,
+.instructionRegistry__historyList {
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
 }
 
-.projectInstructions__empty {
+.instructionRegistry__empty {
   margin: 0;
   color: var(--text-3);
   font-size: 12.5px;
 }
 
-.projectInstructions__card {
+.instructionRegistry__card {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -414,54 +692,54 @@
   min-width: 0;
 }
 
-.projectInstructions__cardHead {
+.instructionRegistry__cardHead {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 10px;
   align-items: baseline;
 }
 
-.projectInstructions__cardMeta {
+.instructionRegistry__cardMeta {
   margin: 0;
   color: var(--text-3);
   font-size: 12px;
 }
 
-.projectInstructions__reason {
+.instructionRegistry__reason {
   margin: 0;
   font-size: 12.5px;
   line-height: 1.5;
 }
 
-.projectInstructions__badge {
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 11px;
+.instructionRegistry__diff {
+  margin-bottom: 4px;
+}
+
+.instructionRegistry__diffLabel {
+  margin: 0 0 6px;
+  font-size: 12.5px;
   font-weight: 600;
 }
 
-/* «До» — действующий агентский текст, «после» — предложение агента. */
-.projectInstructions__compare {
+.instructionRegistry__compare {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   min-width: 0;
 }
 
-.projectInstructions__side {
+.instructionRegistry__side {
   margin: 0;
   min-width: 0;
 }
 
-.projectInstructions__sideLabel {
+.instructionRegistry__sideLabel {
   color: var(--text-3);
   font-size: 11.5px;
   font-weight: 600;
 }
 
-.projectInstructions__pre {
+.instructionRegistry__pre {
   margin: 4px 0 0;
   padding: 8px 10px;
   border: 1px solid var(--line);
@@ -475,57 +753,40 @@
   overflow: auto;
 }
 
-.projectInstructions__texts summary {
+.instructionRegistry__texts summary {
   cursor: pointer;
+  padding: 8px 0;
   color: var(--text-2);
   font-size: 12.5px;
 }
 
-.projectInstructions__texts .projectInstructions__pre {
-  margin-bottom: 8px;
-}
-
-.projectInstructions__cardActions {
+.instructionRegistry__cardActions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-}
-
-.projectInstructions__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  justify-content: flex-end;
-}
-
-.projectInstructions__actions .projectInstructions__reload {
-  margin-right: auto;
 }
 
 @media (max-width: 640px) {
-  .projectInstructions {
-    width: calc(100vw - 16px);
-    max-height: calc(100dvh - 16px);
-    padding: 14px;
+  .instructionRegistry__content {
+    padding: 12px 10px 20px;
   }
 
-  .projectInstructions__form {
-    max-height: calc(100dvh - 44px);
+  .instructionRegistry__header {
+    flex-wrap: wrap;
+    padding: 8px 10px;
   }
 
-  .projectInstructions__compare {
+  .instructionRegistry__compare {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .projectInstructions__actions {
-    justify-content: stretch;
-  }
-
-  .projectInstructions__actions .btn {
+  .instructionRegistry__detailActions .btn,
+  .instructionRegistry__cardActions .btn {
     flex: 1 1 auto;
   }
 
-  .projectInstructions__actions .projectInstructions__reload {
+  .instructionRegistry__detailActions .instructionRegistry__pending {
     margin-right: 0;
+    flex-basis: 100%;
   }
 }

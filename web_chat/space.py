@@ -123,6 +123,9 @@ WORKSPACE_KEY = "workspace"
 CHAT_SPACE_KEY = "chat_space"
 #: What a chat space, and a project's, may be named: a context or project id.
 SPACE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+#: «Раздел не передан» для точечного предложения правила: отличает опущенный
+#: section_id от явного None («Общие») в реестре инструкций проекта.
+_SECTION_UNSET = object()
 #: Where a chat's container mounts its project's space and its user's.
 PROJECT_MOUNT = "/project"
 USER_MOUNT = "/user"
@@ -1015,6 +1018,7 @@ class UserSpace:
         # в metadata его корня) резолвится в None - секция туда не попадает.
         factory.project_instructions_snapshot = self.project_instructions_for_context
         factory.project_instructions_propose = self.propose_project_instructions
+        factory.project_instructions_propose_rule = self.propose_project_rule
         # Protected mode: memory content/payload and agent sessions are written
         # as GRC2 through the space's shared codecs (opt-in; None = legacy).
         if self.encryption is not None:
@@ -1245,6 +1249,35 @@ class UserSpace:
             return None
         return module
 
+    def _instruction_registry_module(self):
+        """Реестр правил проекта (web_chat.instruction_registry), если доступен.
+
+        Ленивый импорт, как у legacy-модуля: реестр зависит от того же
+        хранилища и кодека, поэтому недоступность определяем по нему же.
+        Подменённые в тестах legacy-модули без полного API реестра
+        (apply_action/block_state) реестр не активируют - снимок тогда
+        читается прежним legacy-путём.
+        """
+        try:
+            import web_chat.instruction_registry as registry
+            import web_chat.project_instructions as legacy
+        except Exception:  # noqa: BLE001 - модуль/зависимость недоступны: прежний путь
+            return None
+        try:
+            # Реестр импортирует legacy-имена при своей загрузке; подмена
+            # sys.modules в тестах без полного API реестра не активирует,
+            # а загрузка реестра поверх такой подмены просто падает выше.
+            if not all(
+                hasattr(legacy, name)
+                for name in ("read_state", "apply_action", "propose", "db_path", "is_available")
+            ):
+                return None
+            if not legacy.is_available(self):
+                return None
+        except Exception:  # noqa: BLE001 - доступность не проверить: прежний путь
+            return None
+        return registry
+
     def _is_guest_created_context(self, context_id: Optional[str]) -> bool:
         """Чат создан гостем публичной ссылки проекта, а не владельцем.
 
@@ -1292,12 +1325,35 @@ class UserSpace:
         нет, чат создан гостем (created_by_guest у корня ветки) или чужой
         project_id не находится в сторе - во всех случаях None, и секция
         в промпт не добавляется.
+
+        Источник P0 - опубликованные активные правила реестра: в снимок
+        идут только enabled-правила, сгруппированные по происхождению
+        (тексты правил через "\\n\\n", как в _block_for реестра). Реестр
+        недоступен - прежний legacy read path (read_state) как запасной.
         """
-        module = self._project_instructions_module()
-        if module is None:
-            return None
         project_id = self._project_instructions_project_id(context_id)
         if project_id is None:
+            return None
+        registry = self._instruction_registry_module()
+        if registry is not None:
+            state = registry.read_registry(self, project_id)
+            if isinstance(state, dict):
+                rules = state.get("rules") or []
+
+                def _active_block(origin: str) -> str:
+                    return "\n\n".join(
+                        str(rule.get("content") or "")
+                        for rule in rules
+                        if rule.get("origin") == origin and rule.get("enabled")
+                    )
+
+                return {
+                    "revision": state.get("revision"),
+                    "user_text": _active_block("user"),
+                    "agent_text": _active_block("agent"),
+                }
+        module = self._project_instructions_module()
+        if module is None:
             return None
         state = module.read_state(self, project_id)
         if not isinstance(state, dict):
@@ -1345,6 +1401,63 @@ class UserSpace:
         if proposals and isinstance(proposals[-1], dict) and proposals[-1].get("id"):
             out["proposal_id"] = proposals[-1]["id"]
             out["pending_proposals"] = len(proposals)
+        return out
+
+    def propose_project_rule(
+        self, project_id: str, *, base_revision, operation: str, reason: str, author_agent: str,
+        rule_id: Optional[str] = None, title: Optional[str] = None, content: Optional[str] = None,
+        section_id=_SECTION_UNSET, enabled: Optional[bool] = None, context_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Точечное предложение агента: создать/изменить/архивировать одно правило.
+
+        Как и whole-block путь выше: автор строит хост из контекста запуска,
+        из гостевой ветки предложений нет, в ответ - только статус, ревизия,
+        id предложения и затронутое правило, без текстов ревизий.
+        section_id по умолчанию _SECTION_UNSET (раздел не тронут); явный
+        None или "" означает раздел «Общие».
+        """
+        if self._is_guest_created_context(context_id):
+            raise ProjectUnavailable("Project instructions are not available in a guest chat")
+        registry = self._instruction_registry_module()
+        if registry is None:
+            raise ProjectUnavailable("Project instruction registry is not available in this session")
+        if self.project_store.get(project_id) is None:
+            raise ProjectNotFound("Project not found")
+        author = "agent:" + (str(author_agent).strip() or "engineering")
+        # Id уже висящих предложений - чтобы после вызова найти своё новое,
+        # а не гадать по порядку сортировки полного состояния реестра.
+        try:
+            before_ids = {
+                p.get("id") for p in (registry.read_registry(self, project_id).get("proposals") or [])
+                if isinstance(p, dict)
+            }
+        except Exception:  # noqa: BLE001 - снимок id только для ответа; сам вызов важнее
+            before_ids = set()
+        if section_id is _SECTION_UNSET:
+            registry_section = registry.UNSET
+        elif section_id is None or section_id == "":
+            registry_section = None
+        else:
+            registry_section = str(section_id)
+        result = registry.propose_rule(
+            self, project_id, base_revision=base_revision, operation=operation,
+            rule_id=rule_id, title=title, content=content, section_id=registry_section,
+            enabled=enabled, reason=reason, author=author,
+        )
+        if not isinstance(result, dict):
+            return {"status": "proposed", "operation": operation}
+        out: Dict[str, Any] = {"status": "proposed", "operation": operation}
+        if result.get("revision") is not None:
+            out["revision"] = result["revision"]
+        proposals = [p for p in (result.get("proposals") or []) if isinstance(p, dict)]
+        own = next((p for p in proposals if p.get("id") not in before_ids), None)
+        if own is None and proposals:
+            own = proposals[-1]
+        if own is not None and own.get("id"):
+            out["proposal_id"] = own["id"]
+            out["pending_proposals"] = len(proposals)
+            if own.get("rule_id"):
+                out["rule_id"] = own["rule_id"]
         return out
 
     # -- what goes with a chat or a project ------------------------------------

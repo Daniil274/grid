@@ -179,15 +179,16 @@ export const api = {
   revokeProjectShare: (projectId) =>
     request(`/api/projects/${encodeURIComponent(projectId)}/share`, { method: "DELETE" }),
   /**
-   * Инструкции проекта (ui/project-instructions.js): текст пользователя,
-   * действующий агентский текст, предложения на ревью и история ревизий.
-   * POST туда же: {base_revision, action, user_text?, proposal_id?,
-   * target_revision?}; 409 — ревизия на сервере уже другая.
+   * Реестр инструкций проекта (ui/project-instructions.js): разделы и правила,
+   * предложения агента на ревью и история правила. Ответ:
+   * {revision, archived, sections[], rules[], proposals[], history[]}.
+   * POST туда же: {base_revision, action, rule_id?, section_id?, title?,
+   * content?, enabled?, proposal_id?, history_id?}; 409 — ревизия уже другая.
    */
-  projectInstructions: (projectId) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/instructions`, { cache: "no-store" }),
-  saveProjectInstructions: (projectId, body) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/instructions`, json("POST", body)),
+  instructionRegistry: (projectId) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/instruction-registry`, { cache: "no-store" }),
+  saveInstructionRegistry: (projectId, body) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/instruction-registry`, json("POST", body)),
   /** Attach a chat to a project, or detach it (`null`). */
   setConversationProject: (id, projectId) =>
     request(`/api/chat/conversations/${encodeURIComponent(id)}/project`, json("PUT", { project_id: projectId })),

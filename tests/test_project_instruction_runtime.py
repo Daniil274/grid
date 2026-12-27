@@ -354,7 +354,12 @@ def test_propose_tool_registered_and_has_no_user_text_write():
     assert set(project_tools.TOOL_ISOLATION) == set(project_tools.PROJECT_TOOLS)
     schema = project_tools.project_instructions_propose.params_json_schema
     properties = schema.get("properties", {})
-    assert set(properties) == {"project_id", "base_revision", "content", "reason"}
+    # Точечная форма добавляет только поля одного правила; прямой записи
+    # пользовательского текста и авторства по-прежнему нет.
+    assert set(properties) == {
+        "project_id", "base_revision", "content", "reason",
+        "operation", "rule_id", "title", "section_id", "enabled",
+    }
     assert "user_text" not in properties and "author" not in properties
 
 
@@ -611,3 +616,183 @@ async def test_initial_proposal_on_fresh_project_revision_zero(tmp_path):
     assert space.project_instructions_for_context("ctx-a") == {
         "revision": 0, "user_text": "", "agent_text": ""
     }
+
+
+def _real_registry_space(tmp_path, conversations=None):
+    # Настоящие модули без остатков фейковых подмен соседних тестов: реестр
+    # обязан привязаться к настоящему legacy, иначе снапшот уйдёт в fallback.
+    sys.modules.pop("web_chat.instruction_registry", None)
+    sys.modules.pop("web_chat.project_instructions", None)
+    import web_chat.instruction_registry as registry
+
+    space = _space(
+        conversations or FakeConversations({"ctx-a": {"root": "ctx-a", "project_id": "prj-1"}}),
+        FakeStore(["prj-1"]),
+    )
+    space.layout = None
+    space.encryption = None
+    space.workspace_path = tmp_path / "ws"
+    space.project_instructions_path = str(tmp_path / "project_instructions.sqlite")
+    return registry, space
+
+
+def _owner_action(registry, space, **kwargs):
+    return registry.apply_registry_action(space, "prj-1", **kwargs)
+
+
+def test_snapshot_applies_only_active_registry_rules(tmp_path):
+    # Снимок хода собирается из опубликованных активных правил реестра:
+    # disabled правило владельца и заархивированное агентом в него не попадают.
+    registry, space = _real_registry_space(tmp_path)
+    created = _owner_action(registry, space, action="create_rule", base_revision=0, content=USER_A)
+    user_rule = created["rules"][0]["id"]
+    disabled = _owner_action(registry, space, action="create_rule", base_revision=1, content=USER_B)
+    disabled_rule = next(r["id"] for r in disabled["rules"] if r["id"] != user_rule)
+    state = _owner_action(
+        registry, space, action="update_rule", base_revision=2, rule_id=disabled_rule, enabled=False
+    )
+    assert space.project_instructions_for_context("ctx-a") == {
+        "revision": state["revision"], "user_text": USER_A, "agent_text": ""
+    }
+
+    def _agent_create(revision, content):
+        proposed = registry.propose_rule(
+            space, "prj-1", base_revision=revision, operation="create_rule",
+            content=content, author="agent:engineer", reason="r",
+        )
+        accepted = _owner_action(
+            registry, space, action="accept", base_revision=revision,
+            proposal_id=proposed["proposals"][-1]["id"],
+        )
+        return accepted
+
+    state = _agent_create(3, AGENT_A)
+    state = _agent_create(state["revision"], AGENT_B)
+    archived_rule = next(r["id"] for r in state["rules"] if r["content"] == AGENT_B)
+    proposed = registry.propose_rule(
+        space, "prj-1", base_revision=state["revision"], operation="archive_rule",
+        rule_id=archived_rule, author="agent:engineer", reason="устарело",
+    )
+    state = _owner_action(
+        registry, space, action="accept", base_revision=state["revision"],
+        proposal_id=proposed["proposals"][-1]["id"],
+    )
+    snapshot = space.project_instructions_for_context("ctx-a")
+    assert snapshot == {"revision": state["revision"], "user_text": USER_A, "agent_text": AGENT_A}
+    assert USER_B not in snapshot["user_text"] and AGENT_B not in snapshot["agent_text"]
+
+
+async def test_tool_punctual_create_update_archive_on_real_registry(tmp_path):
+    # Полная цепочка тула над настоящим реестром: предложение -> принятие
+    # владельцем -> снимок следующего хода; stale и гостю - отказы.
+    registry, space = _real_registry_space(tmp_path, FakeConversations({
+        "ctx-a": {"root": "ctx-a", "project_id": "prj-1"},
+        "ctx-guest": {"root": "ctx-guest", "project_id": "prj-1", "created_by_guest": "Гость"},
+    }))
+    factory = SimpleNamespace(
+        project_instructions_propose_rule=space.propose_project_rule,
+        project_instructions_propose=space.propose_project_instructions,
+    )
+
+    def tool_ctx(context_id="ctx-a"):
+        return SimpleNamespace(context=SimpleNamespace(
+            factory=factory, user_id="user-1", agent_id="engineer", context_id=context_id,
+        ))
+
+    def accept(revision, proposal_id):
+        return _owner_action(registry, space, action="accept", base_revision=revision, proposal_id=proposal_id)
+
+    out = await _propose(tool_ctx(), project_id="prj-1", base_revision=0, operation="create_rule",
+                         content=AGENT_A, title="Агентское", reason="старт")
+    assert out["status"] == "proposed" and out["operation"] == "create_rule" and out["revision"] == 0
+    assert out["proposal_id"] and out["rule_id"] and out["pending_proposals"] == 1
+    # Предложение не применено: в снимке хода агентского блока ещё нет.
+    assert space.project_instructions_for_context("ctx-a")["agent_text"] == ""
+    rule_id = out["rule_id"]
+    state = accept(0, out["proposal_id"])
+    assert space.project_instructions_for_context("ctx-a") == {
+        "revision": state["revision"], "user_text": "", "agent_text": AGENT_A
+    }
+
+    out = await _propose(tool_ctx(), project_id="prj-1", base_revision=1, operation="update_rule",
+                         rule_id=rule_id, content=AGENT_B, reason="правка")
+    assert out["status"] == "proposed" and out["rule_id"] == rule_id
+    state = accept(1, out["proposal_id"])
+    snapshot = space.project_instructions_for_context("ctx-a")
+    assert snapshot["agent_text"] == AGENT_B and AGENT_A not in snapshot["agent_text"]
+
+    out = await _propose(tool_ctx(), project_id="prj-1", base_revision=2, operation="archive_rule",
+                         rule_id=rule_id, reason="устарело")
+    assert out["status"] == "proposed" and out["operation"] == "archive_rule"
+    state = accept(2, out["proposal_id"])
+    assert space.project_instructions_for_context("ctx-a") == {
+        "revision": state["revision"], "user_text": "", "agent_text": ""
+    }
+
+    # Устаревшая ревизия и несуществующее правило: отказы, предложений не плодится.
+    stale = await _propose(tool_ctx(), project_id="prj-1", base_revision=1, operation="update_rule",
+                           rule_id=rule_id, content="поздно", reason="r")
+    assert stale["code"] == "conflict" and stale["isError"]
+    ghost = await _propose(tool_ctx(), project_id="prj-1", base_revision=3, operation="archive_rule",
+                           rule_id="rule-ghost", reason="r")
+    assert ghost["code"] == "not_found" and ghost["isError"]
+    assert registry.read_registry(space, "prj-1")["proposals"] == []
+
+    # Гостевой чат: создан владельцем проекта, но маркирован created_by_guest -
+    # ни снимка, ни предложения.
+    assert space.project_instructions_for_context("ctx-guest") is None
+    guest = await _propose(tool_ctx("ctx-guest"), project_id="prj-1", base_revision=3,
+                           operation="create_rule", content=AGENT_A, reason="r")
+    assert guest["code"] == "unavailable" and guest["isError"]
+    assert registry.read_registry(space, "prj-1")["proposals"] == []
+
+
+async def test_tool_punctual_binding_selection_and_validation():
+    calls = []
+
+    def rule_binding(project_id, *, base_revision, operation, reason, author_agent, **kwargs):
+        calls.append({"project_id": project_id, "base_revision": base_revision,
+                      "operation": operation, "reason": reason,
+                      "author_agent": author_agent, **kwargs})
+        return {"status": "proposed", "operation": operation, "revision": base_revision}
+
+    factory = SimpleNamespace(project_instructions_propose_rule=rule_binding)
+    out = await _propose(_tool_ctx(factory), project_id="prj-1", base_revision=4,
+                         operation="update", rule_id="rule-1", title="Новый заголовок", reason="r")
+    assert out["status"] == "proposed"
+    # Алиас нормализован, title-only правка content не тащит, автор - из контекста.
+    assert calls[-1]["operation"] == "update_rule" and calls[-1]["rule_id"] == "rule-1"
+    assert calls[-1]["title"] == "Новый заголовок" and "content" not in calls[-1]
+    assert calls[-1]["author_agent"] == "engineer"
+
+    out = await _propose(_tool_ctx(factory), project_id="prj-1", base_revision=4,
+                         operation="archive", rule_id="rule-1", content="лишний", reason="r")
+    assert calls[-1]["operation"] == "archive_rule" and "content" not in calls[-1]
+
+    before = len(calls)
+    for arguments, code in [
+        ({"operation": "create_rule"}, "invalid"),
+        ({"operation": "update_rule", "content": "x"}, "invalid"),
+        ({"operation": "archive_rule"}, "invalid"),
+        ({"operation": "delete_rule", "rule_id": "rule-1"}, "invalid"),
+        ({"operation": "update_rule", "rule_id": "rule-1"}, "invalid"),
+    ]:
+        out = await _propose(_tool_ctx(factory), project_id="prj-1", base_revision=4, reason="r", **arguments)
+        assert out["code"] == code and out["isError"], arguments
+    assert len(calls) == before
+
+    # Только прежний whole-block binding без operation: точечный вызов недоступен
+    # и в binding не уходит, а прежняя форма без operation работает как раньше.
+    legacy_calls = []
+
+    def legacy_binding(project_id, *, base_revision, content, reason, author_agent):
+        legacy_calls.append(content)
+        return {"status": "proposed", "revision": base_revision}
+
+    legacy_factory = SimpleNamespace(project_instructions_propose=legacy_binding)
+    out = await _propose(_tool_ctx(legacy_factory), project_id="prj-1", base_revision=1,
+                         operation="create_rule", content="NEW", reason="r")
+    assert out["code"] == "unavailable" and legacy_calls == []
+    out = await _propose(_tool_ctx(legacy_factory), project_id="prj-1", base_revision=1,
+                         content="ЦЕЛИКОМ", reason="r")
+    assert out["status"] == "proposed" and legacy_calls == ["ЦЕЛИКОМ"]

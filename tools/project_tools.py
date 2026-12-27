@@ -129,9 +129,17 @@ async def project_add_notes(
     return await asyncio.to_thread(_run, context, add)
 
 
-#: Полная замена агентского блока одним предложением: длиннее не принимаем -
-#: это переписываемый целиком снимок правил, а не дельта и не журнал.
+#: Одно точечное правило или полная замена агентского блока одним
+#: предложением: длиннее не принимаем - это переписываемый снимок, не журнал.
 PROJECT_INSTRUCTIONS_CONTENT_LIMIT = 4000
+_RULE_OPERATIONS = {
+    "create_rule": "create_rule",
+    "create": "create_rule",
+    "update_rule": "update_rule",
+    "update": "update_rule",
+    "archive_rule": "archive_rule",
+    "archive": "archive_rule",
+}
 
 
 def _factory(context: Any):
@@ -155,50 +163,111 @@ def _run_proposal(context: Any, operation) -> str:
 
 @function_tool
 async def project_instructions_propose(
-    context: RunContextWrapper, project_id: str, base_revision: int, content: str, reason: str = ""
+    context: RunContextWrapper, project_id: str, base_revision: int, content: str = "", reason: str = "",
+    operation: str = "", rule_id: str = "", title: str = "", section_id: str = "",
+    enabled: bool | None = None,
 ) -> str:
-    """Предложить владельцу полную замену агентского блока инструкций проекта.
+    """Предложить владельцу точечное изменение инструкций проекта (одно правило).
 
-    content - новый агентский блок целиком (не правка и не добавка), не
-    длиннее 4000 символов; base_revision - ревизия из секции инструкций
-    текущего хода: если владелец успел изменить инструкции, вернётся
-    конфликт, а не перезапись. Это только предложение под подтверждение
-    владельца: сейчас ничего не применяется, и пользовательский текст
-    проекта этот инструмент не пишет и не меняет.
+    operation: create_rule - новое правило (нужен content, section_id -
+    id раздела из секции инструкций хода, пустой = «Общие»); update_rule -
+    правка одного правила по rule_id (content/title/section_id/enabled -
+    что передано, то и меняется); archive_rule - предложение убрать одно
+    правило по rule_id в архив. Без operation - прежняя совместимая форма:
+    content это новый агентский блок целиком, не длиннее 4000 символов.
+    base_revision - ревизия из секции инструкций текущего хода: если
+    владелец успел изменить инструкции, вернётся конфликт, а не перезапись.
+    Это только предложение под подтверждение владельца: сейчас ничего не
+    применяется, и пользовательский текст проекта инструмент не пишет.
     """
-    if len(content or "") > PROJECT_INSTRUCTIONS_CONTENT_LIMIT:
-        return _failure("invalid", "Project instructions content exceeds 4000 characters")
     if not str(project_id).strip():
         return _failure("invalid", "project_id is required")
+    if isinstance(base_revision, bool) or not isinstance(base_revision, int) or base_revision < 0:
+        return _failure("invalid", "base_revision must be a non-negative integer revision")
+    normalized = _RULE_OPERATIONS.get(str(operation or "").strip())
+    if operation and not normalized:
+        return _failure("invalid", "operation must be create_rule, update_rule or archive_rule")
+    clean_content = content or ""
+    clean_title = str(title or "").strip()
+    clean_section = str(section_id or "").strip()
+    clean_rule = str(rule_id or "").strip()
+    if len(clean_content) > PROJECT_INSTRUCTIONS_CONTENT_LIMIT:
+        return _failure("invalid", "Project instructions content exceeds 4000 characters")
+    if normalized == "create_rule" and not clean_content.strip():
+        return _failure("invalid", "content is required to create a rule")
+    if normalized == "update_rule":
+        if not clean_rule:
+            return _failure("invalid", "rule_id is required to update a rule")
+        if not clean_content and not clean_title and not clean_section and enabled is None:
+            return _failure("invalid", "nothing to update: pass content, title, section_id or enabled")
+    if normalized == "archive_rule" and not clean_rule:
+        return _failure("invalid", "rule_id is required to archive a rule")
+    if not normalized and not clean_content.strip():
+        return _failure("invalid", "content is required for a whole-block proposal")
 
-    def propose(factory):
-        binding = getattr(factory, "project_instructions_propose", None)
-        if not callable(binding):
-            raise ProjectUnavailable("Project instructions are not available in this session")
-        # Автор - из доверенного контекста запуска хоста, не из аргументов
-        # модели: модель не может подписать предложение чужим именем.
-        run_ctx = getattr(context, "context", None)
-        author_agent = getattr(run_ctx, "agent_id", None) or getattr(run_ctx, "agent_key", None) or "engineering"
-        kwargs: dict[str, Any] = {
-            "base_revision": base_revision, "content": content,
-            "reason": reason, "author_agent": str(author_agent),
-        }
+    def _parameters(binding):
+        try:
+            return inspect.signature(binding).parameters
+        except (TypeError, ValueError):
+            return {}
+
+    def _with_context(kwargs, run_ctx):
         # Хост может знать контекст хода и по нему отличать гостевую ветку
         # (web_chat.space отклоняет предложение из чата, созданного гостем);
         # привязки без этого параметра зовём по-прежнему.
-        try:
-            parameters = inspect.signature(binding).parameters
-        except (TypeError, ValueError):
-            parameters = {}
+        parameters = _parameters(kwargs.pop("_binding"))
         if "context_id" in parameters or any(
             parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
         ):
             kwargs["context_id"] = getattr(run_ctx, "context_id", None)
-        result = binding(str(project_id), **kwargs)
+        return kwargs
+
+    def propose(factory):
+        # Автор - из доверенного контекста запуска хоста, не из аргументов
+        # модели: модель не может подписать предложение чужим именем.
+        run_ctx = getattr(context, "context", None)
+        author_agent = getattr(run_ctx, "agent_id", None) or getattr(run_ctx, "agent_key", None) or "engineering"
+        author = str(author_agent)
+        if normalized:
+            # Точечное предложение одного правила: предпочтителен специальный
+            # binding хоста; прежний whole-block binding зовём так только
+            # если он сам принимает operation.
+            binding = getattr(factory, "project_instructions_propose_rule", None)
+            if not callable(binding):
+                legacy = getattr(factory, "project_instructions_propose", None)
+                if callable(legacy) and "operation" in _parameters(legacy):
+                    binding = legacy
+                else:
+                    raise ProjectUnavailable("Project instructions are not available in this session")
+            kwargs: dict[str, Any] = {
+                "_binding": binding,
+                "base_revision": base_revision, "operation": normalized,
+                "reason": reason, "author_agent": author,
+            }
+            if normalized in ("update_rule", "archive_rule"):
+                kwargs["rule_id"] = clean_rule
+            if normalized != "archive_rule" and clean_content:
+                kwargs["content"] = clean_content
+            if clean_title:
+                kwargs["title"] = clean_title
+            if clean_section:
+                kwargs["section_id"] = clean_section
+            if enabled is not None:
+                kwargs["enabled"] = bool(enabled)
+            result = binding(str(project_id), **_with_context(kwargs, run_ctx))
+            return result if isinstance(result, dict) else {"result": str(result)}
+        binding = getattr(factory, "project_instructions_propose", None)
+        if not callable(binding):
+            raise ProjectUnavailable("Project instructions are not available in this session")
+        kwargs = {
+            "_binding": binding,
+            "base_revision": base_revision, "content": clean_content,
+            "reason": reason, "author_agent": author,
+        }
+        result = binding(str(project_id), **_with_context(kwargs, run_ctx))
         return result if isinstance(result, dict) else {"result": str(result)}
 
     return await asyncio.to_thread(_run_proposal, context, propose)
-
 
 PROJECT_TOOLS = {
     "project_list": project_list,
