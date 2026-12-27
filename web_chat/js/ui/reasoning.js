@@ -39,6 +39,124 @@ const usageText = (tokensIn, tokensOut) => {
   return parts.join(" ");
 };
 
+/**
+ * Видимый текст состояния usage. У каждой строки есть текст, а не пустота:
+ * known — числа (честный ноль виден как ``↑0 ↓0``), unknown — что показаний нет,
+ * none — вызова модели за строкой не было. Частичный итог помечается ``+``.
+ */
+function stateUsageText({ tokensIn = 0, tokensOut = 0, state = "none", missing = 0 } = {}) {
+  const numbers = usageText(tokensIn, tokensOut);
+  if (numbers) return missing > 0 ? `${numbers} +` : numbers;
+  if (state === "known") return "↑0 ↓0";
+  if (state === "unknown" || missing > 0) return "usage unavailable";
+  return "no model call";
+}
+
+/** Состояние строки по её полям; старые trace без ``usage_state`` выводим из цифр/id. */
+function ownUsageState(step) {
+  if (step.startup) return "none";
+  if (step.usage_state) return step.usage_state;
+  if ((step.tokens_in || 0) > 0 || (step.tokens_out || 0) > 0) return "known";
+  return step.generation_id ? "unknown" : "none";
+}
+
+/**
+ * Текст usage одной строки. Контейнер с серверным ``subtree_*`` разделяет две
+ * величины: породившая генерация (свои токены строки) и расход внутри блока
+ * (поддерево минус своя) — делегат виден отдельно, а не слит в один итог.
+ * Обычная строка показывает только свою генерацию в своём состоянии.
+ */
+function rowUsageText(step) {
+  if (step.subtree_tokens_in == null && step.subtree_tokens_out == null) {
+    const state = ownUsageState(step);
+    return stateUsageText({
+      tokensIn: step.tokens_in || 0,
+      tokensOut: step.tokens_out || 0,
+      state,
+      missing: (step.tokens_missing || 0) + (state === "unknown" ? 1 : 0),
+    });
+  }
+  const ownIn = step.tokens_in || 0;
+  const ownOut = step.tokens_out || 0;
+  const delegateIn = Math.max((step.subtree_tokens_in || 0) - ownIn, 0);
+  const delegateOut = Math.max((step.subtree_tokens_out || 0) - ownOut, 0);
+  const ownState = ownUsageState(step);
+  const ownMissing = ownState === "unknown" ? 1 : 0;
+  const delegateMissing = Math.max((step.subtree_missing || 0) - ownMissing, 0);
+  let text = stateUsageText({ tokensIn: ownIn, tokensOut: ownOut, state: ownState, missing: 0 });
+  // Поддерево prepare — не делегирование, а вложенные вызовы; слово выбираем по виду.
+  const insideLabel = step.kind === "prepare" ? "inside" : "delegate";
+  if (step.delegate_generations != null) {
+    // Серверные поля потомков точнее деривации из subtree: виден и нулевой
+    // известный расход делегата, а не только ненулевой/неизвестный.
+    if (step.delegate_generations > 0) {
+      const dIn = step.delegate_tokens_in || 0;
+      const dOut = step.delegate_tokens_out || 0;
+      const dMissing = step.delegate_missing || 0;
+      if (dIn || dOut) {
+        text += ` · ${insideLabel} ${usageText(dIn, dOut)}${dMissing > 0 ? " +" : ""}`;
+      } else if (dMissing > 0) {
+        text += ` · ${insideLabel} usage unavailable`;
+      } else {
+        text += ` · ${insideLabel} ↑0 ↓0`;
+      }
+    }
+    return text;
+  }
+  if (delegateIn || delegateOut) {
+    text += ` · ${insideLabel} ${usageText(delegateIn, delegateOut)}${delegateMissing > 0 ? " +" : ""}`;
+  } else if (delegateMissing > 0) {
+    text += ` · ${insideLabel} usage unavailable`;
+  }
+  return text;
+}
+
+/**
+ * Итог по distinct генерациям шагов — единственно корректная сумма по строкам.
+ * Токены шага — shared-копия его генерации: reasoning и все tool-вызовы одного
+ * ответа несут одни цифры, и сумма по строкам умножила бы генерацию на число
+ * строк. Поэтому: по gid берём max (стрим может показать меньшее чтение раньше),
+ * gid без единого known-шага — unknown (missing), startup/шаги без модели
+ * пропускаем. Legacy-шаг без gid (старые trace) — отдельное слагаемое: его
+ * идентичность уже не восстановить, честно считаем строку как есть.
+ */
+export function distinctGenerationUsage(steps) {
+  const byGeneration = new Map();
+  let tokensIn = 0;
+  let tokensOut = 0;
+  let missing = 0;
+  for (const step of steps || []) {
+    if (!step || step.startup) continue;
+    const gid = step.generation_id;
+    const stepIn = step.tokens_in || 0;
+    const stepOut = step.tokens_out || 0;
+    if (gid) {
+      const known = step.usage_state === "known" || stepIn > 0 || stepOut > 0;
+      const entry = byGeneration.get(gid) || { tokensIn: 0, tokensOut: 0, known: false };
+      entry.tokensIn = Math.max(entry.tokensIn, stepIn);
+      entry.tokensOut = Math.max(entry.tokensOut, stepOut);
+      entry.known = entry.known || known;
+      byGeneration.set(gid, entry);
+    } else {
+      tokensIn += stepIn;
+      tokensOut += stepOut;
+      if (step.usage_state === "unknown") missing += 1;
+    }
+  }
+  let generationsKnown = 0;
+  for (const entry of byGeneration.values()) {
+    if (entry.known) {
+      tokensIn += entry.tokensIn;
+      tokensOut += entry.tokensOut;
+      generationsKnown += 1;
+    } else {
+      missing += 1;
+    }
+  }
+  // generationsKnown отличает «usage известен и равен нулю» от «usage нет».
+  return { tokensIn, tokensOut, tokensMissing: missing, generationsKnown };
+}
+
 /** Steps whose body is prose the reader should see without clicking. */
 const INLINE_BODY_KINDS = new Set(["reasoning", "message"]);
 const MAX_VISIBLE_REFS = 6;
@@ -192,7 +310,7 @@ function stepHead(step, { rollup = false } = {}) {
 
 /** The tokens a step's model responses spent, when it spent any. */
 function applyUsage(usage, next) {
-  usage.textContent = usageText(next.tokens_in, next.tokens_out);
+  usage.textContent = rowUsageText(next);
 }
 
 function applyPolicy(policy, next) {
@@ -381,7 +499,7 @@ function createStepRow(step, load = null) {
     timing.textContent = next.duration_ms == null ? "" : duration(next.duration_ms);
     if (fold) {
       fold.label.textContent = outcomeText(next);
-      fold.time.textContent = usageText(next.tokens_in, next.tokens_out);
+      fold.time.textContent = rowUsageText(next);
     }
     replace(refs, refsRow(next.refs));
     latest = next;
@@ -421,10 +539,13 @@ function createStepRow(step, load = null) {
 function createMessageRow(step) {
   const glyph = h("span.step__icon", {}, icon(ICONS.message, { size: 12 }));
   const text = h("span.step__messageText");
+  // Промежуточное сообщение — строка того же ответа: его shared-токены видны
+  // здесь так же, как на reasoning/tool-строках этой генерации.
+  const usage = h("span.step__usage");
   const root = h(
     "li.step.step--message",
     { dataset: { kind: "message", status: step.status || "done" } },
-    h("div.step__message", {}, glyph, text),
+    h("div.step__message", {}, glyph, text, usage),
   );
   let latest = step;
   /** What the line says: the message's own words, its summary when it has none. */
@@ -432,6 +553,7 @@ function createMessageRow(step) {
   const update = (next) => {
     latest = next;
     root.dataset.status = next.status || "done";
+    applyUsage(usage, next);
     write(text, line(next));
     // The full sentence stays reachable when the ellipsis cuts it.
     if (text.title !== line(next)) text.title = line(next);
@@ -631,7 +753,8 @@ function createAgentRow(step, turnStart, load = null) {
     const count = timeline.size ? ` · ${plural(timeline.size, "step")}` : "";
     const verb = current.status === "error" ? "Failed after" : "Worked for";
     foldLabel.textContent = current.duration_ms == null ? plural(timeline.size, "step") : `${verb} ${duration(current.duration_ms)}${count}`;
-    foldTime.textContent = usageText(current.tokens_in, current.tokens_out);
+    // Settled fold: контейнер показывает subtree-итог с детьми, не только вызов.
+    foldTime.textContent = rowUsageText(current);
   };
 
   /** The strip of marks and the flag a closed block wears; only a change touches the DOM. */
@@ -817,7 +940,16 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     write(headline, totalMs == null ? plural(count, "step") : `Worked for ${duration(totalMs)}`);
     const trailing = [];
     if (totalMs != null) trailing.push(`· ${plural(count, "step")}`);
-    if (totalUsage) trailing.push(`· ${usageText(totalUsage.tokensIn, totalUsage.tokensOut)}`);
+    if (totalUsage) {
+      const text = usageText(totalUsage.tokensIn, totalUsage.tokensOut);
+      // Partial итог: известные генерации посчитаны, unknown только помечены плюсом.
+      if (text) trailing.push(`· ${text}${totalUsage.tokensMissing > 0 ? " +" : ""}`);
+      else if (totalUsage.generationsKnown > 0) {
+        // Честный ноль: usage известен, но все генерации нулевые — пустой
+        // headline выглядел бы как «usage нет».
+        trailing.push(`· ↑0 ↓0${totalUsage.tokensMissing > 0 ? " +" : ""}`);
+      } else if (totalUsage.tokensMissing > 0) trailing.push("· usage unavailable");
+    }
     write(timer, trailing.join(" "));
   };
 
@@ -984,6 +1116,7 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       ? Infinity
       : (Number(step.at_ms) || 0) + (Number(step.duration_ms) || 0))));
     const { tokensIn, tokensOut } = runUsage(calls);
+    const distinct = distinctGenerationUsage(calls);
     return {
       id: open.id,
       kind: "agent",
@@ -999,6 +1132,14 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       parent_id: open.parentId,
       tokens_in: tokensIn,
       tokens_out: tokensOut,
+      // Состояние запуска как у обычной строки: startup-батч — none,
+      // запуск с одними unknown-генерациями — unknown, с нулями — known.
+      usage_state: open.startup
+        ? "none"
+        : distinct.tokensMissing > 0 && !distinct.tokensIn && !distinct.tokensOut
+          ? "unknown"
+          : "known",
+      tokens_missing: distinct.tokensMissing,
     };
   };
 
@@ -1400,7 +1541,9 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
         ? (startedAt == null ? null : Date.now() - startedAt)
         : durationMs;
       // The server's own count of the turn's tokens, when it said them.
-      if (usage && (usage.tokensIn || usage.tokensOut)) totalUsage = usage;
+      // Частичный итог с одними unknown тоже usage: headline покажет недоступность.
+      if (usage && (usage.tokensIn || usage.tokensOut || usage.tokensMissing)) totalUsage = usage;
+      else if (usage && usage.generationsKnown > 0) totalUsage = usage;
       root.dataset.state = "idle";
       root.hidden = index.size === 0;
       for (const { row } of index.values()) row.settle();
@@ -1412,7 +1555,7 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
      * Render a stored trace from a reloaded conversation, collapsed.
      * `loadStep(id)` fetches the whole record of a step stored as ``lazy``.
      */
-    hydrate(steps, { loadStep = null, durationMs = null } = {}) {
+    hydrate(steps, { loadStep = null, durationMs = null, tokensIn = null, tokensOut = null, tokensMissing = null, generationsKnown = null } = {}) {
       stepLoader = loadStep;
       // A stored answer's plan starts folded; the transcript opens the newest.
       plan.setCollapsed(true);
@@ -1421,18 +1564,24 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       // The plan is a step of the trace like any other: it is upserted (into
       // its card) so that it still parts the runs around it, as it does live.
       for (const step of steps) this.upsert(step);
-      // The last step listed may be a short one inside a block that ran on.
-      // A block's children are counted inside it, not beside it.
-      const ids = new Set(steps.map((step) => step.id));
-      const outermost = steps.filter((step) => step.kind !== "plan" && (!step.parent_id || !ids.has(step.parent_id)));
-      const spent = (key) => outermost.reduce((total, step) => total + (Number(step[key]) || 0), 0);
+      // Итог сохранённого хода: сначала серверный total из metadata сообщения
+      // (сумма recorder по distinct генерациям при persist). Его нет у старых
+      // trace — тогда distinct-сумма по всем шагам: shared-копии одной
+      // генерации на reasoning/tool/message строках не складываются повторно,
+      // а вложенные генерации субагентов не теряются за outermost-фильтром.
+      const computed = distinctGenerationUsage(steps);
+      const usage = tokensIn == null && tokensOut == null
+        ? computed
+        : {
+            tokensIn: tokensIn || 0,
+            tokensOut: tokensOut || 0,
+            tokensMissing: tokensMissing || 0,
+            generationsKnown: generationsKnown || 0,
+          };
       // Only the stored turn's own duration is a total: summing step intervals
       // is wrong (parallel calls overlap), and without a total the time stays
       // unknown - the headline then counts steps instead of inventing it.
-      this.finish(durationMs, true, {
-        tokensIn: spent("tokens_in"),
-        tokensOut: spent("tokens_out"),
-      });
+      this.finish(durationMs, true, usage);
       setExpanded(false);
     },
   };

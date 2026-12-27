@@ -14,7 +14,8 @@
 
 import { h } from "../lib/dom.js";
 import { renderMarkdown } from "../lib/markdown.js";
-import { createReasoningPanel } from "./reasoning.js";
+import { createReasoningPanel, distinctGenerationUsage } from "./reasoning.js";
+import { tokens as tokenCount } from "../lib/format.js";
 import { knownEventAuthor, paintAuthorBadge, resolveAuthor } from "./author.js";
 
 /** The kinds a person may read. A report is internal by contract. */
@@ -52,6 +53,25 @@ function statusText(step) {
 }
 
 /** The public communication a top-level step represents, or null when silent. */
+/** Текст usage промежуточного сообщения вне панели; пусто без показаний. */
+function messageUsageText(event) {
+  if (!event) return "";
+  if (event.tokens_in || event.tokens_out) {
+    return `↑${tokenCount(event.tokens_in || 0)} ↓${tokenCount(event.tokens_out || 0)}`;
+  }
+  // Состояние видно и без чисел: known-zero — честный ноль своей генерации,
+  // unknown — показаний нет, none — модель за сообщением не вызывалась.
+  // Typed-событие без шага полей не несёт: его строка потом обновится шагом.
+  if (event.usage_state === "known") return "↑0 ↓0";
+  if (event.usage_state === "unknown" || event.generation_id) return "usage unavailable";
+  if (event.usage_state === "none") return "no model call";
+  return "";
+}
+
+const paintMessageUsage = (block, event) => {
+  if (block.usage) block.usage.textContent = messageUsageText(event);
+};
+
 export function eventFromStep(step) {
   if (!step || typeof step !== "object") return null;
   if (step.parent_id) return null;
@@ -62,6 +82,16 @@ export function eventFromStep(step) {
     author: "",
     at_ms: step.at_ms ?? 0,
     visibility: "public",
+    // Токены генерации-производителя: outside-блок промежуточного сообщения
+    // показывает их так же, как строка внутри панели; без модели полей нет.
+    ...(step.tokens_in || step.tokens_out || step.generation_id || step.usage_state
+      ? {
+          tokens_in: step.tokens_in || 0,
+          tokens_out: step.tokens_out || 0,
+          generation_id: step.generation_id || null,
+          usage_state: step.usage_state || null,
+        }
+      : {}),
   };
   if (kind === "message") {
     const content = String(step.body ?? "") || String(step.subtitle ?? "");
@@ -111,6 +141,15 @@ function stepFromStatus(event) {
     tone: "neutral",
     policy: null,
     parent_id: event.parent_id ?? null,
+    // Event-only строка наследует токены события, если оно их несло (шаг-предок).
+    ...(event.tokens_in || event.tokens_out || event.generation_id || event.usage_state
+      ? {
+          tokens_in: event.tokens_in || 0,
+          tokens_out: event.tokens_out || 0,
+          generation_id: event.generation_id || null,
+          usage_state: event.usage_state || null,
+        }
+      : {}),
   };
 }
 
@@ -193,16 +232,14 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     el.hidden = !active && blocks.size === 0 && !hasWork;
   };
 
-  /** Tokens of the segment's outermost rows; children stay inside their block. */
-  const segmentUsage = (entry) => {
-    const steps = [...entry.steps.values()];
-    const ids = new Set(steps.map((step) => step.id));
-    const outermost = steps.filter((step) => !step.parent_id || !ids.has(step.parent_id));
-    return {
-      tokensIn: outermost.reduce((total, step) => total + (Number(step.tokens_in) || 0), 0),
-      tokensOut: outermost.reduce((total, step) => total + (Number(step.tokens_out) || 0), 0),
-    };
-  };
+  /**
+   * Tokens of the segment by distinct generations — never a sum over rows.
+   *
+   * Токены строки — shared-копия её генерации, поэтому reasoning и tool-вызовы
+   * одного ответа не складываются повторно; вложенные генерации субагентов
+   * входят один раз по gid, а не теряются за outermost-фильтром.
+   */
+  const segmentUsage = (entry) => distinctGenerationUsage([...entry.steps.values()]);
 
   /**
    * Close exactly the segment before a message, or the last one at turn end.
@@ -735,6 +772,8 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
         known.text.innerHTML = renderMarkdown(content);
       }
       known.complete ||= Boolean(event._complete);
+      // Typed-событие пришло раньше шага: токены подъезжают следом, с шагом.
+      paintMessageUsage(known, event);
       if (effectiveOwn && (known.author !== effectiveOwn.name || known.ownKey !== effectiveOwn.key)) {
         known.own = effectiveOwn.name;
         known.ownKey = effectiveOwn.key;
@@ -806,8 +845,10 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     const authorNode = h("span.msg__activityAuthor", !event.parent_id ? { dataset: { mainAgent: "true" } } : {});
     paintAuthorBadge(authorNode, shown.name, shown.key);
     const text = h("div.msg__activityText", { html: renderMarkdown(content) });
-    const node = h("div.msg__activityMessage", { dataset: { kind: "message" } }, authorNode, text);
-    const block = { el: node, text, authorNode, content, author: shown.name, own, ownKey: effectiveOwn ? effectiveOwn.key : "", fallbackOk, complete: Boolean(event._complete), at: routeAt, seq: seqOf(event.step_id), parentId: event.parent_id ?? null, batchResolved: batchRooted };
+    const usage = h("span.step__usage.msg__activityUsage");
+    const node = h("div.msg__activityMessage", { dataset: { kind: "message" } }, authorNode, text, usage);
+    const block = { el: node, text, usage, authorNode, content, author: shown.name, own, ownKey: effectiveOwn ? effectiveOwn.key : "", fallbackOk, complete: Boolean(event._complete), at: routeAt, seq: seqOf(event.step_id), parentId: event.parent_id ?? null, batchResolved: batchRooted };
+    paintMessageUsage(block, event);
     blocks.set(key, block);
     blockEls.set(node, block);
     // In segmented mode a stamped message takes its chronological place
@@ -861,7 +902,14 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     if (showChildMessagesOutside && step.kind === "message" && step.parent_id && publicChildSteps.has(id)) {
       const stored = publicChildEvents.get(id);
       const content = String(step.body ?? "") || String(step.subtitle ?? "") || String(stored?.content ?? "");
-      return addMessage({ ...stored, kind: "message", step_id: id, parent_id: step.parent_id, at_ms: step.at_ms ?? stored?.at_ms, content, _complete: true }, { atKnown: true });
+      return addMessage({
+        ...stored, kind: "message", step_id: id, parent_id: step.parent_id,
+        at_ms: step.at_ms ?? stored?.at_ms, content, _complete: true,
+        // Outside-реплика дочернего сообщения показывает токены его генерации.
+        ...(step.tokens_in || step.tokens_out || step.generation_id || step.usage_state
+          ? { tokens_in: step.tokens_in || 0, tokens_out: step.tokens_out || 0, generation_id: step.generation_id || null, usage_state: step.usage_state || null }
+          : {}),
+      }, { atKnown: true });
     }
     if (step.kind === "message" && !step.parent_id) {
       const event = eventFromStep(step);
@@ -1088,9 +1136,29 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     finish(durationMs, autoCollapse = true, usage = null) {
       // The server reports the whole turn. Each segment ends at its own next
       // boundary; this total closes the last one, and only a single panel
-      // keeps the turn's tokens.
+      // keeps the turn's tokens as-is.
       const single = executions.length === 1;
-      closeExecution({ durationMs, autoCollapse, usage: single ? usage : null });
+      let lastUsage = single ? usage : null;
+      if (usage && !single && currentExecution) {
+        // Неатрибутированный остаток серверного итога: генерации, у которых нет
+        // строки ни в одном сегменте (финальный ответ без reasoning-шага),
+        // относятся к последнему сегменту — он заканчивается вместе с ходом.
+        const attributed = distinctGenerationUsage([...modelSteps.values()]);
+        const residualIn = Math.max((usage.tokensIn || 0) - attributed.tokensIn, 0);
+        const residualOut = Math.max((usage.tokensOut || 0) - attributed.tokensOut, 0);
+        const residualMissing = Math.max((usage.tokensMissing || 0) - attributed.tokensMissing, 0);
+        const residualKnown = Math.max((usage.generationsKnown || 0) - (attributed.generationsKnown || 0), 0);
+        if (residualIn || residualOut || residualMissing || residualKnown) {
+          const own = segmentUsage(currentExecution);
+          lastUsage = {
+            tokensIn: own.tokensIn + residualIn,
+            tokensOut: own.tokensOut + residualOut,
+            tokensMissing: own.tokensMissing + residualMissing,
+            generationsKnown: (own.generationsKnown || 0) + residualKnown,
+          };
+        }
+      }
+      closeExecution({ durationMs, autoCollapse, usage: lastUsage });
       // Segments created historical (inserted before already-drawn later
       // work) were never current, so closing the current one misses them:
       // settle each at its own interval instead of leaving its clock running.

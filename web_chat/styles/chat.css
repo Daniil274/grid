@@ -649,6 +649,21 @@
 
 /* The turn's ending context size, beside the actions: a quiet number, not a
    button, and only when the turn reported one. */
+/* Счётчик финальной генерации ответа: та же тихая строка, что у контекста,
+   но величина другая — числа именно последнего ответа главного агента. */
+.msg__finalTokens {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 6px;
+  order: -1;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+}
+
 .msg__contextTokens {
   display: inline-flex;
   align-items: center;
@@ -2170,6 +2185,9 @@
 .msg__activityExecution { min-width: 0; }
 .msg__activityExecution .reasoning { margin-bottom: 0; }
 .msg__activityMessage { overflow-wrap: anywhere; }
+/* Токены генерации промежуточного сообщения под его текстом: та же величина,
+   что на строке внутри панели, но вне её (segmented-режим). */
+.msg__activityMessage .msg__activityUsage { display: block; margin: 2px 0 0; }
 .msg__activityAuthor {
   display: inline-flex; align-items: center; margin-bottom: 3px;
   padding: 1px 8px; border-radius: 999px;

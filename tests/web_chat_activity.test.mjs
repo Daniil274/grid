@@ -297,8 +297,10 @@ test("each live segment reports its own usage, not the whole turn's", () => {
 
   const timers = view.el.findAll("reasoning__timer").map((node) => node.textContent);
   assert.match(timers[0], /↑2.*↓1/);
-  assert.match(timers[1], /↑3.*↓4/);
-  assert.equal(timers.some((text) => text.includes("↑100")), false);
+  // Остаток серверного итога — генерации без своей строки (финальный ответ):
+  // он относится к последнему сегменту, ход заканчивается вместе с ним.
+  assert.match(timers[1], /↑98.*↓99/);
+  assert.equal(timers[0].includes("↑100"), false);
 });
 
 test("one-block mode puts public messages in the full reasoning timeline", () => {
@@ -1294,4 +1296,42 @@ test("a main status event ahead of its step frame opens the segment after batch 
     assert.ok(!stepTitles(executions[0]).includes("main-1"));
     assert.deepEqual(stepTitles(executions[1]), ["main-1", "main-2"]);
   }
+});
+
+test("a segment counts a shared generation once, children included", () => {
+  // Reasoning и два вызова одного ответа — одна генерация: segmented headline
+  // не умножает её на число строк, а генерацию субагента внутри не теряет.
+  const view = createView();
+  view.start();
+  view.upsert(step("s1", { kind: "reasoning", title: "Thinking", generation_id: "g1", usage_state: "known", tokens_in: 1200, tokens_out: 150 }));
+  view.upsert(step("s2", { title: "read_file", generation_id: "g1", usage_state: "known", tokens_in: 1200, tokens_out: 150 }));
+  view.upsert(step("a1", { kind: "agent", title: "coder", generation_id: "g1", usage_state: "known", tokens_in: 1200, tokens_out: 150 }));
+  view.upsert(step("s3", { title: "bash_tool", parent_id: "a1", generation_id: "g2", usage_state: "known", tokens_in: 40, tokens_out: 9 }));
+  view.finish(90_000);
+
+  const timers = view.el.findAll("reasoning__timer").map((node) => node.textContent);
+  assert.match(timers[0], /↑1\.2k ↓159/);
+});
+
+test("an intermediate message outside the panel carries its tokens", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("s1", { kind: "reasoning", title: "Thinking", generation_id: "g1", usage_state: "known", tokens_in: 1200, tokens_out: 150 }));
+  view.upsert(step("m1", { kind: "message", body: "Stage one is done.", generation_id: "g1", usage_state: "known", tokens_in: 1200, tokens_out: 150 }));
+
+  const caption = view.el.find("msg__activityUsage");
+  assert.equal(caption.textContent, "↑1.2k ↓150");
+});
+
+test("an outside message shows each usage state, not only numbers", () => {
+  const captionFor = (fields) => {
+    const view = createView();
+    view.start();
+    view.upsert(step("m1", { kind: "message", body: "Stage done.", ...fields }));
+    return view.el.find("msg__activityUsage").textContent;
+  };
+
+  assert.equal(captionFor({ generation_id: "g1", usage_state: "known", tokens_in: 0, tokens_out: 0 }), "↑0 ↓0");
+  assert.equal(captionFor({ generation_id: "g1", usage_state: "unknown", tokens_in: 0, tokens_out: 0 }), "usage unavailable");
+  assert.equal(captionFor({ usage_state: "none" }), "no model call");
 });

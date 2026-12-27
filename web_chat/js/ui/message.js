@@ -8,7 +8,7 @@
 
 import { $$, h, icon, onFrame } from "../lib/dom.js";
 import { splitFiles, withFiles, withoutPreviews } from "../lib/files.js";
-import { clock, duration } from "../lib/format.js";
+import { clock, duration, tokens as tokenCount } from "../lib/format.js";
 import { decorateDiagrams } from "../lib/diagrams.js";
 import { renderMarkdown, renderMarkdownBlocks } from "../lib/markdown.js";
 import { decorateMath } from "../lib/math.js";
@@ -183,6 +183,13 @@ function contextSize(tokens) {
  *   events the server stored with the message (`message.events`)
  * @param {?number} [options.contextTokens] assistant messages only: the prompt
  *   size of the turn's last model call, shown beside the actions
+ * @param {?number} [options.finalTokensIn] assistant messages only: prompt
+ *   tokens of the final answer's own generation (not the turn total, not the
+ *   context size), shown beside the actions when the server reported it
+ * @param {?number} [options.finalTokensOut] assistant messages only: completion
+ *   tokens of that same final generation
+ * @param {?string} [options.finalUsageState] assistant messages only: ``known``
+ *   (a reported zero included), ``unknown`` (no usage reported) or ``none``
  * @param {?{key: string, from: ?string}} [options.answerModel] assistant messages
  *   only: the model that answered the turn as the server stored it with the
  *   answer (`message.answer_model`), the chip the live "model" frames showed
@@ -200,6 +207,7 @@ export function createMessage({
   onRetry, onContinueInNewChat, onRestore, kind = null, compaction = null, context = null, images = [], messageId = null, versions = null,
   checkpoint = null, events = [], executionMode = "segmented", onExecutionModeToggle = null,
   ui = [], origin = null, onUiSave = null, onUiSubmit = null, contextTokens = null, readOnly = false,
+  finalTokensIn = null, finalTokensOut = null, finalUsageState = null,
   answerModel = null, modelSelection = null, durationMs = null, childMessagesOutside = true, onChildMessagesOutsideToggle = null,
 }) {
   if (kind === "continuation") return createContinuationMarker({ timestamp });
@@ -363,6 +371,15 @@ export function createMessage({
       })
     : null;
 
+  // Счётчик именно финальной генерации ответа — не итог хода и не размер
+  // контекста выше: у реплики своя генерация, и у неё свои числа/состояние.
+  const finalTokensNode = isAssistant
+    ? h("span.msg__finalTokens", {
+        hidden: true,
+        title: "Tokens of the final response",
+      })
+    : null;
+
   const actions = h(
     "div.msg__actions",
     {},
@@ -386,6 +403,7 @@ export function createMessage({
       )
       : null,
     contextTokensNode,
+    finalTokensNode,
   );
 
   /** Show the current context size; nothing at all when it is unknown. */
@@ -400,6 +418,28 @@ export function createMessage({
       : "Context tokens after this message";
   }
   setContextTokens(contextTokens);
+
+  /**
+   * Счётчик финальной генерации: known — числа свои (ноль виден), unknown —
+   * что провайдер не отчитался, none — модель не вызывалась. Без состояния
+   * (старый stored-ход, живой до done) чип скрыт, как context при отсутствии.
+   */
+  function setFinalTokens(tokensIn, tokensOut, usageState) {
+    if (!finalTokensNode) return;
+    let text = "";
+    if (usageState === "known") {
+      // tokenCount прячет ноль — у финальной генерации ноль является ответом.
+      const shown = (n) => tokenCount(n) || "0";
+      text = `final ↑${shown(Number(tokensIn) || 0)} ↓${shown(Number(tokensOut) || 0)}`;
+    } else if (usageState === "unknown") {
+      text = "final usage unavailable";
+    } else if (usageState === "none") {
+      text = "final: no model call";
+    }
+    finalTokensNode.hidden = !text;
+    finalTokensNode.textContent = text;
+  }
+  setFinalTokens(finalTokensIn, finalTokensOut, finalUsageState);
 
   // The turn's own time — from the user's send to the final answer — beside
   // the timestamp. It ticks from an anchor the server set (the send here, or
@@ -752,7 +792,7 @@ export function createMessage({
       showCheckpoint(next);
     },
 
-    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens, answerModel: nextAnswerModel, modelSelection: nextModelSelection, author: nextAuthor, authorKey: nextAuthorKey, durationMs: nextDurationMs }) {
+    adopt({ id: nextId, versions: nextVersions, checkpoint: nextCheckpoint, events: nextEvents, contextTokens: nextContextTokens, answerModel: nextAnswerModel, modelSelection: nextModelSelection, author: nextAuthor, authorKey: nextAuthorKey, durationMs: nextDurationMs, finalTokensIn: nextFinalTokensIn, finalTokensOut: nextFinalTokensOut, finalUsageState: nextFinalUsageState }) {
       storedId = nextId ?? storedId;
       // A block shown during the live turn could not reach the server yet;
       // now that the answer has an id its buttons and saves can work.
@@ -765,6 +805,7 @@ export function createMessage({
       // A reconnect redraws nothing twice: the activity view dedupes by step.
       if (nextEvents?.length) activity?.apply(nextEvents);
       if (nextContextTokens) setContextTokens(nextContextTokens);
+      if (nextFinalUsageState || nextFinalTokensIn != null) setFinalTokens(nextFinalTokensIn, nextFinalTokensOut, nextFinalUsageState);
       if (nextAnswerModel?.key || nextModelSelection) setModel(nextAnswerModel ?? null, nextModelSelection ?? null);
       // The stored total replaces the frozen page count of a settled turn.
       const storedDuration = knownDuration(nextDurationMs);
@@ -774,6 +815,9 @@ export function createMessage({
 
     /** The prompt size of the turn's last model call, beside the actions. */
     setContextTokens,
+
+    /** Счётчик финальной генерации ответа (не итог хода, не контекст). */
+    setFinalTokens,
 
     /** The turn clock: anchor it at the send (or at the server's elapsed). */
     startTurnTimer,

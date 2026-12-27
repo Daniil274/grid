@@ -246,11 +246,13 @@ test("a step shows the tokens its own model responses spent", () => {
   assert.equal(read.find("step__usage").textContent, "↑100");
 });
 
-test("a step that reported no tokens shows no usage", () => {
+test("a step that reported no tokens shows its usage state", () => {
+  // Пустая строка не различала none/unknown/known-zero; теперь состояние видно:
+  // шаг без генерации и без показаний — вызова модели за ним не было.
   const panel = createReasoningPanel();
   panel.hydrate([step("s1", { title: "read_file" })]);
 
-  assert.equal(rows(topList(panel))[0].find("step__usage").textContent, "");
+  assert.equal(rows(topList(panel))[0].find("step__usage").textContent, "no model call");
 });
 
 test("the headline totals the tokens the turn spent", () => {
@@ -1043,8 +1045,8 @@ test("the host's set-up calls are a block of their own, apart from the model's",
   assert.equal(top[0].find("step__icon").dataset.path, ICONS.prepare);
   assert.deepEqual(titles(agentList(top[0])), ["Load workspace", "Warm agent"]);
   assert.match(top[0].find("step__subtitle").textContent, /2 calls: Load workspace, Warm agent/);
-  // Only the model's response is usage; the block of set-up calls has none.
-  assert.equal(top[0].find("step__usage").textContent, "");
+  // Only the model's response is usage; set-up block честно говорит, что модели не было.
+  assert.equal(top[0].find("step__usage").textContent, "no model call");
   assert.equal(top[1].find("step__usage").textContent, "↑100 ↓5");
   // No set-up call stands beside its block as well.
   assert.equal(top.length, 2);
@@ -1065,4 +1067,139 @@ test("a lone set-up call is a row of its own until a second one comes", () => {
   panel.remove("u2");
   assert.deepEqual(titles(topList(panel)), ["Warm agent"]);
   panel.finish(400);
+});
+
+test("a public message row shows its generation's tokens", () => {
+  // Промежуточное сообщение — строка того же ответа: shared-токены видны и здесь.
+  const panel = createReasoningPanel({ showPublicMessages: true });
+  panel.upsert(step("m1", {
+    kind: "message", title: "", body: "Stage one is done.",
+    generation_id: "g1", usage_state: "known", tokens_in: 1200, tokens_out: 150,
+  }));
+
+  const row = rows(topList(panel))[0];
+  assert.equal(row.find("step__usage").textContent, "↑1.2k ↓150");
+});
+
+test("hydrate deduplicates shared generations and keeps nested ones", () => {
+  // Reasoning и tool-вызовы одного ответа несут одни shared-цифры: сумма по
+  // строкам удвоила бы генерацию. Дочерняя генерация субагента при этом не
+  // теряется, а unknown-генерация помечает итог частичным (+).
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("s1", { kind: "reasoning", title: "Thinking", generation_id: "g1", usage_state: "known", tokens_in: 1200, tokens_out: 150 }),
+    step("s2", { title: "read_file", generation_id: "g1", usage_state: "known", tokens_in: 1200, tokens_out: 150 }),
+    step("s3", { kind: "agent", title: "coder", generation_id: "g1", usage_state: "known", tokens_in: 1200, tokens_out: 150 }),
+    step("s4", { title: "bash_tool", parent_id: "s3", generation_id: "g2", usage_state: "known", tokens_in: 40, tokens_out: 9 }),
+    step("s5", { title: "silent_call", parent_id: "s3", generation_id: "g3", usage_state: "unknown", tokens_in: 0, tokens_out: 0 }),
+  ], { durationMs: 5_000 });
+
+  assert.match(panel.el.find("reasoning__timer").textContent, /↑1\.2k ↓159 \+/);
+});
+
+test("hydrate prefers the stored server turn total over recomputing", () => {
+  // Metadata сообщения несёт итог recorder'а: reload показывает ту же цифру,
+  // что live done, даже если по шагам видна только часть генераций.
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("s1", { kind: "reasoning", title: "Thinking", generation_id: "g1", usage_state: "known", tokens_in: 100, tokens_out: 10 }),
+  ], { durationMs: 5_000, tokensIn: 5000, tokensOut: 600, tokensMissing: 2 });
+
+  assert.match(panel.el.find("reasoning__timer").textContent, /↑5\.0k ↓600 \+/);
+});
+
+test("an agent row separates the delegating generation from the delegate's spend", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("a1", {
+      kind: "agent", title: "coder", generation_id: "g1", usage_state: "known",
+      tokens_in: 100, tokens_out: 10, subtree_tokens_in: 140, subtree_tokens_out: 19, subtree_missing: 1,
+    }),
+  ], { durationMs: 5_000 });
+
+  const row = rows(topList(panel))[0];
+  // Породившая генерация — отдельно, расход внутри блока — отдельно, unknown в нём — плюсом.
+  assert.equal(row.find("step__usage").textContent, "↑100 ↓10 · delegate ↑40 ↓9 +");
+});
+
+test("every row kind shows a visible usage state", () => {
+  // Матрица состояний × разновидностей строк: known-zero виден нулём,
+  // unknown — недоступностью, none — отсутствием вызова модели.
+  const shown = (fields, options) => {
+    const panel = createReasoningPanel(options);
+    panel.hydrate([step("s1", fields)], { durationMs: 100 });
+    return rows(topList(panel))[0].find("step__usage").textContent;
+  };
+
+  // Обычная строка шага (tool).
+  assert.equal(shown({ title: "read_file", generation_id: "g1", usage_state: "known", tokens_in: 0, tokens_out: 0 }), "↑0 ↓0");
+  assert.equal(shown({ title: "read_file", generation_id: "g1", usage_state: "unknown", tokens_in: 0, tokens_out: 0 }), "usage unavailable");
+  assert.equal(shown({ title: "read_file", usage_state: "none" }), "no model call");
+
+  // Reasoning-строка.
+  assert.equal(shown({ kind: "reasoning", title: "Thinking", generation_id: "g1", usage_state: "unknown" }), "usage unavailable");
+
+  // Промежуточное сообщение в combined-панели.
+  assert.equal(
+    shown({ kind: "message", title: "", body: "Stage done.", generation_id: "g1", usage_state: "unknown" }, { showPublicMessages: true }),
+    "usage unavailable",
+  );
+  assert.equal(
+    shown({ kind: "message", title: "", body: "Stage done.", usage_state: "none" }, { showPublicMessages: true }),
+    "no model call",
+  );
+  assert.equal(
+    shown({ kind: "message", title: "", body: "Stage done.", generation_id: "g1", usage_state: "known", tokens_in: 0, tokens_out: 0 }, { showPublicMessages: true }),
+    "↑0 ↓0",
+  );
+
+  // Контейнер prepare без модели.
+  assert.equal(shown({ kind: "prepare", title: "Checking the workspace", usage_state: "none" }), "no model call");
+
+  // Agent-lane внутри parallel: своей генерации нет, делегат внутри считан.
+  assert.equal(
+    shown({
+      kind: "agent", title: "coder", usage_state: "none",
+      tokens_in: 0, tokens_out: 0, subtree_tokens_in: 40, subtree_tokens_out: 9, subtree_missing: 0,
+    }),
+    "no model call · delegate ↑40 ↓9",
+  );
+
+  // Делегат целиком unknown: своя генерация видна, внутри — недоступность.
+  assert.equal(
+    shown({
+      kind: "agent", title: "coder", generation_id: "g1", usage_state: "known",
+      tokens_in: 100, tokens_out: 10, subtree_tokens_in: 100, subtree_tokens_out: 10, subtree_missing: 1,
+    }),
+    "↑100 ↓10 · delegate usage unavailable",
+  );
+});
+
+test("a known-zero delegate shows delegate ↑0 ↓0 instead of vanishing", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("s1", {
+      kind: "agent", title: "coder", generation_id: "g1",
+      tokens_in: 100, tokens_out: 10, usage_state: "known",
+      subtree_tokens_in: 100, subtree_tokens_out: 10, subtree_missing: 0,
+      delegate_generations: 1, delegate_tokens_in: 0, delegate_tokens_out: 0, delegate_missing: 0,
+    }),
+  ]);
+  const row = rows(topList(panel))[0];
+  assert.equal(row.find("step__usage").textContent, "↑100 ↓10 · delegate ↑0 ↓0");
+});
+
+test("a known-zero turn shows ↑0 ↓0 in the headline after finish", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([step("s1", { kind: "media", title: "Read image" })]);
+  panel.finish(900, true, { tokensIn: 0, tokensOut: 0, tokensMissing: 0, generationsKnown: 2 });
+  assert.match(panel.el.find("reasoning__timer").textContent, /↑0 ↓0/);
+});
+
+test("a known-zero stored turn shows ↑0 ↓0 from hydrate totals", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([step("s1")], {
+    durationMs: 900, tokensIn: 0, tokensOut: 0, tokensMissing: 0, generationsKnown: 1,
+  });
+  assert.match(panel.el.find("reasoning__timer").textContent, /↑0 ↓0/);
 });

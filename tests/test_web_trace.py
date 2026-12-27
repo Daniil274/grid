@@ -7,6 +7,7 @@ from agents import RawResponsesStreamEvent, RunItemStreamEvent
 
 from web_chat.observer import WebStreamObserver
 from web_chat.session import public_activity
+from web_chat.observer import EventLog
 from web_chat.trace import (
     StepKind,
     StepStatus,
@@ -1213,13 +1214,16 @@ def test_a_step_opened_after_its_generations_usage_takes_it_once():
     assert recorder.snapshot()[0]["generation_id"] == generation
 
 
-def test_a_stream_without_a_confirmed_boundary_has_no_generation():
+def test_a_stream_without_a_confirmed_boundary_gets_a_synthetic_generation():
     harness = Harness()
-    # No ``response.created``: the legacy per-parent bucket, exactly as before.
+    # No ``response.created``: the response still completes, and the recorder
+    # mints it a synthetic legacy id. Its steps carry that id, so the client
+    # deduplicates the shared copy instead of summing it per row.
     harness.feed(completed(10, 5), tool_called("read_file", "call-1", '{"path": "a.py"}'))
 
     [step] = harness.steps()
-    assert step["generation_id"] is None
+    assert step["generation_id"] and step["generation_id"].startswith("u")
+    assert step["usage_state"] == "known"
     assert (step["tokens_in"], step["tokens_out"]) == (10, 5)
 
 
@@ -1231,7 +1235,8 @@ def test_a_response_that_never_confirmed_its_boundary_does_not_inherit_the_last_
 
     first, second = [step for step in harness.steps() if step["kind"] == StepKind.REASONING.value]
     assert first["generation_id"]
-    assert second["generation_id"] is None
+    # synthetic legacy id, and a different one: no inheritance across the boundary
+    assert second["generation_id"] and second["generation_id"] != first["generation_id"]
     assert (first["tokens_in"], first["tokens_out"]) == (10, 1)
     assert (second["tokens_in"], second["tokens_out"]) == (20, 2)
     assert harness.recorder.tokens_in == 30
@@ -1254,6 +1259,140 @@ def test_a_subagents_answer_has_its_own_generation():
     assert parent_step["generation_id"] != child_step["generation_id"]
     assert (parent_step["tokens_in"], parent_step["tokens_out"]) == (100, 5)
     assert (child_step["tokens_in"], child_step["tokens_out"]) == (10, 2)
+
+
+def test_a_generation_without_usage_is_unknown_not_zero():
+    # Провайдер ответил, но показаний не дал (usage=None): генерация существует
+    # и обязана попасть в missing, а не молча стать нулём.
+    recorder = TraceRecorder(lambda event: None)
+    generation = recorder.start_generation()
+    recorder.reasoning_delta("One.")
+    recorder.record_usage(None, generation_id=generation)
+    recorder.end_reasoning()
+
+    [step] = recorder.snapshot()
+    assert step["generation_id"] == generation
+    assert step["usage_state"] == "unknown"
+    assert (step["tokens_in"], step["tokens_out"]) == (0, 0)
+    assert recorder.tokens_missing == 1
+    assert recorder.generations_known == 0
+    assert (recorder.tokens_in, recorder.tokens_out) == (0, 0)
+
+
+def test_a_reported_zero_usage_is_known_not_unknown():
+    # Usage пришёл и честно нулевой: known-zero закрывает генерацию,
+    # в missing она не попадает, и строка это показывает состоянием.
+    recorder = TraceRecorder(lambda event: None)
+    generation = recorder.start_generation()
+    recorder.reasoning_delta("One.")
+    recorder.record_usage(
+        SimpleNamespace(input_tokens=0, output_tokens=0), generation_id=generation
+    )
+    recorder.end_reasoning()
+
+    [step] = recorder.snapshot()
+    assert step["usage_state"] == "known"
+    assert recorder.tokens_missing == 0
+    assert recorder.generations_known == 1
+
+
+def test_cached_and_reasoning_parts_are_recorded_when_reported():
+    # Части usage (кэш промпта, reasoning-вывод) хранятся рядом с итогами
+    # генерации на тех же строках, что и сами итоги.
+    recorder = TraceRecorder(lambda event: None)
+    generation = recorder.start_generation()
+    recorder.reasoning_delta("One.")
+    recorder.record_usage(
+        {
+            "input_tokens": 100,
+            "output_tokens": 40,
+            "input_tokens_details": {"cached_tokens": 30},
+            "output_tokens_details": {"reasoning_tokens": 12},
+        },
+        generation_id=generation,
+    )
+    recorder.end_reasoning()
+
+    [step] = recorder.snapshot()
+    assert (step["tokens_in"], step["tokens_out"]) == (100, 40)
+    assert (step["cached_in"], step["reasoning_out"]) == (30, 12)
+
+
+def test_a_container_subtree_sums_distinct_child_generations():
+    # Rollup agent-контейнера: своя породившая генерация + distinct генерации
+    # потомков один раз каждая; unknown-ребёнок уходит в subtree_missing.
+    recorder = TraceRecorder(lambda event: None)
+    parent_generation = recorder.start_generation()
+    agent = recorder.open(StepKind.AGENT, "Executor")
+    recorder.record_usage(
+        SimpleNamespace(input_tokens=100, output_tokens=10), generation_id=parent_generation
+    )
+    recorder.claim_usage(agent)
+
+    child_generation = recorder.start_generation(parent_id=agent.id)
+    child = recorder.open(StepKind.REASONING, "Child thinks", parent_id=agent.id)
+    recorder.record_usage(
+        SimpleNamespace(input_tokens=40, output_tokens=9),
+        generation_id=child_generation,
+        parent_id=agent.id,
+    )
+    recorder.close(child)
+
+    grandchild_generation = recorder.start_generation(parent_id=agent.id)
+    grandchild = recorder.open(StepKind.REASONING, "Silent child", parent_id=agent.id)
+    recorder.record_usage(None, generation_id=grandchild_generation, parent_id=agent.id)
+    recorder.close(grandchild)
+    recorder.close(agent)
+
+    [record] = [step for step in recorder.snapshot() if step["id"] == agent.id]
+    assert (record["tokens_in"], record["tokens_out"]) == (100, 10)  # своя строка — только породившая
+    assert (record["subtree_tokens_in"], record["subtree_tokens_out"]) == (140, 19)
+    assert record["subtree_missing"] == 1
+    # Итог хода — та же сумма по всем генерациям, без повторов shared-копий.
+    assert (recorder.tokens_in, recorder.tokens_out) == (140, 19)
+
+
+def test_the_final_generation_is_the_main_agents_last_one():
+    # Финальная реплика показывает счётчик именно последней генерации главного
+    # агента: дочерняя генерация его не перезаписывает, а итог хода — другое число.
+    recorder = TraceRecorder(lambda event: None)
+    first = recorder.start_generation()
+    recorder.record_usage(SimpleNamespace(input_tokens=100, output_tokens=10), generation_id=first)
+
+    child = recorder.start_generation(parent_id="block")
+    recorder.record_usage(
+        SimpleNamespace(input_tokens=999, output_tokens=999), generation_id=child, parent_id="block"
+    )
+    assert recorder.final_generation_usage == {
+        "tokens_in": 100, "tokens_out": 10, "usage_state": "known",
+    }
+
+    second = recorder.start_generation()
+    recorder.record_usage(SimpleNamespace(input_tokens=120, output_tokens=15), generation_id=second)
+    assert recorder.final_generation_usage == {
+        "tokens_in": 120, "tokens_out": 15, "usage_state": "known",
+    }
+    assert (recorder.tokens_in, recorder.tokens_out) == (1219, 1024)  # итог хода — сумма всех
+
+
+def test_the_final_generation_without_usage_is_unknown_and_absent_is_none():
+    recorder = TraceRecorder(lambda event: None)
+    assert recorder.final_generation_usage is None
+
+    generation = recorder.start_generation()
+    recorder.record_usage(None, generation_id=generation)
+    assert recorder.final_generation_usage == {
+        "tokens_in": 0, "tokens_out": 0, "usage_state": "unknown",
+    }
+
+
+def test_a_step_without_a_model_call_is_none_not_unknown():
+    # Prepare/host-строка без генерации: usage неприменим (none), не unknown —
+    # иначе заголовок помечал бы частичным итог, где модель просто не звалась.
+    recorder = TraceRecorder(lambda event: None)
+    step = recorder.open(StepKind.PREPARE, "Checking the workspace")
+    assert step.usage_state == "none"
+    assert recorder.tokens_missing == 0
 
 
 def test_a_stored_trace_without_generations_still_reads():
@@ -1466,3 +1605,165 @@ def test_an_early_nested_failure_is_not_overwritten_by_a_later_success():
     # Nor may the tool output of the orchestrate call turn it green.
     h.feed(tool_output("call-orch", "❌ orchestrate: init_tools did not finish"))
     assert h.steps()[0]["status"] == "error"
+
+
+# -- credit строк, открытых до completed; unknown-окно; replay (dq) -------
+
+
+def test_commentary_opened_before_completed_gets_its_generation_credit():
+    # Дефект 1: commentary/message-строка пишется посреди ответа, usage приходит
+    # только в response.completed. Раньше такая строка навсегда оставалась
+    # unknown при известном usage генерации (кредитовалась лишь reasoning).
+    harness = Harness()
+    harness.observer.events = EventLog(turn_id="t1")
+    child = harness.observer.nested("knowledge/reader")
+    child.handle_event(created())
+    child.handle_event(raw("response.reasoning_text.delta", "thinking"))
+    child.record_commentary("step one")
+    child.handle_event(completed(100, 10))
+
+    [message] = [s for s in harness.steps() if s["kind"] == StepKind.MESSAGE.value]
+    assert (message["tokens_in"], message["tokens_out"]) == (100, 10)
+    assert message["usage_state"] == "known"
+    assert message["generation_id"]
+
+
+def test_legacy_commentary_before_completed_gets_the_minted_credit():
+    # Тот же дефект без подтверждённой границы: строка, открытая до completed
+    # legacy-ответа, получает его синтетический gid и показания.
+    harness = Harness()
+    harness.observer.events = EventLog(turn_id="t1")
+    child = harness.observer.nested("knowledge/reader")
+    child.handle_event(raw("response.reasoning_text.delta", "thinking"))
+    child.record_commentary("step one")
+    child.handle_event(completed(40, 5))
+
+    [message] = [s for s in harness.steps() if s["kind"] == StepKind.MESSAGE.value]
+    assert (message["tokens_in"], message["tokens_out"]) == (40, 5)
+    assert message["usage_state"] == "known"
+    assert message["generation_id"] and message["generation_id"].startswith("u")
+
+
+def test_legacy_unknown_marks_rows_before_and_after_completed_unknown():
+    # Дефект 3: legacy-ответ без usage. Строки, открытые до completed, и строки
+    # после него (pending-окно этого ответа) — unknown, а не «без вызова модели».
+    recorder = TraceRecorder(lambda event: None)
+    before = recorder.note(StepKind.MESSAGE, "halfway")
+    recorder.record_usage(None)
+    assert before.usage_state == "unknown" and before.generation_id
+
+    tool = recorder.open(StepKind.TOOL, "Read")
+    assert tool.usage_state == "unknown"
+    assert tool.generation_id == before.generation_id
+
+
+def test_replayed_generations_do_not_move_the_final_chip():
+    # Латентный дубль: replay старой генерации не должен перезаписывать
+    # final-chip главной реплики (known — другими цифрами, unknown — понижением).
+    recorder = TraceRecorder(lambda event: None)
+
+    def usage(tokens_in, tokens_out):
+        return SimpleNamespace(input_tokens=tokens_in, output_tokens=tokens_out)
+
+    generation = recorder.start_generation()
+    recorder.record_usage(usage(100, 10), generation_id=generation)
+    assert recorder.final_generation_usage == {
+        "tokens_in": 100, "tokens_out": 10, "usage_state": "known",
+    }
+
+    recorder.record_usage(usage(1, 1), generation_id=generation)  # replay known
+    recorder.record_usage(None, generation_id=generation)  # replay без usage
+    assert recorder.final_generation_usage["tokens_in"] == 100
+    assert recorder.tokens_in == 100
+
+    newer = recorder.start_generation()
+    recorder.record_usage(None, generation_id=newer)
+    assert recorder.final_generation_usage["usage_state"] == "unknown"
+    # Replay первой генерации не возвращает чип к её показаниям.
+    recorder.record_usage(usage(100, 10), generation_id=generation)
+    assert recorder.final_generation_usage["usage_state"] == "unknown"
+
+
+def test_a_stacked_legacy_bucket_counts_every_generation_in_the_subtree():
+    # Строка забрала сумму двух pending-генераций, но несёт только первый gid:
+    # subtree контейнера обязан видеть обе (delegate-подсчёт — по наборам строки).
+    recorder = TraceRecorder(lambda event: None)
+
+    def usage(tokens_in, tokens_out):
+        return SimpleNamespace(input_tokens=tokens_in, output_tokens=tokens_out)
+
+    agent = recorder.open(StepKind.AGENT, "Agent")
+    recorder.record_usage(usage(10, 2), parent_id=agent.id)
+    recorder.record_usage(usage(20, 3), parent_id=agent.id)
+    tool = recorder.open(StepKind.TOOL, "Read", parent_id=agent.id)
+    assert (tool.tokens_in, tool.tokens_out) == (30, 5)
+    recorder.close(tool)
+    recorder.close(agent)
+
+    assert (agent.subtree_tokens_in, agent.subtree_tokens_out) == (30, 5)
+    assert agent.delegate_generations == 2
+    assert (agent.delegate_tokens_in, agent.delegate_tokens_out) == (30, 5)
+    assert agent.delegate_missing == 0
+
+
+def test_a_known_zero_delegate_is_stamped_as_zero_not_absent():
+    # Нулевой дочерний расход — известное отсутствие, а не отсутствие данных:
+    # UI по delegate_generations > 0 / delegate_missing == 0 показывает ↑0 ↓0.
+    recorder = TraceRecorder(lambda event: None)
+
+    def usage(tokens_in, tokens_out):
+        return SimpleNamespace(input_tokens=tokens_in, output_tokens=tokens_out)
+
+    generation = recorder.start_generation()
+    agent = recorder.open(StepKind.AGENT, "Agent")
+    recorder.record_usage(usage(100, 10), generation_id=generation)
+    child_generation = recorder.start_generation(agent.id)
+    recorder.record_usage(usage(0, 0), generation_id=child_generation)
+    tool = recorder.open(StepKind.TOOL, "Read", parent_id=agent.id)
+    recorder.close(tool)
+    recorder.close(agent)
+
+    assert tool.usage_state == "known"  # честный ноль дочерней генерации
+    assert agent.delegate_generations == 1
+    assert (agent.delegate_tokens_in, agent.delegate_tokens_out) == (0, 0)
+    assert agent.delegate_missing == 0
+    assert (agent.subtree_tokens_in, agent.subtree_tokens_out) == (100, 10)
+
+
+def test_parallel_delegate_calls_adopt_their_blocks_by_call_id():
+    # Дефект 2: при двух бегущих вызовах system_delegate блок обязан встать
+    # именно на строку своего вызова (call_id), а не открываться соседней
+    # AGENT-строкой — иначе subtree на строке вызова нет.
+    harness = Harness()
+    harness.feed(
+        created(),
+        raw("response.reasoning_text.delta", "thinking"),
+        completed(100, 10),
+        tool_called(
+            "system_delegate", "call-1",
+            '{"system": "knowledge", "agent": "reader", "task": "a"}',
+        ),
+        tool_called(
+            "system_delegate", "call-2",
+            '{"system": "knowledge", "agent": "reader", "task": "b"}',
+        ),
+    )
+    call_rows = [s for s in harness.steps() if s["kind"] == StepKind.TOOL.value]
+    assert len(call_rows) == 2
+    adopted_id = call_rows[1]["id"]  # call-2: строка именно этого вызова
+
+    child = harness.observer.nested(
+        "knowledge/reader", call_id="call-2", tool_name="system_delegate"
+    )
+    child.handle_event(created())
+    child.handle_event(raw("response.reasoning_text.delta", "Child thinking."))
+    child.handle_event(completed(10, 2))
+
+    steps = harness.steps()
+    # Блок встал на строку call-2: работа ребёнка лежит внутри неё.
+    assert any(
+        s["kind"] == StepKind.REASONING.value and s["parent_id"] == adopted_id
+        for s in steps
+    )
+    # Первый вызов блоком не стал: внутри него никто не работал.
+    assert not any(s["parent_id"] == call_rows[0]["id"] for s in steps)

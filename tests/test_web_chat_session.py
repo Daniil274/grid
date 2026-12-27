@@ -1394,6 +1394,42 @@ def test_persisting_a_turn_keeps_its_last_context_size():
     stored = manager.get_context_messages('ctx')['messages'][-1]['metadata']
     # History shows the same number the live done frame showed.
     assert stored['context_tokens'] == 700
+    # Итог хода из серверного учёта сохраняется тем же persist'ом: сумма по
+    # distinct генерациям recorder'а, а не пересчёт по строкам после reload.
+    assert stored['tokens_in'] == 700
+    assert stored['tokens_out'] == 50
+    assert stored['tokens_missing'] == 0
+    # Именно последний ответ главного агента, не итог и не context_tokens.
+    assert stored['final_tokens_in'] == 700 and stored['final_tokens_out'] == 50
+    assert stored['final_usage_state'] == 'known'
+
+
+def test_persisting_a_turn_without_usage_stores_no_token_total():
+    turn = turn_with_a_trace()
+    manager = turn._session.manager
+    manager.append_message_to('ctx', 'assistant', 'done')
+
+    turn._persist_trace()
+
+    stored = manager.get_context_messages('ctx')['messages'][-1]['metadata']
+    assert 'tokens_in' not in stored and 'tokens_out' not in stored and 'tokens_missing' not in stored
+
+
+def test_persisting_a_turn_with_an_unreported_generation_keeps_it_partial():
+    # Генерация была (response.created), usage провайдер не дал: итог хранится
+    # как 0/0 с missing=1 — reload покажет частичность, а не честный ноль.
+    turn = turn_with_a_trace()
+    manager = turn._session.manager
+    manager.append_message_to('ctx', 'assistant', 'done')
+    generation = turn._recorder.start_generation()
+    turn._recorder.record_usage(None, generation_id=generation)
+
+    turn._persist_trace()
+
+    stored = manager.get_context_messages('ctx')['messages'][-1]['metadata']
+    assert stored['tokens_in'] == 0 and stored['tokens_out'] == 0
+    assert stored['tokens_missing'] == 1
+    assert stored['final_usage_state'] == 'unknown'
 
 
 def test_persisting_a_turn_without_usage_stores_no_context_size():

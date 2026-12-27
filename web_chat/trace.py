@@ -180,6 +180,25 @@ class Step:
     tool: str = ""  # the tool a ``tool`` or ``agent`` step called, as titled
     tokens_in: int = 0  # prompt tokens of the model responses this step spent
     tokens_out: int = 0  # completion tokens of the model responses this step spent
+    # Состояние учёта этого шага: ``known`` — генерация usage сообщила (ноль
+    # включительно), ``unknown`` — генерация была, но usage провайдер не дал,
+    # ``none`` — вызова модели за шагом нет (startup, prepare, plain lane).
+    usage_state: str = "none"
+    cached_in: int = 0  # часть tokens_in из кэша промпта, если провайдер сообщил
+    reasoning_out: int = 0  # часть tokens_out на рассуждение, если сообщил
+    # Итог поддерева контейнера (agent/parallel): сумма по distinct генерациям
+    # самого шага и потомков; ``None`` — поддерево не считалось (нет генераций).
+    subtree_tokens_in: Optional[int] = None
+    subtree_tokens_out: Optional[int] = None
+    subtree_cached_in: Optional[int] = None
+    subtree_reasoning_out: Optional[int] = None
+    subtree_missing: int = 0  # distinct генераций поддерева без usage
+    # Расход строго потомков контейнера (без своей генерации): ноль здесь при
+    # delegate_generations > 0 — известное отсутствие расхода делегата.
+    delegate_tokens_in: Optional[int] = None
+    delegate_tokens_out: Optional[int] = None
+    delegate_missing: int = 0
+    delegate_generations: int = 0
     input_payload: dict[str, Any] | None = None
     result_payload: dict[str, Any] | None = None
     plan: dict[str, Any] | None = None  # a ``plan`` step's tasks (web_chat.plan_board)
@@ -204,6 +223,18 @@ class Step:
             "tool": self.tool,
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
+            "usage_state": self.usage_state,
+            "cached_in": self.cached_in,
+            "reasoning_out": self.reasoning_out,
+            "subtree_tokens_in": self.subtree_tokens_in,
+            "subtree_tokens_out": self.subtree_tokens_out,
+            "subtree_cached_in": self.subtree_cached_in,
+            "subtree_reasoning_out": self.subtree_reasoning_out,
+            "subtree_missing": self.subtree_missing,
+            "delegate_tokens_in": self.delegate_tokens_in,
+            "delegate_tokens_out": self.delegate_tokens_out,
+            "delegate_missing": self.delegate_missing,
+            "delegate_generations": self.delegate_generations,
             "input_payload": self.input_payload,
             "result_payload": self.result_payload,
             "plan": self.plan,
@@ -315,6 +346,11 @@ def stream_breakdown(
     return record
 
 
+def _entry_state(entry: list[Any]) -> str:
+    """Состояние pending-записи bucket'а: записи без показаний — unknown."""
+    return str(entry[6]) if len(entry) > 6 else "known"
+
+
 class TraceRecorder:
     """Owns the steps of a single turn: mints them, closes them, emits upserts.
 
@@ -345,7 +381,9 @@ class TraceRecorder:
         # response completes). Every step opened before the next response's
         # usage arrives sees this same amount: parallel calls from one
         # response all spent it together, so none should read as free.
-        self._pending_usage: dict[Optional[str], tuple[int, int, bool]] = {}
+        # Записи ожидания по генерациям: [gid, in, out, cached, reasoning, claimed].
+        # Синтетический gid у legacy-ответа позволяет клиенту не складывать shared дважды.
+        self._pending_usage: dict[Optional[str], list[list[Any]]] = {}
         # One model response (a *generation*) per agent stream, minted when the
         # provider confirms it with ``response.created`` - the only boundary
         # this trace can trust. Every step of that answer carries the same id;
@@ -354,14 +392,34 @@ class TraceRecorder:
         self._generation: dict[Optional[str], Optional[str]] = {}
         #: Tokens of a generation, written once and handed to each of its steps
         #: exactly once - however late they open or however often they claim.
-        self._generation_usage: dict[str, tuple[int, int]] = {}
+        # Кортеж: (in, out, cached_in, reasoning_out).
+        self._generation_usage: dict[str, tuple[int, int, int, int]] = {}
         self._generation_credited: set[str] = set()
+        # Все виденные генерации (подтверждённые и legacy-synthetic): разница с
+        # _generation_usage — генерации без usage (unknown), для частичного итога.
+        self._generations_seen: set[str] = set()
+        # Генерации, уже получившие терминальный record_usage(None): их replay
+        # не должен двигать final-chip главного агента.
+        self._unknown_generations: set[str] = set()
+        self._legacy_ids = itertools.count(1)
+        # Строки без подтверждённой границы, открытые в окне текущего
+        # legacy-ответа: при его completed именно они получат его gid и
+        # показания (settle), а не останутся «без вызова модели».
+        self._unattributed_rows: dict[Optional[str], list[Step]] = {}
+        # Все генерации строки: legacy-bucket может дать строке несколько,
+        # а её проводной gid — только первую; subtree суммирует по этим наборам.
+        self._step_generations: dict[str, set[str]] = {}
+        self._parent_ids: set[str] = set()
         self._tokens_in = 0
         self._tokens_out = 0
         # The prompt size of the turn's latest model call of the main agent -
         # what the model actually saw when it last ran. Sub-agent calls live in
         # their own contexts and do not describe this conversation's context.
         self._last_input = 0
+        # Последняя генерация главного агента (parent_id=None): (in, out, state).
+        # Именно её счётчик показывает финальная реплика — не сумма хода и не
+        # размер контекста. None — главный агент в этом ходе ещё не отвечал.
+        self._last_main_usage: Optional[tuple[int, int, str]] = None
         # The answering model's own clock: when its latest request went out,
         # and when the first visible token of that request arrived. A turn
         # whose first model call only wrote a tool call re-opens the request
@@ -386,6 +444,16 @@ class TraceRecorder:
         return self._tokens_out
 
     @property
+    def tokens_missing(self) -> int:
+        """Сколько distinct генераций хода usage так и не сообщили (unknown)."""
+        return len(self._generations_seen - self._generation_usage.keys())
+
+    @property
+    def generations_known(self) -> int:
+        """Сколько distinct генераций хода usage сообщили (включая нулевой)."""
+        return len(self._generations_seen & self._generation_usage.keys())
+
+    @property
     def last_input_tokens(self) -> int:
         """The prompt tokens of the turn's latest main-agent model call.
 
@@ -393,6 +461,19 @@ class TraceRecorder:
         sums every call of the turn. 0 until a call reports usage.
         """
         return self._last_input
+
+    @property
+    def final_generation_usage(self) -> Optional[dict[str, Any]]:
+        """Usage последней генерации главного агента: ``{tokens_in, tokens_out, usage_state}``.
+
+        ``usage_state`` — ``known`` (включая нулевой) или ``unknown``; ``None``
+        целиком — ни одной генерации главного агента не было (``none``).
+        Дочерние генерации это значение не трогают.
+        """
+        if self._last_main_usage is None:
+            return None
+        tokens_in, tokens_out, state = self._last_main_usage
+        return {"tokens_in": tokens_in, "tokens_out": tokens_out, "usage_state": state}
 
     @property
     def response_ms(self) -> Optional[int]:
@@ -469,6 +550,22 @@ class TraceRecorder:
         """
         generation_id = f"g{next(self._generation_ids)}"
         self._generation[parent_id] = generation_id
+        # Новая подтверждённая граница закрывает окно legacy-bucket прошлого
+        # ответа: его поздние строки уже либо взяли токены, либо не возьмут.
+        self._pending_usage.pop(parent_id, None)
+        self._unattributed_rows.pop(parent_id, None)
+        self._generations_seen.add(generation_id)
+        return generation_id
+
+    def _mint_legacy_generation(self) -> str:
+        """Синтетический id ответа без подтверждённой границы (нет ``response.created``).
+
+        Каждый такой ответ — отдельная генерация: её токены честно пишутся один
+        раз в ledger, а шаги получают этот id, чтобы клиент отличал shared-копию
+        одной генерации от суммы разных ответов.
+        """
+        generation_id = f"u{next(self._legacy_ids)}"
+        self._generations_seen.add(generation_id)
         return generation_id
 
     def generation_unknown(self, parent_id: Optional[str] = None) -> None:
@@ -479,6 +576,9 @@ class TraceRecorder:
         keep ``generation_id = None`` and the legacy ``parent_id`` accounting.
         """
         self._generation[parent_id] = None
+        # Граница следующего ответа: записи ожидания прошлого ему не принадлежат.
+        self._pending_usage.pop(parent_id, None)
+        self._unattributed_rows.pop(parent_id, None)
 
     def generation_of(self, parent_id: Optional[str] = None) -> Optional[str]:
         """The generation *parent_id*'s stream is writing, or ``None`` if unknown."""
@@ -502,14 +602,43 @@ class TraceRecorder:
         startup = bool(fields.pop("startup", False))
         generation_id = None if startup else (fields.get("generation_id") or self._generation.get(parent_id))
         fields["generation_id"] = generation_id
+        claimed_gids: list[str] = []
         if startup:
             fields["startup"] = True
+            # Host-вызов до модели: usage неприменим, это не unknown.
+            fields.setdefault("usage_state", "none")
+        elif generation_id is not None:
+            # Состояние генерации на момент открытия; known проставит кредитование,
+            # если usage ещё не пришёл — пока unknown (response.created уже был).
+            fields.setdefault(
+                "usage_state",
+                "known" if generation_id in self._generation_usage else "unknown",
+            )
         elif generation_id is None:
             pending = self._pending_usage.get(parent_id)
             if pending:
-                fields["tokens_in"] = fields.get("tokens_in", 0) + pending[0]
-                fields["tokens_out"] = fields.get("tokens_out", 0) + pending[1]
-                self._pending_usage[parent_id] = (pending[0], pending[1], True)
+                fields["tokens_in"] = fields.get("tokens_in", 0) + sum(entry[1] for entry in pending)
+                fields["tokens_out"] = fields.get("tokens_out", 0) + sum(entry[2] for entry in pending)
+                fields["cached_in"] = fields.get("cached_in", 0) + sum(entry[3] for entry in pending)
+                fields["reasoning_out"] = fields.get("reasoning_out", 0) + sum(entry[4] for entry in pending)
+                # Legacy-шаг получает synthetic gid первой записи ожидания: клиент
+                # дедуплицирует shared по нему, а не складывает строки повторно.
+                fields["generation_id"] = pending[0][0]
+                claimed_gids = [entry[0] for entry in pending]
+                # Bucket со смешанными записями (известная + unknown) — частичный
+                # итог строки: числа есть, но генерация без показаний тоже была.
+                fields.setdefault(
+                    "usage_state",
+                    "unknown"
+                    if any(_entry_state(entry) == "unknown" for entry in pending)
+                    else "known",
+                )
+                for entry in pending:
+                    entry[5] = True
+            else:
+                # Ни генерации, ни ожидания: модель за этим шагом не вызывалась
+                # (prepare/routing/plain parallel lane) — не unknown, а именно none.
+                fields.setdefault("usage_state", "none")
         step = Step(
             id=f"s{next(self._ids)}",
             kind=kind,
@@ -518,8 +647,18 @@ class TraceRecorder:
             **fields,
         )
         self._steps[step.id] = step
-        if generation_id is not None:
+        if parent_id:
+            self._parent_ids.add(parent_id)
+        if claimed_gids:
+            self._step_generations[step.id] = set(claimed_gids)
+        elif generation_id is not None:
+            self._step_generations[step.id] = {generation_id}
             self._credit_generation(step, generation_id)
+        elif not startup:
+            # Без границы и без ожидающих показаний строка может принадлежать
+            # ещё не завершившемуся legacy-ответу: при его completed она
+            # получит gid и показания в settle, а не останется без вызова.
+            self._unattributed_rows.setdefault(parent_id, []).append(step)
         self._publish(step)
         return step
 
@@ -530,7 +669,12 @@ class TraceRecorder:
             return False
         step.tokens_in += usage[0]
         step.tokens_out += usage[1]
+        step.cached_in += usage[2]
+        step.reasoning_out += usage[3]
+        # Генерация usage сообщила (возможно, нулевой) — это known, не unknown.
+        step.usage_state = "known"
         self._generation_credited.add(step.id)
+        self._step_generations.setdefault(step.id, set()).add(generation_id)
         return True
 
     def close(
@@ -541,8 +685,68 @@ class TraceRecorder:
             setattr(step, name, value)
         step.status = status
         step.duration_ms = max(self.elapsed_ms - step.at_ms, 0)
+        # Закрытие контейнера — момент, когда его поддерево уже посчитано:
+        # потомки завершаются раньше блока, и rollup уходит в том же upsert.
+        self._stamp_subtree(step)
         self._publish(step)
         return step
+
+    def _stamp_subtree(self, step: Step) -> None:
+        """Итог поддерева *step* по distinct генерациям: своя плюс потомков.
+
+        Shared-копии одной генерации на многих строках считаются один раз
+        (ledger recorder'а — источник значений), а генерации без usage
+        попадают в ``subtree_missing``, не в сумму. Без генераций в поддереве
+        поля остаются ``None`` — блоку нечего показывать, как startup/prepare.
+        """
+        if step.id not in self._parent_ids:
+            return
+        children: dict[str, list[Step]] = {}
+        for candidate in self._steps.values():
+            if candidate.parent_id:
+                children.setdefault(candidate.parent_id, []).append(candidate)
+        own_generations = self._generations_of(step)
+        descendant_generations: set[str] = set()
+        stack = list(children.get(step.id, ()))
+        while stack:
+            descendant = stack.pop()
+            descendant_generations |= self._generations_of(descendant)
+            stack.extend(children.get(descendant.id, ()))
+        generations = own_generations | descendant_generations
+        if not generations:
+            return
+        totals = [0, 0, 0, 0]
+        missing = 0
+        delegate_totals = [0, 0, 0, 0]
+        delegate_missing = 0
+        for gid in generations:
+            usage = self._generation_usage.get(gid)
+            if usage is None:
+                missing += 1
+                if gid in descendant_generations:
+                    delegate_missing += 1
+                continue
+            for index in range(4):
+                totals[index] += usage[index]
+                if gid in descendant_generations:
+                    delegate_totals[index] += usage[index]
+        step.subtree_tokens_in, step.subtree_tokens_out = totals[0], totals[1]
+        step.subtree_cached_in, step.subtree_reasoning_out = totals[2], totals[3]
+        step.subtree_missing = missing
+        # Строго потомки: расход делегата отдельно от своей генерации, включая
+        # честный ноль (delegate_generations > 0 при нулевых токенах).
+        step.delegate_tokens_in, step.delegate_tokens_out = delegate_totals[0], delegate_totals[1]
+        step.delegate_missing = delegate_missing
+        step.delegate_generations = len(descendant_generations)
+
+    def _generations_of(self, step: Step) -> set[str]:
+        """Все генерации строки: подтверждённая одна или набор из legacy-bucket'а."""
+        if step.startup:
+            return set()
+        owned = self._step_generations.get(step.id)
+        if owned:
+            return set(owned)
+        return {step.generation_id} if step.generation_id else set()
 
     def update(self, step: Step, **fields: Any) -> Step:
         """Patch and republish a running step without completing it."""
@@ -597,18 +801,75 @@ class TraceRecorder:
         final answer) stays in the turn's total, which the ``done`` frame
         carries.
         """
+        # ``usage=None`` — провайдер показаний не дал: генерация существует,
+        # но это unknown. Нулевой usage — known-zero: генерация закрыта
+        # показаниями, а не отсутствием показаний.
         tokens_in = int(field_of(usage, "input_tokens", "prompt_tokens") or 0)
         tokens_out = int(field_of(usage, "output_tokens", "completion_tokens") or 0)
-        if not tokens_in and not tokens_out:
-            return
-        # A completed response also says which generation is current: a
-        # response that opened without ``response.created`` clears it, so its
-        # rows never borrow the previous answer's identity.
-        self._generation[parent_id] = generation_id
-        if generation_id is not None:
+        if usage is None:
+            confirmed_unknown = generation_id is not None
+            generation_id = generation_id or self._mint_legacy_generation()
+            # Legacy-ответ существует как граница: предыдущая генерация больше
+            # не текущая, иначе её шаги унаследуют чужой id (как до synthetic id).
+            self._generation[parent_id] = generation_id if confirmed_unknown else None
             if generation_id in self._generation_usage:
-                return  # already counted, once, for this generation
-            self._generation_usage[generation_id] = (tokens_in, tokens_out)
+                return  # replay без usage не понижает уже известную генерацию
+            newly_recorded = generation_id not in self._unknown_generations
+            self._unknown_generations.add(generation_id)
+            self._generations_seen.add(generation_id)
+            # Final-chip главного агента движется только новой генерацией:
+            # replay None по уже известной или уже записанной unknown
+            # генерации сюда не доходит и чип не понижает/не откатывает.
+            if parent_id is None and newly_recorded:
+                self._last_main_usage = (0, 0, "unknown")
+            step = self._open_reasoning.get(parent_id)
+            if step is not None:
+                if step.generation_id is None:
+                    step.generation_id = generation_id
+                    self._step_generations.setdefault(step.id, set()).add(generation_id)
+                if step.usage_state != "known":
+                    step.usage_state = "unknown"
+            if not confirmed_unknown:
+                # Строки этого ответа, открытые до completed, получают его gid
+                # и unknown; строки после completed возьмут pending-запись ниже
+                # при open() — тоже unknown, а не «без вызова модели».
+                self._settle_generation_rows(generation_id, parent_id=parent_id, legacy=True)
+                entry = [generation_id, 0, 0, 0, 0, False, "unknown"]
+                held = self._pending_usage.get(parent_id)
+                if held and any(not item[5] for item in held):
+                    held.append(entry)
+                else:
+                    self._pending_usage[parent_id] = [entry]
+            return
+        # Части usage: кэш промпта и рассуждение провайдер сообщает не всегда;
+        # отсутствие части — 0 внутри known-генерации, а не unknown целиком.
+        in_details = field_of(usage, "input_tokens_details", "prompt_tokens_details")
+        out_details = field_of(usage, "output_tokens_details", "completion_tokens_details")
+        cached_in = int(
+            field_of(in_details, "cached_tokens")
+            or field_of(usage, "cached_input_tokens", "cache_read_input_tokens")
+            or 0
+        )
+        reasoning_out = int(field_of(out_details, "reasoning_tokens") or 0)
+        tokens_in, tokens_out = max(tokens_in, 0), max(tokens_out, 0)
+        cached_in, reasoning_out = max(cached_in, 0), max(reasoning_out, 0)
+        # A completed response also says which generation is current: a
+        # response that opened without ``response.created`` mints a legacy id
+        # instead of clearing it, so its rows never borrow the previous
+        # answer's identity and the client can dedupe its shared tokens.
+        if generation_id is not None and generation_id in self._generation_usage:
+            self._generation[parent_id] = generation_id
+            return  # already counted, once, for this generation
+        confirmed_generation = generation_id is not None
+        generation_id = generation_id or self._mint_legacy_generation()
+        self._generations_seen.add(generation_id)
+        # Как и в unknown-ветке: legacy-ответ закрывает предыдущую генерацию.
+        self._generation[parent_id] = generation_id if confirmed_generation else None
+        self._generation_usage[generation_id] = (tokens_in, tokens_out, cached_in, reasoning_out)
+        # Final-chip пишется только однажды посчитанной генерацией: replay
+        # старой генерации выше уже вышел по dup-проверке и чип не трогает.
+        if parent_id is None:
+            self._last_main_usage = (tokens_in, tokens_out, "known")
         if parent_id is None and tokens_in > 0:
             # The newest prompt of the main conversation: it supersedes the
             # earlier one instead of adding to it (they overlap).
@@ -620,43 +881,125 @@ class TraceRecorder:
                 self._on_usage(self._tokens_in, self._tokens_out)
             except Exception:  # noqa: BLE001 - accounting must never break a run
                 pass
+        # Строки, открытые до completed (commentary/message, пишущиеся вызовы),
+        # получают показания своей генерации сейчас, а не остаются unknown.
+        self._settle_generation_rows(
+            generation_id, parent_id=parent_id, legacy=not confirmed_generation
+        )
         step = self._open_reasoning.get(parent_id)
         if step is not None:
-            if generation_id is not None:
+            if step.generation_id is None or step.generation_id == generation_id:
                 step.generation_id = generation_id
+                self._step_generations.setdefault(step.id, set()).add(generation_id)
                 self._credit_generation(step, generation_id)
-            else:
-                step.tokens_in += tokens_in
-                step.tokens_out += tokens_out
+            if not confirmed_generation:
+                # Reasoning-строка запись уже показала; claimed-запись в bucket
+                # отдаст те же shared-токены поздним строкам этого же ответа,
+                # пока граница следующего не закроет окно (generation_unknown).
+                entry = [
+                    generation_id, tokens_in, tokens_out, cached_in, reasoning_out,
+                    True, "known",
+                ]
+                held = self._pending_usage.get(parent_id)
+                if held and any(not item[5] for item in held):
+                    held.append(entry)
+                else:
+                    self._pending_usage[parent_id] = [entry]
             return
-        if generation_id is not None:
+        # Подтверждённая генерация без открытого reasoning: показания лежат на
+        # самой генерации, их возьмут шаги, открывшиеся позже (:meth:`open`).
+        # Legacy-ответу без границы нужен ещё и bucket для уже открытых
+        # пишущихся строк, у которых generation_id пока None.
+        if confirmed_generation:
             # Held on the generation itself: every step that opens for it
             # later takes it in :meth:`open` or :meth:`claim_usage`.
             return
+        entry = [
+            generation_id, tokens_in, tokens_out, cached_in, reasoning_out, False, "known",
+        ]
         held = self._pending_usage.get(parent_id)
-        # A bucket no step has claimed yet still belongs to an earlier response
-        # with no step of its own (e.g. a reasoning-only round): add to it.
-        # Once claimed, this response is a new one: start a fresh bucket
-        # instead of stacking onto tokens already shown on earlier steps.
-        if held and not held[2]:
-            self._pending_usage[parent_id] = (held[0] + tokens_in, held[1] + tokens_out, False)
+        # Записи, которые ещё никто не показал, принадлежат ранним ответам без
+        # своих шагов: они остаются в списке рядом с новой. Как только все
+        # записи показаны, этот ответ начинает свежий список вместо стека
+        # поверх токенов, уже стоящих на строках.
+        if held and any(not item[5] for item in held):
+            held.append(entry)
         else:
-            self._pending_usage[parent_id] = (tokens_in, tokens_out, False)
+            self._pending_usage[parent_id] = [entry]
+
+    def _settle_generation_rows(
+        self, generation_id: str, *, parent_id: Optional[str], legacy: bool
+    ) -> None:
+        """Кредитовать строки генерации, открытые до того, как её usage пришёл.
+
+        Commentary/message-строка пишется посреди ответа, а показания —
+        только в ``response.completed``; без этого шага такая строка навсегда
+        остаётся unknown при известном usage генерации. Открытая reasoning-
+        строка пропускается: её кредитует собственный путь :meth:`record_usage`.
+        Legacy-ответу без границы принадлежат строки из ``_unattributed_rows``.
+        """
+        reasoning_step = self._open_reasoning.get(parent_id)
+        if legacy:
+            rows = self._unattributed_rows.pop(parent_id, [])
+            for step in rows:
+                if step is reasoning_step or step.id not in self._steps:
+                    continue
+                if step.startup or step.generation_id is not None:
+                    continue
+                step.generation_id = generation_id
+                self._step_generations.setdefault(step.id, set()).add(generation_id)
+                if generation_id in self._generation_usage:
+                    if self._credit_generation(step, generation_id):
+                        self._publish(step)
+                else:
+                    step.usage_state = "unknown"
+                    self._publish(step)
+            return
+        for step in list(self._steps.values()):
+            if step is reasoning_step or step.startup:
+                continue
+            if step.generation_id != generation_id:
+                continue
+            if self._credit_generation(step, generation_id):
+                self._publish(step)
 
     def claim_usage(self, step: Step) -> None:
         """*step* opened before its response completed - a call shown while the
         model wrote it - and takes that response's tokens now, as a step
         opening after the response would (:meth:`open`). A step whose
         generation's tokens are already on it takes nothing twice."""
-        if step.startup or step.generation_id is not None:
+        if step.startup:
+            return  # host-вызов: usage неприменим, как и при открытии
+        if step.generation_id is not None:
             self._credit_generation(step, step.generation_id)
+            return
+        # Legacy-строка, открытая до completed без границы: ответ уже завершён
+        # и его synthetic gid теперь текущий у родителя — шаг его и забирает.
+        current = self._generation.get(step.parent_id)
+        if current is not None:
+            step.generation_id = current
+            if self._credit_generation(step, current):
+                return
+            if step.usage_state != "known":
+                step.usage_state = "unknown"
             return
         pending = self._pending_usage.get(step.parent_id)
         if not pending:
             return
-        step.tokens_in += pending[0]
-        step.tokens_out += pending[1]
-        self._pending_usage[step.parent_id] = (pending[0], pending[1], True)
+        step.tokens_in += sum(entry[1] for entry in pending)
+        step.tokens_out += sum(entry[2] for entry in pending)
+        step.cached_in += sum(entry[3] for entry in pending)
+        step.reasoning_out += sum(entry[4] for entry in pending)
+        step.generation_id = pending[0][0]
+        # Смешанный bucket (известная + unknown записи) — частичный итог.
+        step.usage_state = (
+            "unknown"
+            if any(_entry_state(entry) == "unknown" for entry in pending)
+            else "known"
+        )
+        self._step_generations.setdefault(step.id, set()).update(entry[0] for entry in pending)
+        for entry in pending:
+            entry[5] = True
 
     def end_reasoning(self, *, parent_id: Optional[str] = None) -> None:
         """Close an agent's live reasoning step, if any: the agent moved on."""
@@ -689,6 +1032,10 @@ class TraceRecorder:
         now = self.elapsed_ms
         stored: list[dict[str, Any]] = []
         for step in self._steps.values():
+            if final:
+                # Финальный снимок: контейнер мог остаться running (ход прерван) —
+                # rollup его поддерева всё равно должен совпасть с живым после close.
+                self._stamp_subtree(step)
             record = step.as_dict()
             if step.status is StepStatus.RUNNING:
                 record["duration_ms"] = max(now - step.at_ms, 0)
@@ -708,6 +1055,8 @@ class TraceRecorder:
 
     def _discard(self, step: Step) -> None:
         self._steps.pop(step.id, None)
+        self._generation_credited.discard(step.id)
+        self._step_generations.pop(step.id, None)
         self._emit({"type": "step_removed", "id": step.id})
 
 

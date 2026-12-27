@@ -1751,7 +1751,7 @@ export class ChatController {
         turn.failed = true;
         message.setFailed(content);
       }))
-      .on("done", live(({ duration_ms: durationMs, stopped, detached, tokens_in: tokensIn, tokens_out: tokensOut, context_tokens: contextTokens }) => {
+      .on("done", live(({ duration_ms: durationMs, stopped, detached, tokens_in: tokensIn, tokens_out: tokensOut, tokens_missing: tokensMissing, generations_known: generationsKnown, context_tokens: contextTokens, final_tokens_in: finalTokensIn, final_tokens_out: finalTokensOut, final_usage_state: finalUsageState }) => {
         // The turn is over. Only this frame says so: a socket that goes quiet
         // leaves the turn as the server still has it, to be attached again.
         turn.done = true;
@@ -1759,15 +1759,21 @@ export class ChatController {
         turn.stopped = Boolean(stopped);
         // The size of the context the turn ended with, beside its actions.
         message.setContextTokens(contextTokens ?? null);
+        // Финальная генерация ответа — свой счётчик реплики, отдельно от итога хода выше.
+        message.setFinalTokens?.(finalTokensIn ?? null, finalTokensOut ?? null, finalUsageState ?? null);
         // The turn clock stops here, at the server's total for the turn.
         message.finishTurnTimer?.(durationMs);
+        // Серверный итог хода — правда и для detached-пути: без него settle
+        // пересчитал бы итог по строкам и shared-копии сложились бы повторно.
+        const turnUsage = { tokensIn: tokensIn ?? 0, tokensOut: tokensOut ?? 0, tokensMissing: tokensMissing ?? 0, generationsKnown: generationsKnown ?? 0 };
         if (detached) {
           // The turn finished before we could attach: show what was stored.
           turn.detached = true;
+          message.reasoning.finish(durationMs, this._transcript.isFollowing(), turnUsage);
           this._settle(turn);
           return;
         }
-        message.reasoning.finish(durationMs, this._transcript.isFollowing(), { tokensIn: tokensIn ?? 0, tokensOut: tokensOut ?? 0 });
+        message.reasoning.finish(durationMs, this._transcript.isFollowing(), turnUsage);
         turn.finished = true;
         this._settle(turn);
         if (!turn.failed && !stopped && !message.text) {

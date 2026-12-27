@@ -140,6 +140,26 @@ def serialize_message(msg: Any, *, resumable: bool = False, versions: Optional[d
     context_tokens = metadata.get("context_tokens")
     if isinstance(context_tokens, bool) or not isinstance(context_tokens, int) or context_tokens <= 0:
         context_tokens = None
+    # Итог хода из серверного учёта, сохранённый рядом с trace: клиент берёт
+    # его как есть и не суммирует shared-копии токенов по строкам. Ноль здесь
+    # настоящий (known-генерации отчитались нулём), отсутствие поля — старый
+    # ход без сохранённого итога, тогда клиент дедуплицирует сам по шагам.
+    def _stored_count(name: str) -> int | None:
+        value = metadata.get(name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
+    turn_tokens_in = _stored_count("tokens_in")
+    turn_tokens_out = _stored_count("tokens_out")
+    tokens_missing = _stored_count("tokens_missing") or 0
+    generations_known = _stored_count("generations_known") or 0
+    # Финальная генерация главного агента — отдельные поля реплики, не итог хода.
+    final_tokens_in = _stored_count("final_tokens_in")
+    final_tokens_out = _stored_count("final_tokens_out")
+    final_usage_state = metadata.get("final_usage_state")
+    if final_usage_state not in ("known", "unknown", "none"):
+        final_usage_state = None
     # The answering response's boundary, stored with the turn (web_chat.trace):
     # a reload shows the TTFT the live block showed, not a re-derived one.
     ttft = metadata.get("ttft_ms")
@@ -180,6 +200,13 @@ def serialize_message(msg: Any, *, resumable: bool = False, versions: Optional[d
         "duration_ms": duration,
         "started_at_ms": started_at,
         "context_tokens": context_tokens,
+        "tokens_in": turn_tokens_in,
+        "tokens_out": turn_tokens_out,
+        "tokens_missing": tokens_missing,
+        "generations_known": generations_known,
+        "final_tokens_in": final_tokens_in,
+        "final_tokens_out": final_tokens_out,
+        "final_usage_state": final_usage_state,
         "ttft_ms": ttft,
         "kind": kind,
         "context": (

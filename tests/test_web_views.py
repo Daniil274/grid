@@ -15,6 +15,40 @@ from types import SimpleNamespace
 from web_chat.views import CONTEXT_SEED_TYPE, serialize_message
 
 
+def test_the_stored_turn_token_total_serializes_validated():
+    # Серверный итог хода из metadata доезжает до API как есть; отрицательные
+    # и bool значения (битый стор) обнуляются как у context_tokens.
+    good = SimpleNamespace(
+        role="assistant", content="done",
+        metadata={
+            "tokens_in": 1200, "tokens_out": 150, "tokens_missing": 1,
+            "final_tokens_in": 300, "final_tokens_out": 40, "final_usage_state": "known",
+        },
+    )
+    record = serialize_message(good)
+    assert record["tokens_in"] == 1200
+    assert record["tokens_out"] == 150
+    assert record["tokens_missing"] == 1
+    assert record["final_tokens_in"] == 300
+    assert record["final_tokens_out"] == 40
+    assert record["final_usage_state"] == "known"
+
+    bad = SimpleNamespace(
+        role="assistant", content="done",
+        metadata={
+            "tokens_in": -5, "tokens_out": True, "tokens_missing": "x",
+            "final_tokens_in": -1, "final_tokens_out": 0, "final_usage_state": "reported",
+        },
+    )
+    record = serialize_message(bad)
+    assert record["tokens_in"] is None
+    assert record["tokens_out"] is None
+    assert record["tokens_missing"] == 0
+    assert record["final_tokens_in"] is None
+    assert record["final_tokens_out"] == 0
+    assert record["final_usage_state"] is None
+
+
 def test_a_context_seed_serializes_as_a_context_card():
     message = SimpleNamespace(
         role="user",

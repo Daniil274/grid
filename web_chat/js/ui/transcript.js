@@ -617,6 +617,10 @@ export function createTranscript({
             // The turn's ending context size, stored with the answer: a
             // reload shows the same number the live "done" frame showed.
             contextTokens: message.context_tokens ?? null,
+            // Счётчик финальной генерации из stored (не итог и не контекст).
+            finalTokensIn: message.final_tokens_in ?? null,
+            finalTokensOut: message.final_tokens_out ?? null,
+            finalUsageState: message.final_usage_state ?? null,
             // The turn's recorded total time, stored with the answer: a
             // reload shows the same final time the live timer froze at.
             durationMs: message.duration_ms ?? null,
@@ -631,6 +635,12 @@ export function createTranscript({
             // The turn's own recorded time: history shows it instead of
             // re-deriving one from the step intervals it happens to see.
             durationMs: message.duration_ms ?? null,
+            // Серверный итог хода из metadata: та же цифра, что показал live
+            // done; null у старых сообщений — тогда hydrate дедуплицирует сам.
+            tokensIn: message.tokens_in ?? null,
+            tokensOut: message.tokens_out ?? null,
+            tokensMissing: message.tokens_missing ?? null,
+            generationsKnown: message.generations_known ?? null,
           });
           if (message.interruption) {
             // The cause from the trace's final step, so a reload shows it
@@ -716,6 +726,7 @@ export function createTranscript({
       handles.forEach((handle, index) => handle.adopt({
         id: stored[index].id, versions: stored[index].versions, checkpoint: stored[index].checkpoint ?? null,
         events: stored[index].events ?? [], contextTokens: stored[index].context_tokens ?? null,
+        finalTokensIn: stored[index].final_tokens_in ?? null, finalTokensOut: stored[index].final_tokens_out ?? null, finalUsageState: stored[index].final_usage_state ?? null,
         // Only a stored identity replaces the live one: a turn the server
         // stored without one keeps the author routing already named for it.
         author: stored[index].author ?? undefined, authorKey: stored[index].author_key || undefined,

@@ -1026,6 +1026,22 @@ class AgentTurn:
                 # with. Absent when no call reported usage, never a zero.
                 if self._recorder.last_input_tokens > 0:
                     done["context_tokens"] = self._recorder.last_input_tokens
+                # Сколько distinct генераций хода usage не сообщили: итог тогда
+                # частичный, и клиент обязан показать это, а не голую сумму.
+                # Отсутствует при полном покрытии — как context_tokens при нуле.
+                if self._recorder.tokens_missing > 0:
+                    done["tokens_missing"] = self._recorder.tokens_missing
+                # Сколько генераций usage сообщили (известные, включая нулевые):
+                # без этого клиент не отличит честный ↑0 ↓0 от «usage нет».
+                if self._recorder.generations_known > 0:
+                    done["generations_known"] = self._recorder.generations_known
+                # Счётчик именно финальной генерации главного агента (не итог
+                # хода и не context_tokens): реплика показывает его рядом.
+                final_usage = self._recorder.final_generation_usage
+                if final_usage is not None:
+                    done["final_tokens_in"] = final_usage["tokens_in"]
+                    done["final_tokens_out"] = final_usage["tokens_out"]
+                    done["final_usage_state"] = final_usage["usage_state"]
                 # The answering response's own boundary (TTFT), on the same
                 # clock as the trace. Absent when no response start was seen.
                 done.update(self._recorder.timings())
@@ -2003,6 +2019,33 @@ class AgentTurn:
                 **({"answer_model": answer_model} if answer_model else {}),
                 **({"model_selection": model_selection} if model_selection else {}),
                 **({"context_tokens": context_tokens} if context_tokens > 0 else {}),
+                # Итог хода из серверного учёта (recorder): сумма по distinct
+                # генерациям, которой live показал done. Хранится рядом с
+                # duration по той же причине — история не пересчитывает сумму
+                # по строкам (shared-копии генераций сложились бы повторно).
+                # Есть только когда ход вообще видел генерации: известные
+                # (включая нулевой итог) либо с unknown-хвостом.
+                **(
+                    {
+                        "tokens_in": self._recorder.tokens_in,
+                        "tokens_out": self._recorder.tokens_out,
+                        "tokens_missing": self._recorder.tokens_missing,
+                        "generations_known": self._recorder.generations_known,
+                    }
+                    if self._recorder.generations_known > 0 or self._recorder.tokens_missing > 0
+                    else {}
+                ),
+                # Финальная генерация главного агента отдельно от итога хода:
+                # stored-реплика показывает свой счётчик, а не сумму и не контекст.
+                **(
+                    {
+                        "final_tokens_in": final["tokens_in"],
+                        "final_tokens_out": final["tokens_out"],
+                        "final_usage_state": final["usage_state"],
+                    }
+                    if (final := self._recorder.final_generation_usage) is not None
+                    else {}
+                ),
                 # The answering response's own boundary, stored beside the
                 # trace so a reload shows the same TTFT the live block did.
                 **self._recorder.timings(),

@@ -102,3 +102,39 @@ test("adopting a message with no stored count leaves the row bare", () => {
   assert.equal(indicator(message).hidden, true);
   assert.equal(indicator(message).textContent, "");
 });
+
+const finalIndicator = (message) => message.el.find("msg__finalTokens");
+
+test("an answer carries its final generation counter apart from context and turn total", () => {
+  // Счётчик реплики — числа именно финальной генерации главного агента:
+  // не итог хода (он в headline панели) и не размер контекста рядом.
+  const message = createMessage({
+    role: "assistant", content: "done", contextTokens: 99_000,
+    finalTokensIn: 1200, finalTokensOut: 150, finalUsageState: "known",
+  });
+
+  const node = finalIndicator(message);
+  assert.ok(node, "the final-generation indicator is in the message");
+  assert.equal(actions(message).childNodes.includes(node), true, "it sits in the action row");
+  assert.equal(node.hidden, false);
+  assert.equal(node.textContent, "final ↑1.2k ↓150");
+  assert.equal(indicator(message).textContent, "99k", "context stays its own number");
+});
+
+test("the final generation counter shows each state visibly", () => {
+  const shown = (fields) => finalIndicator(createMessage({ role: "assistant", content: "done", ...fields }));
+
+  const zero = shown({ finalTokensIn: 0, finalTokensOut: 0, finalUsageState: "known" });
+  assert.equal(zero.hidden, false);
+  assert.equal(zero.textContent, "final ↑0 ↓0");
+
+  assert.equal(shown({ finalUsageState: "unknown" }).textContent, "final usage unavailable");
+  assert.equal(shown({ finalUsageState: "none" }).textContent, "final: no model call");
+
+  // Живой ход: до done счётчика нет, done ставит именно финальный.
+  const live = createMessage({ role: "assistant", content: "" });
+  assert.equal(finalIndicator(live).hidden, true);
+  live.setFinalTokens(0, 0, "known");
+  assert.equal(finalIndicator(live).hidden, false);
+  assert.equal(finalIndicator(live).textContent, "final ↑0 ↓0");
+});
