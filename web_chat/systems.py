@@ -130,6 +130,7 @@ class SystemRegistry:
         credentials: Optional[Callable[[], Any]] = None,
         extras: Optional[Callable[[], List[ExtraSystem]]] = None,
         admin: bool = True,
+        rule_audience: Optional[Callable[[str, str], Any]] = None,
     ) -> None:
         """``customize(system_key, config)`` adjusts a system's config once, when
         it is first loaded - the space's personal agents (web_chat.personal_agents) -
@@ -191,6 +192,7 @@ class SystemRegistry:
             factory=self.factory,
             agents=self.agents,
             default_agent=lambda key: self.config(key).get_default_agent(),
+            rule_audience=rule_audience,
         )
 
     # -- the space's own systems ---------------------------------------------

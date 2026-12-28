@@ -5,7 +5,8 @@
 repr/JSON, корневая компиляция как раньше, child-компиляция только
 правил явной аудитории конкретной системы, пин между correction-retry,
 безопасное возобновление после прерывания, configured/nested/orchestrate/
-parallel/init_tools, межсистемный delegate без снимка (брокер закрыт до e3),
+parallel/init_tools, межсистемный delegate только с суженным снимком
+получателя (broker, явное разрешение и revoke до доставки),
 доверенная привязка хоста (гость/чужой проект), аудитория в реестре и API
 (старые правила — только корню, wildcard запрещён).
 """
@@ -36,6 +37,7 @@ ROOT_AGENT = "ROOT-AGENT-MARKER"
 CHILD_OK = "CHILD-OK-MARKER"
 AGENT_CHILD = "AGENT-CHILD-MARKER"
 OTHER_OK = "OTHER-SYSTEM-MARKER"
+KNOWLEDGE_OK = "KNOWLEDGE-MARKER"
 # Синтетические ключи систем: «главная» фабрика тестов и чужая система.
 SYSTEM_MAIN = "sys-main"
 SYSTEM_OTHER = "sys-other"
@@ -55,6 +57,38 @@ def _snapshot(**overrides) -> ProjectInstructionsSnapshot:
     )
     kwargs.update(overrides)
     return ProjectInstructionsSnapshot(**kwargs)
+
+
+def _broker_snapshot() -> ProjectInstructionsSnapshot:
+    """Снимок брокер-тестов: правило для knowledge делит аудиторию с sys-other."""
+    return ProjectInstructionsSnapshot(
+        project_id="prj-synth",
+        revision=3,
+        rules=(
+            ProjectInstructionRule(content=ROOT_ONLY, origin="user", id="r-root"),
+            ProjectInstructionRule(content=CHILD_OK, origin="user", id="r-main", delivery_systems=(SYSTEM_MAIN,)),
+            ProjectInstructionRule(content=KNOWLEDGE_OK, origin="user", id="r-kn", delivery_systems=("knowledge", SYSTEM_OTHER)),
+            ProjectInstructionRule(content=OTHER_OK, origin="user", id="r-other", delivery_systems=(SYSTEM_OTHER,)),
+        ),
+    )
+
+
+def test_narrowed_snapshot_is_monotonic_and_strips_audience():
+    snapshot = _broker_snapshot()
+    narrowed = snapshot.narrowed_for_system("knowledge")
+    assert narrowed is not None
+    assert narrowed.project_id == snapshot.project_id and narrowed.revision == 3
+    assert [rule.content for rule in narrowed.rules] == [KNOWLEDGE_OK]
+    assert narrowed.rules[0].delivery_systems == ("knowledge",)
+    # Секция получателя у исходного и суженного снимков совпадает дословно.
+    assert narrowed.render_root() == snapshot.render_child("knowledge")
+    # Монотонность: другой системе и повторному сужению расширяться некуда.
+    assert narrowed.render_child(SYSTEM_MAIN) is None
+    assert narrowed.narrowed_for_system(SYSTEM_MAIN) is None
+    assert narrowed.narrowed_for_system("knowledge").rules == narrowed.rules
+    # Нет правила для системы — нет снимка (deny-by-default).
+    assert snapshot.narrowed_for_system("sys-absent") is None
+    assert snapshot.narrowed_for_system(None) is None
 
 
 # -- сам снимок ----------------------------------------------------------------------
@@ -531,24 +565,310 @@ def test_init_tool_context_inherits_snapshot(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_system_delegate_drops_snapshot(runtime):
-    # Брокер закрыт до e3: даже правило с явной аудиторией целевой системы
-    # межсистемно не уходит — ни объектом, ни секцией.
-    snapshot = ProjectInstructionsSnapshot(
-        project_id="prj-synth",
-        revision=1,
-        rules=(
-            ProjectInstructionRule(
-                content=CHILD_OK, origin="user", delivery_systems=("knowledge",)
-            ),
-        ),
-    )
-    runtime.parent.project_instructions_snapshot = snapshot
+async def test_broker_delivers_only_narrowed_snapshot_to_recipient(runtime):
+    # Реальный broker: получателю уходит только суженный снимок — правило
+    # с явной аудиторией knowledge, без корневых/main/other правил, без
+    # истории и полномочий вызывающего запуска.
+    snapshot = _broker_snapshot()
+    parent = runtime.parent
+    parent.project_instructions_snapshot = snapshot
+    parent.system_key = "main"
+    parent.session = object()
+    parent.metadata = {"caller-note": "не для получателя"}
+    parent.tool_overrides = {"caller-tool": object()}
+    wrapper = SimpleNamespace(context=parent, tool_call_id="call-broker-1")
+    out = json.loads(await runtime.broker.delegate_from_tool(
+        runtime.factories["main"], "main", wrapper, "knowledge", "do a subtask"))
+    assert out["status"] == "completed"
+    child_ctx = runtime.calls[0]["context"]
+    narrowed = child_ctx.project_instructions_snapshot
+    assert narrowed is not None and narrowed is not snapshot
+    assert narrowed.project_id == "prj-synth" and narrowed.revision == 3
+    assert [rule.content for rule in narrowed.rules] == [KNOWLEDGE_OK]
+    assert narrowed.rules[0].delivery_systems == ("knowledge",)
+    assert child_ctx.system_key == "knowledge"
+    # Без истории и полномочий источника: свой контекст, сессия и карта
+    # инструментов вызывающего не переезжают к получателю.
+    assert child_ctx.context_id != parent.context_id
+    assert child_ctx.session is None and child_ctx.metadata is None
+    assert child_ctx.tool_overrides == {} and child_ctx.run_id is None
+    # Задача ушла как есть: снимок не дорисовывается в текст задачи.
+    assert runtime.calls[0]["input"] == "do a subtask"
+    # Секция — в клоне агента получателя, и только разрешённый маркер.
+    agent_instructions = getattr(runtime.calls[0]["starting_agent"], "instructions", "")
+    assert KNOWLEDGE_OK in agent_instructions
+    for marker in (ROOT_ONLY, CHILD_OK, OTHER_OK):
+        assert marker not in agent_instructions
+    # Исходный пин вызывающего хода не тронут.
+    assert parent.project_instructions_snapshot is snapshot
+    assert len(snapshot.rules) == 4
+
+
+@pytest.mark.asyncio
+async def test_broker_without_targeted_rules_delivers_no_snapshot(runtime):
+    # Deny-by-default: правило без явной аудитории knowledge не уходит,
+    # но сама задача выполняется как раньше, уже без снимка.
+    runtime.parent.project_instructions_snapshot = _snapshot()
     await runtime.broker.delegate("main", "knowledge", "do a subtask", runtime.parent)
     child_ctx = runtime.calls[0]["context"]
     assert child_ctx.project_instructions_snapshot is None
-    assert child_ctx.system_key is None
-    assert CHILD_OK not in getattr(runtime.calls[0]["starting_agent"], "instructions", "")
+    assert child_ctx.system_key == "knowledge"
+    agent_instructions = getattr(runtime.calls[0]["starting_agent"], "instructions", "")
+    for marker in (ROOT_ONLY, CHILD_OK, OTHER_OK, KNOWLEDGE_OK):
+        assert marker not in agent_instructions
+    # И без исходного снимка брокер ничего не изобретает.
+    runtime.parent.project_instructions_snapshot = None
+    await runtime.broker.delegate("main", "knowledge", "again", runtime.parent)
+    assert runtime.calls[1]["context"].project_instructions_snapshot is None
+
+
+@pytest.mark.asyncio
+async def test_broker_guest_parent_gets_no_snapshot(runtime):
+    # Гость изолирован на рубеже брокера: даже если снимок как-то попал в
+    # контекст, хостовая метка created_by_guest обрезает доставку целиком,
+    # а сама задача всё равно выполняется — уже без правил проекта.
+    parent = runtime.parent
+    parent.project_instructions_snapshot = _broker_snapshot()
+    parent.metadata = {"created_by_guest": "Гость"}
+    await runtime.broker.delegate("main", "knowledge", "do a subtask", parent)
+    assert runtime.calls[0]["context"].project_instructions_snapshot is None
+    assert KNOWLEDGE_OK not in getattr(
+        runtime.calls[0]["starting_agent"], "instructions", "")
+    # Та же метка — из metadata чата в контекст-менеджере фабрики вызывающего.
+    parent.metadata = None
+    parent.factory.context_manager = SimpleNamespace(
+        get_context_metadata=lambda cid: {"created_by_guest": "Гость"})
+    await runtime.broker.delegate("main", "knowledge", "again", parent)
+    assert runtime.calls[1]["context"].project_instructions_snapshot is None
+
+
+@pytest.mark.asyncio
+async def test_broker_revoked_or_mismatched_recipient_gets_nothing(runtime):
+    # Актуальное разрешение проверяется до доставки: отзыв видимости,
+    # выключение key-агента, чужая привязка фабрики, чужой владелец и
+    # несовпадения запуска — каждый раз отказ без сборки и без запуска.
+    from core.system_access import SystemAccessDenied
+    from schemas import AgentConfig
+
+    parent = runtime.parent
+    parent.project_instructions_snapshot = _broker_snapshot()
+    knowledge = runtime.factories["knowledge"]
+    reader = runtime.configs["knowledge"].config.agents["reader"]
+
+    async def denied():
+        calls_before = len(runtime.calls)
+        built_before = list(knowledge.built)
+        with pytest.raises(SystemAccessDenied):
+            await runtime.broker.delegate("main", "knowledge", "task", parent)
+        assert len(runtime.calls) == calls_before
+        assert knowledge.built == built_before
+
+    runtime.visible.remove("knowledge")
+    await denied()
+    runtime.visible.append("knowledge")
+
+    runtime.configs["knowledge"].config.agents["reader"] = AgentConfig(
+        name="Reader", model="m", key_agent=False)
+    await denied()
+    runtime.configs["knowledge"].config.agents["reader"] = reader
+
+    knowledge.bind_system_access(object(), "knowledge")
+    await denied()
+    knowledge.bind_system_access(runtime.broker, "main")
+    await denied()
+    knowledge.bind_system_access(runtime.broker, "knowledge")
+
+    knowledge.execution_user = "bob"
+    await denied()
+    knowledge.execution_user = None
+
+    parent.system_key = "knowledge"
+    await denied()
+    parent.system_key = None
+
+    parent.container_id = "another-container"
+    await denied()
+    parent.container_id = "user-container"
+
+    # Контроль: всё вернули — доставка снова работает, и только суженная.
+    await runtime.broker.delegate("main", "knowledge", "task", parent)
+    narrowed = runtime.calls[-1]["context"].project_instructions_snapshot
+    assert [rule.content for rule in narrowed.rules] == [KNOWLEDGE_OK]
+
+
+@pytest.mark.asyncio
+async def test_broker_revoke_during_agent_build_blocks_delivery(runtime, monkeypatch):
+    # Revoke между первой проверкой и запуском: пока фабрика собирала
+    # агента, систему отозвали — ни преамбула, ни запуск, ни снимок не уходят.
+    from unittest.mock import AsyncMock
+
+    from schemas import AgentConfig
+
+    knowledge = runtime.factories["knowledge"]
+    runtime.parent.project_instructions_snapshot = _broker_snapshot()
+
+    async def revoking_create(key):
+        runtime.visible.remove("knowledge")
+        knowledge.built.append(key)
+        return SimpleNamespace(name=key)
+
+    monkeypatch.setattr(knowledge, "create_agent", revoking_create)
+    # Преамбула настроена: без повторной проверки она бы выполнилась.
+    runtime.configs["knowledge"].config.agents["reader"] = AgentConfig(
+        name="Reader", model="m", auto_run_tools=[{"tool": "memory_recall"}])
+    preamble = AsyncMock(return_value="")
+    monkeypatch.setattr(knowledge, "_auto_run_preamble", preamble, raising=False)
+    out = json.loads(await runtime.broker.delegate(
+        "main", "knowledge", "do a subtask", runtime.parent))
+    assert out["status"] == "blocked"
+    assert runtime.calls == []
+    preamble.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_broker_descendant_dynamic_agent_stays_narrowed(runtime, tmp_path, monkeypatch):
+    # Потомок внутри целевой системы (dynamic-агент и init_tools контекст)
+    # компилируется из суженного снимка брокера — шире него не станет.
+    runtime.parent.project_instructions_snapshot = _broker_snapshot()
+    await runtime.broker.delegate("main", "knowledge", "do a subtask", runtime.parent)
+    child_ctx = runtime.calls[0]["context"]
+    narrowed = child_ctx.project_instructions_snapshot
+    assert narrowed is not None
+
+    factory, _runner = _runtime_factory(tmp_path, monkeypatch)
+    init_ctx = factory._init_tool_context("executor", None, child_ctx)
+    assert init_ctx.project_instructions_snapshot is narrowed
+    assert init_ctx.system_key == "knowledge"
+    section = narrowed.render_child(init_ctx.system_key)
+    assert KNOWLEDGE_OK in section
+    assert ROOT_ONLY not in section and CHILD_OK not in section and OTHER_OK not in section
+
+    captured = {}
+
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("core.agent_factory.Agent", _FakeAgent)
+    monkeypatch.setattr(
+        factory, "_resolve_tools_for_names", lambda *a, **k: _resolved_empty())
+    factory._build_dynamic_agent_instructions = lambda instructions, names: instructions
+    factory.models.sdk_models = lambda *a, **k: [
+        ("synthetic-sdk-model", SimpleNamespace(provider="openai", vision=None), "")]
+    factory.models.settings = lambda *a, **k: None
+    factory.models.input_modalities = lambda *a, **k: []
+    await factory.create_dynamic_agent(
+        name="executor-x", instructions="ROLE", model_key="gpt-4", tool_names=[],
+        run_context=child_ctx)
+    instructions = captured["instructions"]
+    assert "ROLE" in instructions and KNOWLEDGE_OK in instructions
+    for marker in (ROOT_ONLY, CHILD_OK, OTHER_OK):
+        assert marker not in instructions
+
+
+@pytest.mark.asyncio
+async def test_broker_descendant_configured_agent_stays_narrowed(runtime, monkeypatch):
+    # Configured-потомок ключевого агента целевой системы: клон несёт
+    # только суженную секцию брокера, кеш фабрики не тронут.
+    from unittest.mock import AsyncMock
+
+    from tests.test_tracker_handoff import agent_tool_context, agent_tool_factory, prepared, outcome
+    from core.factory.auto_run import DONE
+
+    runtime.parent.project_instructions_snapshot = _broker_snapshot()
+    await runtime.broker.delegate("main", "knowledge", "do a subtask", runtime.parent)
+    child_ctx = runtime.calls[0]["context"]
+    narrowed = child_ctx.project_instructions_snapshot
+    assert narrowed is not None
+
+    factory = agent_tool_factory(prepared("prepared-ctx", [outcome("beads_show", DONE, "")]))
+    factory.config.get_agent_timeout = lambda _k: 0
+    factory.config.get_max_turns = lambda _k: 0
+    factory._run_config = lambda *a, **k: None
+    factory._consume_stream = AsyncMock()
+    factory.system_key = "knowledge"
+    factory._resolve_init_tool_pool = AsyncMock(return_value={})
+    parent = agent_tool_context(factory)
+    parent.context.project_instructions_snapshot = narrowed
+    parent.context.system_key = "knowledge"
+
+    captured = {}
+
+    class _Runner:
+        def run_streamed(self, starting_agent=None, context=None, **_kw):
+            captured["agent"] = starting_agent
+            captured["context"] = context
+            return SimpleNamespace(final_output="child-done")
+
+    monkeypatch.setattr("core.factory.tools.get_runner", lambda: _Runner())
+    cached = SimpleNamespace(name="worker", tools=[], instructions="BASE")
+    tool = factory._create_context_aware_agent_tool("worker", cached, "call_worker", "hand a task")
+    out = await tool.on_invoke_tool(
+        parent,
+        json.dumps({
+            "input": "do the task",
+            "init_tools": json.dumps([{"name": "beads_show", "parameters": {}}]),
+        }),
+    )
+    assert out == "child-done"
+    assert captured["agent"] is not cached
+    assert KNOWLEDGE_OK in captured["agent"].instructions
+    for marker in (ROOT_ONLY, CHILD_OK, OTHER_OK):
+        assert marker not in captured["agent"].instructions
+    assert cached.instructions == "BASE"
+    assert captured["context"].project_instructions_snapshot is narrowed
+    init_ctx = factory._execute_init_tools.await_args.args[2]
+    assert init_ctx.project_instructions_snapshot is narrowed
+    assert init_ctx.system_key == "knowledge"
+
+
+@pytest.mark.asyncio
+async def test_broker_current_audience_revoke_blocks_only_delivery(runtime):
+    # Актуальный отзыв именно аудитории правила: система видима, key-агент
+    # на месте, пин хода аудиторию содержит — но текущий реестр владельца
+    # правило из аудитории убрал (или удалил). Задача выполняется, снимок
+    # и его маркер получателю не уходят.
+    parent = runtime.parent
+    parent.project_instructions_snapshot = _broker_snapshot()
+    current = {"r-kn": ["knowledge"]}
+    runtime.broker._rule_audience = lambda pid, rid: current.get(rid)
+
+    await runtime.broker.delegate("main", "knowledge", "first", parent)
+    first = runtime.calls[-1]["context"].project_instructions_snapshot
+    assert [rule.content for rule in first.rules] == [KNOWLEDGE_OK]
+
+    current["r-kn"] = []
+    out = json.loads(await runtime.broker.delegate("main", "knowledge", "second", parent))
+    assert out["status"] == "completed"
+    assert runtime.calls[-1]["context"].project_instructions_snapshot is None
+    assert KNOWLEDGE_OK not in getattr(
+        runtime.calls[-1]["starting_agent"], "instructions", "")
+
+    current.pop("r-kn")
+    await runtime.broker.delegate("main", "knowledge", "third", parent)
+    assert runtime.calls[-1]["context"].project_instructions_snapshot is None
+
+
+@pytest.mark.asyncio
+async def test_broker_workspace_binding_mismatch_is_denied(runtime):
+    # Workspace-привязка конфигураций — фактическая граница: разные
+    # привязанные каталоги вызывающего и получателя — отказ до сборки,
+    # та же привязка — доставка снова работает.
+    from core.system_access import SystemAccessDenied
+
+    parent = runtime.parent
+    parent.project_instructions_snapshot = _broker_snapshot()
+    knowledge = runtime.factories["knowledge"]
+    runtime.factories["main"].config.config.workspace_binding = "/ws/main"
+    knowledge.config.config.workspace_binding = "/ws/knowledge"
+    with pytest.raises(SystemAccessDenied, match="workspace"):
+        await runtime.broker.delegate("main", "knowledge", "task", parent)
+    assert runtime.calls == [] and knowledge.built == []
+
+    knowledge.config.config.workspace_binding = "/ws/main"
+    await runtime.broker.delegate("main", "knowledge", "task", parent)
+    narrowed = runtime.calls[-1]["context"].project_instructions_snapshot
+    assert [rule.content for rule in narrowed.rules] == [KNOWLEDGE_OK]
 
 
 # -- доверенная привязка хоста (web_chat.space) -----------------------------------------

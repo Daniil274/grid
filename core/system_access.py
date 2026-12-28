@@ -9,10 +9,11 @@ a sandbox: a caller still acts within its configured tools and policies.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from agents import RunContextWrapper, function_tool
@@ -22,6 +23,13 @@ from core.deadlines import Deadline, waiting_for_delegate
 from core.devices.execution import device_id_of
 from core.devices.hub import holding
 from core.factory.run_context import GridRunContext, get_runner, runner_max_turns
+from core.instruction_snapshot import (
+    ProjectInstructionsSnapshot,
+    append_section,
+    narrowed_snapshot_of_context,
+    system_key_of_context,
+    system_key_of_factory,
+)
 from core.run_stream import run_output_text
 from utils.path_utils import factory_path_context
 from utils.tool_effects import read
@@ -81,8 +89,9 @@ class SystemAccessBroker:
     the user's other systems and to delegate tasks to them. The callable set is
     exactly what the registry of the user's space offers: callbacks are supplied
     by trusted host code, and a tool argument can never add a system or a path.
-    Cross-system re-delegation is deliberately disabled: transitive authority
-    attenuation is not implemented.
+    Cross-system re-delegation is deliberately disabled. A delegated run
+    receives no caller history or authority and only a snapshot narrowed to
+    the target system, so that narrowing cannot widen downstream.
     """
 
     def __init__(
@@ -93,12 +102,16 @@ class SystemAccessBroker:
         factory: Callable[[str], Any],
         agents: Callable[[str], dict],
         default_agent: Callable[[str], str],
+        rule_audience: Callable[[str, str], Iterable[str] | None] | None = None,
     ) -> None:
         self._keys = keys
         self._config = config
         self._factory = factory
         self._agents = agents
         self._default_agent = default_agent
+        # Актуальная аудитория правил проекта из реестра владельца (хост):
+        # пин хода мог устареть между началом хода и межсистемной доставкой.
+        self._rule_audience = rule_audience
 
     def is_key_agent(self, system: str, agent: str) -> bool:
         """The default agent of a system is its key agent, unless it opts out."""
@@ -134,12 +147,189 @@ class SystemAccessBroker:
             return None
         return agent
 
+    def _resolve_target(
+        self, source: str, target_system: str, parent: Any
+    ) -> tuple[str, Any, Any, Any]:
+        """Актуальное разрешение получателя на момент вызова брокера.
+
+        Проверяется перед любой сборкой и доставкой: система видна этому
+        пространству сейчас, у неё есть key-агент сейчас, её фабрика
+        привязана к этому же брокеру под этим же ключом, а владелец,
+        контейнер и политика инструментов вызывающего дерева совпадают
+        с фактическими границами фабрик. Любое расхождение — отказ до
+        создания агента: отзыва (revoke) после проверки можно не ждать,
+        потому что проверка повторяется ещё раз перед запуском.
+        Возвращает ``(target_agent, config, agent_config, factory)``.
+        """
+        if target_system == source:
+            raise SystemAccessDenied("That system is not one of this user's systems")
+        # Никогда не спрашиваем config/factory о невидимой системе:
+        # registry.config исторически откатывается к базовой системе.
+        if target_system not in self._keys():
+            raise SystemAccessDenied("That system is not one of this user's systems")
+        target = self.target_agent(target_system)
+        if target is None:
+            raise SystemAccessDenied("That system's key agent is not available for calls")
+        factory = self._factory(target_system)
+        # Получатель — только фабрика этого реестра: брокер и ключ ставит
+        # хост при сборке пространства, аргументом вызова их не подменить.
+        if getattr(factory, "_system_access_broker", None) is not self:
+            raise SystemAccessDenied("Target system is not bound to this user's registry")
+        if system_key_of_factory(factory) != target_system:
+            raise SystemAccessDenied(
+                "Target factory is bound to a different system than the target"
+            )
+        parent_factory = getattr(parent, "factory", None)
+        if factory is parent_factory:
+            raise SystemAccessDenied("Target runtime is the caller's own factory")
+        # Владелец пространства: фактический execution_user фабрик, а для
+        # вызывающего — ещё и user_id запуска. Расхождение владельцев
+        # означает чужой реестр/воркспейс, а не «ещё одна своя система».
+        target_owner = getattr(factory, "execution_user", None)
+        caller_owner = getattr(parent_factory, "execution_user", None) or getattr(
+            parent, "user_id", None
+        )
+        if target_owner and caller_owner and str(target_owner) != str(caller_owner):
+            raise SystemAccessDenied(
+                "Target system belongs to a different owner than the caller"
+            )
+        # Workspace-привязка конфигураций: обе системы одного реестра
+        # обязаны работать в том же привязанном рабочем каталоге. У любой
+        # стороны привязки нет (ручной брокер/тесты) — сравнивать нечего;
+        # две разные фактические привязки — чужой воркспейс, отказ.
+        config = self._config(target_system)
+        target_workspace = self._workspace_binding_of(config)
+        caller_workspace = self._workspace_binding_of(
+            getattr(parent_factory, "config", None))
+        if (
+            target_workspace and caller_workspace
+            and target_workspace != caller_workspace
+        ):
+            raise SystemAccessDenied(
+                "Target system workspace does not match the caller's workspace"
+            )
+        # Изоляция и политика — по фактическим фабрикам: контейнер,
+        # confined-инструменты и доверенное состояние задачи политики.
+        if getattr(factory, "container_id", None) != getattr(
+            parent_factory, "container_id", None
+        ) or bool(getattr(factory, "confine_tools", False)) != bool(
+            getattr(parent_factory, "confine_tools", False)
+        ):
+            raise SystemAccessDenied("Target runtime isolation does not match the caller")
+        if getattr(factory, "action_gate", None) is not None and getattr(
+            parent, "action_state", None
+        ) is None:
+            raise SystemAccessDenied("Target policy requires a trusted task state")
+        agent_config = self._agents(target_system).get(target)
+        if agent_config is None:
+            raise SystemAccessDenied("That system's key agent is not available for calls")
+        return target, config, agent_config, factory
+
+    @staticmethod
+    def _workspace_binding_of(config: Any) -> str | None:
+        """Фактическая workspace-привязка конфига: он сам или его .config."""
+        for source in (config, getattr(config, "config", None)):
+            value = getattr(source, "workspace_binding", None)
+            if value:
+                return str(value)
+        return None
+
+    @staticmethod
+    def _is_guest_context(parent: Any) -> bool:
+        """Гостевой ли запуск: метка ``created_by_guest`` — только из хоста.
+
+        Источники фактические, не из аргументов модели: metadata контекста
+        запуска и metadata его чата в контекст-менеджере фабрики. Снимок
+        гостю хост и так не даёт; эта проверка — рубеж обороны на случай,
+        если снимок в контекст попал иным путём.
+        """
+        metadata = getattr(parent, "metadata", None)
+        if isinstance(metadata, dict) and str(metadata.get("created_by_guest") or "").strip():
+            return True
+        manager = getattr(getattr(parent, "factory", None), "context_manager", None)
+        reader = getattr(manager, "get_context_metadata", None)
+        context_id = getattr(parent, "context_id", None)
+        if callable(reader) and context_id:
+            try:
+                stored = reader(context_id)
+            except Exception:  # noqa: BLE001 - не смогли проверить: метки нет
+                return False
+            if isinstance(stored, dict) and str(stored.get("created_by_guest") or "").strip():
+                return True
+        return False
+
+    def _narrowed_snapshot(self, parent: Any, target_system: str) -> Any:
+        """Суженный снимок для получателя — или ``None`` без доставки.
+
+        Доставляется только подмножество правил пина вызывающего хода с
+        явной аудиторией целевой системы (гостю — ничего) — и только если
+        эта аудитория актуальна сейчас: хост-callback ``rule_audience``
+        читает текущий реестр владельца, поэтому отзыв правила из
+        аудитории после пина хода тоже обрезает доставку (правило без
+        актуальной аудитории или вовсе удалённое не уходит). Новый объект,
+        не исходный пин: дальше по дереву получателя компиляция не
+        расширит выборку.
+        """
+        if self._is_guest_context(parent):
+            return None
+        narrowed = narrowed_snapshot_of_context(parent, target_system)
+        if narrowed is None or self._rule_audience is None or not narrowed.project_id:
+            return narrowed
+        kept = []
+        for rule in narrowed.rules:
+            try:
+                current = self._rule_audience(narrowed.project_id, rule.id or "")
+            except Exception:  # noqa: BLE001 - не смогли проверить: правило не уходит
+                current = None
+            if current is not None and target_system in current:
+                kept.append(rule)
+        if not kept:
+            return None
+        if len(kept) == len(narrowed.rules):
+            return narrowed
+        return ProjectInstructionsSnapshot(
+            project_id=narrowed.project_id,
+            revision=narrowed.revision,
+            rules=tuple(kept),
+        )
+
+    @staticmethod
+    def _deliver_snapshot(factory: Any, agent: Any, snapshot: Any, target_system: str) -> Any:
+        """Клон агента получателя с суженной секцией; кеш фабрики не трогаем.
+
+        Без секции возвращается исходный агент как есть: инструкции
+        кешированного агента принадлежат всем чатам пространства.
+        """
+        section = snapshot.render_child(target_system) if snapshot is not None else None
+        if not section:
+            return agent
+        clone = getattr(factory, "_per_turn_agent", None)
+        delivered = clone(agent) if callable(clone) else copy.copy(agent)
+        delivered.instructions = append_section(
+            getattr(delivered, "instructions", None), section
+        )
+        return delivered
+
     def _check_context(self, source_factory: Any, source: str, context: Any) -> GridRunContext:
         raw = getattr(context, "context", None)
         if not isinstance(raw, GridRunContext) or raw.factory is not source_factory:
             raise SystemAccessDenied("A trusted caller runtime is required")
         if getattr(source_factory, "_system_access_broker", None) is not self:
             raise SystemAccessDenied("Caller is not bound to this user's registry")
+        # Доверенная система вызывающего запуска (ставит хост из фабрики)
+        # обязана совпасть с заявленной: контекст другой системы брокеру
+        # этого реестра не принадлежит, даже если сказал знакомый agent_id.
+        if system_key_of_context(raw) != source:
+            raise SystemAccessDenied(
+                "Caller run belongs to a different system than the claimed source"
+            )
+        # Контейнер запуска — фактическая граница исполнения вызывающего
+        # дерева: расхождение с его фабрикой не склеиваем молча.
+        run_container = getattr(raw, "container_id", None)
+        if run_container is not None and run_container != getattr(
+            source_factory, "container_id", None
+        ):
+            raise SystemAccessDenied("Caller run container does not match its factory")
         if raw.agent_id is None or not self.is_key_agent(source, raw.agent_id):
             raise SystemAccessDenied("Only the key agent of a system may call other systems")
         if raw.system_access_active:
@@ -246,25 +436,17 @@ class SystemAccessBroker:
         self._check_context(parent.factory, source, RunContextWrapper(context=parent))
         if parent.run_control is not None and parent.run_control.stop_requested:
             raise SystemAccessDenied("Caller execution has been stopped")
-        # Never ask config/factory about an unregistered key: registry.config
-        # historically falls back to the base system for unknown keys.
-        if target_system == source or target_system not in self._keys():
-            raise SystemAccessDenied("That system is not one of this user's systems")
-        target = self.target_agent(target_system)
-        if target is None:
-            raise SystemAccessDenied("That system's key agent is not available for calls")
         if not isinstance(task, str) or not task.strip() or len(task) > MAX_TASK_CHARS:
             raise SystemAccessDenied("Task must contain 1 to 16000 characters")
-        config = self._config(target_system)
-        agent_config = config.config.agents.get(target)
-        if agent_config is None:
-            raise SystemAccessDenied("That system's key agent is not available for calls")
-        factory = self._factory(target_system)
-        if (factory.container_id != parent.factory.container_id
-                or factory.confine_tools != parent.factory.confine_tools):
-            raise SystemAccessDenied("Target runtime isolation does not match the caller")
-        if factory.action_gate is not None and parent.action_state is None:
-            raise SystemAccessDenied("Target policy requires a trusted task state")
+        # Явное разрешение получателя и фактические границы — до доставки:
+        # видимость, key-агент, привязка фабрики к этому брокеру, владелец,
+        # контейнер и политика проверяются на сейчас, а не на момент списка.
+        target, config, agent_config, factory = self._resolve_target(
+            source, target_system, parent
+        )
+        # Суженный снимок считается здесь же, синхронно: только правила
+        # пина вызывающего хода с явной аудиторией получателя (или None).
+        narrowed = self._narrowed_snapshot(parent, target_system)
         state = delegated_state(parent.action_state, "system_delegate", {
             "system": target_system, "agent": target, "task": task,
         })
@@ -282,9 +464,12 @@ class SystemAccessBroker:
             parent_step_id=parent.step_id,
             execution_mode=parent.execution_mode,
             run_control=parent.run_control,
-            # Межсистемные контексты пока без снимка инструкций проекта:
-            # чужой системе правила этого проекта не уходят.
-            project_instructions_snapshot=None,
+            # Только суженный снимок получателя и его доверенная система:
+            # без истории и полномочий вызывающего (сессия, metadata,
+            # tool_overrides и run_id здесь не наследуются), а потомки
+            # внутри целевой системы дальше сужать смогут, расширять — нет.
+            project_instructions_snapshot=narrowed,
+            system_key=target_system,
         )
         observer = parent.stream_observer
         if observer is not None and hasattr(observer, "nested"):
@@ -325,6 +510,19 @@ class SystemAccessBroker:
             with waiting_for_delegate(), holding(f"{target_system}.{target}", default=parent.context_id or "default"):
                 async with deadline:
                     target_agent = await factory.create_agent(target)
+                    # Revoke до дальнейшей доставки: пока собирался агент,
+                    # получателя могли отозвать (система скрыта, key-агент
+                    # выключен, фабрика перепривязана). Повторная проверка
+                    # той же фабрики — рубеж: ни преамбула, ни запуск,
+                    # ни суженный снимок в инструкции клона не уходят.
+                    _again, _config, _agent_config, resolved_factory = (
+                        self._resolve_target(source, target_system, parent)
+                    )
+                    if resolved_factory is not factory:
+                        raise SystemAccessDenied("Target runtime changed during the call")
+                    target_agent = self._deliver_snapshot(
+                        factory, target_agent, narrowed, target_system
+                    )
                     run_input = task
                     auto_run = getattr(factory, "_auto_run_preamble", None)
                     if auto_run is not None and agent_config.auto_run_tools:
@@ -364,6 +562,10 @@ class SystemAccessBroker:
         except asyncio.CancelledError:
             error = "cancelled"
             raise
+        except SystemAccessDenied as exc:
+            # Отзыв между проверкой и запуском: ничего не доставлено.
+            error = "blocked"
+            return self._blocked(str(exc))
         except TimeoutError:
             error = "timeout"
             return json.dumps({"status": "failed", "reason": "Target execution timed out; not retried"})

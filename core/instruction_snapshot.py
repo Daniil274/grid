@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Optional
 
 _ORIGINS = ("user", "agent")
@@ -131,6 +131,32 @@ class ProjectInstructionsSnapshot:
         if not system_key:
             return ()
         return tuple(rule for rule in self.rules if system_key in rule.delivery_systems)
+
+    def narrowed_for_system(
+        self, system_key: Optional[str]
+    ) -> Optional["ProjectInstructionsSnapshot"]:
+        """Суженный снимок одной системы: только её правила, аудитория — она одна.
+
+        Для межсистемной границы (broker): новый объект с подмножеством
+        правил, чья явная аудитория содержит *system_key*, и у каждого
+        правила аудитория переписана в ровно эту систему. Чужие правила
+        физически отсутствуют, поэтому любой потомок этого снимка (пусть
+        даже компиляция пойдёт через ``render_root``) не расширит выборку:
+        повторное сужение другой системой даёт ``None``, той же — тот же
+        набор. Нет ни одного разрешённого правила — ``None`` (deny-by-default).
+        """
+        if not system_key:
+            return None
+        rules = tuple(
+            replace(rule, delivery_systems=(system_key,))
+            for rule in self.rules
+            if system_key in rule.delivery_systems
+        )
+        if not rules:
+            return None
+        return ProjectInstructionsSnapshot(
+            project_id=self.project_id, revision=self.revision, rules=rules
+        )
 
     @property
     def is_empty(self) -> bool:
@@ -266,6 +292,18 @@ def child_section_of_context(context: Any) -> Optional[str]:
     if snapshot is None:
         return None
     return snapshot.render_child(system_key_of_context(context))
+
+
+def narrowed_snapshot_of_context(
+    context: Any, system_key: Optional[str]
+) -> Optional[ProjectInstructionsSnapshot]:
+    """Суженный снимок контекста для системы *system_key* (или ``None``).
+
+    Снимок берётся только настоящий (``snapshot_of_context``); без него
+    и без разрешённых правил результата нет — новый снимок не изобретается.
+    """
+    snapshot = snapshot_of_context(context)
+    return snapshot.narrowed_for_system(system_key) if snapshot is not None else None
 
 
 def append_section(instructions: Optional[str], section: Optional[str]) -> str:

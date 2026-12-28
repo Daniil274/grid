@@ -783,6 +783,7 @@ class UserSpace:
             credentials=lambda: self.model_access.credentials,
             extras=functools.partial(self._extra_systems, workdir, binding),
             admin=self.admin,
+            rule_audience=self._current_rule_audience,
         )
 
     def _binding_for(self, roots: Optional[ChatRoots] = None) -> Optional[str]:
@@ -1369,6 +1370,31 @@ class UserSpace:
             "user_text": state.get("user_text") or "",
             "agent_text": state.get("agent_text") or "",
         }
+
+    def _current_rule_audience(self, project_id: str, rule_id: str):
+        """Актуальная аудитория правила из реестра владельца для broker.
+
+        Пин хода мог устареть: владелец мог убрать систему из аудитории
+        правила или удалить правило после начала хода. Broker пересекает
+        пин с этим текущим состоянием перед межсистемной доставкой.
+        Нет проекта/правила или реестр не читается — ``None`` (отозвано),
+        доставка fail-closed.
+        """
+        if not project_id or not rule_id:
+            return None
+        registry = self._instruction_registry_module()
+        if registry is None:
+            return None
+        try:
+            state = registry.read_registry(self, project_id)
+        except Exception:  # noqa: BLE001 - реестр недоступен: считаем отозванным
+            return None
+        if not isinstance(state, dict):
+            return None
+        for rule in state.get("rules") or []:
+            if isinstance(rule, dict) and rule.get("id") == rule_id:
+                return tuple(rule.get("delivery_systems") or ())
+        return None
 
     def project_instructions_snapshot_for_context(
         self, context_id: Optional[str]
