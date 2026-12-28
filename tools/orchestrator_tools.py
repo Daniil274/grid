@@ -25,7 +25,7 @@ from agents import RunContextWrapper, function_tool
 
 from core.factory.turns import new_run_id, settle_task_bindings
 from core.fallback_model import ModelOverride, TieredModelOverride
-from core.instruction_snapshot import snapshot_of_context
+from core.instruction_snapshot import refreshed_snapshot_of_context
 from core.model_access import tally_spend
 from core.pricing import MICRO
 from core.run_stream import STOPPED_ERROR, RunOutcome
@@ -774,8 +774,9 @@ async def orchestrate(
     executor_ctx.task_bindings = []
     # Пин инструкций проекта вызывающего хода — тот же неизменяемый объект;
     # компиляция child-секции случится внутри create_dynamic_agent, книга
-    # исполнителей (record) тексты правил не хранит.
-    executor_ctx.project_instructions_snapshot = snapshot_of_context(raw_ctx)
+    # исполнителей (record) тексты правил не хранит. Broker-дерево здесь же
+    # пересекается с актуальной аудиторией хоста фабрики контекста.
+    executor_ctx.project_instructions_snapshot = refreshed_snapshot_of_context(raw_ctx)
 
     # The executor reports into the caller's view (the web trace, not the
     # console) as a block of its own under this orchestrate call. The block
@@ -909,7 +910,7 @@ async def orchestrate(
                         raw_ctx, "orchestrate_model_override", None
                     ),
                     tool_overrides=getattr(raw_ctx, "tool_overrides", None),
-                    project_instructions_snapshot=snapshot_of_context(raw_ctx),
+                    project_instructions_snapshot=refreshed_snapshot_of_context(raw_ctx),
                 )
 
             # The caller's clock stops while its executor works under its own;

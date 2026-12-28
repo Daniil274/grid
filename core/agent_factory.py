@@ -46,7 +46,7 @@ from core import key_health
 from core.instruction_snapshot import (
     append_section,
     child_section_of_context,
-    snapshot_of_context,
+    refreshed_snapshot_of_context,
     system_key_of_context,
     system_key_of_factory,
 )
@@ -924,10 +924,6 @@ class AgentFactory(
         # Дочерний запуск внутри дерева хода: только правила пина, чья явная
         # аудитория содержит систему вызывающего контекста (без контекста
         # или без системы — как раньше, без секции).
-        enhanced_instructions = append_section(
-            enhanced_instructions, child_section_of_context(run_context)
-        )
-
         # Run init_tools and prepend results to instructions
         if init_tools:
             temp_ctx = self._init_tool_context(
@@ -955,6 +951,15 @@ class AgentFactory(
                 logger.info(
                     f"init_tools: injected {len(init_tools)} context result(s) into '{name}'"
                 )
+
+        # Секция компилируется после подготовки: отзыв аудитории во время
+        # разрешения инструментов/init_tools виден здесь; для broker-контекста
+        # — пересечение с актуальной аудиторией хоста вызывающей фабрики.
+        enhanced_instructions = append_section(
+            enhanced_instructions,
+            child_section_of_context(
+                run_context,
+                audience_fn=getattr(self, "_project_instruction_audience", None)))
 
         # Log final tool configuration
         function_tool_names = [getattr(t, "__name__", str(t)) for t in tools]
@@ -1041,8 +1046,11 @@ class AgentFactory(
                 for k, v in (getattr(parent, "tool_overrides", None) or {}).items()
             },
             # Тот же пин инструкций проекта: init-инструменты запускают
-            # подготовку от имени вызывающего дерева, а не заново.
-            project_instructions_snapshot=snapshot_of_context(parent),
+            # подготовку от имени вызывающего дерева, а не заново. Для
+            # broker-контекста пин пересекается с актуальной аудиторией
+            # хоста этой фабрики (fail-closed без checker'а).
+            project_instructions_snapshot=refreshed_snapshot_of_context(
+                parent, audience_fn=getattr(self, "_project_instruction_audience", None)),
             # Система запуска: подготовка идёт от имени того же дерева.
             system_key=system_key_of_context(parent) or system_key_of_factory(self),
             # The *same* list (not a copy): an executor's preparation and its

@@ -736,6 +736,9 @@ async def test_broker_descendant_dynamic_agent_stays_narrowed(runtime, tmp_path,
     assert narrowed is not None
 
     factory, _runner = _runtime_factory(tmp_path, monkeypatch)
+    # Host-привязка фабрики, как в space._current_rule_audience: аудитория
+    # правила по-прежнему содержит knowledge.
+    factory._project_instruction_audience = lambda pid, rid: {"r-kn": ["knowledge"]}.get(rid)
     init_ctx = factory._init_tool_context("executor", None, child_ctx)
     assert init_ctx.project_instructions_snapshot is narrowed
     assert init_ctx.system_key == "knowledge"
@@ -787,6 +790,8 @@ async def test_broker_descendant_configured_agent_stays_narrowed(runtime, monkey
     factory._run_config = lambda *a, **k: None
     factory._consume_stream = AsyncMock()
     factory.system_key = "knowledge"
+    # Host-привязка фабрики (см. dynamic-тест выше).
+    factory._project_instruction_audience = lambda pid, rid: {"r-kn": ["knowledge"]}.get(rid)
     factory._resolve_init_tool_pool = AsyncMock(return_value={})
     parent = agent_tool_context(factory)
     parent.context.project_instructions_snapshot = narrowed
@@ -820,6 +825,188 @@ async def test_broker_descendant_configured_agent_stays_narrowed(runtime, monkey
     init_ctx = factory._execute_init_tools.await_args.args[2]
     assert init_ctx.project_instructions_snapshot is narrowed
     assert init_ctx.system_key == "knowledge"
+
+
+def test_refreshed_snapshot_active_context_fail_closed_ordinary_pin_unchanged():
+    # R1 на уровне хелпера: broker-контекст без host-checker'а или с отозванной
+    # аудиторией — fail-closed None; обычный контекст пин не перепроверяется.
+    from core.instruction_snapshot import refreshed_snapshot_of_context
+
+    snapshot = _broker_snapshot().narrowed_for_system("knowledge")
+    assert snapshot is not None
+
+    def ctx(active, factory=None):
+        return SimpleNamespace(
+            project_instructions_snapshot=snapshot, system_key="knowledge",
+            system_access_active=active, factory=factory or SimpleNamespace())
+
+    revoked = lambda pid, rid: []
+    allowed = lambda pid, rid: ["knowledge"]
+    assert refreshed_snapshot_of_context(ctx(True), revoked) is None
+    assert refreshed_snapshot_of_context(ctx(True)) is None
+    assert refreshed_snapshot_of_context(ctx(True), allowed) is snapshot
+    assert refreshed_snapshot_of_context(ctx(False), revoked) is snapshot
+
+    def boom(pid, rid):
+        raise RuntimeError("реестр недоступен")
+
+    assert refreshed_snapshot_of_context(ctx(True), boom) is None
+
+
+@pytest.mark.asyncio
+async def test_broker_descendant_dynamic_after_revoke_gets_no_section(runtime, tmp_path, monkeypatch):
+    # R1: отзыв ПОСЛЕ запуска принявшего агента. Новый dynamic потомок
+    # внутри knowledge секцию не получает; init-контекст — без снимка.
+    runtime.parent.project_instructions_snapshot = _broker_snapshot()
+    current = {"r-kn": ["knowledge"]}
+    runtime.broker._rule_audience = lambda pid, rid: current.get(rid)
+    await runtime.broker.delegate("main", "knowledge", "do a subtask", runtime.parent)
+    child_ctx = runtime.calls[0]["context"]
+    assert child_ctx.project_instructions_snapshot is not None
+
+    current["r-kn"] = []
+    factory, _runner = _runtime_factory(tmp_path, monkeypatch)
+    factory._project_instruction_audience = lambda pid, rid: current.get(rid)
+    assert factory._init_tool_context("executor", None, child_ctx).project_instructions_snapshot is None
+
+    captured = {}
+
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("core.agent_factory.Agent", _FakeAgent)
+    monkeypatch.setattr(factory, "_resolve_tools_for_names", lambda *a, **k: _resolved_empty())
+    factory._build_dynamic_agent_instructions = lambda instructions, names: instructions
+    factory.models.sdk_models = lambda *a, **k: [
+        ("synthetic-sdk-model", SimpleNamespace(provider="openai", vision=None), "")]
+    factory.models.settings = lambda *a, **k: None
+    factory.models.input_modalities = lambda *a, **k: []
+    await factory.create_dynamic_agent(
+        name="executor-x", instructions="ROLE", model_key="gpt-4", tool_names=[],
+        run_context=child_ctx)
+    assert KNOWLEDGE_OK not in captured["instructions"]
+
+
+@pytest.mark.asyncio
+async def test_broker_descendant_dynamic_revoke_during_preparation(
+        runtime, tmp_path, monkeypatch):
+    # R1: отзыв во время подготовки dynamic (init_tools). Секция собирается
+    # после init_tools — снятое правило в инструкции не попадает.
+    from unittest.mock import AsyncMock
+
+    runtime.parent.project_instructions_snapshot = _broker_snapshot()
+    current = {"r-kn": ["knowledge"]}
+    runtime.broker._rule_audience = lambda pid, rid: current.get(rid)
+    await runtime.broker.delegate("main", "knowledge", "do a subtask", runtime.parent)
+    child_ctx = runtime.calls[0]["context"]
+
+    factory, _runner = _runtime_factory(tmp_path, monkeypatch)
+    factory._project_instruction_audience = lambda pid, rid: current.get(rid)
+
+    captured = {}
+
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    async def revoking_init(*args, **kwargs):
+        current["r-kn"] = []
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr("core.agent_factory.Agent", _FakeAgent)
+    monkeypatch.setattr(factory, "_resolve_tools_for_names", lambda *a, **k: _resolved_empty())
+    factory._build_dynamic_agent_instructions = lambda instructions, names: instructions
+    factory.models.sdk_models = lambda *a, **k: [
+        ("synthetic-sdk-model", SimpleNamespace(provider="openai", vision=None), "")]
+    factory.models.settings = lambda *a, **k: None
+    factory.models.input_modalities = lambda *a, **k: []
+    factory._resolve_init_tool_pool = AsyncMock(return_value={})
+    factory._execute_init_tools = AsyncMock(side_effect=revoking_init)
+    await factory.create_dynamic_agent(
+        name="executor-x", instructions="ROLE", model_key="gpt-4", tool_names=[],
+        init_tools=[{"name": "beads_show", "parameters": {}}], run_context=child_ctx)
+    assert KNOWLEDGE_OK not in captured["instructions"]
+
+
+async def _broker_configured_descendant(runtime, monkeypatch, current, revoke_mode="never"):
+    """Configured потомок knowledge после broker-доставки; возвращает captured."""
+    from unittest.mock import AsyncMock
+
+    from tests.test_tracker_handoff import agent_tool_context, agent_tool_factory, prepared, outcome
+    from core.factory.auto_run import DONE
+
+    runtime.parent.project_instructions_snapshot = _broker_snapshot()
+    runtime.broker._rule_audience = lambda pid, rid: current.get(rid)
+    await runtime.broker.delegate("main", "knowledge", "do a subtask", runtime.parent)
+    child_ctx = runtime.calls[0]["context"]
+    if revoke_mode == "before_configured":
+        current["r-kn"] = []
+
+    factory = agent_tool_factory(prepared("prepared-ctx", [outcome("beads_show", DONE, "")]))
+    factory.config.get_agent_timeout = lambda _k: 0
+    factory.config.get_max_turns = lambda _k: 0
+    factory._run_config = lambda *a, **k: None
+    factory._consume_stream = AsyncMock()
+    factory.system_key = "knowledge"
+    factory._project_instruction_audience = lambda pid, rid: current.get(rid)
+    factory._resolve_init_tool_pool = AsyncMock(return_value={})
+    if revoke_mode == "in_preamble":
+        async def revoking_preamble(*args, **kwargs):
+            current["r-kn"] = []
+            return ""
+
+        factory._auto_run_preamble = revoking_preamble
+    parent = agent_tool_context(factory)
+    parent.context.project_instructions_snapshot = child_ctx.project_instructions_snapshot
+    parent.context.system_key = "knowledge"
+    parent.context.system_access_active = True
+
+    captured = {}
+
+    class _Runner:
+        def run_streamed(self, starting_agent=None, context=None, **_kw):
+            captured["agent"] = starting_agent
+            captured["context"] = context
+            return SimpleNamespace(final_output="child-done")
+
+    monkeypatch.setattr("core.factory.tools.get_runner", lambda: _Runner())
+    cached = SimpleNamespace(name="worker", tools=[], instructions="BASE")
+    tool = factory._create_context_aware_agent_tool("worker", cached, "call_worker", "hand a task")
+    out = await tool.on_invoke_tool(
+        parent,
+        json.dumps({
+            "input": "do the task",
+            "init_tools": json.dumps([{"name": "beads_show", "parameters": {}}]),
+        }),
+    )
+    assert out == "child-done"
+    return captured, cached
+
+
+@pytest.mark.asyncio
+async def test_broker_descendant_configured_after_revoke_gets_no_section(runtime, monkeypatch):
+    # R1: отзыв после запуска принявшего агента, до configured потомка —
+    # без секции, контекст запуска без снимка, кеш фабрики не тронут.
+    current = {"r-kn": ["knowledge"]}
+    captured, cached = await _broker_configured_descendant(
+        runtime, monkeypatch, current, revoke_mode="before_configured")
+    assert KNOWLEDGE_OK not in captured["agent"].instructions
+    assert captured["context"].project_instructions_snapshot is None
+    assert cached.instructions == "BASE"
+
+
+@pytest.mark.asyncio
+async def test_broker_descendant_configured_revoke_during_preparation_gets_no_section(
+        runtime, monkeypatch):
+    # R1: отзыв во время подготовки configured потомка (его преамбула) —
+    # финальный refresh перед запуском обрежет уже добавленную в клон секцию.
+    current = {"r-kn": ["knowledge"]}
+    captured, cached = await _broker_configured_descendant(
+        runtime, monkeypatch, current, revoke_mode="in_preamble")
+    assert KNOWLEDGE_OK not in captured["agent"].instructions
+    assert captured["context"].project_instructions_snapshot is None
+    assert cached.instructions == "BASE"
 
 
 @pytest.mark.asyncio

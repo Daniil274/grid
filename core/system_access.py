@@ -24,8 +24,8 @@ from core.devices.execution import device_id_of
 from core.devices.hub import holding
 from core.factory.run_context import GridRunContext, get_runner, runner_max_turns
 from core.instruction_snapshot import (
-    ProjectInstructionsSnapshot,
     append_section,
+    intersect_current_audience,
     narrowed_snapshot_of_context,
     record_instruction_delivery,
     snapshot_of_context,
@@ -283,6 +283,9 @@ class SystemAccessBroker:
         Монотонно: работает только с уже суженным набором и может лишь
         убрать правила — вернуть ранее отрезанное повторный вызов не
         сможет, даже если аудитория за время подготовки успела вернуться.
+        Сама механика пересечения — общая с потомками принявшей системы
+        (``intersect_current_audience``), брокер лишь подставляет свой
+        host-callback реестра владельца.
         Отзыв во время create_agent/преамбулы виден здесь, при следующем
         вызове перед Runner, а не только на момент создания контекста.
         """
@@ -300,11 +303,8 @@ class SystemAccessBroker:
             return None
         if len(kept) == len(narrowed.rules):
             return narrowed
-        return ProjectInstructionsSnapshot(
-            project_id=narrowed.project_id,
-            revision=narrowed.revision,
-            rules=tuple(kept),
-        )
+        return intersect_current_audience(
+            narrowed, target_system, self._rule_audience)
 
     @staticmethod
     def _deliver_snapshot(factory: Any, agent: Any, snapshot: Any, target_system: str) -> Any:

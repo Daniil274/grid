@@ -34,6 +34,7 @@ from core.factory.turns import new_run_id, settle_task_bindings, start_lease_kee
 from core.instruction_snapshot import (
     append_section,
     record_instruction_delivery,
+    refreshed_snapshot_of_context,
     snapshot_of_context,
     system_key_of_context,
     system_key_of_factory,
@@ -856,9 +857,11 @@ class ToolAssembly:
                 run_id=new_run_id("agent"),
                 parent_run_id=getattr(getattr(context, "context", None), "run_id", None),
                 # Пин инструкций проекта вызывающего хода: тот же объект,
-                # дальше — рекурсивно вниз по дереву.
-                project_instructions_snapshot=snapshot_of_context(
-                    getattr(context, "context", None)
+                # дальше — рекурсивно вниз по дереву. Для broker-дерева
+                # пин сразу пересекается с актуальной аудиторией хоста.
+                project_instructions_snapshot=refreshed_snapshot_of_context(
+                    getattr(context, "context", None),
+                    audience_fn=getattr(self, "_project_instruction_audience", None),
                 ),
                 # Система дочернего запуска: та же, что у вызывающего дерева
                 # (configured-делегат внутри одной системы).
@@ -903,6 +906,7 @@ class ToolAssembly:
                 if sub_run_ctx.project_instructions_snapshot is not None
                 else None
             )
+            _cached_sub_agent = local_sub_agent
             if _child_section:
                 _clone = getattr(self, "_per_turn_agent", None)
                 local_sub_agent = _clone(local_sub_agent) if callable(_clone) else copy.copy(local_sub_agent)
@@ -976,6 +980,29 @@ class ToolAssembly:
             if preamble or init_info:
                 prefix = "\n\n".join(part for part in (preamble, init_info) if part)
                 enhanced_input = f"{prefix}\n\n[Current user request]\n\n{enhanced_input}"
+
+            # Непосредственно перед запуском потомка: отзыв аудитории во
+            # время подготовки (create/preamble/init_tools) обрежет секцию
+            # в клоне и в контексте запуска. Только broker-дерево; обычный
+            # пин не перепроверяется.
+            if sub_run_ctx.system_access_active:
+                _refreshed = refreshed_snapshot_of_context(
+                    sub_run_ctx,
+                    audience_fn=getattr(self, "_project_instruction_audience", None),
+                )
+                if _refreshed is not sub_run_ctx.project_instructions_snapshot:
+                    sub_run_ctx.project_instructions_snapshot = _refreshed
+                    _fresh_section = (
+                        _refreshed.render_child(sub_run_ctx.system_key)
+                        if _refreshed is not None else None
+                    )
+                    if _fresh_section and local_sub_agent is _cached_sub_agent:
+                        _clone = getattr(self, "_per_turn_agent", None)
+                        local_sub_agent = (
+                            _clone(local_sub_agent) if callable(_clone)
+                            else copy.copy(local_sub_agent))
+                    local_sub_agent.instructions = append_section(
+                        getattr(_cached_sub_agent, "instructions", None), _fresh_section)
 
             set_current_factory(self)
             run_error: Optional[str] = None

@@ -274,6 +274,69 @@ def snapshot_of_context(context: Any) -> Optional[ProjectInstructionsSnapshot]:
     return snapshot if isinstance(snapshot, ProjectInstructionsSnapshot) else None
 
 
+def intersect_current_audience(
+    snapshot: Optional[ProjectInstructionsSnapshot],
+    system_key: Optional[str],
+    audience_fn: Any,
+) -> Optional[ProjectInstructionsSnapshot]:
+    """Монотонное пересечение снимка с актуальной аудиторией правил.
+
+    *audience_fn* — host-проверка ``(project_id, rule_id) -> системы | None``:
+    правило остаётся только если его актуальная аудитория всё ещё содержит
+    *system_key*. ``None``/исключение/нет проекта — правило уходит
+    (fail-closed). Без *audience_fn* снимок возвращается как есть: это
+    чистый пересчёт пина, решение о fail-closed принимает вызывающий
+    (см. ``refreshed_snapshot_of_context``). Ничего не убрано — возвращается
+    тот же объект; правила только убираются, никогда не добавляются.
+    """
+    if snapshot is None or audience_fn is None or not system_key:
+        return snapshot
+    if not snapshot.project_id:
+        return None
+    kept = []
+    for rule in snapshot.rules:
+        try:
+            current = audience_fn(snapshot.project_id, rule.id or "")
+        except Exception:  # noqa: BLE001 - актуальность не проверить: правило не уходит
+            current = None
+        if current is not None and system_key in current:
+            kept.append(rule)
+    if not kept:
+        return None
+    if len(kept) == len(snapshot.rules):
+        return snapshot
+    return ProjectInstructionsSnapshot(
+        project_id=snapshot.project_id, revision=snapshot.revision, rules=tuple(kept)
+    )
+
+
+def refreshed_snapshot_of_context(
+    context: Any, audience_fn: Any = None
+) -> Optional[ProjectInstructionsSnapshot]:
+    """Снимок контекста с перепроверкой актуальности — для broker-потомков.
+
+    Обычный внутрисистемный пин не трогаем (контекст не межсистемный).
+    Контекст делегированного запуска (``system_access_active``) — другой
+    случай: snapshot пришёл через границу системы, и каждый *новый*
+    запуск внутри принявшей системы обязан видеть только актуальную
+    аудиторию. Host-checker берём из явного аргумента вызывающей фабрики
+    или из фабрики контекста (ставит хост пространства); нет checker'а —
+    fail-closed ``None``. Уже запущенные агенты этим не отзываются:
+    перепроверка только перед новым запуском/компиляцией секции.
+    Checker живёт на фабрике хоста, в снимок/контекст не встраивается и
+    никуда не сериализуется.
+    """
+    snapshot = snapshot_of_context(context)
+    if snapshot is None or not getattr(context, "system_access_active", False):
+        return snapshot
+    fn = audience_fn or getattr(
+        getattr(context, "factory", None), "_project_instruction_audience", None)
+    if fn is None:
+        return None
+    return intersect_current_audience(
+        snapshot, system_key_of_context(context), fn)
+
+
 def system_key_of_factory(factory: Any) -> Optional[str]:
     """Доверенный ключ системы фабрики (ставит только хост при сборке)."""
     for source in (factory,):
@@ -292,9 +355,16 @@ def system_key_of_context(context: Any) -> Optional[str]:
     return system_key_of_factory(getattr(context, "factory", None))
 
 
-def child_section_of_context(context: Any) -> Optional[str]:
-    """Скомпилированная дочерняя секция из контекста призывающего запуска."""
-    snapshot = snapshot_of_context(context)
+def child_section_of_context(
+    context: Any, audience_fn: Any = None
+) -> Optional[str]:
+    """Скомпилированная дочерняя секция из контекста призывающего запуска.
+
+    Для межсистемного контекста секция считается из снимка, пересечённого
+    с актуальной аудиторией на момент компиляции (отзыв во время
+    подготовки агента виден); обычный пин — как раньше.
+    """
+    snapshot = refreshed_snapshot_of_context(context, audience_fn)
     if snapshot is None:
         return None
     return snapshot.render_child(system_key_of_context(context))
