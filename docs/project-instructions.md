@@ -103,6 +103,63 @@ agent_id`/`agent_key` контекста хода, fallback `engineering`, пр�
 - ошибки предложения в веб-пейлоаде помечены ошибкой (`_SOFT_ERROR_TOOLS` в
   `web_chat/payload.py`, в том числе с префиксом `server.`), успешный ответ — нет.
 
+### 5. Наблюдаемость фактической доставки
+
+Отдельное событие диагностики фиксирует не соблюдение правил моделью, а
+факт включения скомпилированной секции в `agent.instructions` именно того
+запуска, которого вот-вот отдадут Runner. Что модель сделала с текстом,
+наблюдаемость не знает и не утверждает.
+
+Событие пишется непосредственно перед Runner-вызовом, когда сборка агента,
+его `init_tools` и преамбула уже не отказали (отказ подготовки — модель не
+стартует, события нет). Пути: `root_turn` (основной ход, включая
+correction-retry — отдельный запрос внутри той же попытки),
+`run_agent_object` (dynamic/background запуски; отчёт после лимита —
+`turn_limit_report`), `configured_delegate` (настроенные агенты через
+инструмент) и `system_delegate` (межсистемная делегация брокера; у
+получателя — суженный снимок, а если доставлять нечего — пин вызывающего с
+`included=false`, чтобы запуск не исчезал из диагностики молча).
+
+Событие — только метаданные пина и запуска, без содержаний, заголовков и
+id правил: `ts`, `path`, `project_id`, `revision`, `system_key`,
+`agent_key`, `context_id`, `run_id`, `parent_run_id`, `attempt`
+(у корня — `progress.attempt` хода; у `run_agent_object` — порядковый
+номер фактического запроса; на прочих путях `null`), `included`, `reason`
+(`""` при включении; `no_applicable_rules` — применимых правил аудитории
+системы нет; `section_not_in_instructions` — секция применима, но в
+инструкции запуска не попала, в том числе когда доставку обрезал
+гость/отзыв), счётчики `rules_expected`/`rules_included`/`rules_user`/
+`rules_agent` и длина включённой секции `section_chars`. Факт включения
+проверяется по факту (`section in instructions`), а не по месту сборки:
+наличие снимка в контексте без секции в инструкциях — `included=false`.
+Снимка в контексте нет — события нет вовсе: обычный запуск без проекта в
+диагностику не шумит, и отсутствие события само по себе не доказывает
+«не доставлено».
+
+Хранилище — приватная SQLite `project_instruction_deliveries.sqlite`
+рядом с базой инструкций пространства (файл 0600), отдельная вторая линия
+защиты в сторе режет событие по whitelist разрешённых полей; на проект
+хранятся последние 1000 событий. Приёмник ставит только
+`UserSpace._build_factory` (как snapshot provider), поэтому события всех
+фабрик пространства, включая фабрики систем у брокера, собираются в одно
+владелецское хранилище; у брокера приёмник получателя ищется первым.
+Читает события только API владельца:
+`GET /api/projects/{project_id}/instruction-deliveries?limit=N`
+(`limit` режется в `[1, 500]`, новые сверху) через `current_space`;
+чужой проект — `404`, как у инструкций. В общий трейс чата, metadata и
+память события не пишутся никогда.
+
+У фабрик без хост-приёмника (автономные запуски) событие уходит одной
+metadata-строкой в серверный лог выделенного логгера
+`grid.project_instruction_delivery` — без текстов. Сбой приёмника или
+хранилища запуск не ломает: в служебный лог уходит только тип ошибки,
+работа продолжается.
+
+Ограничения: `included=true` означает только «секция была в запросе
+модели», а не «модель последовала правилам». У брокер-запуска
+`run_id`/`parent_run_id` могут быть пустыми (контекст брокера свой run id
+не несёт) — запуск тогда идентифицируется парой `context_id` + `system_key`.
+
 ## Хранилище и CAS
 
 - Реализация: `web_chat/project_instructions.py`
@@ -155,16 +212,22 @@ agent_id`/`agent_key` контекста хода, fallback `engineering`, пр�
 - Тексты снимка не пишутся ни в debug/metadata/логи (секция помечена
   `redact_in_debug`: наружу — только длина, в логе при сбое — только тип
   ошибки без содержимого), ни в память, ни в историю хода; в модель они
-  уходят одним ходом только в составе instructions.
+  уходят одним ходом только в составе instructions. События наблюдаемости
+  доставки (раздел 5) текстов не несут вовсе — только метаданные пина и
+  запуска — и в общий трейс/metadata не пишутся.
 
 ## Ограничения и неподдержанные пути
 
-- Только основной ход веб-чата через `UserSpace` (включая lazy его же путём)
-  и только там, где factory получил trusted binding. Автономные factory без
-  пользовательской идентичности (`grid_mcp.build_supervisor`, `agent_chat`,
-  `core/system_evaluation`) binding не имеют: снимка нет, инструмент отвечает
-  `unavailable`. Пути исполнения, не идущие через основной ход, снимок не
-  получают — это отдельный будущий шаг, а не тихий fallback.
+- Только запуски фабрик, получивших trusted binding от `UserSpace`:
+  основной ход веб-чата (включая lazy его же путём) и вложенные запуски от
+  него. Автономные factory без пользовательской идентичности
+  (`grid_mcp.build_supervisor`, `agent_chat`, `core/system_evaluation`)
+  binding не имеют: снимка нет, инструмент отвечает `unavailable`.
+  Вложенные запуски той же фабрики (dynamic/background-исполнители,
+  configured-агенты, межсистемная делегация брокера) получают снимок из
+  пина вызывающего хода, суженный явной аудиторией системы запуска; без
+  пина в контексте снимка нет вовсе — и это не тихий fallback, а
+  отсутствие доставки, которое фиксирует наблюдаемость (раздел 5).
 - Только `engineer` может предлагать; агент не может править `user_text`,
   предлагать частичную правку или дописку в `agent_text` (только полная
   замена), удалять ревизии/предложения или применять своё предложение сам.
@@ -200,6 +263,7 @@ API маппит коды хранилища в HTTP: `400` — validation (дл
   tests/test_project_instructions_api.py \
   tests/test_projects_api.py tests/test_projects_store.py \
   tests/test_agent_streaming.py tests/test_memory_integration.py \
+  tests/test_instruction_snapshot_delivery.py tests/test_instruction_delivery_observability.py \
   tests/test_context_inspector.py tests/test_web_ui_routes.py -q
 node --check web_chat/js/ui/project-instructions.js
 node --test tests/js/project-instructions.test.mjs
@@ -213,6 +277,8 @@ node --test tests/js/project-instructions.test.mjs
 | API владельца | `web_chat/project_instructions_api.py`, wiring в `web_chat/server.py` |
 | Trusted binding, guest-отсечение | `web_chat/space.py` |
 | Снимок на ход, per-turn агент | `core/factory/turns.py`, `core/agent_factory.py`, `core/managers/instructions_builder.py`, `core/config/prompt_sections.py` |
+| Наблюдаемость доставки: событие и хуки перед Runner | `core/instruction_snapshot.py` (`build_delivery_event`/`record_instruction_delivery`), `core/factory/turns.py`, `core/factory/tools.py`, `core/system_access.py` |
+| Хранилище событий доставки и sink владельца | `web_chat/instruction_delivery.py`, приёмник в `web_chat/space.py`, роут в `web_chat/project_instructions_api.py` |
 | Инструмент агента | `tools/project_tools.py`, регистрация в обоих `examples/coder/config.yaml` / `.grid/config/examples/coder/config.yaml`, soft-error в `web_chat/payload.py` |
 | Панель и меню | `web_chat/js/ui/project-instructions.js`, `web_chat/js/ui/sidebar.js`, `web_chat/js/net/api.js`, `web_chat/styles/projects.css` |
-| Тесты | `tests/test_project_instructions_api.py`, `tests/test_project_instruction_runtime.py`, `tests/test_project_tools.py`, `tests/test_web_tool_payload.py`, `tests/js/project-instructions.test.mjs` |
+| Тесты | `tests/test_project_instructions_api.py`, `tests/test_project_instruction_runtime.py`, `tests/test_project_tools.py`, `tests/test_web_tool_payload.py`, `tests/js/project-instructions.test.mjs`, `tests/test_instruction_snapshot_delivery.py`, `tests/test_instruction_delivery_observability.py` |

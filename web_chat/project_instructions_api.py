@@ -35,6 +35,7 @@ from web_chat.project_instructions import (
     read_state,
 )
 from web_chat.instruction_registry import UNSET, apply_registry_action, read_registry
+from web_chat.instruction_delivery import read_deliveries
 
 logger = logging.getLogger("grid.web_chat.project_instructions_api")
 
@@ -120,6 +121,23 @@ def register_project_instructions_routes(api: APIRouter, current_space: Any) -> 
     ) -> JSONResponse:
         try:
             return JSONResponse(read_state(space, project_id))
+        except Exception as exc:  # noqa: BLE001 - ошибки хранилища мапятся честно
+            if isinstance(exc, InstructionsError):
+                raise _http_error(exc) from None
+            raise
+
+    @api.get("/api/projects/{project_id}/instruction-deliveries")
+    async def get_instruction_deliveries(
+        project_id: str, limit: int = 100, space: Any = Depends(current_space)
+    ) -> JSONResponse:
+        """Метаданные фактической доставки инструкций: только владелец.
+
+        События фиксируют включение секции в запрос запуска, а не соблюдение
+        правил; текстов правил в ответе нет (см. web_chat.instruction_delivery).
+        Чужой проект в этом пространстве — 404, как у инструкций.
+        """
+        try:
+            return JSONResponse(read_deliveries(space, project_id, limit=limit))
         except Exception as exc:  # noqa: BLE001 - ошибки хранилища мапятся честно
             if isinstance(exc, InstructionsError):
                 raise _http_error(exc) from None

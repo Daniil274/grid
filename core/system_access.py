@@ -27,6 +27,8 @@ from core.instruction_snapshot import (
     ProjectInstructionsSnapshot,
     append_section,
     narrowed_snapshot_of_context,
+    record_instruction_delivery,
+    snapshot_of_context,
     system_key_of_context,
     system_key_of_factory,
 )
@@ -531,6 +533,20 @@ class SystemAccessBroker:
                         if preamble:
                             run_input = f"{preamble}\n\n[Current user request]\n\n{task}"
                     with factory_path_context(factory):
+                        # Получатель проверен повторно, суженная секция — в
+                        # клоне агента, преамбула не отказала: включение в
+                        # запрос фиксируем метаданными без текста (приёмник
+                        # сначала фабрики получателя, затем вызывающего).
+                        # Снимок для события: суженный, а если доставлять нечего
+                        # (нет правил аудитории/гость/отзыв) — пин вызывающего:
+                        # запуск без доставки тоже остаётся в диагностике
+                        # (included=false), а не исчезает молча.
+                        record_instruction_delivery(
+                            (factory, parent.factory),
+                            narrowed if narrowed is not None else snapshot_of_context(parent),
+                            path="system_delegate", agent=target_agent,
+                            context=child, agent_key=target,
+                        )
                         result = get_runner().run_streamed(
                             starting_agent=target_agent,
                             input=run_input,

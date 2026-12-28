@@ -64,6 +64,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1022,6 +1023,10 @@ class UserSpace:
         # привязка та же владельческая, но гостевой чат (created_by_guest
         # в metadata его корня) резолвится в None - секция туда не попадает.
         factory.project_instructions_snapshot = self.project_instructions_snapshot_for_context
+        # Наблюдаемость доставки: это пространство — владелецский приёмник
+        # метаданных включения секции в запрос для всех фабрик пространства
+        # (включая фабрики его систем у брокера). Текстов в событиях нет.
+        factory.project_instructions_delivery_sink = self.record_project_instruction_delivery
         factory.project_instructions_propose = self.propose_project_instructions
         factory.project_instructions_propose_rule = self.propose_project_rule
         # Protected mode: memory content/payload and agent sessions are written
@@ -1282,6 +1287,38 @@ class UserSpace:
         except Exception:  # noqa: BLE001 - доступность не проверить: прежний путь
             return None
         return registry
+
+    def _instruction_delivery_module(self):
+        """Модуль наблюдаемости доставки (web_chat.instruction_delivery).
+
+        Ленивый импорт, как у соседних модулей инструкций: его отсутствие
+        не должно ронять ход — наблюдаемость деградирует в серверный лог.
+        """
+        try:
+            import web_chat.instruction_delivery as module
+        except Exception:  # noqa: BLE001 - модуль соседней части может отсутствовать
+            return None
+        return module
+
+    def record_project_instruction_delivery(self, event: Dict[str, Any]) -> None:
+        """Приёмник фабрик: метаданные включения секции в запрос запуска.
+
+        Пишет событие (только метаданные пина/запуска, без текстов правил)
+        в приватное хранилище этого пространства. Сбой записи запуск не
+        ломает: в служебный лог уходит только тип ошибки.
+        """
+        module = self._instruction_delivery_module()
+        if module is None:
+            # Приёмника нет по-настоящему: поднимем, чтобы core отправил
+            # событие в серверный лог вызывающего запуска.
+            raise RuntimeError("instruction delivery module unavailable")
+        try:
+            module.record_delivery(self, event)
+        except Exception:  # noqa: BLE001 - наблюдаемость не ломает ход
+            logger.warning(
+                "Instruction delivery record failed (%s)", type(sys.exc_info()[1]).__name__
+                if sys.exc_info()[1] is not None else "error",
+            )
 
     def _is_guest_created_context(self, context_id: Optional[str]) -> bool:
         """Чат создан гостем публичной ссылки проекта, а не владельцем.

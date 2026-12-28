@@ -63,6 +63,8 @@ from core.interruption import (
 from core.instruction_snapshot import (
     ProjectInstructionsSnapshot,
     coerce_snapshot,
+    record_instruction_delivery,
+    snapshot_of_context,
     system_key_of_factory,
 )
 from core.run_stream import (
@@ -626,6 +628,10 @@ class TurnRunner:
         attempt = 0
         recovered = False
         result: Any = None
+        # Порядковый номер фактических провалов запуска в Runner (включая
+        # recovery-повтор без смены attempt): наблюдаемость доставки
+        # метит им каждую реальную попытку запроса.
+        request_no = 0
         # What the attempts before the current one used: a retry starts a new
         # SDK run, which counts from zero, so each attempt adds its predecessor.
         spent = (0, 0, 0)
@@ -655,6 +661,15 @@ class TurnRunner:
                     saved_before = await self._session_mark(session)
                     tools = _AttemptTools(saved_before)
                     run_streamed = get_runner().run_streamed
+                    # Включение секции пина в запрос фиксируется здесь, в
+                    # момент передачи агента Runner, а не на сборке: метаданные
+                    # без текстов; соблюдение моделью не утверждается.
+                    record_instruction_delivery(
+                        self, snapshot_of_context(run_ctx), path="run_agent_object",
+                        agent=agent, context=run_ctx, agent_key=agent_label,
+                        attempt=request_no,
+                    )
+                    request_no += 1
                     result = run_streamed(
                         starting_agent=agent,
                         input=input_message,
@@ -805,6 +820,12 @@ class TurnRunner:
         result = None
         try:
             reporter = agent.clone(model_settings=replace(agent.model_settings, tool_choice="none"))
+            # Отчёт после лимита — отдельный фактический запрос того же
+            # агента: его инструкции с секцией уходят модели ещё раз.
+            record_instruction_delivery(
+                self, snapshot_of_context(run_ctx), path="turn_limit_report",
+                agent=reporter, context=run_ctx, agent_key=agent_label,
+            )
             result = get_runner().run_streamed(
                 starting_agent=reporter,
                 input=message,
@@ -1157,6 +1178,15 @@ class TurnRunner:
         runner = get_runner()
         run = runner.run_streamed if stream else runner.run
         hook_kwargs = attempt_tools.kwargs(run) if attempt_tools is not None else {}
+
+        # Наблюдаемость корневого хода: секция пина уже в instructions агента
+        # (_prepare_instructions выше); фиксируем включение в запрос попытки,
+        # а не соблюдение. Без снимка события нет (см. record_* в snapshot).
+        record_instruction_delivery(
+            self, snapshot_of_context(run_ctx), path="root_turn", agent=agent,
+            context=run_ctx, agent_key=agent_key, prefer_root=True,
+            attempt=progress.attempt,
+        )
 
         def record_tool_event(event: Any) -> None:
             nonlocal streamed_calls

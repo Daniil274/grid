@@ -149,6 +149,11 @@ class AgentFactory(
     #: реестра); ставит хост, автор строит хост. None: точечные предложения
     #: недоступны, остаётся прежний whole-block путь выше.
     project_instructions_propose_rule: Optional[Callable[..., Dict[str, Any]]] = None
+    #: Приёмник наблюдаемости доставки инструкций проекта: словарь только с
+    #: метаданными включения секции в запрос (без текстов правил). Ставит
+    #: только хост (web_chat.space, владелецское хранилище); None: событие
+    #: уходит одной metadata-строкой в серверный лог, а не в трейс чата.
+    project_instructions_delivery_sink: Optional[Callable[[Dict[str, Any]], None]] = None
     #: Protected-mode GRC2 codec for memory content/payload (None = legacy plaintext).
     memory_codec: Any = None
     #: Protected-mode GRC2 codec for agent SDK sessions (None = legacy plaintext).

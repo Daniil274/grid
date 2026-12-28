@@ -33,6 +33,7 @@ from core.factory.run_context import GridRunContext, get_runner, runner_max_turn
 from core.factory.turns import new_run_id, settle_task_bindings, start_lease_keeper
 from core.instruction_snapshot import (
     append_section,
+    record_instruction_delivery,
     snapshot_of_context,
     system_key_of_context,
     system_key_of_factory,
@@ -999,6 +1000,14 @@ class ToolAssembly:
                 # The devices it uses are its own while it runs (core.devices.hub).
                 with waiting_for_delegate(), holding(f"{agent_key}-{sub_context_id}", default=caller):
                     async with deadline:
+                        # Дочерняя секция уже в клоне агента, а init/preamble
+                        # выше не отказали: модель действительно стартует —
+                        # только теперь включение в запрос считается фактом.
+                        record_instruction_delivery(
+                            self, snapshot_of_context(sub_run_ctx),
+                            path="configured_delegate", agent=local_sub_agent,
+                            context=sub_run_ctx, agent_key=agent_key,
+                        )
                         result = get_runner().run_streamed(
                             starting_agent=local_sub_agent,
                             input=enhanced_input,

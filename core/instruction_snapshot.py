@@ -17,8 +17,14 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import sys
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
+
+logger = logging.getLogger("grid.project_instruction_delivery")
 
 _ORIGINS = ("user", "agent")
 
@@ -312,3 +318,168 @@ def append_section(instructions: Optional[str], section: Optional[str]) -> str:
         return instructions or ""
     base = (instructions or "").strip()
     return f"{base}\n\n{section}" if base else section
+
+
+# -- наблюдаемость фактической доставки -------------------------------------
+#
+# Событие описывает включение секции снимка именно в инструкции агента на
+# момент запроса модели (Runner-вызов), а не соблюдение правил моделью:
+# что модель сделала с текстом, наблюдаемость не знает и не утверждает.
+# В событие попадают только метаданные пина и запуска — без содержаний,
+# заголовков и id правил, — поэтому его можно писать в серверный лог и в
+# владелецское хранилище, но не в общий трейс чата (туда оно не идёт вовсе).
+
+
+def build_delivery_event(
+    snapshot: Optional[ProjectInstructionsSnapshot],
+    *,
+    path: str,
+    agent: Any = None,
+    context: Any = None,
+    agent_key: Optional[str] = None,
+    prefer_root: bool = False,
+    attempt: Optional[int] = None,
+) -> Optional[dict]:
+    """Метаданные включения снимка в запрос запуска (``None`` без снимка).
+
+    Факт включения проверяется по факту: скомпилированная секция (корневая
+    или дочерняя по системе запуска) должна буквально присутствовать в
+    ``agent.instructions`` агента, которого вот-вот отдадут Runner. Снимок
+    есть, а секции в инструкциях нет — ``included=False`` с причиной:
+    ``no_applicable_rules`` (аудитория системы пуста) или
+    ``section_not_in_instructions`` (секция собрана, но в запрос не попала).
+    ``prefer_root`` выбирает ожидаемую форму секции; вторая форма тоже
+    засчитывается, если именно она фактически в инструкциях (отчёт после
+    лимита и суженный снимок брокера не различают формы).
+    """
+    if not isinstance(snapshot, ProjectInstructionsSnapshot):
+        return None
+    system_key = system_key_of_context(context)
+    root_candidate = (snapshot.render_root(), snapshot.rules)
+    child_candidate = (
+        snapshot.render_child(system_key),
+        snapshot.rules_for_system(system_key),
+    )
+    candidates = (
+        (root_candidate, child_candidate) if prefer_root
+        else (child_candidate, root_candidate)
+    )
+    instructions = getattr(agent, "instructions", None)
+    if not isinstance(instructions, str):
+        instructions = ""
+    found_section: Optional[str] = None
+    found_rules: tuple = ()
+    for section, rules in candidates:
+        if section and section in instructions:
+            found_section, found_rules = section, rules
+            break
+    expected_section, expected_rules = candidates[0]
+    if found_section is not None:
+        reason = ""
+    elif not expected_section:
+        reason = "no_applicable_rules"
+    else:
+        reason = "section_not_in_instructions"
+    return {
+        "kind": "project_instructions_delivery",
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "path": str(path or ""),
+        "project_id": snapshot.project_id,
+        "revision": snapshot.revision,
+        "system_key": system_key or "",
+        "agent_key": str(agent_key or getattr(agent, "name", "") or ""),
+        "context_id": str(getattr(context, "context_id", "") or ""),
+        "run_id": str(getattr(context, "run_id", "") or ""),
+        "parent_run_id": str(getattr(context, "parent_run_id", "") or ""),
+        "attempt": (
+            attempt
+            if isinstance(attempt, int) and not isinstance(attempt, bool)
+            else None
+        ),
+        "included": found_section is not None,
+        "reason": reason,
+        "rules_expected": len(expected_rules),
+        "rules_included": len(found_rules),
+        "rules_user": sum(1 for rule in found_rules if rule.origin == "user"),
+        "rules_agent": sum(1 for rule in found_rules if rule.origin == "agent"),
+        "section_chars": len(found_section) if found_section is not None else 0,
+    }
+
+
+def _exc_name() -> str:
+    """Имя активного исключения для лога без его текста (служебная мелочь)."""
+    exc = sys.exc_info()[1]
+    return type(exc).__name__ if exc is not None else "error"
+
+
+def emit_delivery_event(holders: Any, event: Optional[dict]) -> None:
+    """Отдать событие приёмнику хоста, а без него — в серверный лог.
+
+    Приёмник ищется как ``project_instructions_delivery_sink`` у держателей
+    по очереди (брокер: сначала фабрика получателя, затем фабрика
+    вызывающего). Сбой приёмника запуск не ломает: в лог уходит только тип
+    ошибки, а само событие — одной metadata-строкой выделенного логгера.
+    Текстов правил в событии нет по построению (см. ``build_delivery_event``).
+    """
+    if not isinstance(event, dict):
+        return
+    if not isinstance(holders, (list, tuple)):
+        holders = (holders,)
+    for holder in holders:
+        try:
+            sink = getattr(holder, "project_instructions_delivery_sink", None)
+        except Exception:  # noqa: BLE001 - держатель-заглушка не должен ронять запуск
+            continue
+        if not callable(sink):
+            continue
+        try:
+            sink(dict(event))
+            return
+        except Exception:  # noqa: BLE001 - наблюдаемость не ломает запуск
+            logger.warning(
+                "Project instruction delivery sink failed (%s)",
+                _exc_name(),
+            )
+    try:
+        logger.info(
+            "project_instructions_delivery %s",
+            json.dumps(event, ensure_ascii=False, sort_keys=True),
+        )
+    except Exception:  # noqa: BLE001 - лог не должен ронять запуск
+        pass
+
+
+def record_instruction_delivery(
+    holders: Any,
+    snapshot: Optional[ProjectInstructionsSnapshot],
+    *,
+    path: str,
+    agent: Any = None,
+    context: Any = None,
+    agent_key: Optional[str] = None,
+    prefer_root: bool = False,
+    attempt: Optional[int] = None,
+) -> None:
+    """Зафиксировать фактическую доставку в момент Runner-вызова запуска.
+
+    Вызывается только там, где агент с его инструкциями действительно
+    передаётся модели: на сборке агента события нет (init/preamble могли
+    ещё отказать). Без снимка в контексте события нет вовсе — обычный
+    запуск без проекта в диагностику не шумит. Никогда не бросает.
+    """
+    try:
+        event = build_delivery_event(
+            snapshot,
+            path=path,
+            agent=agent,
+            context=context,
+            agent_key=agent_key,
+            prefer_root=prefer_root,
+            attempt=attempt,
+        )
+    except Exception:  # noqa: BLE001 - наблюдаемость не ломает запуск
+        logger.warning(
+            "Project instruction delivery event failed (%s)", _exc_name()
+        )
+        return
+    emit_delivery_event(holders, event)
