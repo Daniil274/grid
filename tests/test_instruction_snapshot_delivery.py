@@ -14,6 +14,7 @@ parallel/init_tools, межсистемный delegate только с суже�
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
@@ -1007,6 +1008,299 @@ async def test_broker_descendant_configured_revoke_during_preparation_gets_no_se
     assert KNOWLEDGE_OK not in captured["agent"].instructions
     assert captured["context"].project_instructions_snapshot is None
     assert cached.instructions == "BASE"
+
+
+async def _depth2_executor_run(runtime, tmp_path, monkeypatch, *, revoke_before_run=False):
+    """Глубина 2: настоящий run_agent_object внутри принявшей системы.
+
+    Повторяет две строки orchestrate (executor_ctx — копия контекста
+    принявшего агента с пересечённым пином; запуск — с тем же снимком и
+    границей вызывающего дерева), но запуск настоящий: агент собран как в
+    create_dynamic_agent (child-секция в конце instructions), Runner
+    перехвачен на границе запуска.
+    """
+    from agents import Agent, SQLiteSession
+
+    from core.instruction_snapshot import (
+        append_section,
+        child_section_of_context,
+        refreshed_snapshot_of_context,
+    )
+    from tests.test_instruction_delivery_observability import _ObsRunner, _use_obs_runner
+
+    runtime.parent.project_instructions_snapshot = _broker_snapshot()
+    current = {"r-kn": ["knowledge"]}
+    runtime.broker._rule_audience = lambda pid, rid: current.get(rid)
+    runtime.factories["knowledge"]._project_instruction_audience = (
+        lambda pid, rid: current.get(rid))
+    await runtime.broker.delegate("main", "knowledge", "do a subtask", runtime.parent)
+    depth1_ctx = runtime.calls[0]["context"]
+    assert depth1_ctx.system_access_active is True
+
+    factory, _cached = _runtime_factory(tmp_path, monkeypatch)
+    factory.system_key = "knowledge"
+    factory._project_instruction_audience = lambda pid, rid: current.get(rid)
+    sessions = {}
+    factory._get_agent_session = lambda agent_key, context_id: sessions.setdefault(
+        (agent_key, context_id), SQLiteSession(f"depth2-{agent_key}-{context_id}"))
+    _use_obs_runner(monkeypatch)
+
+    executor_ctx = copy.copy(depth1_ctx)
+    executor_ctx.project_instructions_snapshot = refreshed_snapshot_of_context(depth1_ctx)
+    section = child_section_of_context(
+        executor_ctx, audience_fn=factory._project_instruction_audience)
+    agent = Agent(name="executor-x", instructions=append_section("ROLE", section))
+    # Как create_dynamic_agent: точная форма приклеенной секции на агенте.
+    agent._grid_project_instructions_section = section
+    if revoke_before_run:
+        # Отзыв после подготовки исполнителя, но до передачи Runner.
+        current["r-kn"] = []
+    outcome = await factory.run_agent_object(
+        agent,
+        "task",
+        context_id="ctx-depth2",
+        action_depth=2,
+        project_instructions_snapshot=refreshed_snapshot_of_context(depth1_ctx),
+        system_access_active=bool(depth1_ctx.system_access_active),
+    )
+    assert outcome.text == "done"
+    call = _ObsRunner.calls[0]
+    return SimpleNamespace(
+        factory=factory, current=current, depth1_ctx=depth1_ctx,
+        agent=agent, call=call, ctx=call["context"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_depth2_run_agent_object_keeps_boundary_positive_control(
+        runtime, tmp_path, monkeypatch):
+    # B3 позитивный контроль: граница и секция доходят до глубины 2
+    # настоящим run_agent_object; брокер повторную делегацию режет по флагу.
+    from agents import RunContextWrapper
+
+    from core.system_access import SystemAccessDenied
+
+    run = await _depth2_executor_run(runtime, tmp_path, monkeypatch)
+    assert run.ctx.system_access_active is True
+    assert run.ctx.system_key == "knowledge"
+    assert run.ctx.project_instructions_snapshot is run.depth1_ctx.project_instructions_snapshot
+    assert KNOWLEDGE_OK in run.call["starting_agent"].instructions
+
+    run.ctx.agent_id = "reader"  # key-агент knowledge в runtime-фикстуре
+    run.factory._system_access_broker = runtime.broker
+    with pytest.raises(SystemAccessDenied, match="re-delegation"):
+        runtime.broker._check_context(
+            run.factory, "knowledge", RunContextWrapper(context=run.ctx))
+
+
+@pytest.mark.asyncio
+async def test_depth2_executor_section_refreshed_after_revoke_before_run(
+        runtime, tmp_path, monkeypatch):
+    # B3: отзыв между подготовкой исполнителя и Runner — секция в самом
+    # агенте запуска уже без снятого правила, контекст без снимка.
+    run = await _depth2_executor_run(
+        runtime, tmp_path, monkeypatch, revoke_before_run=True)
+    assert run.ctx.system_access_active is True
+    assert run.ctx.project_instructions_snapshot is None
+    assert KNOWLEDGE_OK not in run.call["starting_agent"].instructions
+    # Объект вызывающего не переписан: запуск шёл клоном, как configured.
+    assert KNOWLEDGE_OK in run.agent.instructions
+
+
+@pytest.mark.asyncio
+async def test_depth2_partial_revoke_rebuilds_only_suffix_section(
+        tmp_path, monkeypatch):
+    # Частичный отзыв: вызывающий уже передал суженный снимок (как orchestrate
+    # после refresh), а агент собран со старой двухправильной секцией.
+    # Перестраивается только приклеенный суффикс; базовый текст с тем же
+    # маркером словом подстроками не редактируется.
+    from agents import Agent, SQLiteSession
+
+    from core.instruction_snapshot import refreshed_snapshot_of_context
+    from tests.test_instruction_delivery_observability import _ObsRunner, _use_obs_runner
+
+    factory, _cached = _runtime_factory(tmp_path, monkeypatch)
+    factory.system_key = "knowledge"
+    current = {"r-kn": ["knowledge"], "r-kn2": ["knowledge"]}
+    factory._project_instruction_audience = lambda pid, rid: current.get(rid)
+    sessions = {}
+    factory._get_agent_session = lambda agent_key, context_id: sessions.setdefault(
+        (agent_key, context_id), SQLiteSession(f"partial-{agent_key}-{context_id}"))
+    _use_obs_runner(monkeypatch)
+
+    snapshot = ProjectInstructionsSnapshot(
+        project_id="prj-synth",
+        revision=3,
+        rules=(
+            ProjectInstructionRule(
+                content=KNOWLEDGE_OK, origin="user", id="r-kn",
+                delivery_systems=("knowledge",)),
+            ProjectInstructionRule(
+                content="KNOWLEDGE-SECOND-MARKER", origin="user", id="r-kn2",
+                delivery_systems=("knowledge",)),
+        ),
+    )
+    old_section = snapshot.render_child("knowledge") or ""
+    base = f"ROLE mentions {KNOWLEDGE_OK} in passing"
+    agent = Agent(name="executor-partial", instructions=f"{base}\n\n{old_section}")
+    agent._grid_project_instructions_section = old_section
+
+    current["r-kn2"] = []
+    parent = GridRunContext(
+        factory=factory, system_access_active=True,
+        project_instructions_snapshot=snapshot, system_key="knowledge")
+    narrowed = refreshed_snapshot_of_context(
+        parent, audience_fn=factory._project_instruction_audience)
+    assert narrowed is not None and [rule.id for rule in narrowed.rules] == ["r-kn"]
+
+    await factory.run_agent_object(
+        agent, "task", context_id="ctx-partial", action_depth=2,
+        project_instructions_snapshot=narrowed, system_access_active=True)
+
+    call = _ObsRunner.calls[0]
+    started = call["starting_agent"]
+    assert call["context"].system_access_active is True
+    assert [rule.id for rule in call["context"].project_instructions_snapshot.rules] == ["r-kn"]
+    assert "KNOWLEDGE-SECOND-MARKER" not in started.instructions
+    assert started.instructions.count("## Инструкции проекта") == 1
+    assert started.instructions.startswith(base)
+    assert started.instructions.endswith(narrowed.render_child("knowledge") or "")
+    assert KNOWLEDGE_OK in started.instructions
+    # Объект вызывающего не переписан: запуск шёл клоном.
+    assert "KNOWLEDGE-SECOND-MARKER" in agent.instructions
+
+
+@pytest.mark.asyncio
+async def test_depth2_configured_descendant_after_revoke_gets_no_section(
+        runtime, tmp_path, monkeypatch):
+    # B3: configured потомок исполнителя глубины 2 после отзыва — без секции:
+    # финальный refresh потомка обязан видеть границу в контексте родителя.
+    from unittest.mock import AsyncMock
+
+    from core.factory.auto_run import DONE
+    from tests.test_tracker_handoff import (
+        agent_tool_context, agent_tool_factory, outcome, prepared,
+    )
+
+    run = await _depth2_executor_run(runtime, tmp_path, monkeypatch)
+    run.current["r-kn"] = []
+
+    factory = agent_tool_factory(prepared("prepared-ctx", [outcome("beads_show", DONE, "")]))
+    factory.config.get_agent_timeout = lambda _k: 0
+    factory.config.get_max_turns = lambda _k: 0
+    factory._run_config = lambda *a, **k: None
+    factory._consume_stream = AsyncMock()
+    factory.system_key = "knowledge"
+    current = run.current
+    factory._project_instruction_audience = lambda pid, rid: current.get(rid)
+    factory._resolve_init_tool_pool = AsyncMock(return_value={})
+    parent = agent_tool_context(factory)
+    parent.context = run.ctx
+
+    captured = {}
+
+    class _Runner:
+        def run_streamed(self, starting_agent=None, context=None, **_kw):
+            captured["agent"] = starting_agent
+            captured["context"] = context
+            return SimpleNamespace(final_output="child-done")
+
+    monkeypatch.setattr("core.factory.tools.get_runner", lambda: _Runner())
+    cached = SimpleNamespace(name="worker", tools=[], instructions="BASE")
+    tool = factory._create_context_aware_agent_tool("worker", cached, "call_worker", "hand a task")
+    out = await tool.on_invoke_tool(
+        parent,
+        json.dumps({
+            "input": "do the task",
+            "init_tools": json.dumps([{"name": "beads_show", "parameters": {}}]),
+        }),
+    )
+    assert out == "child-done"
+    assert KNOWLEDGE_OK not in captured["agent"].instructions
+    assert captured["context"].project_instructions_snapshot is None
+    assert captured["context"].system_access_active is True
+    assert cached.instructions == "BASE"
+
+
+@pytest.mark.asyncio
+async def test_depth2_nested_dynamic_after_revoke_gets_no_section(
+        runtime, tmp_path, monkeypatch):
+    # B3: nested dynamic потомок исполнителя глубины 2 после отзыва — без
+    # секции; init-контекст подготовки снимка тоже не несёт.
+    run = await _depth2_executor_run(runtime, tmp_path, monkeypatch)
+    run.current["r-kn"] = []
+    factory = run.factory
+    assert factory._init_tool_context(
+        "nested", None, run.ctx).project_instructions_snapshot is None
+
+    captured = {}
+
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("core.agent_factory.Agent", _FakeAgent)
+    monkeypatch.setattr(factory, "_resolve_tools_for_names", lambda *a, **k: _resolved_empty())
+    factory._build_dynamic_agent_instructions = lambda instructions, names: instructions
+    factory.models.sdk_models = lambda *a, **k: [
+        ("synthetic-sdk-model", SimpleNamespace(provider="openai", vision=None), "")]
+    factory.models.settings = lambda *a, **k: None
+    factory.models.input_modalities = lambda *a, **k: []
+    await factory.create_dynamic_agent(
+        name="nested-x", instructions="ROLE", model_key="gpt-4", tool_names=[],
+        run_context=run.ctx)
+    assert KNOWLEDGE_OK not in captured["instructions"]
+
+
+@pytest.mark.asyncio
+async def test_run_agent_object_ordinary_pin_not_rechecked(
+        tmp_path, monkeypatch):
+    # Обычный внутрисистемный пин: run_agent_object без границы контекста не
+    # трогает — ни снимок, ни инструкции агента, даже при мёртвом checker'е.
+    from agents import Agent, SQLiteSession
+
+    from tests.test_instruction_delivery_observability import _ObsRunner, _use_obs_runner
+
+    factory, _cached = _runtime_factory(tmp_path, monkeypatch)
+    factory._project_instruction_audience = lambda pid, rid: []
+    sessions = {}
+    factory._get_agent_session = lambda agent_key, context_id: sessions.setdefault(
+        (agent_key, context_id), SQLiteSession(f"ordinary-{agent_key}-{context_id}"))
+    _use_obs_runner(monkeypatch)
+    snapshot = _snapshot()
+    child = snapshot.render_child(SYSTEM_MAIN) or ""
+    agent = Agent(name="executor-plain", instructions=f"ROLE\n\n{child}")
+
+    await factory.run_agent_object(
+        agent, "task", context_id="ctx-ordinary",
+        project_instructions_snapshot=snapshot)
+
+    call = _ObsRunner.calls[0]
+    assert call["context"].system_access_active is False
+    assert call["context"].project_instructions_snapshot is snapshot
+    assert call["starting_agent"] is agent
+    assert CHILD_OK in call["starting_agent"].instructions
+
+
+@pytest.mark.asyncio
+async def test_orchestrate_passes_boundary_to_run_agent_object():
+    # B3 на границе вызова: orchestrate пробрасывает флаг вызывающего запуска
+    # в run_agent_object; без границы — явный False, не умолчание молча.
+    from tests.test_orchestrator_tools import _orchestrate_ctx, _tiered_factory
+
+    factory = _tiered_factory()
+    await _orchestrate_ctx(factory, {
+        "project_instructions_snapshot": _snapshot(),
+        "system_access_active": True,
+    })
+    assert factory.run_agent_object.await_args.kwargs["system_access_active"] is True
+
+    factory = _tiered_factory()
+    await _orchestrate_ctx(factory, {
+        "project_instructions_snapshot": _snapshot(),
+        "system_access_active": False,
+    })
+    assert factory.run_agent_object.await_args.kwargs["system_access_active"] is False
 
 
 @pytest.mark.asyncio

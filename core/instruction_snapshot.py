@@ -390,6 +390,51 @@ def append_section(instructions: Optional[str], section: Optional[str]) -> str:
     return f"{base}\n\n{section}" if base else section
 
 
+# Маркер «точная секция не проставлена»: различает отсутствие штампа на
+# агенте собранном вне create_dynamic_agent и штамп «секции не было» (None).
+_SECTION_NOT_STAMPED = object()
+
+
+def replace_snapshot_section(
+    instructions: Optional[str],
+    old_snapshot: Optional[ProjectInstructionsSnapshot],
+    new_snapshot: Optional[ProjectInstructionsSnapshot],
+    system_key: Optional[str],
+    *,
+    old_section: Any = _SECTION_NOT_STAMPED,
+) -> str:
+    """Инструкции с child-секцией *new_snapshot* вместо старой формы.
+
+    Старая форма — точная секция *old_section*, проставленная на агенте
+    при сборке, а без штампа — формы *old_snapshot* (child своей системы,
+    затем корневая). Секция добавлялась :func:`append_section` в конец,
+    поэтому снимается только точный суффикс: базовый промпт подстроками
+    не редактируется. Если старая форма нашлась не суффиксом, текст
+    возвращается как есть (и свежая секция не добавляется) — такую
+    пересборку вызывающий обязан делать от известного базового текста.
+    Свежая секция приклеивается обычным способом; без свежего снимка
+    текст остаётся без секции.
+    """
+    text = instructions or ""
+    fresh = new_snapshot.render_child(system_key) if new_snapshot is not None else None
+    if old_section is not _SECTION_NOT_STAMPED:
+        candidates = [old_section] if old_section else []
+    elif old_snapshot is not None:
+        candidates = []
+        for candidate in (old_snapshot.render_child(system_key), old_snapshot.render_root()):
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+    else:
+        candidates = []
+    for candidate in candidates:
+        stripped = text.rstrip()
+        if stripped.endswith(candidate):
+            return append_section(stripped[:len(stripped) - len(candidate)], fresh)
+        if candidate in text:
+            return text
+    return append_section(text, fresh)
+
+
 # -- наблюдаемость фактической доставки -------------------------------------
 #
 # Событие описывает включение секции снимка именно в инструкции агента на

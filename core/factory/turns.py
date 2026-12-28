@@ -64,7 +64,10 @@ from core.instruction_snapshot import (
     ProjectInstructionsSnapshot,
     coerce_snapshot,
     record_instruction_delivery,
+    refreshed_snapshot_of_context,
+    replace_snapshot_section,
     snapshot_of_context,
+    system_key_of_context,
     system_key_of_factory,
 )
 from core.run_stream import (
@@ -540,6 +543,7 @@ class TurnRunner:
         orchestrate_model_override: Optional[Any] = None,
         tool_overrides: Optional[Any] = None,
         project_instructions_snapshot: Optional[ProjectInstructionsSnapshot] = None,
+        system_access_active: bool = False,
     ) -> RunOutcome:
         """Run an Agent instance in its own session: its answer and what it took.
 
@@ -563,6 +567,12 @@ class TurnRunner:
         what the agent did so far. None is ``settings.agent_timeout``, as for a
         turn; 0 is no limit, for a caller that keeps a deadline of its own.
         ``max_turns`` bounds its turns the same way; None is ``settings.max_turns``.
+
+        ``system_access_active`` is the caller's cross-system boundary: only
+        the caller that owns a trusted run context passes it (orchestrate),
+        and this run carries it unchanged so its descendants keep
+        re-checking the snapshot audience and cannot re-delegate. The
+        factory never invents it on its own.
 
         ``run_id`` is this run's own identity (generated when omitted): a task
         it claims in the tracker is bound to it (core.tracker_lifecycle), so a
@@ -593,6 +603,9 @@ class TurnRunner:
             pipeline_id=pipeline_id,
             action_state=action_state,
             action_depth=action_depth,
+            # Граница межсистемного дерева вызывающего запуска: ставит только
+            # вызывающий из своего доверенного контекста (orchestrate).
+            system_access_active=bool(system_access_active),
             run_control=run_control,
             # Agents this one delegates to report into the same view.
             stream_observer=stream_observer,
@@ -621,6 +634,47 @@ class TurnRunner:
             # компиляция пина выбирает правила её явной аудитории.
             system_key=system_key_of_factory(self),
         )
+        # Финальная перепроверка границы перед Runner. Отзыв аудитории мог
+        # случиться в любом окне после подготовки агента, а переданный
+        # вызывающим снимок уже может быть None или уже суженным
+        # относительно секции, собранной в create_dynamic_agent тогда.
+        # Поэтому свежая секция сравнивается с точной формой-штампом на
+        # агенте, а не только с переданным снимком; перестройка — на клоне
+        # и только суффиксом, объект вызывающего не трогаем.
+        if run_ctx.system_access_active:
+            stale_snapshot = run_ctx.project_instructions_snapshot
+            refreshed = refreshed_snapshot_of_context(
+                run_ctx,
+                audience_fn=getattr(self, "_project_instruction_audience", None),
+            )
+            run_ctx.project_instructions_snapshot = refreshed
+            instructions = getattr(agent, "instructions", None)
+            if isinstance(instructions, str):
+                system_key = system_key_of_context(run_ctx)
+                fresh_section = (
+                    refreshed.render_child(system_key) if refreshed is not None else None
+                )
+                unstamped = object()
+                stamped = getattr(
+                    agent, "_grid_project_instructions_section", unstamped)
+                if stamped is unstamped:
+                    # Агент собран вне create_dynamic_agent: точной формы
+                    # нет, известна лишь форма переданного снимка.
+                    needs_rebuild = refreshed is not stale_snapshot
+                    rebuild_kwargs: Dict[str, Any] = {}
+                else:
+                    needs_rebuild = fresh_section != stamped
+                    rebuild_kwargs = {
+                        "old_section": stamped if isinstance(stamped, str) else None}
+                if needs_rebuild:
+                    rebuilt = replace_snapshot_section(
+                        instructions, stale_snapshot, refreshed, system_key,
+                        **rebuild_kwargs,
+                    )
+                    if rebuilt != instructions:
+                        clone = getattr(self, "_per_turn_agent", None)
+                        agent = clone(agent) if callable(clone) else copy.copy(agent)
+                        agent.instructions = rebuilt
         # While the run lives, the tasks it holds stay its own even through a
         # long model turn; the finally below stops it before settling.
         lease_keeper = start_lease_keeper(run_ctx)

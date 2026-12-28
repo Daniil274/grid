@@ -955,11 +955,10 @@ class AgentFactory(
         # Секция компилируется после подготовки: отзыв аудитории во время
         # разрешения инструментов/init_tools виден здесь; для broker-контекста
         # — пересечение с актуальной аудиторией хоста вызывающей фабрики.
-        enhanced_instructions = append_section(
-            enhanced_instructions,
-            child_section_of_context(
-                run_context,
-                audience_fn=getattr(self, "_project_instruction_audience", None)))
+        project_section = child_section_of_context(
+            run_context,
+            audience_fn=getattr(self, "_project_instruction_audience", None))
+        enhanced_instructions = append_section(enhanced_instructions, project_section)
 
         # Log final tool configuration
         function_tool_names = [getattr(t, "__name__", str(t)) for t in tools]
@@ -988,6 +987,11 @@ class AgentFactory(
         setattr(agent, "_grid_model_key", resolved_model_key)
         # Requested tools the agent did not get: its caller reports them back.
         setattr(agent, "_grid_missing_tools", missing_tool_names)
+        # Точная форма приклеенной секции: run_agent_object по ней (и только
+        # суффиксом) перестроит инструкции, если аудитория успеет измениться
+        # между сборкой здесь и передачей Runner (вплоть до уже переданного
+        # вызывающим None/уже суженного снимка).
+        setattr(agent, "_grid_project_instructions_section", project_section)
         return agent
 
     def _init_tool_context(

@@ -911,6 +911,11 @@ async def orchestrate(
                     ),
                     tool_overrides=getattr(raw_ctx, "tool_overrides", None),
                     project_instructions_snapshot=refreshed_snapshot_of_context(raw_ctx),
+                    # Граница дерева вызывающего: без неё контекст исполнителя
+                    # теряет межсистемность (перепроверка аудитории и запрет
+                    # повторной делегации внутри исполнителя не сработают).
+                    system_access_active=bool(
+                        getattr(raw_ctx, "system_access_active", False)),
                 )
 
             # The caller's clock stops while its executor works under its own;
