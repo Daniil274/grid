@@ -1334,35 +1334,69 @@ class UserSpace:
         корень ветки и сам контекст. Одно гостевое сообщение в чате
         владельца маркировкой не является: чат от этого не становится
         гостевым, и ход владельца в нём идёт обычным порядком.
+
+        Fail-closed: заданный ``context_id``, который не удалось подтвердить
+        (контекста или его корня нет в пространстве, чтение метаданных
+        упало или вернуло не словарь), тоже даёт ``True`` - вызывающие
+        трактуют это как блокировку выдачи снимка и предложений. Иначе
+        временный сбой стора превращал проверку гостя в пропуск. Без
+        ``context_id`` проверки нет (``False``): снимок без контекста и
+        так не строится, а предложения с пустым ``context_id`` идут
+        прежним путём доверенной привязки фабрики хоста.
         """
         if not context_id:
             return False
         try:
             if not self.conversations.has_context(context_id):
-                return False
+                return True
             root = self.conversations.branch_root(context_id)
+            if not root or not self.conversations.has_context(root):
+                return True
             for marked in (root, context_id):
                 metadata = self.conversations.get_context_metadata(marked)
+                if not isinstance(metadata, dict):
+                    return True
+                if marked == context_id:
+                    # Ветка в реальном сторе объявляет корень в своих
+                    # metadata. branch_root() при отсутствующем корне
+                    # откатывается на сам контекст - тогда подтверждённого
+                    # корня нет, а маркер гостя мог остаться на нём.
+                    declared_root = metadata.get("branch_root")
+                    if declared_root and declared_root != root:
+                        return True
                 if str(metadata.get("created_by_guest") or "").strip():
                     return True
-        except Exception:  # noqa: BLE001 - не смогли проверить: не считаем гостем по ошибке
-            return False
+        except Exception:  # noqa: BLE001 - проверку не подтвердили: fail closed
+            return True
         return False
 
     def _project_instructions_project_id(self, context_id: Optional[str]) -> Optional[str]:
         # Тот же резолв проекта, что в memory_scopes: по метаданным чата,
         # и только среди проектов этого пространства (чужой id не резолвится).
-        if not context_id or not self.conversations.has_context(context_id):
+        if not context_id:
             return None
-        # Гостевой чат живёт в пространстве владельца и несёт его project_id,
-        # но инструкции владельца в гостевую ветку не идут.
-        if self._is_guest_created_context(context_id):
+        try:
+            if not self.conversations.has_context(context_id):
+                return None
+            # Гостевой чат живёт в пространстве владельца и несёт его
+            # project_id, но инструкции владельца в гостевую ветку не идут.
+            # Проверка здесь fail-closed вместе с повторными чтениями ниже:
+            # любой сбой подтверждения привязки означает «снимка нет»,
+            # а не снимок по частично прочитанным метаданным.
+            if self._is_guest_created_context(context_id):
+                return None
+            root = self.conversations.branch_root(context_id)
+            if not root or not self.conversations.has_context(root):
+                return None
+            metadata = self.conversations.get_context_metadata(context_id)
+            root_metadata = self.conversations.get_context_metadata(root)
+            if not isinstance(metadata, dict) or not isinstance(root_metadata, dict):
+                return None
+            project_id = root_metadata.get("project_id") or metadata.get("project_id")
+            project = self.project_store.get(project_id) if project_id and SPACE_ID.fullmatch(str(project_id)) else None
+            return project.id if project is not None else None
+        except Exception:  # noqa: BLE001 - привязку не подтвердили: снимка нет
             return None
-        root = self.conversations.branch_root(context_id)
-        metadata = self.conversations.get_context_metadata(context_id)
-        project_id = self.conversations.get_context_metadata(root).get("project_id") or metadata.get("project_id")
-        project = self.project_store.get(project_id) if project_id and SPACE_ID.fullmatch(str(project_id)) else None
-        return project.id if project is not None else None
 
     def project_instructions_for_context(self, context_id: Optional[str]) -> Optional[Dict[str, Any]]:
         """Снимок {"revision","user_text","agent_text"} проекта чата для одного хода.

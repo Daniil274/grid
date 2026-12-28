@@ -556,6 +556,177 @@ def test_guest_created_chat_gets_no_snapshot_and_no_propose(monkeypatch):
     assert out["status"] == "proposed" and calls[-1][0] == "propose"
 
 
+class _FlakyConversations(FakeConversations):
+    # FakeConversations с управляемыми сбоями чтений привязки контекста:
+    # fail_*_ids падают, пока self.fail, fail_once_ids - только первый раз
+    # (транзиентный отказ стора, повторные чтения после него успешны).
+    def __init__(self, data, fail_ids=(), fail_once_ids=(), fail_branch_root_ids=(), fail_has_ids=()):
+        super().__init__(data)
+        self.fail_ids = set(fail_ids)
+        self.fail_once_ids = set(fail_once_ids)
+        self.fail_branch_root_ids = set(fail_branch_root_ids)
+        self.fail_has_ids = set(fail_has_ids)
+        self.fail = True
+
+    def has_context(self, context_id):
+        if self.fail and context_id in self.fail_has_ids:
+            raise RuntimeError("Временный отказ стора метаданных")
+        return super().has_context(context_id)
+
+    def branch_root(self, context_id):
+        if self.fail and context_id in self.fail_branch_root_ids:
+            raise RuntimeError("Временный отказ стора метаданных")
+        return super().branch_root(context_id)
+
+    def get_context_metadata(self, context_id):
+        if self.fail and context_id in self.fail_once_ids:
+            self.fail_once_ids.discard(context_id)
+            raise RuntimeError("Временный отказ стора метаданных")
+        if self.fail and context_id in self.fail_ids:
+            raise RuntimeError("Временный отказ стора метаданных")
+        return super().get_context_metadata(context_id)
+
+
+def test_guest_check_store_failure_fails_closed(monkeypatch):
+    # Временный отказ чтения метаданных корня гостевой ветки не должен
+    # превращать проверку гостя в пропуск: ни снимка, ни pending-предложений
+    # по обоим путям, а модуль инструкций при этом даже не спрашиваем.
+    states = {"prj-1": {"revision": 5, "user_text": USER_A, "agent_text": AGENT_A}}
+    calls = []
+    _install_module(monkeypatch, _fake_module(states, calls))
+    conversations = _FlakyConversations({
+        "ctx-owner": {"root": "ctx-owner", "project_id": "prj-1"},
+        "ctx-owner-branch": {"root": "ctx-owner", "project_id": "prj-1"},
+        "ctx-guest": {"root": "ctx-guest", "project_id": "prj-1", "created_by_guest": "Гость"},
+        "ctx-guest-branch": {"root": "ctx-guest", "project_id": "prj-1"},
+        "ctx-orphan-branch": {"root": "ctx-missing-root", "project_id": "prj-1"},
+    }, fail_ids={"ctx-guest"})
+    space = _space(conversations, FakeStore(["prj-1"]))
+
+    assert space.project_instructions_for_context("ctx-guest-branch") is None
+    assert space.project_instructions_snapshot_for_context("ctx-guest-branch") is None
+    # Ветка без подтверждённого корня в пространстве снимка тоже не даёт.
+    assert space.project_instructions_for_context("ctx-orphan-branch") is None
+    with pytest.raises(ProjectUnavailable):
+        space.propose_project_instructions(
+            "prj-1", base_revision=5, content="X", reason="r",
+            author_agent="engineer", context_id="ctx-guest-branch",
+        )
+    with pytest.raises(ProjectUnavailable):
+        space.propose_project_rule(
+            "prj-1", base_revision=5, operation="create_rule", content="X", reason="r",
+            author_agent="engineer", context_id="ctx-guest-branch",
+        )
+    # Неизвестный контекст подтвердить нельзя - предложение блокируется так же.
+    with pytest.raises(ProjectUnavailable):
+        space.propose_project_instructions(
+            "prj-1", base_revision=5, content="X", reason="r",
+            author_agent="engineer", context_id="ctx-missing",
+        )
+    with pytest.raises(ProjectUnavailable):
+        space.propose_project_instructions(
+            "prj-1", base_revision=5, content="X", reason="r",
+            author_agent="engineer", context_id="ctx-orphan-branch",
+        )
+    assert calls == []
+
+    # Штатные владельческие пути не сломаны: владелец и его ветка получают
+    # снимок и проходят предложение; без context_id работает прежний
+    # хост-путь фабрики.
+    conversations.fail = False
+    assert space.project_instructions_for_context("ctx-owner-branch") == {
+        "revision": 5, "user_text": USER_A, "agent_text": AGENT_A
+    }
+    out = space.propose_project_instructions(
+        "prj-1", base_revision=5, content="X", reason="r",
+        author_agent="engineer", context_id="ctx-owner-branch",
+    )
+    assert out["status"] == "proposed" and calls[-1][0] == "propose"
+    out = space.propose_project_instructions(
+        "prj-1", base_revision=5, content="Y", reason="r", author_agent="engineer",
+    )
+    assert out["status"] == "proposed" and calls[-1][0] == "propose"
+
+    # Сбои остальных чтений привязки (корень ветки, has_context) для
+    # владельца тоже fail-closed - снимка и предложения нет, пока не починилось.
+    calls_before = list(calls)
+    conversations.fail = True
+    conversations.fail_branch_root_ids = {"ctx-owner-branch"}
+    assert space.project_instructions_for_context("ctx-owner-branch") is None
+    with pytest.raises(ProjectUnavailable):
+        space.propose_project_instructions(
+            "prj-1", base_revision=5, content="X", reason="r",
+            author_agent="engineer", context_id="ctx-owner-branch",
+        )
+    conversations.fail_branch_root_ids = set()
+    conversations.fail_has_ids = {"ctx-owner-branch"}
+    assert space.project_instructions_for_context("ctx-owner-branch") is None
+    with pytest.raises(ProjectUnavailable):
+        space.propose_project_instructions(
+            "prj-1", base_revision=5, content="X", reason="r",
+            author_agent="engineer", context_id="ctx-owner-branch",
+        )
+    assert calls == calls_before
+    conversations.fail = False
+    conversations.fail_has_ids = set()
+    assert space.project_instructions_for_context("ctx-owner-branch") == {
+        "revision": 5, "user_text": USER_A, "agent_text": AGENT_A
+    }
+
+
+def test_guest_check_transient_failure_once_does_not_leak_snapshot(monkeypatch):
+    # Транзиентный сбой ровно первого чтения metadata корня гостя: повторные
+    # чтения уже успешны и видят маркер. Прежний fail-open отдавал здесь
+    # снимок гостевой ветке - повторный резолв project_id читал чистую ветку,
+    # уже не перепроверяя маркер корня.
+    states = {"prj-1": {"revision": 5, "user_text": USER_A, "agent_text": AGENT_A}}
+    calls = []
+    _install_module(monkeypatch, _fake_module(states, calls))
+    conversations = _FlakyConversations({
+        "ctx-guest": {"root": "ctx-guest", "project_id": "prj-1", "created_by_guest": "Гость"},
+        "ctx-guest-branch": {"root": "ctx-guest", "project_id": "prj-1"},
+    }, fail_once_ids={"ctx-guest"})
+    space = _space(conversations, FakeStore(["prj-1"]))
+
+    assert space.project_instructions_for_context("ctx-guest-branch") is None
+    assert calls == []
+    # Сбой прошёл: проверка снова видит маркер гостя обычным путём.
+    assert space.project_instructions_for_context("ctx-guest-branch") is None
+    with pytest.raises(ProjectUnavailable):
+        space.propose_project_instructions(
+            "prj-1", base_revision=5, content="X", reason="r",
+            author_agent="engineer", context_id="ctx-guest-branch",
+        )
+    assert calls == []
+
+
+def test_rule_propose_store_failure_fails_closed_and_owner_path_ok(tmp_path):
+    # Точечный путь на настоящем реестре: пока metadata владельца не
+    # читается, pending-предложения в реестре нет; после восстановления
+    # чтения тот же владелецский вызов проходит как раньше.
+    conversations = _FlakyConversations({
+        "ctx-a": {"root": "ctx-a", "project_id": "prj-1"},
+    }, fail_ids={"ctx-a"})
+    registry, space = _real_registry_space(tmp_path, conversations)
+
+    with pytest.raises(ProjectUnavailable):
+        space.propose_project_rule(
+            "prj-1", base_revision=0, operation="create_rule", content=AGENT_A,
+            reason="r", author_agent="engineer", context_id="ctx-a",
+        )
+    state = registry.read_registry(space, "prj-1")
+    assert (state.get("proposals") or []) == []
+
+    conversations.fail = False
+    out = space.propose_project_rule(
+        "prj-1", base_revision=0, operation="create_rule", content=AGENT_A,
+        reason="r", author_agent="engineer", context_id="ctx-a",
+    )
+    assert out["status"] == "proposed" and out["pending_proposals"] == 1
+    state = registry.read_registry(space, "prj-1")
+    assert len(state.get("proposals") or []) == 1
+
+
 async def test_propose_tool_passes_turn_context_id_to_binding_when_supported():
     calls = []
 
