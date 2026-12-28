@@ -20,6 +20,7 @@ from schemas.schemas import ImageContent, ImageUrl, TextContent
 
 if TYPE_CHECKING:
     from core.agent_factory import AgentFactory
+    from core.instruction_snapshot import ProjectInstructionsSnapshot
 
 
 @dataclass
@@ -159,6 +160,10 @@ class GridRunContext:
     tool_overrides: Dict[str, Dict[str, Any]] = field(
         default_factory=dict
     )  # Снимок хода: {инструмент: {поле: значение}} из tool_settings чата
+    project_instructions_snapshot: Optional["ProjectInstructionsSnapshot"] = field(
+        default=None, repr=False
+    )  # Пин инструкций проекта корневого хода: тот же неизменяемый объект
+    # у всех дочерних запусков дерева, в сериализацию и repr не попадает.
     task_bindings: List[Dict[str, Any]] = field(
         default_factory=list
     )  # Tracker tasks this run claimed, settled when it ends (core.tracker_lifecycle)

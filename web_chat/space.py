@@ -92,6 +92,7 @@ from core.factory.execution import (
     workdirs_of,
 )
 from core.factory.policy import POLICY_FILTER_KEY
+from core.instruction_snapshot import ProjectInstructionsSnapshot, coerce_snapshot
 from core.managers.container_manager import ContainerManager
 from core.model_access import ModelAccess
 from core.system_store import BuilderAccess, SystemStore
@@ -1016,7 +1017,7 @@ class UserSpace:
         # читает только этот хост (trusted binding); у гостевых пространств
         # привязка та же владельческая, но гостевой чат (created_by_guest
         # в metadata его корня) резолвится в None - секция туда не попадает.
-        factory.project_instructions_snapshot = self.project_instructions_for_context
+        factory.project_instructions_snapshot = self.project_instructions_snapshot_for_context
         factory.project_instructions_propose = self.propose_project_instructions
         factory.project_instructions_propose_rule = self.propose_project_rule
         # Protected mode: memory content/payload and agent sessions are written
@@ -1365,6 +1366,48 @@ class UserSpace:
             "user_text": state.get("user_text") or "",
             "agent_text": state.get("agent_text") or "",
         }
+
+    def project_instructions_snapshot_for_context(
+        self, context_id: Optional[str]
+    ) -> Optional["ProjectInstructionsSnapshot"]:
+        """Структурированный снимок проекта чата для корневого хода.
+
+        Та же доверенная привязка, что у legacy-текстового снимка выше:
+        гость, чат без проекта и чужой project_id снимка не дают, а
+        реестр при этом даже не спрашиваем. Источник — опубликованные
+        активные правила реестра; legacy-запасной путь даёт синтетические
+        правила без opt-in (старые правила только корню).
+        """
+        project_id = self._project_instructions_project_id(context_id)
+        if project_id is None:
+            return None
+        registry = self._instruction_registry_module()
+        if registry is not None:
+            state = registry.read_registry(self, project_id)
+            if isinstance(state, dict):
+                # coerce_snapshot сам отфильтрует неактивные и битые записи.
+                return coerce_snapshot(
+                    {
+                        "project_id": project_id,
+                        "revision": state.get("revision"),
+                        "rules": state.get("rules") or [],
+                    }
+                )
+        module = self._project_instructions_module()
+        if module is None:
+            return None
+        state = module.read_state(self, project_id)
+        if not isinstance(state, dict):
+            return None
+        snapshot = coerce_snapshot(
+            {
+                "project_id": project_id,
+                "revision": state.get("revision"),
+                "user_text": state.get("user_text") or "",
+                "agent_text": state.get("agent_text") or "",
+            }
+        )
+        return snapshot
 
     def propose_project_instructions(
         self, project_id: str, *, base_revision, content: str, reason: str, author_agent: str,

@@ -188,6 +188,15 @@ def _check_enabled(value: Any) -> Optional[bool]:
     return value
 
 
+def _check_apply_to_children(value: Any) -> Optional[bool]:
+    """Явный opt-in в дочернюю доставку: только настоящее True расширяет аудиторию."""
+    if value is None:
+        return None
+    if type(value) is not bool:
+        raise InstructionsValidationError("apply_to_children must be a boolean")
+    return value
+
+
 def _legacy_block_rules(project_id: str, origin: str, text: str) -> List[Dict[str, Any]]:
     """Legacy-блок целиком - одно многострочное правило, текст как есть.
 
@@ -209,6 +218,8 @@ def _legacy_block_rules(project_id: str, origin: str, text: str) -> List[Dict[st
             "origin": origin,
             # Происхождение legacy-правила неизвестно: имени не выдумываем.
             "created_by": None,
+            # Старое правило: только корень, аудиторию не расширяем.
+            "apply_to_children": False,
         }
     ]
 
@@ -244,6 +255,7 @@ def _view(rule: Dict[str, Any]) -> Dict[str, Any]:
         "enabled": bool(rule["enabled"]),
         "origin": rule["origin"],
         "created_by": rule.get("created_by"),
+        "apply_to_children": bool(rule.get("apply_to_children", False)),
     }
 
 
@@ -259,6 +271,8 @@ def _normalize_snapshot(snapshot: Any) -> Any:
         "enabled": bool(snapshot.get("enabled", True)),
         "origin": snapshot.get("origin"),
         "created_by": snapshot.get("created_by"),
+        # Снимки, записанные до поля, opt-in не получают задним числом.
+        "apply_to_children": bool(snapshot.get("apply_to_children", False)),
     }
 
 
@@ -271,6 +285,7 @@ def _synthetic_rule(content: str) -> Dict[str, Any]:
         "enabled": True,
         "origin": "agent",
         "created_by": None,
+        "apply_to_children": False,
     }
 
 
@@ -345,6 +360,7 @@ def _load_rules(conn: sqlite3.Connection, codec: Optional[Any], project_id: str)
                 "enabled": bool(payload.get("enabled", True)),
                 "origin": str(payload.get("origin") or "user"),
                 "created_by": payload.get("created_by"),
+                "apply_to_children": bool(payload.get("apply_to_children", False)),
                 "_removed": bool(removed),
                 "_seq": int(seq),
                 "_crypto_rev": int(crypto_rev),
@@ -487,6 +503,7 @@ def _legacy_snapshot(rule_id: str, origin: str, text: str) -> Optional[Dict[str,
         "enabled": True,
         "origin": origin,
         "created_by": None,
+        "apply_to_children": False,
     }
 
 
@@ -549,6 +566,7 @@ def _seal_rule(codec: Optional[Any], project_id: str, rule: Dict[str, Any], rev:
             "enabled": bool(rule["enabled"]),
             "origin": rule["origin"],
             "created_by": rule.get("created_by"),
+            "apply_to_children": bool(rule.get("apply_to_children", False)),
             "created_at": _now(),
         },
         rev,
@@ -809,6 +827,7 @@ def apply_registry_action(
     title: Optional[str] = None,
     content: Optional[str] = None,
     enabled: Optional[bool] = None,
+    apply_to_children: Optional[bool] = None,
     proposal_id: Optional[str] = None,
     history_id: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -824,6 +843,7 @@ def apply_registry_action(
         raise InstructionsValidationError(f"Unknown registry action: {action!r}")
     base = _check_base_revision(base_revision)
     checked_enabled = _check_enabled(enabled)
+    checked_apply = _check_apply_to_children(apply_to_children)
     clean_title = _clean_title(title) if title is not None else None
     new_content: Optional[str] = None
     if action == "create_rule" or (action == "update_rule" and content is not None):
@@ -873,6 +893,8 @@ def apply_registry_action(
                 "enabled": True if checked_enabled is None else checked_enabled,
                 "origin": "user",
                 "created_by": "owner",
+                # Opt-in только явный от владельца; по умолчанию правило корня.
+                "apply_to_children": bool(checked_apply),
                 "_seq": _next_seq(rules),
                 "_removed": False,
                 "_crypto_rev": 1,
@@ -894,7 +916,10 @@ def apply_registry_action(
                 raise InstructionsNotFound("Rule not found")
             if title is not None and not clean_title:
                 raise InstructionsValidationError("title is required")
-            if title is None and content is None and section_id is UNSET and checked_enabled is None:
+            if (
+                title is None and content is None and section_id is UNSET
+                and checked_enabled is None and checked_apply is None
+            ):
                 raise InstructionsValidationError("Nothing to update")
             merged = dict(rule)
             if clean_title:
@@ -905,6 +930,8 @@ def apply_registry_action(
                 merged["section_id"] = _resolve_section(section_id, sections)
             if checked_enabled is not None:
                 merged["enabled"] = checked_enabled
+            if checked_apply is not None:
+                merged["apply_to_children"] = checked_apply
             if _view(merged) == _view(rule):
                 return _state_in_conn(conn, codec, project_id, False)
             candidate = [merged if r["id"] == rule["id"] else r for r in rules]
@@ -974,6 +1001,7 @@ def apply_registry_action(
             "enabled": bool(target.get("enabled", True)),
             "origin": str(target.get("origin") or "user"),
             "created_by": target.get("created_by"),
+            "apply_to_children": bool(target.get("apply_to_children", False)),
         }
         _validate_pools([r for r in rules if r["id"] != restored["id"]] + [{**restored, "_removed": False}])
         if rule is None:
@@ -1127,6 +1155,8 @@ def _accept(
         "enabled": True,
         "origin": "agent",
         "created_by": _agent_created_by(author),
+        # Агентское предложение аудиторию не расширяет: opt-in ставит владелец.
+        "apply_to_children": False,
         "_seq": _next_seq(rules),
         "_removed": False,
         "_crypto_rev": 1,
@@ -1204,6 +1234,8 @@ def propose_rule(
                 "enabled": True if checked_enabled is None else checked_enabled,
                 "origin": "agent",
                 "created_by": _agent_created_by(author_text),
+                # Параметра opt-in у предложения агента нет в принципе.
+                "apply_to_children": False,
             }
             target_id = after["id"]
             _validate_pools(rules + [{**after, "_removed": False}])

@@ -60,6 +60,10 @@ from core.interruption import (
     cancel_reason,
     completed_names,
 )
+from core.instruction_snapshot import (
+    ProjectInstructionsSnapshot,
+    coerce_snapshot,
+)
 from core.run_stream import (
     STOPPED_ERROR,
     STOPPED_MAX_TURNS,
@@ -81,6 +85,10 @@ from core.credentials import CredentialError, credential_error_in
 from core.revisions import ContextCompatibilityError, admit_turn
 
 logger = logging.getLogger("grid.agent_factory")
+
+# Сентинел «снимок на этот ход ещё не брали»: явный None у повторного хода
+# означает «снимок уже был, и его нет» — заново у хоста не спрашиваем.
+_SNAPSHOT_NOT_TAKEN = object()
 
 # Messages of other agents an agent is shown when it takes the conversation back.
 _MISSED_MESSAGE_CHARS = 6000
@@ -528,6 +536,7 @@ class TurnRunner:
         task_bindings: Optional[List[Dict[str, Any]]] = None,
         orchestrate_model_override: Optional[Any] = None,
         tool_overrides: Optional[Any] = None,
+        project_instructions_snapshot: Optional[ProjectInstructionsSnapshot] = None,
     ) -> RunOutcome:
         """Run an Agent instance in its own session: its answer and what it took.
 
@@ -598,6 +607,13 @@ class TurnRunner:
                 k: (dict(v) if isinstance(v, dict) else v)
                 for k, v in (tool_overrides or {}).items()
             },
+            # Пин инструкций вызывающего дерева: тот же неизменяемый объект,
+            # дочерняя компиляция внутри этого запуска не расширит аудиторию.
+            project_instructions_snapshot=(
+                project_instructions_snapshot
+                if isinstance(project_instructions_snapshot, ProjectInstructionsSnapshot)
+                else None
+            ),
         )
         # While the run lives, the tasks it holds stay its own even through a
         # long model turn; the finally below stops it before settling.
@@ -872,17 +888,18 @@ class TurnRunner:
             return turn_agent
         return copy.copy(agent)
 
-    def project_instructions_section(self, context_id: Optional[str]) -> Optional[str]:
-        """Снимок инструкций проекта чата на этот ход - одна секция промпта.
+    def project_instructions_snapshot_for(
+        self, context_id: Optional[str]
+    ) -> Optional[ProjectInstructionsSnapshot]:
+        """Снимок инструкций проекта чата на корневой ход (пин на всё дерево).
 
-        Текст даёт только доверенная привязка хоста
+        Снимок даёт только доверенная привязка хоста
         (``factory.project_instructions_snapshot``, ставит web_chat.space;
-        хост собирает его из опубликованных активных правил реестра);
-        без неё, у гостя или при пустых блоках секции нет. Снимок берётся
-        один раз на ход здесь, в память и в историю он не пишется: правка
-        проекта применится со следующего хода, а общий кешированный агент
-        между чатами не меняется: секция собирается в строку хода и встаёт
-        в instructions отдельного экземпляра хода (_per_turn_agent).
+        хост собирает его из опубликованных активных правил реестра).
+        Здесь он берётся один раз на ход и дальше едет в ``GridRunContext``:
+        дочерние запуски провайдера не спрашивают и кэш не трогают.
+        Битый или непригодный вывод хоста — снимка нет, ход не падает,
+        а текст правил в лог не пишется.
         """
         provider = getattr(self, "project_instructions_snapshot", None)
         if not callable(provider):
@@ -893,25 +910,12 @@ class TurnRunner:
             # Без текстов в логе: содержимое проекта в диагностику не пишем.
             logger.warning("Project instructions unavailable", exc_info=True)
             return None
-        if not isinstance(state, dict):
-            return None
-        user_text = state.get("user_text") or ""
-        agent_text = state.get("agent_text") or ""
-        if not isinstance(user_text, str) or not isinstance(agent_text, str):
-            return None
-        parts: List[str] = []
-        if user_text.strip():
-            parts.append("Инструкции владельца проекта:\n" + user_text.strip())
-        if agent_text.strip():
-            parts.append("Инструкции агента проекта:\n" + agent_text.strip())
-        if not parts:
-            return None
-        revision = state.get("revision")
-        revision_line = ""
-        if isinstance(revision, int) or (isinstance(revision, str) and revision.strip().isdigit()):
-            revision_line = "Ревизия: " + str(revision) + "\n"
-        prefix = "Блок владельца приоритетнее агентского при противоречии.\n\n" if len(parts) > 1 else ""
-        return "## Инструкции проекта\n" + revision_line + prefix + "\n\n".join(parts)
+        return coerce_snapshot(state)
+
+    def project_instructions_section(self, context_id: Optional[str]) -> Optional[str]:
+        """Корневая секция из снимка чата на ход (прежняя точка совместимости)."""
+        snapshot = self.project_instructions_snapshot_for(context_id)
+        return snapshot.render_root() if snapshot is not None else None
     def _prepare_instructions(
         self,
         agent_key: str,
@@ -1584,9 +1588,12 @@ class TurnRunner:
         context_id: Optional[str],
         **options: Any,
     ) -> str:
-        output, context_id, answered = await self._run_turn(
+        output, context_id, answered, snapshot = await self._run_turn(
             agent_key, message, context_path, context_id, **options
         )
+        # Повтор с коррекцией — тот же ход: снимок инструкций проекта пинним,
+        # у хоста заново не спрашиваем (правка применится со следующего хода).
+        options["instruction_snapshot"] = snapshot
         options.pop("use_active_context", None)
         options.pop("edit_of", None)  # a correction is not another version
         for retry in range(1, self.MALFORMED_TOOL_CALL_RETRIES + 1):
@@ -1598,9 +1605,10 @@ class TurnRunner:
                 retry,
                 self.MALFORMED_TOOL_CALL_RETRIES,
             )
-            output, context_id, answered = await self._run_turn(
+            output, context_id, answered, snapshot = await self._run_turn(
                 agent_key, TOOL_CALL_CORRECTION, context_path, context_id, **options
             )
+            options["instruction_snapshot"] = snapshot
         return output
 
     def _turn_task(self, message: Optional[str], interrupted: Optional[Interruption]) -> str:
@@ -1710,11 +1718,14 @@ class TurnRunner:
         orchestrate_override: Optional[Any] = None,
         chain_override: Optional[Any] = None,
         tool_overrides: Optional[Any] = None,
-    ) -> Tuple[str, str, bool]:
+        instruction_snapshot: Any = _SNAPSHOT_NOT_TAKEN,
+    ) -> Tuple[str, str, bool, Optional[ProjectInstructionsSnapshot]]:
         """One request and answer of the conversation.
 
-        Returns (answer, context id, answered): ``answered`` is False when the
-        text is the summary of an interruption rather than the agent's answer.
+        Returns (answer, context id, answered, snapshot): ``answered`` is
+        False when the text is the summary of an interruption rather than
+        the agent's answer. Снимок инструкций проекта пинится на ход и
+        возвращается вызывающему, чтобы повтор с коррекцией шёл с тем же.
 
         ``message`` None is Continue. Either way, when the conversation ends
         with an interruption this turn resumes it (core.interruption).
@@ -1806,6 +1817,15 @@ class TurnRunner:
                 else AgentInput(CONTINUE_TEXT, multimodal=False)
             )
 
+            # Снимок инструкций проекта берём один раз на ход здесь, по
+            # доверенной привязке корневого чата; на повторе с коррекцией
+            # вызывающий передаёт уже взятый (пин между попытками).
+            project_snapshot = (
+                self.project_instructions_snapshot_for(active_context_id)
+                if instruction_snapshot is _SNAPSHOT_NOT_TAKEN
+                else coerce_snapshot(instruction_snapshot)
+            )
+
             run_ctx = GridRunContext(
                 factory=self,
                 context_id=active_context_id,
@@ -1825,6 +1845,10 @@ class TurnRunner:
                     k: (dict(v) if isinstance(v, dict) else v)
                     for k, v in (tool_overrides or {}).items()
                 },
+                # Пин инструкций проекта ставится ДО преамбулы: autorun и
+                # init-подготовки этого хода, а также всё дерево потомков,
+                # компилируют секции из того же снимка, а не спрашивают хост.
+                project_instructions_snapshot=project_snapshot,
             )
             # Keep the tasks this turn claims live through a long model run;
             # the finally stops it before settling them.
@@ -1867,9 +1891,11 @@ class TurnRunner:
             )
             # What memory knows about this request, picked by meaning (core.factory.memory).
             memory_section = await self.memory_prompt_section(active_context_id, message)
-            # Инструкции проекта владельца: снимок на этот ход (lazy идёт
-            # этим же основным ходом по своему чату с project_id в metadata).
-            project_instructions = self.project_instructions_section(active_context_id)
+            # Инструкции проекта владельца: компиляция пина этого хода
+            # (снимок взят выше, у хоста второй раз не спрашиваем).
+            project_instructions = (
+                project_snapshot.render_root() if project_snapshot is not None else None
+            )
             agent.instructions = self._prepare_instructions(
                 agent_key, context_path, include_transcript, memory_section=memory_section,
                 project_instructions=project_instructions,
@@ -2007,7 +2033,7 @@ class TurnRunner:
                     retry_count=progress.attempt,
                 )
             Logger("agent_factory").log_verbose(f"FULL RESPONSE: {agent_key}", output)
-            return output, active_context_id, answered
+            return output, active_context_id, answered, project_snapshot
         except asyncio.CancelledError as cancelled:
             # The hard Stop, or the process shutting down: the task is cancelled
             # wherever it was. Record it and let the cancellation go on.

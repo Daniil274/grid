@@ -89,7 +89,8 @@ def dynamic_factory(monkeypatch, init_result):
     factory.models = SimpleNamespace(
         is_allowed=lambda key: True,
         sdk_models=lambda key: [(object(), SimpleNamespace(), "")],
-        settings=lambda cfg: None,
+        # Сигнатура как у настоящего models.settings: с effort (иначе стаб врёт).
+        settings=lambda cfg, effort=None: None,
         input_modalities=lambda key: ["text"],
     )
     factory._resolve_tools_for_names = AsyncMock(return_value=([], [], []))

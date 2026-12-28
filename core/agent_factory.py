@@ -43,6 +43,7 @@ from core.factory.sessions import SessionUpkeep
 from core.factory.tools import ToolAssembly
 from core.factory.turns import TOOL_CALL_CORRECTION, TurnRunner
 from core import key_health
+from core.instruction_snapshot import append_section, child_section_of_context, snapshot_of_context
 from core.fallback_model import FallbackModel, ModelCandidate
 from core.interruption import RunControl
 from core.managers.session_manager import FileSQLiteSession
@@ -900,6 +901,12 @@ class AgentFactory(
                 if skill_content:
                     enhanced_instructions = f"## System Skill: {skill_name}\n\n{skill_content}\n\n{enhanced_instructions}"
 
+        # Дочерний запуск внутри дерева хода: только opt-in правила пина
+        # вызывающего контекста (без контекста — как раньше, без секции).
+        enhanced_instructions = append_section(
+            enhanced_instructions, child_section_of_context(run_context)
+        )
+
         # Run init_tools and prepend results to instructions
         if init_tools:
             temp_ctx = self._init_tool_context(
@@ -1012,6 +1019,9 @@ class AgentFactory(
                 k: (dict(v) if isinstance(v, dict) else v)
                 for k, v in (getattr(parent, "tool_overrides", None) or {}).items()
             },
+            # Тот же пин инструкций проекта: init-инструменты запускают
+            # подготовку от имени вызывающего дерева, а не заново.
+            project_instructions_snapshot=snapshot_of_context(parent),
             # The *same* list (not a copy): an executor's preparation and its
             # model settle their claims together in one finally.
             task_bindings=(

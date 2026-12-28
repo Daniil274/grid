@@ -31,6 +31,7 @@ from core.deadlines import Deadline, waiting_for_delegate
 from core.devices.hub import holding
 from core.factory.run_context import GridRunContext, get_runner, runner_max_turns
 from core.factory.turns import new_run_id, settle_task_bindings, start_lease_keeper
+from core.instruction_snapshot import append_section, snapshot_of_context
 from core.interruption import StopRequested
 from core.tool_packages import build_package_function_tool
 from core.run_stream import interrupted_run_report, run_output_text
@@ -848,6 +849,11 @@ class ToolAssembly:
                 # run, not by the user or by the run that called it.
                 run_id=new_run_id("agent"),
                 parent_run_id=getattr(getattr(context, "context", None), "run_id", None),
+                # Пин инструкций проекта вызывающего хода: тот же объект,
+                # дальше — рекурсивно вниз по дереву.
+                project_instructions_snapshot=snapshot_of_context(
+                    getattr(context, "context", None)
+                ),
             )
             # A sub-agent reports into its caller's view (the web trace, not the
             # console), through a child that keeps its prose out of the answer
@@ -879,6 +885,20 @@ class ToolAssembly:
                     tool_name=tool_name,
                 )
             sub_run_ctx.stream_observer = sub_observer
+
+            # Дочерняя компиляция пина: агент на этот вызов — клон, кеш
+            # фабрики с инструкциями этого чата не мутируем и не загрязняем.
+            _child_section = (
+                sub_run_ctx.project_instructions_snapshot.render_child()
+                if sub_run_ctx.project_instructions_snapshot is not None
+                else None
+            )
+            if _child_section:
+                _clone = getattr(self, "_per_turn_agent", None)
+                local_sub_agent = _clone(local_sub_agent) if callable(_clone) else copy.copy(local_sub_agent)
+                local_sub_agent.instructions = append_section(
+                    getattr(local_sub_agent, "instructions", None), _child_section
+                )
 
             preamble = await self._auto_run_preamble(
                 agent_key,

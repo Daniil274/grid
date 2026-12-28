@@ -282,6 +282,9 @@ class SystemAccessBroker:
             parent_step_id=parent.step_id,
             execution_mode=parent.execution_mode,
             run_control=parent.run_control,
+            # Межсистемные контексты пока без снимка инструкций проекта:
+            # чужой системе правила этого проекта не уходят.
+            project_instructions_snapshot=None,
         )
         observer = parent.stream_observer
         if observer is not None and hasattr(observer, "nested"):
