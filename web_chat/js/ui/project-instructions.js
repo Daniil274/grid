@@ -10,7 +10,8 @@
  * Контракт сервера (web_chat/js/net/api.js):
  *   GET  /api/projects/{id}/instruction-registry
  *     -> {revision, archived, sections:[{id,title}],
- *         rules:[{id,section_id,title,content,enabled,origin}],
+ *         rules:[{id,section_id,title,content,enabled,origin,delivery_systems}],
+ *         systems:[{key,name}] (явная аудитория доставки),
  *         proposals:[{id,operation,rule_id,before,after,reason,author}],
  *         history:[{id,rule_id,action,author,before,after}]}
  *     (before/after — правило или null; section_id null = «Общие»)
@@ -79,6 +80,10 @@ const STRINGS = {
     ruleTitlePlaceholder: "Optional title",
     ruleContent: "Rule text",
     ruleContentPlaceholder: "What should hold in this project…",
+    delivery: "Child delivery systems",
+    deliveryHint:
+      "The rule reaches child runs only in the systems you tick here. None ticked — the main chat only.",
+    deliveryNoSystems: "No systems available to choose from.",
     proposals: "Proposals",
     proposalsHint:
       "A proposal changes nothing until you accept it. Its author is shown separately from the rule it would change.",
@@ -95,6 +100,7 @@ const STRINGS = {
     fieldContent: "Text",
     fieldEnabled: "Enabled",
     fieldSection: "Group",
+    fieldDelivery: "Delivery systems",
     operations: {
       create: "Create", create_rule: "Create", update: "Update", update_rule: "Update",
       delete: "Delete", archive_rule: "Archive", replace_block: "Block update",
@@ -180,6 +186,10 @@ const STRINGS = {
     ruleTitlePlaceholder: "Необязательный заголовок",
     ruleContent: "Текст правила",
     ruleContentPlaceholder: "Что должно соблюдаться в этом проекте…",
+    delivery: "Системы дочерней доставки",
+    deliveryHint:
+      "Правило попадает дочерним запускам только в отмеченных здесь системах. Ничего не отмечено — только основной чат.",
+    deliveryNoSystems: "Нет доступных систем для выбора.",
     proposals: "Предложения",
     proposalsHint:
       "Предложение ничего не меняет, пока вы его не примете. Его автор показан отдельно от правила, которое оно изменит.",
@@ -196,6 +206,7 @@ const STRINGS = {
     fieldContent: "Текст",
     fieldEnabled: "Активность",
     fieldSection: "Группа",
+    fieldDelivery: "Системы доставки",
     operations: {
       create: "Создание", create_rule: "Создание", update: "Изменение", update_rule: "Изменение",
       delete: "Удаление", archive_rule: "В архив", replace_block: "Замена блока",
@@ -275,7 +286,7 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
   };
 
   // Состояние: серверный снимок, текущий экран, черновики по правилам.
-  let state = { revision: 0, archived: false, sections: [], rules: [], proposals: [], history: [] };
+  let state = { revision: 0, archived: false, sections: [], systems: [], rules: [], proposals: [], history: [] };
   let loaded = false;
   let busy = false;
   let cleaned = false;
@@ -343,16 +354,26 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     }
     return counts;
   };
+  // Списки ключей систем сравниваем как множества (порядок не важен).
+  const sameKeys = (a, b) => {
+    const left = Array.isArray(a) ? a : [];
+    const right = Array.isArray(b) ? b : [];
+    return left.length === right.length && left.every((key) => right.includes(key));
+  };
   const ensureDraft = (rule) => {
     if (!drafts.has(rule.id)) {
-      drafts.set(rule.id, { title: rule.title ?? "", content: rule.content ?? "", section_id: rule.section_id ?? null });
+      drafts.set(rule.id, {
+        title: rule.title ?? "", content: rule.content ?? "", section_id: rule.section_id ?? null,
+        delivery_systems: [...(rule.delivery_systems ?? [])],
+      });
     }
     return drafts.get(rule.id);
   };
   const draftMatchesRule = (draft, rule) =>
     draft.title === (rule.title ?? "") &&
     draft.content === (rule.content ?? "") &&
-    (draft.section_id ?? null) === (rule.section_id ?? null);
+    (draft.section_id ?? null) === (rule.section_id ?? null) &&
+    sameKeys(draft.delivery_systems, rule.delivery_systems);
   const isRuleDirty = (rule) => {
     const draft = drafts.get(rule.id);
     return Boolean(draft && !draftMatchesRule(draft, rule));
@@ -506,6 +527,15 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     spellcheck: "false",
     dataset: { focusKey: "rule-content" },
   });
+  const deliveryBox = h("div.instructionRegistry__deliveryOptions", {});
+  let deliveryInputs = [];
+  const deliveryField = h(
+    "div.field.instructionRegistry__deliveryField",
+    {},
+    h("span.instructionRegistry__label", { text: t.delivery }),
+    deliveryBox,
+    h("p.instructionRegistry__hint", { text: t.deliveryHint }),
+  );
   const detailNote = h("span.instructionRegistry__note", { text: t.appliesNext });
   const detailSaveBtn = h("button.btn.btn--primary.instructionRegistry__save", {
     type: "button", text: t.save, dataset: { focusKey: "rule-save", mutation: "1" },
@@ -529,6 +559,7 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
       sectionSelect,
     ),
     contentInput,
+    deliveryField,
     h("div.instructionRegistry__detailActions", {}, detailNote, detailRevertBtn, detailSaveBtn),
     h("hr.instructionRegistry__docRule", {}),
     h("h3.instructionRegistry__subheading", { text: t.history }),
@@ -560,6 +591,10 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
 
   // Значение селекта группы: "" — «Общие» (section_id null).
   const selectedSectionId = () => (sectionSelect.value ? String(sectionSelect.value) : null);
+  const selectedDeliverySystems = () =>
+    deliveryInputs.filter((input) => input.checked).map((input) => String(input.value));
+  const systemNameOf = (key) =>
+    state.systems.find((system) => system.key === key)?.name || key;
 
   const updateDetailUI = () => {
     const rule = ruleById(selectedRuleId);
@@ -567,7 +602,8 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
       rule &&
         (titleInput.value !== (rule.title ?? "") ||
           contentInput.value !== (rule.content ?? "") ||
-          selectedSectionId() !== (rule.section_id ?? null)),
+          selectedSectionId() !== (rule.section_id ?? null) ||
+          !sameKeys(selectedDeliverySystems(), rule.delivery_systems ?? [])),
     );
     detailDirty.hidden = !dirty;
     detailSaveBtn.disabled = busy || !loaded || !dirty || state.archived;
@@ -590,6 +626,9 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     titleInput.disabled = busy || state.archived || !ruleById(selectedRuleId);
     contentInput.disabled = busy || state.archived || !ruleById(selectedRuleId);
     sectionSelect.disabled = busy || state.archived || !ruleById(selectedRuleId);
+    for (const input of deliveryInputs) {
+      input.disabled = busy || state.archived || !ruleById(selectedRuleId);
+    }
     updateDetailUI();
   };
 
@@ -900,6 +939,8 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
       contentInput.value = "";
       sectionSelect.value = "";
       replace(sectionSelect);
+      deliveryInputs = [];
+      replace(deliveryBox, h("p.instructionRegistry__hint", { text: t.deliveryNoSystems }));
       detailMeta.textContent = "";
       detailProvenance.textContent = "";
       pendingBtn.hidden = true;
@@ -919,6 +960,43 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
       ...state.sections.map((section) => h("option", { value: String(section.id) }, section.title)),
     );
     sectionSelect.value = currentSection == null ? "" : String(currentSection);
+    // Аудитория: системы пространства + ключи текущего выбора (система могла
+    // исчезнуть из реестра — её ключ не теряем, владелец снимет сам).
+    const currentDelivery = draft ? (draft.delivery_systems ?? []) : (rule.delivery_systems ?? []);
+    const deliveryOptions = [...state.systems];
+    for (const key of currentDelivery) {
+      if (!deliveryOptions.some((system) => system.key === key)) {
+        deliveryOptions.push({ key, name: key });
+      }
+    }
+    deliveryInputs = [];
+    const deliveryLabels = deliveryOptions.map((system) => {
+      const input = h("input.instructionRegistry__deliveryInput", {
+        type: "checkbox",
+        dataset: { focusKey: `delivery:${system.key}` },
+      });
+      input.value = system.key;
+      input.checked = currentDelivery.includes(system.key);
+      input.addEventListener("change", () => {
+        const current = ruleById(selectedRuleId);
+        if (!current) return;
+        ensureDraft(current).delivery_systems = selectedDeliverySystems();
+        updateDetailUI();
+      });
+      deliveryInputs.push(input);
+      return h(
+        "label.instructionRegistry__deliveryOption",
+        {},
+        input,
+        h("span", { text: systemNameOf(system.key) }),
+      );
+    });
+    replace(
+      deliveryBox,
+      ...(deliveryLabels.length
+        ? deliveryLabels
+        : [h("p.instructionRegistry__hint", { text: t.deliveryNoSystems })]),
+    );
     detailMeta.textContent = rule.enabled ? t.enabledOn : t.enabledOff;
     detailProvenance.textContent = provenanceText(rule);
     pendingBtn.hidden = !(pendingCountByRule().get(rule.id) > 0);
@@ -932,11 +1010,13 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     ["content", "fieldContent"],
     ["enabled", "fieldEnabled"],
     ["section_id", "fieldSection"],
+    ["delivery_systems", "fieldDelivery"],
   ];
   const fieldValue = (field, rule) => {
     if (rule == null) return null;
     if (field === "title" || field === "content") return rule[field] || null;
     if (field === "enabled") return rule.enabled == null ? null : Boolean(rule.enabled);
+    if (field === "delivery_systems") return (rule.delivery_systems ?? []).join("\n");
     return rule.section_id ?? null;
   };
   const formatField = (field, rule) => {
@@ -944,6 +1024,10 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     if (field === "title") return rule.title || t.empty;
     if (field === "content") return rule.content || t.empty;
     if (field === "enabled") return rule.enabled ? t.enabledOn : t.enabledOff;
+    if (field === "delivery_systems") {
+      const keys = rule.delivery_systems ?? [];
+      return keys.length ? keys.map(systemNameOf).join(", ") : t.none;
+    }
     return sectionTitleOf(rule.section_id);
   };
   const changedCompares = (before, after) =>
@@ -1076,6 +1160,11 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
       sections: Array.isArray(answer?.sections)
         ? answer.sections.map((section) => ({ id: section.id, title: String(section.title ?? "") }))
         : [],
+      systems: Array.isArray(answer?.systems)
+        ? answer.systems
+            .map((system) => ({ key: String(system?.key ?? ""), name: String(system?.name ?? system?.key ?? "") }))
+            .filter((system) => system.key)
+        : [],
       rules: Array.isArray(answer?.rules)
         ? answer.rules.map((rule) => ({
             id: rule.id,
@@ -1086,6 +1175,9 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
             // Происхождение не выдумываем: нет поля — нет подписи в UI.
             origin: typeof rule.origin === "string" ? rule.origin : null,
             created_by: rule.created_by == null ? "" : String(rule.created_by),
+            delivery_systems: Array.isArray(rule.delivery_systems)
+              ? rule.delivery_systems.map((key) => String(key))
+              : [],
           }))
         : [],
       proposals: Array.isArray(answer?.proposals) ? answer.proposals : [],
@@ -1344,6 +1436,9 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     // Группа меняется только при явном выборе в детали; null = «Общие».
     const nextSection = selectedSectionId();
     if (nextSection !== (rule.section_id ?? null)) body.section_id = nextSection;
+    // Аудитория меняется только явным выбором владельца в детали.
+    const nextDelivery = selectedDeliverySystems();
+    if (!sameKeys(nextDelivery, rule.delivery_systems ?? [])) body.delivery_systems = nextDelivery;
     const ok = await act(body, t.saved, "rule-save");
     if (ok) {
       drafts.delete(rule.id);

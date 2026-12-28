@@ -88,7 +88,9 @@ class InstructionRegistryRequest(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     enabled: Optional[bool] = None
-    apply_to_children: Optional[bool] = None
+    # Явная аудитория правила: конкретные ключи систем дочерней доставки.
+    # Пусто/не передано — только корень; wildcard реестр отклоняет.
+    delivery_systems: Optional[list[str]] = None
     proposal_id: Optional[str] = None
     history_id: Optional[str] = None
 
@@ -171,7 +173,7 @@ def register_project_instructions_routes(api: APIRouter, current_space: Any) -> 
                 title=body.title,
                 content=body.content,
                 enabled=body.enabled,
-                apply_to_children=body.apply_to_children,
+                delivery_systems=body.delivery_systems,
                 proposal_id=body.proposal_id,
                 history_id=body.history_id,
             )

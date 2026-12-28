@@ -351,6 +351,71 @@ test("choosing a group in detail marks a draft; save sends section_id only when 
   }
 });
 
+test("detail delivery checkboxes: draft, dirty and save sends delivery_systems only when changed", async () => {
+  const state = baseState();
+  state.systems = [
+    { key: "sys-main", name: "Main system" },
+    { key: "sys-other", name: "Other system" },
+  ];
+  state.rules[0] = { ...RULE_R1, delivery_systems: ["sys-other"] };
+  const after = baseState();
+  after.revision = 4;
+  after.systems = state.systems;
+  after.rules[0] = { ...RULE_R1, delivery_systems: ["sys-main", "sys-other"] };
+  const { dialog, calls } = await opened([state, after]);
+  try {
+    dialog.find("instructionRegistry__rowOpen").click();
+    const inputs = dialog.findAll("instructionRegistry__deliveryInput");
+    assert.deepEqual(inputs.map((n) => n.value), ["sys-main", "sys-other"]);
+    assert.deepEqual(inputs.map((n) => n.checked), [false, true]);
+    assert.match(dialog.find("instructionRegistry__deliveryField").textContent, /Main system/);
+    assert.equal(dialog.find("instructionRegistry__save").disabled, true);
+    // Отметка системы владельца — черновик: dirty, кнопка сохранения жива.
+    inputs[0].checked = true;
+    fire(inputs[0], "change");
+    assert.equal(dialog.isDirty(), true);
+    assert.equal(dialog.find("instructionRegistry__save").disabled, false);
+    // Черновик аудитории переживает «Назад», как текст и группа.
+    dialog.find("instructionRegistry__back").click();
+    dialog.find("instructionRegistry__rowOpen").click();
+    assert.deepEqual(
+      dialog.findAll("instructionRegistry__deliveryInput").map((n) => n.checked),
+      [true, true],
+    );
+    dialog.find("instructionRegistry__save").click();
+    await tick();
+    await tick();
+    assert.deepEqual(posts(calls)[0].body, {
+      base_revision: 3, action: "update_rule", rule_id: "r1",
+      title: "Be terse", content: "Be terse in answers.",
+      delivery_systems: ["sys-main", "sys-other"],
+    });
+    assert.equal(dialog.isDirty(), false);
+  } finally {
+    calls.restore();
+  }
+});
+
+test("proposal diff shows a delivery systems change by system name", async () => {
+  const state = baseState();
+  state.systems = [{ key: "sys-main", name: "Main system" }];
+  state.proposals = [{
+    id: "prD", operation: "update", rule_id: "r1",
+    before: { ...RULE_R1, delivery_systems: [] },
+    after: { ...RULE_R1, delivery_systems: ["sys-main"] },
+    reason: "needs the other system", author: "agent",
+  }];
+  const { dialog, calls } = await opened([state]);
+  try {
+    dialog.find("instructionRegistry__proposalsBtn").click();
+    const text = dialog.find("instructionRegistry__proposalsList").textContent;
+    assert.match(text, /Delivery systems/);
+    assert.match(text, /Main system/);
+  } finally {
+    calls.restore();
+  }
+});
+
 test("row switch toggles enabled via update_rule with only the enabled flag", async () => {
   const after = baseState();
   after.rules[1] = { ...after.rules[1], enabled: false };

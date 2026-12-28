@@ -188,13 +188,106 @@ def _check_enabled(value: Any) -> Optional[bool]:
     return value
 
 
-def _check_apply_to_children(value: Any) -> Optional[bool]:
-    """Явный opt-in в дочернюю доставку: только настоящее True расширяет аудиторию."""
+#: Токены «все системы» запрещены: аудитория — только конкретные ключи.
+_DELIVERY_WILDCARDS = frozenset({"*", "all"})
+
+
+def _clean_delivery_systems(value: Any) -> List[str]:
+    """Аудитория из хранилища: только строки-ключи, без дублей и wildcard.
+
+    Битое значение сужаем до пустого списка, а не расширяем: правило без
+    валидной аудитории остаётся только у корня. Прежнее поле
+    ``apply_to_children`` сознательно не читается — boolean нельзя честно
+    развернуть в список систем.
+    """
+    if not isinstance(value, (list, tuple)):
+        return []
+    cleaned: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        key = item.strip()
+        if not key or key.casefold() in _DELIVERY_WILDCARDS:
+            continue
+        if key not in cleaned:
+            cleaned.append(key)
+    return cleaned
+
+
+def _check_delivery_systems(
+    value: Any, known_keys: Optional[set] = None
+) -> Optional[List[str]]:
+    """Проверка владельческого списка аудиторий: явные конкретные системы.
+
+    ``None`` — поле не передано (правило не менять / пустая аудитория при
+    создании). Wildcard и пустые/нестроковые элементы отклоняются; если
+    известны ключи систем пространства, неизвестный ключ — ошибка.
+    """
     if value is None:
         return None
-    if type(value) is not bool:
-        raise InstructionsValidationError("apply_to_children must be a boolean")
-    return value
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise InstructionsValidationError(
+            "delivery_systems must be a list of system keys"
+        )
+    cleaned: List[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise InstructionsValidationError(
+                "delivery_systems entries must be non-empty system keys"
+            )
+        key = item.strip()
+        if key.casefold() in _DELIVERY_WILDCARDS:
+            raise InstructionsValidationError(
+                "delivery_systems cannot contain wildcards: name concrete systems"
+            )
+        if known_keys is not None and key not in known_keys:
+            raise InstructionsValidationError(f"Unknown delivery system: {key}")
+        if key not in cleaned:
+            cleaned.append(key)
+    return cleaned
+
+
+def _space_systems(space: Any) -> List[Dict[str, str]]:
+    """Системы пространства владельца для редактора: ``[{key, name}]``.
+
+    Источник — доверенный реестр систем хоста (``space.registry``); у
+    пространств без него (тестовые стабы) список пуст, и редактор просто
+    не предлагает вариантов. Ошибка реестра систем состояние не ломает.
+    """
+    try:
+        registry = getattr(space, "registry", None)
+    except Exception:  # noqa: BLE001 - стаб пространства мог не иметь атрибута
+        return []
+    if registry is None:
+        return []
+    systems_fn = getattr(registry, "systems", None)
+    if callable(systems_fn):
+        try:
+            items = systems_fn()
+        except Exception:  # noqa: BLE001 - список для UI не должен ломать чтение
+            items = []
+        result: List[Dict[str, str]] = []
+        for item in items or []:
+            if isinstance(item, dict):
+                key, name = item.get("key"), item.get("name")
+            else:
+                key, name = getattr(item, "key", None), getattr(item, "name", None)
+            if isinstance(key, str) and key:
+                result.append({"key": key, "name": str(name or key)})
+        if result:
+            return result
+    keys_fn = getattr(registry, "keys", None)
+    if callable(keys_fn):
+        try:
+            keys = keys_fn()
+        except Exception:  # noqa: BLE001
+            return []
+        return [
+            {"key": str(key), "name": str(key)}
+            for key in keys or []
+            if isinstance(key, str) and key
+        ]
+    return []
 
 
 def _legacy_block_rules(project_id: str, origin: str, text: str) -> List[Dict[str, Any]]:
@@ -219,7 +312,7 @@ def _legacy_block_rules(project_id: str, origin: str, text: str) -> List[Dict[st
             # Происхождение legacy-правила неизвестно: имени не выдумываем.
             "created_by": None,
             # Старое правило: только корень, аудиторию не расширяем.
-            "apply_to_children": False,
+            "delivery_systems": [],
         }
     ]
 
@@ -255,7 +348,7 @@ def _view(rule: Dict[str, Any]) -> Dict[str, Any]:
         "enabled": bool(rule["enabled"]),
         "origin": rule["origin"],
         "created_by": rule.get("created_by"),
-        "apply_to_children": bool(rule.get("apply_to_children", False)),
+        "delivery_systems": _clean_delivery_systems(rule.get("delivery_systems")),
     }
 
 
@@ -272,7 +365,7 @@ def _normalize_snapshot(snapshot: Any) -> Any:
         "origin": snapshot.get("origin"),
         "created_by": snapshot.get("created_by"),
         # Снимки, записанные до поля, opt-in не получают задним числом.
-        "apply_to_children": bool(snapshot.get("apply_to_children", False)),
+        "delivery_systems": _clean_delivery_systems(snapshot.get("delivery_systems")),
     }
 
 
@@ -285,7 +378,7 @@ def _synthetic_rule(content: str) -> Dict[str, Any]:
         "enabled": True,
         "origin": "agent",
         "created_by": None,
-        "apply_to_children": False,
+        "delivery_systems": [],
     }
 
 
@@ -360,7 +453,7 @@ def _load_rules(conn: sqlite3.Connection, codec: Optional[Any], project_id: str)
                 "enabled": bool(payload.get("enabled", True)),
                 "origin": str(payload.get("origin") or "user"),
                 "created_by": payload.get("created_by"),
-                "apply_to_children": bool(payload.get("apply_to_children", False)),
+                "delivery_systems": _clean_delivery_systems(payload.get("delivery_systems")),
                 "_removed": bool(removed),
                 "_seq": int(seq),
                 "_crypto_rev": int(crypto_rev),
@@ -503,7 +596,7 @@ def _legacy_snapshot(rule_id: str, origin: str, text: str) -> Optional[Dict[str,
         "enabled": True,
         "origin": origin,
         "created_by": None,
-        "apply_to_children": False,
+        "delivery_systems": [],
     }
 
 
@@ -566,7 +659,7 @@ def _seal_rule(codec: Optional[Any], project_id: str, rule: Dict[str, Any], rev:
             "enabled": bool(rule["enabled"]),
             "origin": rule["origin"],
             "created_by": rule.get("created_by"),
-            "apply_to_children": bool(rule.get("apply_to_children", False)),
+            "delivery_systems": _clean_delivery_systems(rule.get("delivery_systems")),
             "created_at": _now(),
         },
         rev,
@@ -747,7 +840,7 @@ def _bump(
 # -- публичные операции ---------------------------------------------------------------
 
 
-def read_registry(space: Any, project_id: str) -> Dict[str, Any]:
+def _read_registry(space: Any, project_id: str) -> Dict[str, Any]:
     """Состояние реестра проекта для чтения (legacy данные не меняет)."""
     project = _project(space, project_id)
     archived = _is_archived(project)
@@ -804,6 +897,13 @@ def read_registry(space: Any, project_id: str) -> Dict[str, Any]:
             )
 
 
+def read_registry(space: Any, project_id: str) -> Dict[str, Any]:
+    """Состояние реестра + системы пространства для редактора владельца."""
+    state = _read_registry(space, project_id)
+    state["systems"] = _space_systems(space)
+    return state
+
+
 def _resolve_section(section_id: Any, sections: List[Dict[str, Any]]) -> Optional[str]:
     if section_id is None or section_id is UNSET:
         return None
@@ -816,7 +916,7 @@ def _find_rule(rules: List[Dict[str, Any]], rule_id: str) -> Optional[Dict[str, 
     return next((r for r in rules if r["id"] == rule_id), None)
 
 
-def apply_registry_action(
+def _apply_registry_action(
     space: Any,
     project_id: str,
     *,
@@ -827,7 +927,7 @@ def apply_registry_action(
     title: Optional[str] = None,
     content: Optional[str] = None,
     enabled: Optional[bool] = None,
-    apply_to_children: Optional[bool] = None,
+    delivery_systems: Optional[List[str]] = None,
     proposal_id: Optional[str] = None,
     history_id: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -843,7 +943,8 @@ def apply_registry_action(
         raise InstructionsValidationError(f"Unknown registry action: {action!r}")
     base = _check_base_revision(base_revision)
     checked_enabled = _check_enabled(enabled)
-    checked_apply = _check_apply_to_children(apply_to_children)
+    _known_systems = {s["key"] for s in _space_systems(space)}
+    checked_delivery = _check_delivery_systems(delivery_systems, _known_systems or None)
     clean_title = _clean_title(title) if title is not None else None
     new_content: Optional[str] = None
     if action == "create_rule" or (action == "update_rule" and content is not None):
@@ -893,8 +994,8 @@ def apply_registry_action(
                 "enabled": True if checked_enabled is None else checked_enabled,
                 "origin": "user",
                 "created_by": "owner",
-                # Opt-in только явный от владельца; по умолчанию правило корня.
-                "apply_to_children": bool(checked_apply),
+                # Аудитория только явная от владельца; по умолчанию правило корня.
+                "delivery_systems": list(checked_delivery or []),
                 "_seq": _next_seq(rules),
                 "_removed": False,
                 "_crypto_rev": 1,
@@ -918,7 +1019,7 @@ def apply_registry_action(
                 raise InstructionsValidationError("title is required")
             if (
                 title is None and content is None and section_id is UNSET
-                and checked_enabled is None and checked_apply is None
+                and checked_enabled is None and checked_delivery is None
             ):
                 raise InstructionsValidationError("Nothing to update")
             merged = dict(rule)
@@ -930,8 +1031,8 @@ def apply_registry_action(
                 merged["section_id"] = _resolve_section(section_id, sections)
             if checked_enabled is not None:
                 merged["enabled"] = checked_enabled
-            if checked_apply is not None:
-                merged["apply_to_children"] = checked_apply
+            if checked_delivery is not None:
+                merged["delivery_systems"] = list(checked_delivery)
             if _view(merged) == _view(rule):
                 return _state_in_conn(conn, codec, project_id, False)
             candidate = [merged if r["id"] == rule["id"] else r for r in rules]
@@ -1001,7 +1102,7 @@ def apply_registry_action(
             "enabled": bool(target.get("enabled", True)),
             "origin": str(target.get("origin") or "user"),
             "created_by": target.get("created_by"),
-            "apply_to_children": bool(target.get("apply_to_children", False)),
+            "delivery_systems": _clean_delivery_systems(target.get("delivery_systems")),
         }
         _validate_pools([r for r in rules if r["id"] != restored["id"]] + [{**restored, "_removed": False}])
         if rule is None:
@@ -1018,6 +1119,13 @@ def apply_registry_action(
         )
         _bump(conn, codec, project_id, rules, owner)
         return _state_in_conn(conn, codec, project_id, False)
+
+
+def apply_registry_action(space: Any, project_id: str, **kwargs: Any) -> Dict[str, Any]:
+    """Действие владельца; в ответе — полное состояние и системы для UI."""
+    state = _apply_registry_action(space, project_id, **kwargs)
+    state["systems"] = _space_systems(space)
+    return state
 
 
 def _accept(
@@ -1072,6 +1180,10 @@ def _accept(
             if after and not after.get("created_by"):
                 # Создание сейчас: источник — автор принятого предложения.
                 after["created_by"] = _agent_created_by(author)
+            if after:
+                # Агентское предложение аудиторию не расширяет: созданное по
+                # нему правило — только корень, что бы ни было в payload.
+                after["delivery_systems"] = []
         _validate_pools([r for r in rules if r["id"] != after["id"]] + [{**after, "_removed": False}])
         conn.execute(
             "UPDATE registry_proposals SET status = 'accepted' WHERE id = ? AND project_id = ?",
@@ -1156,7 +1268,7 @@ def _accept(
         "origin": "agent",
         "created_by": _agent_created_by(author),
         # Агентское предложение аудиторию не расширяет: opt-in ставит владелец.
-        "apply_to_children": False,
+        "delivery_systems": [],
         "_seq": _next_seq(rules),
         "_removed": False,
         "_crypto_rev": 1,
@@ -1235,7 +1347,7 @@ def propose_rule(
                 "origin": "agent",
                 "created_by": _agent_created_by(author_text),
                 # Параметра opt-in у предложения агента нет в принципе.
-                "apply_to_children": False,
+                "delivery_systems": [],
             }
             target_id = after["id"]
             _validate_pools(rules + [{**after, "_removed": False}])

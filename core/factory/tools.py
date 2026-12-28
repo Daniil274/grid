@@ -31,7 +31,12 @@ from core.deadlines import Deadline, waiting_for_delegate
 from core.devices.hub import holding
 from core.factory.run_context import GridRunContext, get_runner, runner_max_turns
 from core.factory.turns import new_run_id, settle_task_bindings, start_lease_keeper
-from core.instruction_snapshot import append_section, snapshot_of_context
+from core.instruction_snapshot import (
+    append_section,
+    snapshot_of_context,
+    system_key_of_context,
+    system_key_of_factory,
+)
 from core.interruption import StopRequested
 from core.tool_packages import build_package_function_tool
 from core.run_stream import interrupted_run_report, run_output_text
@@ -854,6 +859,10 @@ class ToolAssembly:
                 project_instructions_snapshot=snapshot_of_context(
                     getattr(context, "context", None)
                 ),
+                # Система дочернего запуска: та же, что у вызывающего дерева
+                # (configured-делегат внутри одной системы).
+                system_key=system_key_of_context(getattr(context, "context", None))
+                or system_key_of_factory(self),
             )
             # A sub-agent reports into its caller's view (the web trace, not the
             # console), through a child that keeps its prose out of the answer
@@ -889,7 +898,7 @@ class ToolAssembly:
             # Дочерняя компиляция пина: агент на этот вызов — клон, кеш
             # фабрики с инструкциями этого чата не мутируем и не загрязняем.
             _child_section = (
-                sub_run_ctx.project_instructions_snapshot.render_child()
+                sub_run_ctx.project_instructions_snapshot.render_child(sub_run_ctx.system_key)
                 if sub_run_ctx.project_instructions_snapshot is not None
                 else None
             )

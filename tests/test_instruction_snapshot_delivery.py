@@ -3,10 +3,11 @@
 
 Все маркеры синтетические. Покрытие: неизменяемость и непредставимость в
 repr/JSON, корневая компиляция как раньше, child-компиляция только
-правил с явным opt-in, пин между correction-retry, безопасное
-возобновление после прерывания, configured/nested/orchestrate/parallel/
-init_tools, межсистемный delegate без снимка, доверенная привязка хоста
-(гость/чужой проект), opt-in в реестре и API (старые правила — только корню).
+правил явной аудитории конкретной системы, пин между correction-retry,
+безопасное возобновление после прерывания, configured/nested/orchestrate/
+parallel/init_tools, межсистемный delegate без снимка (брокер закрыт до e3),
+доверенная привязка хоста (гость/чужой проект), аудитория в реестре и API
+(старые правила — только корню, wildcard запрещён).
 """
 
 from __future__ import annotations
@@ -34,6 +35,10 @@ ROOT_ONLY = "ROOT-ONLY-MARKER"
 ROOT_AGENT = "ROOT-AGENT-MARKER"
 CHILD_OK = "CHILD-OK-MARKER"
 AGENT_CHILD = "AGENT-CHILD-MARKER"
+OTHER_OK = "OTHER-SYSTEM-MARKER"
+# Синтетические ключи систем: «главная» фабрика тестов и чужая система.
+SYSTEM_MAIN = "sys-main"
+SYSTEM_OTHER = "sys-other"
 
 
 def _snapshot(**overrides) -> ProjectInstructionsSnapshot:
@@ -42,8 +47,9 @@ def _snapshot(**overrides) -> ProjectInstructionsSnapshot:
         revision=7,
         rules=(
             ProjectInstructionRule(content=ROOT_ONLY, origin="user", id="r-root"),
-            ProjectInstructionRule(content=CHILD_OK, origin="user", id="r-child", apply_to_children=True),
-            ProjectInstructionRule(content=AGENT_CHILD, origin="agent", id="r-agent-child", apply_to_children=True),
+            ProjectInstructionRule(content=CHILD_OK, origin="user", id="r-child", delivery_systems=(SYSTEM_MAIN,)),
+            ProjectInstructionRule(content=AGENT_CHILD, origin="agent", id="r-agent-child", delivery_systems=(SYSTEM_MAIN,)),
+            ProjectInstructionRule(content=OTHER_OK, origin="user", id="r-other", delivery_systems=(SYSTEM_OTHER,)),
             ProjectInstructionRule(content=ROOT_AGENT, origin="agent", id="r-agent-root"),
         ),
     )
@@ -59,10 +65,10 @@ def test_snapshot_is_immutable_and_repr_is_redacted():
     with pytest.raises(FrozenInstanceError):
         snapshot.revision = 99
     with pytest.raises(FrozenInstanceError):
-        snapshot.rules[0].apply_to_children = True
+        snapshot.rules[0].delivery_systems = (SYSTEM_MAIN,)
     assert isinstance(snapshot.rules, tuple)
     shown = repr(snapshot)
-    for marker in (ROOT_ONLY, CHILD_OK, AGENT_CHILD, ROOT_AGENT):
+    for marker in (ROOT_ONLY, CHILD_OK, AGENT_CHILD, ROOT_AGENT, OTHER_OK):
         assert marker not in shown
         assert marker not in repr(snapshot.rules[0])
     # Не сериализуется: в JSON-конверт снимок сам по себе не ложится.
@@ -77,15 +83,24 @@ def test_snapshot_render_root_all_child_only_optin():
     root = snapshot.render_root()
     assert root is not None and root.startswith("## Инструкции проекта\nРевизия: 7\n")
     assert "приоритетнее" in root
-    for marker in (ROOT_ONLY, CHILD_OK, AGENT_CHILD, ROOT_AGENT):
+    for marker in (ROOT_ONLY, CHILD_OK, AGENT_CHILD, ROOT_AGENT, OTHER_OK):
         assert marker in root
-    child = snapshot.render_child()
+    child = snapshot.render_child(SYSTEM_MAIN)
     assert child is not None
     assert CHILD_OK in child and AGENT_CHILD in child
-    assert ROOT_ONLY not in child and ROOT_AGENT not in child
+    assert ROOT_ONLY not in child and ROOT_AGENT not in child and OTHER_OK not in child
+    other = snapshot.render_child(SYSTEM_OTHER)
+    assert other is not None and OTHER_OK in other and CHILD_OK not in other
+    # Без явной системы и для неизвестной системы дочерней доставки нет.
+    assert snapshot.render_child() is None and snapshot.render_child("sys-unknown") is None
+    # Wildcard и строка вместо списка аудиторию не строят.
+    with pytest.raises(ValueError):
+        ProjectInstructionRule(content="x", delivery_systems=("*",))
+    with pytest.raises((TypeError, ValueError)):
+        ProjectInstructionRule(content="x", delivery_systems=SYSTEM_MAIN)
     # Пустой снимок секцию не даёт вообще.
     empty = ProjectInstructionsSnapshot(project_id="prj-synth")
-    assert empty.render_root() is None and empty.render_child() is None
+    assert empty.render_root() is None and empty.render_child(SYSTEM_MAIN) is None
 
 
 def test_coerce_legacy_dict_rules_are_root_only():
@@ -93,7 +108,7 @@ def test_coerce_legacy_dict_rules_are_root_only():
     assert snapshot is not None and snapshot.revision == 3
     assert snapshot.render_root() is not None and ROOT_ONLY in snapshot.render_root()
     # Legacy-форма правил не знает: дочерней доставки у неё нет.
-    assert snapshot.render_child() is None
+    assert snapshot.render_child(SYSTEM_MAIN) is None
     assert coerce_snapshot({"user_text": 123, "agent_text": "x"}) is None
     assert coerce_snapshot("nope") is None
     assert coerce_snapshot(None) is None
@@ -103,19 +118,23 @@ def test_coerce_structured_dict_filters_inactive_and_strict_optin():
     snapshot = coerce_snapshot({
         "project_id": "prj-synth", "revision": "9",
         "rules": [
-            {"content": CHILD_OK, "origin": "user", "enabled": True, "apply_to_children": True},
-            {"content": ROOT_ONLY, "origin": "user", "enabled": True, "apply_to_children": "yes"},
-            {"content": "DISABLED-MARKER", "origin": "agent", "enabled": False, "apply_to_children": True},
+            {"content": CHILD_OK, "origin": "user", "enabled": True, "delivery_systems": [SYSTEM_MAIN, SYSTEM_MAIN]},
+            {"content": ROOT_ONLY, "origin": "user", "enabled": True, "delivery_systems": "*"},
+            {"content": "WILD-MARKER", "origin": "user", "enabled": True, "delivery_systems": ["all"]},
+            {"content": "LEGACY-BOOL-MARKER", "origin": "user", "enabled": True, "apply_to_children": True},
+            {"content": "DISABLED-MARKER", "origin": "agent", "enabled": False, "delivery_systems": [SYSTEM_MAIN]},
             {"content": "", "origin": "user"},
             {"content": 42, "origin": "user"},
             "garbage",
         ],
     })
     assert snapshot is not None and snapshot.project_id == "prj-synth" and snapshot.revision == 9
-    child = snapshot.render_child() or ""
+    child = snapshot.render_child(SYSTEM_MAIN) or ""
     assert CHILD_OK in child
-    # Строгий opt-in: строка "yes" аудиторию не расширяет.
-    assert ROOT_ONLY not in child and "DISABLED-MARKER" not in child
+    # Строгая аудитория: wildcard, строка и старый boolean её не расширяют.
+    for marker in (ROOT_ONLY, "WILD-MARKER", "LEGACY-BOOL-MARKER", "DISABLED-MARKER"):
+        assert marker not in child
+    assert snapshot.rules[0].delivery_systems == (SYSTEM_MAIN,)
 
 
 # -- провайдер/пин в фабрике ---------------------------------------------------------
@@ -230,6 +249,7 @@ agents:
         encoding="utf-8",
     )
     factory = AgentFactory(_Config(str(config_path)))
+    factory.system_key = SYSTEM_MAIN
     cached = Agent(name="Test Agent", instructions="CACHED-INSTRUCTIONS")
     cached._grid_agent_key = "test_agent"
     cached._grid_skipped_models = []
@@ -352,10 +372,12 @@ async def test_configured_agent_tool_delivers_child_snapshot(monkeypatch):
     factory.config.get_max_turns = lambda _k: 0
     factory._run_config = lambda *a, **k: None
     factory._consume_stream = AsyncMock()
+    factory.system_key = SYSTEM_MAIN
     factory._resolve_init_tool_pool = AsyncMock(return_value={})
     snapshot = _snapshot()
     parent = agent_tool_context(factory)
     parent.context.project_instructions_snapshot = snapshot
+    parent.context.system_key = SYSTEM_MAIN
 
     captured = {}
 
@@ -385,6 +407,7 @@ async def test_configured_agent_tool_delivers_child_snapshot(monkeypatch):
     assert captured["context"].project_instructions_snapshot is snapshot
     init_ctx = factory._execute_init_tools.await_args.args[2]
     assert init_ctx.project_instructions_snapshot is snapshot
+    assert init_ctx.system_key == SYSTEM_MAIN
 
 
 # -- orchestrate -----------------------------------------------------------------------
@@ -436,6 +459,17 @@ async def test_create_dynamic_agent_compiles_only_child_rules(tmp_path, monkeypa
     assert "ROLE" in instructions and CHILD_OK in instructions and AGENT_CHILD in instructions
     assert ROOT_ONLY not in instructions and ROOT_AGENT not in instructions
 
+    # Вызывающий контекст другой системы: аудитория sys-main не попадает.
+    captured.clear()
+    other_parent = GridRunContext(
+        factory=factory, project_instructions_snapshot=snapshot, system_key=SYSTEM_OTHER
+    )
+    await factory.create_dynamic_agent(
+        name="executor-x", instructions="ROLE", model_key="gpt-4", tool_names=[],
+        run_context=other_parent,
+    )
+    assert CHILD_OK not in captured["instructions"] and OTHER_OK in captured["instructions"]
+
     captured.clear()
     await factory.create_dynamic_agent(
         name="executor-y", instructions="ROLE", model_key="gpt-4", tool_names=[]
@@ -465,7 +499,7 @@ async def test_parallel_sibling_sees_same_snapshot(tmp_path):
     async def body(sys_ctx, arguments):
         ctx = sys_ctx.context
         seen["snapshot"] = ctx.project_instructions_snapshot
-        child = ctx.project_instructions_snapshot.render_child() or ""
+        child = ctx.project_instructions_snapshot.render_child(SYSTEM_MAIN) or ""
         return {"child_ok": CHILD_OK in child, "root_only": ROOT_ONLY in child}
 
     tool = parallel_tool([_tool("probe", read(), body)], max_parallel=1)
@@ -473,6 +507,7 @@ async def test_parallel_sibling_sees_same_snapshot(tmp_path):
     out = json.loads(await tool.on_invoke_tool(parent, json.dumps(payload)))
     assert seen["snapshot"] is snapshot
     assert out["results"][0]["output"] == {"child_ok": True, "root_only": False}
+    assert OTHER_OK in (snapshot.render_child(SYSTEM_OTHER) or "")
 
 
 # -- init_tools контекст --------------------------------------------------------------------
@@ -487,6 +522,7 @@ def test_init_tool_context_inherits_snapshot(tmp_path, monkeypatch):
     )
     child = factory._init_tool_context("executor", None, parent)
     assert child.project_instructions_snapshot is snapshot
+    assert child.system_key == SYSTEM_MAIN
     bare = factory._init_tool_context("executor", None, None)
     assert bare.project_instructions_snapshot is None
 
@@ -496,11 +532,22 @@ def test_init_tool_context_inherits_snapshot(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_system_delegate_drops_snapshot(runtime):
-    runtime.parent.project_instructions_snapshot = _snapshot()
+    # Брокер закрыт до e3: даже правило с явной аудиторией целевой системы
+    # межсистемно не уходит — ни объектом, ни секцией.
+    snapshot = ProjectInstructionsSnapshot(
+        project_id="prj-synth",
+        revision=1,
+        rules=(
+            ProjectInstructionRule(
+                content=CHILD_OK, origin="user", delivery_systems=("knowledge",)
+            ),
+        ),
+    )
+    runtime.parent.project_instructions_snapshot = snapshot
     await runtime.broker.delegate("main", "knowledge", "do a subtask", runtime.parent)
     child_ctx = runtime.calls[0]["context"]
-    # Межсистемный контекст снимка не получает — ни объектом, ни секцией.
     assert child_ctx.project_instructions_snapshot is None
+    assert child_ctx.system_key is None
     assert CHILD_OK not in getattr(runtime.calls[0]["starting_agent"], "instructions", "")
 
 
@@ -526,9 +573,9 @@ def test_space_snapshot_binding_registry_and_refusals(monkeypatch):
         return {
             "revision": 5,
             "rules": [
-                {"id": "r1", "content": ROOT_ONLY, "origin": "user", "enabled": True, "apply_to_children": False},
-                {"id": "r2", "content": CHILD_OK, "origin": "user", "enabled": True, "apply_to_children": True},
-                {"id": "r3", "content": "OFF-MARKER", "origin": "agent", "enabled": False, "apply_to_children": True},
+                {"id": "r1", "content": ROOT_ONLY, "origin": "user", "enabled": True, "delivery_systems": []},
+                {"id": "r2", "content": CHILD_OK, "origin": "user", "enabled": True, "delivery_systems": [SYSTEM_MAIN]},
+                {"id": "r3", "content": "OFF-MARKER", "origin": "agent", "enabled": False, "delivery_systems": [SYSTEM_MAIN]},
             ],
         }
 
@@ -555,9 +602,10 @@ def test_space_snapshot_binding_registry_and_refusals(monkeypatch):
     assert snapshot is not None
     assert snapshot.project_id == "prj-1" and snapshot.revision == 5
     root = snapshot.render_root() or ""
-    child = snapshot.render_child() or ""
+    child = snapshot.render_child(SYSTEM_MAIN) or ""
     assert ROOT_ONLY in root and CHILD_OK in root and "OFF-MARKER" not in root
     assert CHILD_OK in child and ROOT_ONLY not in child
+    assert snapshot.render_child(SYSTEM_OTHER) is None
     assert len(calls) == 1
 
     calls.clear()
@@ -580,45 +628,47 @@ def test_space_snapshot_legacy_fallback_is_root_only(monkeypatch):
     space = _space_with(FakeConversations({"ctx-a": {"root": "ctx-a", "project_id": "prj-1"}}))
     snapshot = space.project_instructions_snapshot_for_context("ctx-a")
     assert snapshot is not None
-    assert snapshot.render_child() is None
+    assert snapshot.render_child(SYSTEM_MAIN) is None
     assert ROOT_ONLY in (snapshot.render_root() or "")
 
 
 # -- реестр: opt-in и защита старых правил ------------------------------------------------
 
 
-def test_registry_optin_defaults_and_agent_cannot_widen(tmp_path):
+def test_registry_audience_defaults_and_agent_cannot_widen(tmp_path):
     from tests.test_project_instruction_runtime import _owner_action, _real_registry_space
     from web_chat import project_instructions as legacy
 
     reg, space = _real_registry_space(tmp_path)
-    # Legacy-блок владельца: правило выводится без opt-in (только корню).
+    # Legacy-блок владельца: правило выводится без аудитории (только корню).
     legacy.apply_action(space, "prj-1", action="save", base_revision=0, user_text=ROOT_ONLY)
     state = reg.read_registry(space, "prj-1")
     legacy_rule = next(r for r in state["rules"] if r["content"] == ROOT_ONLY)
-    assert legacy_rule["apply_to_children"] is False
+    assert legacy_rule["delivery_systems"] == []
 
     st = _owner_action(reg, space, action="create_rule", base_revision=state["revision"], content=CHILD_OK)
     plain = next(r for r in st["rules"] if r["content"] == CHILD_OK)
-    assert plain["apply_to_children"] is False
+    assert plain["delivery_systems"] == []
 
+    # Явная аудитория от владельца (у стаба пространства реестра систем нет —
+    # проверка синтаксическая, конкретные ключи разрешены).
     st = _owner_action(
         reg, space, action="create_rule", base_revision=st["revision"],
-        content=AGENT_CHILD, apply_to_children=True,
+        content=AGENT_CHILD, delivery_systems=[SYSTEM_MAIN, SYSTEM_MAIN],
     )
     opted = next(r for r in st["rules"] if r["content"] == AGENT_CHILD)
-    assert opted["apply_to_children"] is True
+    assert opted["delivery_systems"] == [SYSTEM_MAIN]
 
-    # Перезагрузка из хранилища сохраняет флаг; явный update владельца снимает его.
+    # Перезагрузка из хранилища сохраняет список; явный update владельца чистит его.
     again = reg.read_registry(space, "prj-1")
-    assert next(r for r in again["rules"] if r["content"] == AGENT_CHILD)["apply_to_children"] is True
+    assert next(r for r in again["rules"] if r["content"] == AGENT_CHILD)["delivery_systems"] == [SYSTEM_MAIN]
     st = _owner_action(
         reg, space, action="update_rule", base_revision=again["revision"],
-        rule_id=opted["id"], apply_to_children=False,
+        rule_id=opted["id"], delivery_systems=[],
     )
-    assert next(r for r in st["rules"] if r["content"] == AGENT_CHILD)["apply_to_children"] is False
+    assert next(r for r in st["rules"] if r["content"] == AGENT_CHILD)["delivery_systems"] == []
 
-    # Агентское предложение, принятое владельцем, аудиторию не расширяет.
+    # Агентское предложение о создании аудиторию не расширяет.
     proposed = reg.propose_rule(
         space, "prj-1", base_revision=st["revision"], operation="create_rule",
         content="AGENT-PROP-MARKER", author="agent:engineer", reason="r",
@@ -627,23 +677,84 @@ def test_registry_optin_defaults_and_agent_cannot_widen(tmp_path):
         reg, space, action="accept", base_revision=st["revision"],
         proposal_id=proposed["proposals"][-1]["id"],
     )
-    assert next(r for r in st["rules"] if r["content"] == "AGENT-PROP-MARKER")["apply_to_children"] is False
+    assert next(r for r in st["rules"] if r["content"] == "AGENT-PROP-MARKER")["delivery_systems"] == []
 
-    # Не-bool флаг отклоняется валидацией.
+    # Агентское предложение об изменении аудиторию не меняет: владелецская
+    # аудитория правила сохраняется как есть.
+    st = _owner_action(
+        reg, space, action="create_rule", base_revision=st["revision"],
+        content="OWNED-AUDIENCE-MARKER", delivery_systems=[SYSTEM_MAIN],
+    )
+    owned = next(r for r in st["rules"] if r["content"] == "OWNED-AUDIENCE-MARKER")
+    proposed2 = reg.propose_rule(
+        space, "prj-1", base_revision=st["revision"], operation="update_rule",
+        rule_id=owned["id"], content="AGENT-EDIT-MARKER",
+        author="agent:engineer", reason="r",
+    )
+    st = _owner_action(
+        reg, space, action="accept", base_revision=st["revision"],
+        proposal_id=proposed2["proposals"][-1]["id"],
+    )
+    edited = next(r for r in st["rules"] if r["id"] == owned["id"])
+    assert edited["content"] == "AGENT-EDIT-MARKER"
+    assert edited["delivery_systems"] == [SYSTEM_MAIN]
+
+    # Битые значения аудиторий отклоняются валидацией (allow-all запрещён).
+    for bad in ("yes", SYSTEM_MAIN, ["*"], ["all"], [""], [123]):
+        with pytest.raises(Exception):
+            _owner_action(
+                reg, space, action="create_rule", base_revision=st["revision"],
+                content="BAD-AUDIENCE-MARKER", delivery_systems=bad,
+            )
+
+
+def test_registry_audience_known_systems_and_state_options(tmp_path):
+    from types import SimpleNamespace
+
+    from tests.test_project_instruction_runtime import _owner_action, _real_registry_space
+
+    reg, space = _real_registry_space(tmp_path)
+    space.registry = SimpleNamespace(
+        systems=lambda: [
+            {"key": SYSTEM_MAIN, "name": "Main"},
+            {"key": SYSTEM_OTHER, "name": "Other"},
+        ],
+        keys=lambda: [SYSTEM_MAIN, SYSTEM_OTHER],
+    )
+    st = _owner_action(
+        reg, space, action="create_rule", base_revision=0,
+        content=CHILD_OK, delivery_systems=[SYSTEM_MAIN, SYSTEM_OTHER],
+    )
+    rule = next(r for r in st["rules"] if r["content"] == CHILD_OK)
+    assert rule["delivery_systems"] == [SYSTEM_MAIN, SYSTEM_OTHER]
+    # Состояние для редактора несёт опции систем пространства.
+    assert st["systems"] == [
+        {"key": SYSTEM_MAIN, "name": "Main"},
+        {"key": SYSTEM_OTHER, "name": "Other"},
+    ]
+    assert reg.read_registry(space, "prj-1")["systems"] == st["systems"]
+    # Неизвестный ключ системы владельческую аудиторию не строит.
     with pytest.raises(Exception):
         _owner_action(
             reg, space, action="create_rule", base_revision=st["revision"],
-            content="BAD-FLAG-MARKER", apply_to_children="yes",
+            content="UNKNOWN-SYSTEM-MARKER", delivery_systems=["sys-nope"],
         )
 
 
-def test_api_optin_field_roundtrip(client, project):
-    created = _post(client, project.id, action="create_rule", base_revision=0, content=CHILD_OK, apply_to_children=True)
+def test_api_audience_field_roundtrip(client, project):
+    created = _post(client, project.id, action="create_rule", base_revision=0, content=CHILD_OK, delivery_systems=[SYSTEM_MAIN])
     assert created.status_code == 200, created.text
     rules = created.json()["rules"]
-    assert next(r for r in rules if r["content"] == CHILD_OK)["apply_to_children"] is True
+    assert next(r for r in rules if r["content"] == CHILD_OK)["delivery_systems"] == [SYSTEM_MAIN]
+    assert isinstance(created.json()["systems"], list)
 
     created2 = _post(client, project.id, action="create_rule", base_revision=1, content=ROOT_ONLY)
     assert created2.status_code == 200, created2.text
     rules2 = created2.json()["rules"]
-    assert next(r for r in rules2 if r["content"] == ROOT_ONLY)["apply_to_children"] is False
+    assert next(r for r in rules2 if r["content"] == ROOT_ONLY)["delivery_systems"] == []
+
+    # Wildcard API отклоняет; строка вместо списка не проходит схему.
+    wild = _post(client, project.id, action="create_rule", base_revision=2, content=AGENT_CHILD, delivery_systems=["*"])
+    assert wild.status_code == 400, wild.text
+    bad = _post(client, project.id, action="create_rule", base_revision=2, content=AGENT_CHILD, delivery_systems=SYSTEM_MAIN)
+    assert bad.status_code == 422, bad.text

@@ -164,6 +164,10 @@ class GridRunContext:
         default=None, repr=False
     )  # Пин инструкций проекта корневого хода: тот же неизменяемый объект
     # у всех дочерних запусков дерева, в сериализацию и repr не попадает.
+    system_key: Optional[str] = (
+        None  # Ключ системы этого запуска (ставит только хост/broker): по нему
+        # дочерняя компиляция пина выбирает правила явной аудитории системы.
+    )
     task_bindings: List[Dict[str, Any]] = field(
         default_factory=list
     )  # Tracker tasks this run claimed, settled when it ends (core.tracker_lifecycle)

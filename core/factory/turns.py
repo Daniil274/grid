@@ -63,6 +63,7 @@ from core.interruption import (
 from core.instruction_snapshot import (
     ProjectInstructionsSnapshot,
     coerce_snapshot,
+    system_key_of_factory,
 )
 from core.run_stream import (
     STOPPED_ERROR,
@@ -614,6 +615,9 @@ class TurnRunner:
                 if isinstance(project_instructions_snapshot, ProjectInstructionsSnapshot)
                 else None
             ),
+            # Система этого запуска (доверенная, от фабрики): дочерняя
+            # компиляция пина выбирает правила её явной аудитории.
+            system_key=system_key_of_factory(self),
         )
         # While the run lives, the tasks it holds stay its own even through a
         # long model turn; the finally below stops it before settling.
@@ -1849,6 +1853,8 @@ class TurnRunner:
                 # init-подготовки этого хода, а также всё дерево потомков,
                 # компилируют секции из того же снимка, а не спрашивают хост.
                 project_instructions_snapshot=project_snapshot,
+                # Система корневого хода (от фабрики, ставит хост при сборке).
+                system_key=system_key_of_factory(self),
             )
             # Keep the tasks this turn claims live through a long model run;
             # the finally stops it before settling them.

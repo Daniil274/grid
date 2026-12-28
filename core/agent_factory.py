@@ -43,7 +43,13 @@ from core.factory.sessions import SessionUpkeep
 from core.factory.tools import ToolAssembly
 from core.factory.turns import TOOL_CALL_CORRECTION, TurnRunner
 from core import key_health
-from core.instruction_snapshot import append_section, child_section_of_context, snapshot_of_context
+from core.instruction_snapshot import (
+    append_section,
+    child_section_of_context,
+    snapshot_of_context,
+    system_key_of_context,
+    system_key_of_factory,
+)
 from core.fallback_model import FallbackModel, ModelCandidate
 from core.interruption import RunControl
 from core.managers.session_manager import FileSQLiteSession
@@ -132,6 +138,10 @@ class AgentFactory(
     #: -> {"revision", "user_text", "agent_text"} | None. Ставит только хост
     #: (web_chat.space); None: секция в промпт не добавляется (гости, CLI).
     project_instructions_snapshot: Optional[Callable[[Optional[str]], Optional[Dict[str, Any]]]] = None
+    #: Ключ системы этой фабрики (ставит хост при сборке — SystemRegistry/space,
+    #: никогда аргумент модели): доверенная идентичность для явной аудитории
+    #: правил проекта при дочерней доставке.
+    system_key: Optional[str] = None
     #: Предложение агента по замене агентского блока проекта; ставит хост,
     #: автор строит хост. None: инструмент предложения недоступен.
     project_instructions_propose: Optional[Callable[..., Dict[str, Any]]] = None
@@ -219,6 +229,7 @@ class AgentFactory(
         model_access: Optional[ModelAccess] = None,
         review_listener: Optional[Callable[[dict], None]] = None,
         allow_system_policy: Optional[bool] = None,
+        system_key: Optional[str] = None,
     ):
         """
         Initialize Agent Factory.
@@ -269,6 +280,9 @@ class AgentFactory(
         self.container_id = container_id
         self._system_access_broker = None
         self._system_access_key = None
+        # Ключ системы ставит только хост (SystemRegistry при сборке фабрики);
+        # bind_system_access его затем подтверждает тем же значением.
+        self.system_key = system_key or None
         self._logs_directory = Path(logs_directory) if logs_directory else None
         self.confine_tools = confine_tools
         #: The managed credentials and model filter of this factory's user
@@ -397,6 +411,7 @@ class AgentFactory(
             return
         self._system_access_broker = broker
         self._system_access_key = system_key
+        self.system_key = system_key
         self._agent_cache.clear()
         self._tool_cache.clear()
 
@@ -901,8 +916,9 @@ class AgentFactory(
                 if skill_content:
                     enhanced_instructions = f"## System Skill: {skill_name}\n\n{skill_content}\n\n{enhanced_instructions}"
 
-        # Дочерний запуск внутри дерева хода: только opt-in правила пина
-        # вызывающего контекста (без контекста — как раньше, без секции).
+        # Дочерний запуск внутри дерева хода: только правила пина, чья явная
+        # аудитория содержит систему вызывающего контекста (без контекста
+        # или без системы — как раньше, без секции).
         enhanced_instructions = append_section(
             enhanced_instructions, child_section_of_context(run_context)
         )
@@ -1022,6 +1038,8 @@ class AgentFactory(
             # Тот же пин инструкций проекта: init-инструменты запускают
             # подготовку от имени вызывающего дерева, а не заново.
             project_instructions_snapshot=snapshot_of_context(parent),
+            # Система запуска: подготовка идёт от имени того же дерева.
+            system_key=system_key_of_context(parent) or system_key_of_factory(self),
             # The *same* list (not a copy): an executor's preparation and its
             # model settle their claims together in one finally.
             task_bindings=(

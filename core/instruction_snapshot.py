@@ -4,9 +4,12 @@
 реестра по доверенной привязке корневого чата; фабрика берёт его один раз
 на ход, кладёт в ``GridRunContext`` и компилирует из него секцию промпта
 корня. Дочерние запуски внутри дерева хода получают тот же объект (пин),
-но компилируют только правила с явным opt-in в дочернюю доставку
-(``apply_to_children``): правила без него — в том числе все старые и
-legacy — остаются только у корня и аудиторию не расширяют.
+но компилируют только правила, чья явная аудитория (``delivery_systems``)
+содержит ключ системы этого дочернего запуска: владелец выбирает
+конкретные системы, allow-all по умолчанию нет. Правила без аудитории —
+в том числе все старые и legacy — остаются только у корня и аудиторию
+не расширяют; прежний boolean opt-in в список не превращается (неизвестно,
+к каким системам он относился, поэтому сужаем до «только корень»).
 
 Снимок не пишется ни в память, ни в историю, ни в debug/metadata: в
 промпт он попадает только откомпилированной секцией с ``redact_in_debug``.
@@ -19,6 +22,45 @@ from typing import Any, Iterable, Optional
 
 _ORIGINS = ("user", "agent")
 
+#: Токены, которые нельзя трактовать как «все системы»: аудитория — только
+#: явный список конкретных ключей систем.
+_WILDCARDS = frozenset({"*", "all"})
+
+
+def _clean_delivery_systems(value: Any) -> tuple[str, ...]:
+    """Нормализовать аудиторию правила: строки-ключи, без дублей и wildcard.
+
+    ``None`` — пустая аудитория. Строка вместо списка — ошибка типа:
+    обязана быть явной последовательностью ключей, иначе одна строка
+    развалилась бы на символы.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes)):
+        raise TypeError("delivery_systems must be a list of system keys")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise TypeError("delivery_systems entries must be text")
+        key = item.strip()
+        if not key:
+            continue
+        if key.casefold() in _WILDCARDS:
+            raise ValueError(f"wildcard delivery system is not allowed: {item!r}")
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(key)
+    return tuple(cleaned)
+
+
+def _stored_delivery_systems(value: Any) -> list[str]:
+    """Аудитория из хранилища/словаря: битое и wildcard сужаем, а не расширяем."""
+    try:
+        return list(_clean_delivery_systems(value))
+    except (TypeError, ValueError):
+        return []
+
 
 @dataclass(frozen=True, repr=False)
 class ProjectInstructionRule:
@@ -29,27 +71,34 @@ class ProjectInstructionRule:
     id: str = ""
     title: str = ""
     section_id: Optional[str] = None
-    # Явный opt-in владельца: правило можно отдавать дочерним запускам
-    # внутри дерева хода. По умолчанию False — старые правила корня.
-    apply_to_children: bool = False
+    # Явная аудитория владельца: конкретные ключи систем, которым правило
+    # можно отдавать дочерним запускам. Пусто (по умолчанию) — только корень.
+    delivery_systems: Iterable[str] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str):
             raise TypeError("rule content must be text")
         if self.origin not in _ORIGINS:
             raise ValueError(f"unknown rule origin: {self.origin!r}")
+        object.__setattr__(
+            self, "delivery_systems", _clean_delivery_systems(self.delivery_systems)
+        )
 
     def __repr__(self) -> str:
         # Текст правила в диагностику не пишем: только метаданные и длину.
         return (
             f"ProjectInstructionRule(id={self.id!r}, origin={self.origin!r}, "
-            f"apply_to_children={self.apply_to_children!r}, chars={len(self.content)})"
+            f"delivery_systems={self.delivery_systems!r}, chars={len(self.content)})"
         )
+
+    def delivers_to(self, system_key: Optional[str]) -> bool:
+        """Правило адресовано этой системе (неизвестная система — никогда)."""
+        return bool(system_key) and system_key in self.delivery_systems
 
 
 @dataclass(frozen=True, repr=False)
 class ProjectInstructionsSnapshot:
-    """Снимок инструкций проекта на корневой ход: ревизия и правила пинованны."""
+    """Снимок инструкций проекта на корневой ход: ревизия и правила запиннены."""
 
     project_id: str = ""
     revision: Optional[int] = None
@@ -72,26 +121,34 @@ class ProjectInstructionsSnapshot:
         return (
             f"ProjectInstructionsSnapshot(project_id={self.project_id!r}, "
             f"revision={self.revision!r}, rules={len(self.rules)}, "
-            f"child_rules={len(self.child_rules)})"
+            f"delivery_rules={sum(1 for rule in self.rules if rule.delivery_systems)})"
         )
 
-    @property
-    def child_rules(self) -> tuple[ProjectInstructionRule, ...]:
-        """Правила с явным opt-in: только они уходят дочерним запускам."""
-        return tuple(rule for rule in self.rules if rule.apply_to_children)
+    def rules_for_system(
+        self, system_key: Optional[str]
+    ) -> tuple[ProjectInstructionRule, ...]:
+        """Правила с явной аудиторией этой системы: только они уходят её детям."""
+        if not system_key:
+            return ()
+        return tuple(rule for rule in self.rules if system_key in rule.delivery_systems)
 
     @property
     def is_empty(self) -> bool:
         return not self.rules
 
-    def render(self, *, for_children: bool = False) -> Optional[str]:
+    def render(
+        self,
+        *,
+        for_children: bool = False,
+        system_key: Optional[str] = None,
+    ) -> Optional[str]:
         """Единая компиляция снимка в секцию промпта.
 
         Корень видит все активные правила (формат прежней секции хода);
-        дочерний запуск — только opt-in правила. Пустая выборка — ``None``:
-        секцию в промпт не добавляем вовсе.
+        дочерний запуск — только правила, адресованные именно его системе.
+        Пустая выборка — ``None``: секцию в промпт не добавляем вовсе.
         """
-        rules = self.child_rules if for_children else self.rules
+        rules = self.rules_for_system(system_key) if for_children else self.rules
         parts = []
         for origin, heading in (
             ("user", "Инструкции владельца проекта:"),
@@ -112,9 +169,9 @@ class ProjectInstructionsSnapshot:
         """Секция корневого хода: все правила снимка."""
         return self.render(for_children=False)
 
-    def render_child(self) -> Optional[str]:
-        """Секция дочернего запуска: только правила с явным opt-in."""
-        return self.render(for_children=True)
+    def render_child(self, system_key: Optional[str] = None) -> Optional[str]:
+        """Секция дочернего запуска: только правила аудитории его системы."""
+        return self.render(for_children=True, system_key=system_key)
 
 
 def _rule_from_dict(raw: Any) -> Optional[ProjectInstructionRule]:
@@ -128,14 +185,16 @@ def _rule_from_dict(raw: Any) -> Optional[ProjectInstructionRule]:
     if not isinstance(content, str) or not content.strip() or origin not in _ORIGINS:
         return None
     section_id = raw.get("section_id")
+    # Аудитория строгая: только явный список конкретных систем. Прежнее
+    # поле apply_to_children не читаем — boolean нельзя честно развернуть
+    # в список систем, а угадывать список значило бы расширить аудиторию.
     return ProjectInstructionRule(
         content=content,
         origin=origin,
         id=str(raw.get("id") or ""),
         title=str(raw.get("title") or ""),
         section_id=section_id if isinstance(section_id, str) and section_id else None,
-        # Opt-in строгий: только явный True расширяет аудиторию.
-        apply_to_children=raw.get("apply_to_children") is True,
+        delivery_systems=tuple(_stored_delivery_systems(raw.get("delivery_systems"))),
     )
 
 
@@ -144,8 +203,8 @@ def coerce_snapshot(value: Any) -> Optional[ProjectInstructionsSnapshot]:
 
     Принимает сам снимок, структурированный словарь с ``rules`` (реестр)
     и прежний legacy-словарь ``{revision, user_text, agent_text}``: блоки
-    становятся синтетическими правилами без opt-in — старая форма правила
-    только корню. Любой другой вывод снимка не даёт, ход не падает.
+    становятся синтетическими правилами без аудитории — старая форма
+    правила только корню. Любой другой вывод снимка не даёт, ход не падает.
     """
     if isinstance(value, ProjectInstructionsSnapshot):
         return value
@@ -183,10 +242,30 @@ def snapshot_of_context(context: Any) -> Optional[ProjectInstructionsSnapshot]:
     return snapshot if isinstance(snapshot, ProjectInstructionsSnapshot) else None
 
 
+def system_key_of_factory(factory: Any) -> Optional[str]:
+    """Доверенный ключ системы фабрики (ставит только хост при сборке)."""
+    for source in (factory,):
+        for attr in ("system_key", "_system_access_key"):
+            key = getattr(source, attr, None)
+            if isinstance(key, str) and key:
+                return key
+    return None
+
+
+def system_key_of_context(context: Any) -> Optional[str]:
+    """Ключ системы запуска: явный в контексте, иначе фабрики контекста."""
+    key = getattr(context, "system_key", None)
+    if isinstance(key, str) and key:
+        return key
+    return system_key_of_factory(getattr(context, "factory", None))
+
+
 def child_section_of_context(context: Any) -> Optional[str]:
     """Скомпилированная дочерняя секция из контекста призывающего запуска."""
     snapshot = snapshot_of_context(context)
-    return snapshot.render_child() if snapshot is not None else None
+    if snapshot is None:
+        return None
+    return snapshot.render_child(system_key_of_context(context))
 
 
 def append_section(instructions: Optional[str], section: Optional[str]) -> str:

@@ -87,7 +87,7 @@ def test_empty_registry(client, project):
     response = client.get(_reg(project.id))
     assert response.status_code == 200
     assert response.json() == {
-        "revision": 0, "archived": False, "sections": [], "rules": [], "proposals": [], "history": []
+        "revision": 0, "archived": False, "sections": [], "systems": [], "rules": [], "proposals": [], "history": []
     }
 
 

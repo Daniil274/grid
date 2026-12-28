@@ -995,6 +995,9 @@ class UserSpace:
             # Preserve the default system's historical session IDs. Other
             # systems get distinct IDs even if they reuse its agent keys.
             session_namespace=(system_key if self.layout and system_key != self.registry.default_key() else None),
+            # Ключ системы фабрики: доверенная идентичность для явной
+            # аудитории правил проекта (ставит хост, не аргумент модели).
+            system_key=system_key or None,
             logs_directory=str(self.layout.logs) if self.layout else None,
             confine_tools=self.require_isolation,
             model_access=self.model_access,

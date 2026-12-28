@@ -856,6 +856,33 @@
   min-height: 38px;
 }
 
+/* Явная аудитория правила: системы дочерней доставки (чекбоксы владельца). */
+.instructionRegistry__deliveryField {
+  display: block;
+  margin-top: 14px;
+}
+
+.instructionRegistry__deliveryOptions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 8px;
+}
+
+.instructionRegistry__deliveryOption {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.instructionRegistry__deliveryInput {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 .instructionRegistry__editor {
   display: block;
   width: 100%;
