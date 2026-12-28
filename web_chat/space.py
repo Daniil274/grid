@@ -1430,6 +1430,10 @@ class UserSpace:
             return None
         for rule in state.get("rules") or []:
             if isinstance(rule, dict) and rule.get("id") == rule_id:
+                # Disabled — не «аудитория прежняя»: снятое с активности
+                # правило брокеру не доставляется, как и удалённое.
+                if not rule.get("enabled") or rule.get("_removed"):
+                    return ()
                 return tuple(rule.get("delivery_systems") or ())
         return None
 

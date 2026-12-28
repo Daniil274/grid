@@ -275,6 +275,17 @@ class SystemAccessBroker:
         if self._is_guest_context(parent):
             return None
         narrowed = narrowed_snapshot_of_context(parent, target_system)
+        return self._apply_current_audience(narrowed, target_system)
+
+    def _apply_current_audience(self, narrowed: Any, target_system: str) -> Any:
+        """Пересечение суженного снимка с актуальной аудиторией правил.
+
+        Монотонно: работает только с уже суженным набором и может лишь
+        убрать правила — вернуть ранее отрезанное повторный вызов не
+        сможет, даже если аудитория за время подготовки успела вернуться.
+        Отзыв во время create_agent/преамбулы виден здесь, при следующем
+        вызове перед Runner, а не только на момент создания контекста.
+        """
         if narrowed is None or self._rule_audience is None or not narrowed.project_id:
             return narrowed
         kept = []
@@ -522,9 +533,12 @@ class SystemAccessBroker:
                     )
                     if resolved_factory is not factory:
                         raise SystemAccessDenied("Target runtime changed during the call")
-                    target_agent = self._deliver_snapshot(
-                        factory, target_agent, narrowed, target_system
-                    )
+                    # Актуальная аудитория перед преамбулой: отзыв правила
+                    # во время create_agent виден контексту преамбулы и её
+                    # потомкам — снятое правило там не всплывёт. Сужение
+                    # монотонно: обратно отрезанное не возвращается.
+                    narrowed = self._apply_current_audience(narrowed, target_system)
+                    child.project_instructions_snapshot = narrowed
                     run_input = task
                     auto_run = getattr(factory, "_auto_run_preamble", None)
                     if auto_run is not None and agent_config.auto_run_tools:
@@ -532,6 +546,15 @@ class SystemAccessBroker:
                             target, agent_config, target_agent, child, user_message=task)
                         if preamble:
                             run_input = f"{preamble}\n\n[Current user request]\n\n{task}"
+                    # Непосредственно перед передачей правила Runner:
+                    # отзыв во время преамбулы тоже обрезает доставку, а
+                    # контекст запуска уносим в актуальное сужение, чтобы
+                    # дальнейшие потомки снятое не воскресили.
+                    narrowed = self._apply_current_audience(narrowed, target_system)
+                    child.project_instructions_snapshot = narrowed
+                    target_agent = self._deliver_snapshot(
+                        factory, target_agent, narrowed, target_system
+                    )
                     with factory_path_context(factory):
                         # Получатель проверен повторно, суженная секция — в
                         # клоне агента, преамбула не отказала: включение в

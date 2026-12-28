@@ -871,6 +871,125 @@ async def test_broker_workspace_binding_mismatch_is_denied(runtime):
     assert [rule.content for rule in narrowed.rules] == [KNOWLEDGE_OK]
 
 
+@pytest.mark.asyncio
+async def test_broker_audience_revoke_during_create_blocks_delivery(runtime, monkeypatch):
+    # B1: отзыв аудитории во время create_agent. Пин и первый расчёт
+    # аудиторию ещё содержат, но пересчёт перед преамбулой обрежет её:
+    # ни Runner, ни потомки контекста запуска снятое правило не получат.
+    from core.instruction_snapshot import child_section_of_context
+
+    parent = runtime.parent
+    parent.project_instructions_snapshot = _broker_snapshot()
+    knowledge = runtime.factories["knowledge"]
+    current = {"r-kn": ["knowledge"]}
+    runtime.broker._rule_audience = lambda pid, rid: current.get(rid)
+
+    async def revoking_create(key):
+        current["r-kn"] = []
+        knowledge.built.append(key)
+        return SimpleNamespace(name=key)
+
+    monkeypatch.setattr(knowledge, "create_agent", revoking_create)
+    out = json.loads(await runtime.broker.delegate(
+        "main", "knowledge", "do a subtask", parent))
+    assert out["status"] == "completed"
+    child_ctx = runtime.calls[-1]["context"]
+    assert child_ctx.project_instructions_snapshot is None
+    assert child_section_of_context(child_ctx) is None
+    assert KNOWLEDGE_OK not in getattr(
+        runtime.calls[-1]["starting_agent"], "instructions", "")
+
+
+@pytest.mark.asyncio
+async def test_broker_audience_revoke_during_preamble_blocks_runner(runtime, monkeypatch):
+    # B1: отзыв во время преамбулы — пересчёт непосредственно перед
+    # передачей Runner не отдаёт правило ни агенту, ни контексту запуска.
+    from core.instruction_snapshot import child_section_of_context
+    from schemas import AgentConfig
+
+    parent = runtime.parent
+    parent.project_instructions_snapshot = _broker_snapshot()
+    knowledge = runtime.factories["knowledge"]
+    current = {"r-kn": ["knowledge"]}
+    runtime.broker._rule_audience = lambda pid, rid: current.get(rid)
+    runtime.configs["knowledge"].config.agents["reader"] = AgentConfig(
+        name="Reader", model="m", auto_run_tools=[{"tool": "memory_recall"}])
+
+    async def revoking_preamble(*args, **kwargs):
+        current["r-kn"] = []
+        return ""
+
+    monkeypatch.setattr(knowledge, "_auto_run_preamble", revoking_preamble, raising=False)
+    out = json.loads(await runtime.broker.delegate(
+        "main", "knowledge", "do a subtask", parent))
+    assert out["status"] == "completed"
+    child_ctx = runtime.calls[-1]["context"]
+    assert child_ctx.project_instructions_snapshot is None
+    assert child_section_of_context(child_ctx) is None
+    assert KNOWLEDGE_OK not in getattr(
+        runtime.calls[-1]["starting_agent"], "instructions", "")
+
+
+@pytest.mark.asyncio
+async def test_broker_audience_regrant_during_preamble_does_not_resurrect(
+        runtime, monkeypatch):
+    # Монотонность пересчёта: аудиторию отозвали при сборке и вернули при
+    # преамбуле — уже отрезанное правило обратно не воскресает.
+    from schemas import AgentConfig
+
+    parent = runtime.parent
+    parent.project_instructions_snapshot = _broker_snapshot()
+    knowledge = runtime.factories["knowledge"]
+    current = {"r-kn": ["knowledge"]}
+    runtime.broker._rule_audience = lambda pid, rid: current.get(rid)
+
+    async def revoking_create(key):
+        current["r-kn"] = []
+        knowledge.built.append(key)
+        return SimpleNamespace(name=key)
+
+    async def regranting_preamble(*args, **kwargs):
+        current["r-kn"] = ["knowledge"]
+        return ""
+
+    monkeypatch.setattr(knowledge, "create_agent", revoking_create)
+    runtime.configs["knowledge"].config.agents["reader"] = AgentConfig(
+        name="Reader", model="m", auto_run_tools=[{"tool": "memory_recall"}])
+    monkeypatch.setattr(knowledge, "_auto_run_preamble", regranting_preamble, raising=False)
+    await runtime.broker.delegate("main", "knowledge", "do a subtask", parent)
+    assert runtime.calls[-1]["context"].project_instructions_snapshot is None
+    assert KNOWLEDGE_OK not in getattr(
+        runtime.calls[-1]["starting_agent"], "instructions", "")
+
+
+def test_space_current_rule_audience_disabled_is_revoked(monkeypatch):
+    # B2: disabled-правило — не «аудитория прежняя»: актуальная аудитория
+    # пуста, удалённое правило тоже, активного правила — его системы.
+    import sys as _sys
+    from types import SimpleNamespace as _NS
+
+    from tests.test_project_instruction_runtime import FakeConversations, _install_module
+
+    fake_registry = _NS(read_registry=lambda space, pid: {"revision": 1, "rules": [
+        {"id": "r-on", "enabled": True, "delivery_systems": ["knowledge"]},
+        {"id": "r-off", "enabled": False, "delivery_systems": ["knowledge"]},
+        {"id": "r-gone", "enabled": True, "_removed": True, "delivery_systems": ["knowledge"]},
+    ]})
+    _install_module(monkeypatch, _NS(
+        read_state=lambda space, pid: {"revision": 1, "user_text": "", "agent_text": ""},
+        apply_action=lambda *a, **k: None,
+        propose=lambda *a, **k: None,
+        db_path=lambda space: None,
+        is_available=lambda space: True,
+    ))
+    monkeypatch.setitem(_sys.modules, "web_chat.instruction_registry", fake_registry)
+    monkeypatch.setattr("web_chat.instruction_registry", fake_registry)
+    space = _space_with(FakeConversations({"ctx-a": {"root": "ctx-a", "project_id": "prj-1"}}))
+    assert space._current_rule_audience("prj-1", "r-on") == ("knowledge",)
+    assert space._current_rule_audience("prj-1", "r-off") == ()
+    assert space._current_rule_audience("prj-1", "r-gone") == ()
+    assert space._current_rule_audience("prj-1", "r-missing") is None
+
 # -- доверенная привязка хоста (web_chat.space) -----------------------------------------
 
 
