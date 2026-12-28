@@ -204,6 +204,19 @@ function setGlyph(glyph, path) {
 const endAt = (step) => (step.status === "running" ? Infinity : (Number(step.at_ms) || 0) + (Number(step.duration_ms) || 0));
 /** Two calls that never ended keep the order they started in. */
 const startedAt = (step) => Number(step.at_ms) || 0;
+const CALL_KINDS = new Set(["tool", "agent", "mcp"]);
+/** Текст ответа модели (рассуждение или реплика): он вводный перед вызовами своей генерации. */
+const isIntroTextStep = (step) => step?.kind === "reasoning" || step?.kind === "message";
+/** id генерации строки, кроме set-up; пустой/отсутствующий — null. */
+const generationIdOf = (step) => {
+  if (!step || step.startup) return null;
+  const id = step.generation_id;
+  return typeof id === "string" && id.trim() ? id.trim() : null;
+};
+/** Строка вызова, с которой сравнивается вводный текст: обычный вызов или его группа. */
+const isGenerationCallRow = (step) => Boolean(step) && !step.startup
+  && (step.tool === "sequence" || CALL_KINDS.has(step.kind))
+  && Boolean(generationIdOf(step));
 /** Creation counter of a native step id (`s<N>`, legacy `legacy-<N>`), or null. */
 const seqOf = (id) => {
   const match = /^(?:s|legacy-)(\d+)$/.exec(String(id ?? ""));
@@ -599,6 +612,46 @@ function createTimeline(list) {
      */
     order() {
       const sorted = [...rows.entries()].sort((a, b) => byEnd(a[1].step(), b[1].step()));
+      // Вводный текст ответа (reasoning/message) читается до вызовов своей
+      // генерации, даже если он запоздал, пришёл после завершения хода или
+      // его время перекрывает вызовы.
+      const firstTarget = new Map();
+      for (let at = 0; at < sorted.length; at += 1) {
+        const step = sorted[at][1].step();
+        const generation = generationIdOf(step);
+        if (generation && isGenerationCallRow(step) && !firstTarget.has(generation)) firstTarget.set(generation, at);
+      }
+      // Правим только инверсии: текст, который по времени оказался после
+      // первого вызова генерации, встаёт непосредственно перед ним.
+      const moved = new Map();
+      const movedRows = new Set();
+      for (let at = 0; at < sorted.length; at += 1) {
+        const entry = sorted[at];
+        const step = entry[1].step();
+        const generation = generationIdOf(step);
+        if (!generation || !isIntroTextStep(step)) continue;
+        const target = firstTarget.get(generation);
+        if (target == null || at < target) continue;
+        const list = moved.get(generation) ?? [];
+        list.push(entry);
+        moved.set(generation, list);
+        movedRows.add(entry[1]);
+      }
+      if (moved.size) {
+        const ordered = [];
+        for (let at = 0; at < sorted.length; at += 1) {
+          const entry = sorted[at];
+          if (movedRows.has(entry[1])) continue;
+          const step = entry[1].step();
+          const generation = generationIdOf(step);
+          if (generation && isGenerationCallRow(step) && firstTarget.get(generation) === at) {
+            for (const intro of moved.get(generation) ?? []) ordered.push(intro);
+          }
+          ordered.push(entry);
+        }
+        sorted.length = 0;
+        for (const entry of ordered) sorted.push(entry);
+      }
       const wanted = sorted.map(([, row]) => row.root);
       // The map and the list can disagree - a row is moved into a run's block
       // and the map keeps its own order - so what the list shows decides.
@@ -1006,20 +1059,19 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
    *
    * The server groups only what it started together: a `parallel` call and the
    * pre-model block come with children of their own, and everything else
-   * arrives flat. Calls of one model response that never overlap - each
-   * starts after the one before it ended - are the same thing to read: one
-   * line that opens into its calls, not a list the reader scrolls past. The
-   * response's id is the boundary: calls without one, or of another response,
-   * never join. The calls the host ran before the model was asked
-   * (`startup`) are set apart the same way: one block of their own, never
-   * among the model's calls, and never a share of the model's usage.
+   * arrives flat. Все обычные вызовы одной генерации модели в одном родителе —
+   * один блок, независимо от перекрытия, статуса, времени и вставок между
+   * ними. Граница — id генерации: вызовы без него (или неизвестной генерации)
+   * остаются своими строками, а разные генерации не смешиваются. Вызовы хоста
+   * до вопроса модели (`startup`) — отдельный блок, никогда не среди вызовов
+   * модели и не в её usage.
    *
    * The grouping is one calculation over a list's steps (`groupRuns`), made
    * again whenever the list changes - a step added, updated or retracted, a
-   * late `generation_id`, a call that ended - so a live turn and a stored
-   * trace read the same. A run whose first call and kind are unchanged keeps
-   * its block, and with it what the reader opened; a call that leaves a run
-   * stands on its own again. The wire stays flat.
+   * late `generation_id` - so a live turn and a stored trace read the same.
+   * Блок привязан к ключу генерации: он переживает смену состава и порядка
+   * вызовов и сохраняет то, что открыл читатель; оставшийся без пары вызов
+   * снова стоит своей строкой. The wire stays flat.
    */
   const runs = new Map();  // each list's runs, outermost order
   // Rebuild batching: while deferDepth > 0, upsert/remove only place rows;
@@ -1039,11 +1091,6 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     for (const { row } of index.values()) if (row.timeline) row.refresh?.();
     renderHeadline();
   };
-  // Steps the top list shows elsewhere (the plan card, a public message) and
-  // that still part the runs around them, as any other step does.
-  const planBarriers = new Map();
-  const hiddenBarriers = new Map();
-  const CALL_KINDS = new Set(["tool", "agent", "mcp"]);
   const STARTUP = "startup";
   /** A call the host ran before the model was asked (``step.startup``, web_chat/trace.py). */
   const isStartupCall = (step) => Boolean(step) && step.startup === true;
@@ -1053,18 +1100,16 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     const id = step?.generation_id;
     return typeof id === "string" && id.trim() ? id : null;
   };
+  /** Ключ блока вызовов: отдельная генерация модели или set-up хоста. */
+  const runKeyOf = (step) => (isStartupCall(step) ? "startup" : `generation:${generationOf(step)}`);
   /**
    * A call that may join a run: not a batch, not a thought or a message, and
-   * from a known model response (or a marked set-up call). Two calls next to
-   * each other in time may be two responses; without a generation id nothing
-   * says they are one, so they stay rows of their own.
+   * from a known model response (or a marked set-up call). Без id генерации
+   * ничего не говорит о принадлежности к ответу, поэтому такой вызов остаётся
+   * отдельной строкой.
    */
   const isCall = (step) => Boolean(step) && CALL_KINDS.has(step.kind)
     && !isBatchStep(step) && Boolean(generationOf(step));
-  /** A call whose place in a run the trace states: one with a time. A set-up
-   *  call is known by its mark, so it needs no time. */
-  const timed = (call) => isStartupCall(call)
-    || (Number(call?.at_ms) > 0 || call?.duration_ms != null);
 
   /**
    * The usage a run reports: one generation counts once, however many of its
@@ -1130,6 +1175,8 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       tone: failed ? "error" : "neutral",
       policy: null,
       parent_id: open.parentId,
+      // Генерация блока: по ней order() ставит вводный текст её вызовов перед ним.
+      generation_id: open.startup || !calls[0] ? null : generationOf(calls[0]),
       tokens_in: tokensIn,
       tokens_out: tokensOut,
       // Состояние запуска как у обычной строки: startup-батч — none,
@@ -1180,93 +1227,32 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     id: null,
     parentId: first.step.parent_id ?? null,
     startup: isStartupCall(first.step),
+    // Ключ генерации: по нему блок узнаётся при пересборке и не теряет
+    // открытое читателем состояние, даже если состав вызовов сменился.
+    key: runKeyOf(first.step),
     container: null,
     members: [],
     origin: home,
   });
 
   /**
-   * The overlap two calls of one run may still show, in milliseconds.
-   *
-   * A call's start and the previous call's end are stamped from different
-   * events, so back-to-back calls leave a few tens of milliseconds of overlap
-   * on the trace: two `beads_show` calls 78 ms apart read as overlapping by
-   * 89 ms although they ran one after the other. That is the stamp, not
-   * concurrency; a real overlap is seconds long.
+   * Блоки вызовов списка: все обычные вызовы одного родителя и одной
+   * генерации собираются в один блок — независимо от перекрытия по времени,
+   * статуса running, отсутствия времени и вставок других шагов. Без id
+   * генерации вызов в блок не попадает, а разные генерации и set-up хоста
+   * остаются отдельными ключами. Один вызов — ещё не блок.
    */
-  const OVERLAP_SLACK_MS = 300;
-
-  /**
-   * Whether another step came or went between two calls.
-   *
-   * A run is one uninterrupted stretch of calls. Anything else of the list
-   * that started or ended between the previous call's end and the next one's
-   * start - a parallel batch, a sub-agent, a thought, a public message, the
-   * plan - says the work moved on, and the next call is not their continuation.
-   */
-  const interruptedBetween = (others, members, from, to) => {
-    if (!(to > from)) return false;
-    for (const step of others) {
-      if (!step || members.includes(step.id)) continue;
-      // A call of a model response is read in its turn above: one that starts
-      // between two calls ends the run there. One that only ended between
-      // them ran beside the run's call, not between the two.
-      if (isCall(step) && !isStartupCall(step)) continue;
-      const start = Number(step.at_ms);
-      if (!Number.isFinite(start)) continue;
-      if (start > from && start < to) return true;
-      if (step.status === "running" || step.duration_ms == null) continue;
-      const ended = start + Number(step.duration_ms);
-      if (ended > from && ended < to) return true;
+  const groupRuns = (items) => {
+    const byKey = new Map();
+    for (const item of items) {
+      if (!isCall(item.step)) continue;
+      const key = runKeyOf(item.step);
+      const members = byKey.get(key) ?? [];
+      members.push(item);
+      byKey.set(key, members);
     }
-    return false;
-  };
-
-  /** Whether `item` continues the open run: one kind, one response, no real overlap, nothing between. */
-  const continuesRun = (open, item, others) => {
-    const first = open[0].step;
-    const step = item.step;
-    if (isStartupCall(first) || isStartupCall(step)) return isStartupCall(first) && isStartupCall(step);
-    if (generationOf(first) !== generationOf(step)) return false;
-    const last = open.at(-1).step;
-    const endedAt = last.status !== "running" && last.duration_ms != null
-      ? (Number(last.at_ms) || 0) + Number(last.duration_ms)
-      : Infinity;
-    const start = Number(step.at_ms) || 0;
-    if (!(start + OVERLAP_SLACK_MS >= endedAt)) return false;
-    return !interruptedBetween(others, [...open, item].map((member) => member.step.id), Math.min(endedAt, start), Math.max(endedAt, start));
-  };
-
-  /**
-   * The runs a list's steps make: `{step}` items in the order they started,
-   * and the steps the list shows elsewhere (`others`). Every call is read in
-   * turn: one that continues the open run joins it, anything else ends it. A
-   * run of one call is no run.
-   */
-  const groupRuns = (items, others = []) => {
-    // Not the panel's own clock of the same name: a call's place in time.
-    const callStart = (step) => Number(step.at_ms) || 0;
-    const sorted = [...items, ...others.map((step) => ({ step }))]
-      .sort((a, b) => callStart(a.step) - callStart(b.step));
     const found = [];
-    let open = null;
-    const flush = () => {
-      if (open?.length > 1) found.push(open);
-      open = null;
-    };
-    for (const item of sorted) {
-      if (!isCall(item.step) || !timed(item.step)) {
-        flush();
-        continue;
-      }
-      if (open && continuesRun(open, item, sorted.map((other) => other.step))) {
-        open.push(item);
-        continue;
-      }
-      flush();
-      open = [item];
-    }
-    flush();
+    for (const members of byKey.values()) if (members.length > 1) found.push(members);
     return found;
   };
 
@@ -1283,16 +1269,15 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       if (entry.home !== timeline || isSequenceStep(entry.row.step())) continue;
       items.push({ id, entry, step: entry.row.step() });
     }
-    const others = timeline === top ? [...planBarriers.values(), ...hiddenBarriers.values()] : [];
-    const wanted = groupRuns(items, others);
+    const wanted = groupRuns(items);
     const previous = runs.get(timeline) ?? [];
     const placed = new Set(wanted.flat().map((member) => member.id));
     const next = [];
     const kept = new Set();
     for (const members of wanted) {
       const first = members[0];
-      const old = previous.find((run) => !kept.has(run) && run.members[0] === first.id
-        && Boolean(run.startup) === isStartupCall(first.step));
+      const key = runKeyOf(first.step);
+      const old = previous.find((run) => !kept.has(run) && run.key === key);
       const run = old ?? newRun(first, timeline);
       if (old) kept.add(old);
       run.members = members.map((member) => member.id);
@@ -1403,11 +1388,8 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
     /** Create or patch a step, addressed by `step.id`, inside its sub-agent's block. */
     upsert(step) {
       if (step.kind === "plan") {
-        // The plan is its own card, between what the agent did before it and
-        // after: a run of calls never spans it.
+        // План — своя карточка; на блоки вызовов он не влияет.
         plan.update(step);
-        planBarriers.set(step.id, step);
-        regroupSoon(top);
         return;
       }
       // A top-level message is public communication, not process: the message
@@ -1417,10 +1399,7 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       // in its chronological place. A nested message stays: it is part of the
       // sub-agent's report and never a message of this turn.
       if (step.kind === "message" && !step.parent_id && !showPublicMessages) {
-        // The sentence is shown elsewhere, but it still ends the run of calls
-        // it was said between.
-        hiddenBarriers.set(step.id, step);
-        regroupSoon(top);
+        // Реплика видна в другом месте (ui/activity.js) и блоки вызовов не рвёт.
         return;
       }
       root.hidden = false;
@@ -1511,8 +1490,6 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
       // A call inside a run takes its leave from the run's own line: with one
       // call left the group is gone and that call stands on its own again.
       const home = entry.home;
-      planBarriers.delete(id);
-      hiddenBarriers.delete(id);
       entry.row.root.remove();
       entry.timeline.rows.delete(id);
       const parents = [...ancestors(id)];

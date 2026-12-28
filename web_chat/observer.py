@@ -1872,6 +1872,12 @@ class WebStreamObserver:
         item_id, call_id = field_of(item, "id"), field_of(item, "call_id")
         if not item_id:
             return
+        # Текст перед вызовом в этом же ответе — narration, а не финальный ответ:
+        # сбрасываем его строкой сообщения ДО открытия строки инструмента, чтобы
+        # в ленте он шёл раньше вызова (at_ms/seq) и получил ту же генерацию.
+        # Остаток по-прежнему сбрасывает run item tool_called (fallback провайдеров
+        # без output_item.added или если текст пришёл уже после открытия вызова).
+        self._flush_narration()
         name = str(field_of(item, "name") or "")
         step = self._recorder.open(
             StepKind.TOOL, tool_title(name, None) or name or "Tool call",

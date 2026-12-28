@@ -795,6 +795,41 @@ def test_a_call_shows_while_its_arguments_are_written_and_keeps_its_row():
     assert step["body"] == "written"
 
 
+def test_narration_is_placed_before_the_call_in_real_stream_order():
+    """Реальный порядок потока: текст, output_item.added вызова, completed, run item.
+
+    Раньше narration сбрасывался только на run item tool_called — уже после
+    открытия строки инструмента, и сообщение оказывалось позже него и по at_ms,
+    и по порядку, деля с ним токены генерации. Теперь текст закрывается до
+    открытия вызова, а run item не создаёт вторую строку.
+    """
+    harness = Harness()
+    resets = []
+    harness.observer._reset_answer = lambda: resets.append(True)
+    harness.feed(
+        created(),
+        raw("response.output_text.delta", "Коммит 2 готов (68d2dd2). "),
+        raw("response.output_text.delta", "Проверю дерево."),
+        call_started("bash_tool", "call-1", "fc_1"),
+        call_written("fc_1", '{"command": "git worktree list"}'),
+        completed(56000, 372),
+        tool_called("bash_tool", "call-1", '{"command": "git worktree list"}'),
+    )
+
+    message, call = harness.steps()
+    assert message["kind"] == StepKind.MESSAGE.value
+    assert message["body"] == "Коммит 2 готов (68d2dd2). Проверю дерево."
+    assert call["kind"] == StepKind.TOOL.value
+    assert message["at_ms"] <= call["at_ms"]
+    # Обе строки — работа одного ответа: общий gid и одна shared-копия usage.
+    assert message["generation_id"] == call["generation_id"] == "g1"
+    assert message["usage_state"] == call["usage_state"] == "known"
+    assert (message["tokens_in"], message["tokens_out"]) == (56000, 372)
+    assert (call["tokens_in"], call["tokens_out"]) == (56000, 372)
+    assert harness.recorder.tokens_in == 56000
+    assert resets == [True]
+
+
 def test_a_call_whose_writing_never_finished_does_not_spin_forever():
     harness = Harness()
     child = harness.observer.nested("Executor", call_id="call-0")

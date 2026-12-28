@@ -80,11 +80,12 @@ test("a call turns into an agent block in place once its sub-agent starts", () =
   panel.upsert(step("s4", { title: "bash_tool", parent_id: "s2", status: "running", duration_ms: null }));
 
   const top = topList(panel);
-  // "last" has no generation of its own and came between the two: it ends the
-  // run for good, live and stored alike - the call before it stands alone,
-  // and the agent's block (still working) is read last until it reports.
-  assert.deepEqual(titles(top), ["first", "last", "coder"]);
-  assert.deepEqual(titles(agentList(rows(top)[2])), ["bash_tool"]);
+  // "last" без генерации не входит в блок, но и не рвёт вызовы одной генерации:
+  // first и работающий coder — один Sequential calls, пока он не завершён.
+  assert.deepEqual(titles(top), ["last", "Sequential calls"]);
+  const run = rows(top)[1];
+  assert.deepEqual(titles(agentList(run)), ["first", "coder"]);
+  assert.deepEqual(titles(agentList(rows(agentList(run))[1])), ["bash_tool"]);
 });
 
 test("a running sub-agent's block stays out of the way until the reader opens it", () => {
@@ -582,8 +583,9 @@ test("with showPublicMessages a public message is one compact line in its place"
   panel.upsert(step("s2", { title: "git.diff", generation_id: "g1" }));
 
   const list = topList(panel);
-  assert.equal(rows(list).length, 3);
-  const message = rows(list)[1];
+  // Реплика без генерации не входит в блок вызовов g1 и стоит по времени до него.
+  assert.equal(rows(list).length, 2);
+  const message = rows(list)[0];
   assert.ok(message.classList.contains("step--message"));
   // The message speaks for itself: body as the line, the icon, and nothing
   // to open - no prose, no payloads, no head button, no clock.
@@ -595,10 +597,9 @@ test("with showPublicMessages a public message is one compact line in its place"
   assert.equal(message.find("payload__label"), null);
   assert.equal(message.find("icon").querySelector("path").getAttribute("d"), ICONS.message);
 
-  // The server re-sending the message (with its own time) updates the line in
-  // place, and it still parts the calls around it.
+  // Повторная отправка реплики обновляет ту же строку и не рвёт блок вызовов.
   panel.upsert({ ...said, body: "Read it: all good." });
-  assert.equal(rows(list).length, 3);
+  assert.equal(rows(list).length, 2);
   assert.equal(message.find("step__messageText").textContent, "Read it: all good.");
 
   // A nested message is compact too, but stays inside its sub-agent block.
@@ -799,7 +800,7 @@ test("calls made one after another read as one line, a single call does not", ()
   assert.deepEqual(titles(topList(single)), ["read_file"], "one call is not a group");
 });
 
-test("a call that overlaps the one before it does not join the run", () => {
+test("overlapping calls of one generation still form one run", () => {
   const panel = createReasoningPanel();
   panel.hydrate([
     step("a", { title: "slow", at_ms: 100, duration_ms: 500, generation_id: "g1" }),
@@ -807,9 +808,8 @@ test("a call that overlaps the one before it does not join the run", () => {
     step("c", { title: "after", at_ms: 1000, duration_ms: 50, generation_id: "g1" }),
   ]);
   const top = topList(panel);
-  // "slow" stands alone: nothing it could join; the two after it run back to back.
-  assert.deepEqual(titles(top), ["slow", "Sequential calls"]);
-  assert.deepEqual(titles(agentList(rows(top)[1])), ["overlapping", "after"]);
+  assert.deepEqual(titles(top), ["Sequential calls"]);
+  assert.deepEqual(titles(agentList(rows(top)[0])), ["overlapping", "slow", "after"]);
 });
 
 test("calls stamped a few milliseconds into each other still form one run", () => {
@@ -828,10 +828,9 @@ test("calls stamped a few milliseconds into each other still form one run", () =
   assert.match(rows(top)[0].find("step__subtitle").textContent, /^4 calls: Show bead ×2, Update bead ×2$/);
 });
 
-test("a batch that ends between two calls ends the run", () => {
-  // Real trace: an Update bead at 35 s, a parallel batch running from 19 s to
-  // 421 s, then Find callers at 425 s. The batch closed between them, so the
-  // last two are not the continuation of the first.
+test("a parallel batch between calls does not split their run and stays apart", () => {
+  // Real trace: Show bead, параллельный батч, затем Find callers и Symbol.
+  // Вставка батча не рвёт вызовы одной генерации; сам parallel — свой блок.
   const panel = createReasoningPanel();
   panel.hydrate([
     step("show", { title: "Show bead", at_ms: 35_021, duration_ms: 94, generation_id: "g1" }),
@@ -840,11 +839,11 @@ test("a batch that ends between two calls ends the run", () => {
     step("symbol", { title: "Symbol details", at_ms: 428_413, duration_ms: 218, generation_id: "g1" }),
   ]);
   const top = topList(panel);
-  assert.deepEqual(titles(top), ["Show bead", "Parallel calls", "Sequential calls"]);
-  assert.deepEqual(titles(agentList(rows(top)[2])), ["Find callers", "Symbol details"]);
+  assert.deepEqual(titles(top), ["Parallel calls", "Sequential calls"]);
+  assert.deepEqual(titles(agentList(rows(top)[1])), ["Show bead", "Find callers", "Symbol details"]);
 });
 
-test("a thought, a spoken line or the plan ends a run", () => {
+test("a thought or a spoken line between calls does not split the run", () => {
   const like = (id, f = {}) => step(id, { at_ms: 100, duration_ms: 50, generation_id: "g1", ...f });
   const thought = createReasoningPanel();
   thought.hydrate([
@@ -854,7 +853,9 @@ test("a thought, a spoken line or the plan ends a run", () => {
     like("c", { title: "read_file", at_ms: 900 }),
     like("d", { title: "read_file", at_ms: 1000 }),
   ]);
-  assert.deepEqual(titles(topList(thought)), ["Sequential calls", "Thinking", "Sequential calls"]);
+  // Текст своей генерации читается до её вызовов, а вызовы — один блок.
+  assert.deepEqual(titles(topList(thought)), ["Thinking", "Sequential calls"]);
+  assert.equal(rows(agentList(rows(topList(thought))[1])).length, 4);
 
   const spoken = createReasoningPanel({ showPublicMessages: true });
   spoken.hydrate([
@@ -866,7 +867,7 @@ test("a thought, a spoken line or the plan ends a run", () => {
   ]);
   // A message row has no title of its own: it says its words.
   const lines = rows(topList(spoken)).map((row) => row.find("step__title") ?? row.find("step__messageText"));
-  assert.deepEqual(lines.map((node) => node.textContent), ["Sequential calls", "Looking", "Sequential calls"]);
+  assert.deepEqual(lines.map((node) => node.textContent), ["Looking", "Sequential calls"]);
 });
 
 test("a run that loses its second call is a call again", () => {
@@ -923,26 +924,29 @@ test("calls of different generations never form one run", () => {
   assert.deepEqual(titles(agentList(rows(top)[1])), ["second answer", "second answer again"]);
 });
 
-test("a call with no generation id neither joins nor bridges a run", () => {
+test("a call with no generation id neither joins a run nor splits its calls", () => {
   const panel = createReasoningPanel();
   panel.hydrate([
     step("a", { title: "read_file", at_ms: 100, duration_ms: 50, generation_id: "g1" }),
     step("unknown", { title: "legacy call", at_ms: 200, duration_ms: 50 }),
     step("b", { title: "grep", at_ms: 300, duration_ms: 50, generation_id: "g1" }),
   ]);
-  // Two calls of one response, but a row that says nothing about its
-  // generation sits between them: neither may be assumed to belong to it.
-  assert.deepEqual(titles(topList(panel)), ["read_file", "legacy call", "grep"]);
+  // Вызов без генерации остаётся отдельной строкой, а вызовы g1 вокруг него — один блок.
+  const top = topList(panel);
+  assert.deepEqual(titles(top), ["legacy call", "Sequential calls"]);
+  assert.deepEqual(titles(agentList(rows(top)[1])), ["read_file", "grep"]);
 });
 
-test("a live turn groups only calls of one generation", () => {
+test("a live turn groups each generation apart, across another generation", () => {
   const panel = createReasoningPanel();
   panel.start();
   panel.upsert(step("a", { title: "read_file", at_ms: 100, duration_ms: 50, generation_id: "g1" }));
   panel.upsert(step("b", { title: "grep", at_ms: 200, duration_ms: 50, generation_id: "g2" }));
   panel.upsert(step("c", { title: "bash_tool", at_ms: 300, duration_ms: 50, generation_id: "g1" }));
-  // "b" closed the g1 run; "c" is another g1 response and stays on its own.
-  assert.deepEqual(titles(topList(panel)), ["read_file", "grep", "bash_tool"]);
+  // Вызовы g1 объединены через вставку g2, а g2 остаётся отдельной строкой.
+  const top = topList(panel);
+  assert.deepEqual(titles(top), ["grep", "Sequential calls"]);
+  assert.deepEqual(titles(agentList(rows(top)[1])), ["read_file", "bash_tool"]);
   panel.finish(400);
 });
 
@@ -985,16 +989,18 @@ test("a generation known late still groups its calls", () => {
   panel.finish(400);
 });
 
-test("a call that ends lets the next one join the run", () => {
+test("running calls of one generation are grouped before they settle", () => {
   const panel = createReasoningPanel();
   panel.start();
   const [a, b] = calls();
   panel.upsert({ ...a, status: "running", duration_ms: null });
   panel.upsert({ ...b, status: "running", duration_ms: null });
-  // While the first runs, the second may be running beside it: no run yet.
-  assert.deepEqual(titles(topList(panel)), ["read_file", "grep"]);
+  // Пока оба выполняются, они уже один блок из той же генерации.
+  assert.deepEqual(titles(topList(panel)), ["Sequential calls"]);
+  assert.equal(rows(topList(panel))[0].dataset.status, "running");
   panel.upsert(a);
   assert.deepEqual(titles(topList(panel)), ["Sequential calls"]);
+  assert.equal(rows(topList(panel))[0].dataset.status, "running");
   panel.upsert(b);
   const run = rows(topList(panel))[0];
   assert.equal(run.dataset.status, "done");
@@ -1019,16 +1025,59 @@ test("a run keeps what the reader opened while its calls change", () => {
   panel.finish(400);
 });
 
-test("the plan parts the runs of a stored trace as it does live", () => {
+test("the plan does not split a generation's calls live or stored", () => {
   const [a, b] = calls();
   const plan = step("p", { kind: "plan", title: "Update plan", at_ms: 150, duration_ms: 10, plan: { tasks: [] } });
   const history = stored([a, plan, b]);
-  assert.deepEqual(titles(topList(history)), ["read_file", "grep"]);
+  assert.deepEqual(titles(topList(history)), ["Sequential calls"]);
   const live = createReasoningPanel();
   live.start();
   for (const next of [a, plan, b]) live.upsert(next);
-  assert.deepEqual(titles(topList(live)), ["read_file", "grep"]);
+  assert.deepEqual(titles(topList(live)), ["Sequential calls"]);
   live.finish(400);
+});
+
+test("calls of one generation without times still form one run", () => {
+  const panel = createReasoningPanel();
+  panel.hydrate([
+    step("a", { title: "read_file", at_ms: null, duration_ms: null, generation_id: "g1" }),
+    step("b", { title: "grep", at_ms: null, duration_ms: null, generation_id: "g1" }),
+  ]);
+  const top = topList(panel);
+  assert.deepEqual(titles(top), ["Sequential calls"]);
+  assert.deepEqual(titles(agentList(rows(top)[0])), ["read_file", "grep"]);
+});
+
+test("a run keeps its block when an earlier call of the generation arrives", () => {
+  const panel = createReasoningPanel();
+  panel.start();
+  const [a, b] = calls();
+  panel.upsert(a);
+  panel.upsert(b);
+  const run = rows(topList(panel))[0];
+  run.find("step__head").click();
+  assert.ok(run.classList.contains("is-open"));
+  // Запоздавший вызов той же генерации с более ранним временем входит в тот же блок.
+  panel.upsert(step("z", { title: "early", at_ms: 50, duration_ms: 50, generation_id: "g1" }));
+  assert.equal(rows(topList(panel))[0], run);
+  assert.ok(run.classList.contains("is-open"));
+  assert.deepEqual(titles(agentList(run)), ["early", "read_file", "grep"]);
+  panel.finish(400);
+});
+
+test("a late intro text of a generation is read before its calls even after finish", () => {
+  const panel = createReasoningPanel({ showPublicMessages: true });
+  panel.start();
+  const [a, b] = calls();
+  panel.upsert(a);
+  panel.upsert(b);
+  panel.finish(400);
+  // В combined запоздавшие вводные текст и реплика той же генерации приходят
+  // после завершения хода; они всё равно встают перед блоком вызовов.
+  panel.upsert(step("m", { kind: "message", title: "", body: "Intro", generation_id: "g1", at_ms: 600, duration_ms: 10 }));
+  panel.upsert(step("t", { kind: "reasoning", title: "Thinking", body: "Plan", generation_id: "g1", at_ms: 700, duration_ms: 10 }));
+  const lines = rows(topList(panel)).map((row) => row.find("step__title") ?? row.find("step__messageText"));
+  assert.deepEqual(lines.map((node) => node.textContent), ["Intro", "Thinking", "Sequential calls"]);
 });
 
 // -- the host's own calls (start-up) ---------------------------------------

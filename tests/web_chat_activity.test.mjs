@@ -1335,3 +1335,131 @@ test("an outside message shows each usage state, not only numbers", () => {
   assert.equal(captionFor({ generation_id: "g1", usage_state: "unknown", tokens_in: 0, tokens_out: 0 }), "usage unavailable");
   assert.equal(captionFor({ usage_state: "none" }), "no model call");
 });
+
+test("a late sentence of a generation goes before its first call and keeps its group", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("s1", { title: "git commit", generation_id: "g1", at_ms: 0 }));
+  view.upsert(step("s2", { title: "git worktree add", generation_id: "g2", status: "running", at_ms: 10 }));
+  // Реплика g2 приходит после кадра первого вызова.
+  view.upsert(step("m2", { kind: "message", body: "Коммит 2 готов. Проверяю дерево.", generation_id: "g2", at_ms: 12 }));
+  // Ещё один вызов той же генерации встаёт в её группу, а не в прежнюю работу
+  // и не по другую сторону реплики.
+  view.upsert(step("s3", { title: "pytest", generation_id: "g2", status: "running", at_ms: 20 }));
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const executions = view.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(executions[0]), ["git commit"]);
+  assert.deepEqual(stepTitles(executions[1]), ["Sequential calls", "git worktree add", "pytest"]);
+  assert.match(view.el.find("msg__activityText").innerHTML, /Коммит 2 готов/);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 1);
+  assert.equal(executions[1].find("reasoning").dataset.state, "running");
+});
+
+test("a call of the sentence's generation stays in its group even with an early stamp", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("s1", { title: "git commit", generation_id: "g1", at_ms: 0 }));
+  view.upsert(step("s2", { title: "git worktree add", generation_id: "g2", status: "running", at_ms: 10 }));
+  view.upsert(step("m2", { kind: "message", body: "Коммит 2 готов.", generation_id: "g2", at_ms: 12 }));
+  view.upsert(step("s3", { title: "pytest", generation_id: "g2", status: "running", at_ms: 9 }));
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const executions = view.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(executions[0]), ["git commit"]);
+  assert.deepEqual(stepTitles(executions[1]).sort(), ["Sequential calls", "git worktree add", "pytest"].sort());
+});
+
+test("stored history puts a late-generation sentence before its first call", () => {
+  const view = createView();
+  const replay = [
+    event("e1", { step_id: "m2", content: "Коммит 2 готов." }),
+  ];
+  view.apply(replay);
+  view.hydrate([
+    step("s1", { title: "git commit", generation_id: "g1", at_ms: 0 }),
+    step("s2", { title: "git worktree add", generation_id: "g2", at_ms: 10 }),
+    step("m2", { kind: "message", body: "Коммит 2 готов.", generation_id: "g2", at_ms: 12 }),
+    step("s3", { title: "pytest", generation_id: "g2", at_ms: 20 }),
+  ]);
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const executions = view.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(executions[0]), ["git commit"]);
+  assert.deepEqual(stepTitles(executions[1]), ["Sequential calls", "git worktree add", "pytest"]);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 1);
+  assert.equal(view.el.findAll("step").length, 4);
+});
+
+test("switching modes keeps the late sentence before the generation's first call", () => {
+  const view = createView({ mode: "combined" });
+  view.start();
+  view.upsert(step("s1", { title: "git commit", generation_id: "g1", at_ms: 0 }));
+  view.upsert(step("s2", { title: "git worktree add", generation_id: "g2", status: "running", at_ms: 10 }));
+  view.upsert(step("m2", { kind: "message", body: "Коммит 2 готов.", generation_id: "g2", at_ms: 12 }));
+  view.upsert(step("s3", { title: "pytest", generation_id: "g2", status: "running", at_ms: 20 }));
+
+  view.setMode("segmented");
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const executions = view.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(executions[0]), ["git commit"]);
+  assert.deepEqual(stepTitles(executions[1]), ["Sequential calls", "git worktree add", "pytest"]);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 1);
+
+  view.setMode("combined");
+  assert.equal(view.el.findAll("reasoning").length, 1);
+  view.setMode("segmented");
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  assert.equal(view.el.findAll("step").length, 4);
+});
+
+test("a typed sentence event takes its generation placement from its step frame", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("s1", { title: "git commit", generation_id: "g1", at_ms: 0 }));
+  view.upsert(step("s2", { title: "git worktree add", generation_id: "g2", status: "running", at_ms: 10 }));
+  view.add(event("e2", { step_id: "m2", content: "Коммит 2 готов.", at_ms: 12 }));
+  view.upsert(step("m2", { kind: "message", body: "Коммит 2 готов.", generation_id: "g2", at_ms: 12 }));
+  view.upsert(step("s3", { title: "pytest", generation_id: "g2", status: "running", at_ms: 20 }));
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const executions = view.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(executions[0]), ["git commit"]);
+  assert.deepEqual(stepTitles(executions[1]), ["Sequential calls", "git worktree add", "pytest"]);
+  assert.equal(view.el.findAll("msg__activityMessage").length, 1);
+});
+
+test("a late sentence of an older generation splits only its own segment", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("s1", { title: "git add", generation_id: "g1", at_ms: 0 }));
+  view.upsert(step("m2", { kind: "message", body: "Commit 2 ready.", generation_id: "g2", at_ms: 10 }));
+  view.upsert(step("s2", { title: "git worktree add", generation_id: "g2", status: "running", at_ms: 12 }));
+  view.upsert(step("s3", { title: "pytest", generation_id: "g2", status: "running", at_ms: 14 }));
+  // Вводная реплика g1 приходит, когда g2 уже работает: она не закрывает живую группу.
+  view.upsert(step("m1", { kind: "message", body: "Commit 1 ready.", generation_id: "g1", at_ms: 20 }));
+
+  assert.deepEqual(timelineKinds(view), ["message", "execution", "message", "execution"]);
+  const executions = view.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(executions[0]), ["git add"]);
+  assert.deepEqual(stepTitles(executions[1]), ["Sequential calls", "git worktree add", "pytest"]);
+  const texts = view.el.findAll("msg__activityText").map((node) => node.innerHTML);
+  assert.match(texts[0], /Commit 1 ready/);
+  assert.match(texts[1], /Commit 2 ready/);
+  const panels = view.el.findAll("reasoning");
+  assert.equal(panels[1].dataset.state, "running");
+});
+
+test("a late sentence moves a nested block whole and leaves prior work before it", () => {
+  const view = createView();
+  view.start();
+  view.upsert(step("s1", { title: "previous", generation_id: "g0", at_ms: 0 }));
+  view.upsert(step("a1", { kind: "agent", title: "coder", generation_id: "g1", status: "running", at_ms: 10 }));
+  view.upsert(step("c1", { title: "read", parent_id: "a1", generation_id: "g2", at_ms: 4 }));
+  view.upsert(step("m1", { kind: "message", body: "Starting the coder.", generation_id: "g1", at_ms: 12 }));
+
+  assert.deepEqual(timelineKinds(view), ["execution", "message", "execution"]);
+  const executions = view.el.findAll("msg__activityExecution");
+  assert.deepEqual(stepTitles(executions[0]), ["previous"]);
+  assert.deepEqual(stepTitles(executions[1]), ["coder", "read"]);
+});

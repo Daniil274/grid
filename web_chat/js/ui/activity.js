@@ -176,6 +176,9 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
   const realSteps = new Set();
   const publicChildSteps = new Set();
   const publicChildEvents = new Map();
+  // Генерация -> сегмент её top-level вызовов: вызовы одного ответа модели
+  // остаются в одной панели после вводной реплики этого ответа.
+  const generationSegments = new Map();
   let currentExecution = null;
   let planExecution = null;
   // The turn's own {name, key} until routing names it; blocks without an
@@ -216,6 +219,15 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     const at = Number(value);
     return Number.isFinite(at) && at >= 0 ? at : null;
   };
+
+  /** Ответ модели, которому принадлежит шаг (generation_id из web_chat/trace.py). */
+  const generationOf = (value) => {
+    const id = value?.generation_id;
+    return typeof id === "string" && id.trim() ? id : null;
+  };
+
+  /** Виды шагов-вызовов модели: группа, которую вводит вводная реплика. */
+  const CALL_STEP_KINDS = new Set(["tool", "agent", "mcp"]);
 
   /** Creation counter of a native step id (`s<N>`, legacy `legacy-<N>`), or null. */
   const seqOf = (id) => {
@@ -600,6 +612,8 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     for (const step of moving) {
       to.steps.set(String(step.id), step);
       stepPanels.set(String(step.id), to);
+      const movedGeneration = !step.parent_id ? generationOf(step) : null;
+      if (movedGeneration) generationSegments.set(movedGeneration, to);
       to.panel.upsert(step);
     }
     dropEmptySegment(from);
@@ -733,6 +747,98 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
   };
 
   /**
+   * Первый уже нарисованный top-level вызов ответа модели: перед ним должна
+   * стоять запоздалая вводная реплика этого ответа. Вызовы одного ответа
+   * упорядочены по (at_ms, s<N>), затем по стоянию сегментов.
+   */
+  const findFirstGenerationCall = (generation) => {
+    if (!generation) return null;
+    let best = null;
+    let position = 0;
+    for (const child of timeline.childNodes) {
+      const entry = executions.find((candidate) => candidate.container === child);
+      if (!entry) {
+        position += 1;
+        continue;
+      }
+      for (const step of entry.steps.values()) {
+        if (step.parent_id) continue;
+        if (generationOf(step) !== generation) continue;
+        if (!CALL_STEP_KINDS.has(String(step.kind ?? ""))) continue;
+        const at = numberAt(step.at_ms);
+        const seq = seqOf(step.id);
+        const key = [at == null ? Infinity : at, seq == null ? Infinity : seq, position];
+        const rank = best?.key;
+        if (!best
+          || key[0] < rank[0]
+          || (key[0] === rank[0] && (key[1] < rank[1]
+            || (key[1] === rank[1] && key[2] < rank[2])))) {
+          best = { key, step, entry, at, seq };
+        }
+      }
+      position += 1;
+    }
+    return best;
+  };
+
+  /**
+   * Шаги `entry`, которые принадлежат после реплики, вводящей `anchor`:
+   * сам якорь, все более поздние вызовы и вся группа той же генерации
+   * (реплика не должна разрезать вызовы своей генерации). Потомки
+   * переносимого шага едут с ним, вложенный блок остаётся целым; поздний
+   * потомок работы до реплики остаётся там же.
+   */
+  const stepsAfterAnchor = (entry, anchor, generation) => {
+    if (!entry || !anchor?.step) return [];
+    const moving = new Set([String(anchor.step.id)]);
+    const anchorAt = anchor.at;
+    const anchorSeq = anchor.seq;
+    for (const step of entry.steps.values()) {
+      const id = String(step.id);
+      if (moving.has(id) || step.parent_id) continue;
+      if (generation && generationOf(step) === generation) {
+        moving.add(id);
+        continue;
+      }
+      const at = numberAt(step.at_ms);
+      if (anchorAt != null && at != null) {
+        if (at > anchorAt) {
+          moving.add(id);
+          continue;
+        }
+        if (at === anchorAt) {
+          const seq = seqOf(step.id);
+          if (anchorSeq == null || seq == null || seq >= anchorSeq) moving.add(id);
+        }
+      }
+    }
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const step of entry.steps.values()) {
+        const id = String(step.id);
+        if (moving.has(id) || !step.parent_id) continue;
+        if (moving.has(String(step.parent_id))) {
+          moving.add(id);
+          grew = true;
+        }
+      }
+    }
+    return [...entry.steps.values()]
+      .filter((step) => moving.has(String(step.id)))
+      .sort((a, b) => (numberAt(a.at_ms) ?? 0) - (numberAt(b.at_ms) ?? 0)
+        || (seqOf(a.id) ?? 0) - (seqOf(b.id) ?? 0));
+  };
+
+  /** Сосед `node` в таймлайне после него; null, если он последний. */
+  const nextTimelineChild = (node) => {
+    const parent = node?.parentNode;
+    if (!parent) return null;
+    const index = parent.childNodes.indexOf(node);
+    return index >= 0 ? parent.childNodes[index + 1] ?? null : null;
+  };
+
+  /**
    * One public message, and the boundary it draws in the turn's timeline.
    *
    * `atKnown` says whether `at_ms` is a real trace timing: only a stored or
@@ -758,12 +864,12 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     // words, however the replica arrived (live event, step frame, replay).
     const fallbackOk = !event.parent_id;
     const shown = effectiveOwn || (fallbackOk ? fallbackAuthor : { name: "", key: "" });
-    const at = atKnown ? numberAt(event.at_ms) : null;
+    let at = atKnown ? numberAt(event.at_ms) : null;
     // The message's own stamp whenever the wire carries one, trusted for
     // ordering (never for segment timing unless `atKnown`): it is what keeps
     // a message whose event arrives after later work in its chronological
     // place instead of at the end of the stream.
-    const routeAt = numberAt(event.at_ms);
+    let routeAt = numberAt(event.at_ms);
     const known = blocks.get(key);
     if (known) {
       // The trace carries full prose; a typed event may be capped by the wire.
@@ -783,6 +889,24 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
         known.author = fallbackAuthor.name;
         paintAuthorBadge(known.authorNode, fallbackAuthor.name, fallbackAuthor.key);
       }
+      // У typed-события нет generation_id, у шага-кадра он есть. Если вызовы
+      // этой генерации уже нарисованы, реплика должна стоять перед первым из
+      // них: перестраиваем её место, когда идентификатор стал известен.
+      if (viewMode === "segmented" && !event.parent_id) {
+        const generation = generationOf(event);
+        const anchor = generation ? findFirstGenerationCall(generation) : null;
+        if (anchor) {
+          const children = [...timeline.childNodes];
+          const blockIndex = children.indexOf(known.el);
+          const anchorIndex = children.indexOf(anchor.entry.container);
+          if (blockIndex >= 0 && anchorIndex >= 0 && blockIndex > anchorIndex) {
+            known.el.remove();
+            blocks.delete(key);
+            blockEls.delete(known.el);
+            return addMessage(event, { atKnown });
+          }
+        }
+      }
       // The same message arrived earlier as a typed event; its step frame now
       // supplies the real boundary, if it is the newest one.
       if (at != null && at >= boundaryAt && !currentExecution) boundaryAt = at;
@@ -800,10 +924,21 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     const batchRooted = viewMode === "segmented" && showChildMessagesOutside && Boolean(event.parent_id) && isBatchRooted(event);
     const closes = !event.parent_id || (viewMode === "segmented" && showChildMessagesOutside && !batchRooted);
     const segmentBefore = currentExecution;
+    // Верхнеуровневая реплика вводит свой ответ модели: вызовы этой
+    // генерации идут после неё, как бы поздно ни пришли её кадр или штамп.
+    // Ставим её перед первым вызовом той же генерации: прежняя работа
+    // остаётся до неё, а вызовы генерации — вместе после неё.
+    const generation = viewMode === "segmented" && !event.parent_id ? generationOf(event) : null;
+    const anchor = generation ? findFirstGenerationCall(generation) : null;
+    if (anchor?.at != null) {
+      routeAt = anchor.at;
+      at = anchor.at;
+    }
+    const anchored = Boolean(anchor);
     // A message stamped before the segment now being built arrived late: it
     // belongs before that segment, and must neither close the segment (the
     // work after it is not ended by it) nor arm a batch boundary against it.
-    const lateForSegment = viewMode === "segmented" && routeAt != null && segmentBefore
+    const lateForSegment = !anchored && viewMode === "segmented" && routeAt != null && segmentBefore
       && routeAt < (segmentBefore.startAt ?? 0);
     // Steps already drawn in the segment this message closes, but stamped
     // after the message itself, were drawn only because the message event
@@ -812,8 +947,27 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     // For a batch sentence the segment stays open for its siblings, so only
     // top-level steps are held: the main agent's own step drawn into the
     // batch panel before a late sentence event arrived belongs after it.
-    const heldSteps = [];
-    if ((closes || batchRooted) && !lateForSegment && viewMode === "segmented" && routeAt != null && segmentBefore) {
+    let heldSteps = [];
+    let anchorHistory = null;
+    if (anchored) {
+      heldSteps = stepsAfterAnchor(anchor.entry, anchor, generation);
+      for (const drawn of [...heldSteps].reverse()) {
+        anchor.entry.panel.remove(String(drawn.id));
+        anchor.entry.steps.delete(String(drawn.id));
+        stepPanels.delete(String(drawn.id));
+      }
+      if (anchor.entry !== segmentBefore) {
+        // Реплика относится к уже закрытой прежней работе: режем этот
+        // исторический сегмент перед его первым вызовом, не трогая текущий
+        // (и любую более позднюю группу).
+        anchorHistory = {
+          next: nextTimelineChild(anchor.entry.container),
+          endAt: anchor.entry.endAt ?? null,
+          startAt: anchor.entry.startAt ?? 0,
+        };
+        dropEmptySegment(anchor.entry);
+      }
+    } else if ((closes || batchRooted) && !lateForSegment && viewMode === "segmented" && routeAt != null && segmentBefore) {
       const msgSeq = seqOf(event.step_id);
       for (const drawn of segmentBefore.steps.values()) {
         const drawnAt = numberAt(drawn.at_ms);
@@ -838,38 +992,57 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     }
     if (!closes || lateForSegment) {
       if (batchRooted && currentExecution && !lateForSegment) batchBoundaryPending = true;
-    } else {
+    } else if (!anchored || anchor.entry === segmentBefore) {
       closeExecution({ endAt: at, routeAt });
     }
-    if (at != null && at >= boundaryAt) boundaryAt = at;
+    if ((!anchored || anchor.entry === segmentBefore) && at != null && at >= boundaryAt) boundaryAt = at;
     const authorNode = h("span.msg__activityAuthor", !event.parent_id ? { dataset: { mainAgent: "true" } } : {});
     paintAuthorBadge(authorNode, shown.name, shown.key);
     const text = h("div.msg__activityText", { html: renderMarkdown(content) });
     const usage = h("span.step__usage.msg__activityUsage");
     const node = h("div.msg__activityMessage", { dataset: { kind: "message" } }, authorNode, text, usage);
-    const block = { el: node, text, usage, authorNode, content, author: shown.name, own, ownKey: effectiveOwn ? effectiveOwn.key : "", fallbackOk, complete: Boolean(event._complete), at: routeAt, seq: seqOf(event.step_id), parentId: event.parent_id ?? null, batchResolved: batchRooted };
+    const messageSeq = seqOf(event.step_id);
+    const block = { el: node, text, usage, authorNode, content, author: shown.name, own, ownKey: effectiveOwn ? effectiveOwn.key : "", fallbackOk, complete: Boolean(event._complete), at: routeAt, seq: anchored ? (anchor.seq ?? messageSeq) : messageSeq, parentId: event.parent_id ?? null, batchResolved: batchRooted };
     paintMessageUsage(block, event);
     blocks.set(key, block);
     blockEls.set(node, block);
     // In segmented mode a stamped message takes its chronological place
     // however the frames arrived; an unstamped one keeps arrival order.
-    if (viewMode === "segmented" && routeAt != null) insertMessageNode(node, routeAt, block.seq);
+    if (anchored && anchorHistory) {
+      const reference = executions.includes(anchor.entry)
+        ? nextTimelineChild(anchor.entry.container)
+        : anchorHistory.next;
+      timeline.insertBefore(node, reference && reference.parentNode === timeline ? reference : null);
+    } else if (viewMode === "segmented" && routeAt != null) insertMessageNode(node, routeAt, block.seq);
     else timeline.append(node);
     if (heldSteps.length) {
       // A batch segment held open above only for its siblings: the held
       // top-level steps open the segment after the sentence, so cut it here
       // (an emptied segment removes itself, as in `closeExecution`).
-      if (!closes) closeExecution({ endAt: at, routeAt });
-      const seg = ensureExecution(0, turnElapsed());
+      let seg;
+      if (anchored && anchorHistory) {
+        seg = buildExecution();
+        seg.startAt = anchor.at ?? anchorHistory.startAt;
+        seg.endAt = anchorHistory.endAt;
+        executions.push(seg);
+        const reference = nextTimelineChild(node);
+        timeline.insertBefore(seg.container, reference && reference.parentNode === timeline ? reference : null);
+      } else {
+        if (!closes) closeExecution({ endAt: at, routeAt });
+        seg = ensureExecution(0, turnElapsed());
+      }
       for (const drawn of heldSteps) {
         seg.steps.set(String(drawn.id), drawn);
         stepPanels.set(String(drawn.id), seg);
+        const drawnGeneration = !drawn.parent_id ? generationOf(drawn) : null;
+        if (drawnGeneration) generationSegments.set(drawnGeneration, seg);
         if (drawn.kind === "plan") {
           planExecution = seg;
           showPlanInSlot(seg.panel);
         }
         seg.panel.upsert(drawn);
       }
+      if (anchored && generation) generationSegments.set(generation, seg);
     }
     dropEmptySegments();
     refresh();
@@ -954,12 +1127,21 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     // chain is not drawn yet fall through to the stamp interval below,
     // created between the standing neighbours when no segment covers them.
     const homeEntry = ancestorSegmentForStep(step);
+    // Вызовы одного ответа модели остаются в панели своей генерации:
+    // поздний вызов с чуть иным штампом не должен резать группу другим
+    // сегментом. Участвуют только top-level вызовы; вложенные идут за родителем.
+    const stepGeneration = !step.parent_id && CALL_STEP_KINDS.has(String(step.kind ?? ""))
+      ? generationOf(step) : null;
+    const owned = stepGeneration ? generationSegments.get(stepGeneration) : null;
+    const generationEntry = owned && executions.includes(owned) ? owned : null;
     const intervalEntry = !isPlan && stepAt != null ? segmentForAt(stepAt, stepSeq) : null;
     const entry = stepPanels.get(id)
       ?? (isPlan ? planExecution : null)
       ?? homeEntry
+      ?? generationEntry
       ?? intervalEntry
       ?? (isPlan ? ensureExecution(0, turnElapsed()) : ensureSegmentForAt(stepAt, stepSeq));
+    if (stepGeneration && entry) generationSegments.set(stepGeneration, entry);
     if (isPlan) {
       planExecution = entry;
       showPlanInSlot(entry.panel);
@@ -1023,6 +1205,7 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
     realSteps.clear();
     publicChildSteps.clear();
     publicChildEvents.clear();
+    generationSegments.clear();
     currentExecution = null;
     batchBoundaryPending = false;
     planExecution = null;
