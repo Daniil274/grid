@@ -54,9 +54,46 @@ def tracking(spend: TurnSpend) -> Iterator[TurnSpend]:
 class SpaceMeter:
     """The spend sink of one user's space."""
 
-    def __init__(self, user_id: str, store: Optional[Any]) -> None:
+    def __init__(self, user_id: str, store: Optional[Any], accounts: Optional[Any] = None) -> None:
         self._user_id = user_id
         self._store = store
+        self._accounts = accounts
+
+    def _service_sink(self) -> Optional[Any]:
+        """Where tester service calls are counted, if this space has accounts."""
+        if self._accounts is not None:
+            return self._accounts
+        if getattr(self._store, "accounts", None) is not None:
+            return self._store.accounts
+        if callable(getattr(self._store, "count_service_usage", None)):
+            return self._store
+        return None
+
+    def _record_service(self, event: SpendEvent) -> None:
+        """Count a tester service call separately, by the service it used.
+
+        A service credential names itself ``service:<name>`` and is paid by
+        the operator only for an assignment granted to that tester. The call
+        still lands in the usual usage record above; this second ledger keeps
+        per-service calls and tokens for the account's usage view.
+        """
+        source = str(event.source or "")
+        if not source.startswith("service:"):
+            return
+        sink = self._service_sink()
+        if sink is None:
+            return
+        service = source.split(":", 1)[1]
+        try:
+            sink.count_service_usage(
+                self._user_id,
+                service,
+                calls=1,
+                tokens_in=event.usage.input,
+                tokens_out=event.usage.output,
+            )
+        except Exception:  # noqa: BLE001 - accounting must never break a run
+            logger.exception("Recording a service call's usage failed")
 
     def __call__(self, event: SpendEvent) -> None:
         if self._store is not None:
@@ -77,6 +114,7 @@ class SpaceMeter:
                 )
             except Exception:  # noqa: BLE001 - accounting must never break a run
                 logger.exception("Recording a model call's usage failed")
+        self._record_service(event)
         turn = _CURRENT.get()
         if turn is not None:
             turn.add(event)

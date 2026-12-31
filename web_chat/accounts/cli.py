@@ -47,6 +47,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     invite = commands.add_parser("invite", help="Create an invite")
     invite.add_argument("--role", choices=("user", "admin"), default="user")
+    invite.add_argument("--account-type", choices=("", "tester"), default="", help="tester: non-admin account type")
+    invite.add_argument("--services", default="", help="Comma-separated tester services: embeddings,policy_decisions,stt,tts")
     invite.add_argument("--tier", default="", help="The plan the new user is on (a tier of the config; default tier if empty)")
     invite.add_argument("--days", type=float, default=7.0, help="How long the invite stays valid")
     invite.add_argument("--note", default="", help="Who the invite is for, for the list")
@@ -91,9 +93,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _import_chats(accounts, args)
         if args.command == "invite":
             secret = _invite_secret(args)
+            services = [part.strip() for part in str(args.services or "").split(",") if part.strip()]
             code, created = accounts.create_invite(
                 None,
                 role=args.role,
+                account_type=args.account_type,
+                services=services,
                 tier=args.tier,
                 ttl=args.days * 86400,
                 note=args.note,
@@ -101,7 +106,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 credential_secret=secret,
             )
             plan = f" on tier {created.tier}" if created.tier else ""
-            print(f"Invite for a new {created.role}{plan}, valid until {_when(created.expires_at)}:")
+            kind = "tester" if created.account_type == "tester" else created.role
+            listed_services = f", services: {', '.join(created.services)}" if created.services else ""
+            print(f"Invite for a new {kind}{plan}{listed_services}, valid until {_when(created.expires_at)}:")
             if created.credential_kind:
                 print(f"  with the key {created.credential_hint}")
             print(f"  /login#invite={code}")
@@ -205,13 +212,15 @@ def _list(accounts: Accounts) -> None:
         state = "disabled" if account.disabled else "active"
         tier = account.user.tier or "(default)"
         print(
-            f"  {account.user.username:<32} {account.user.role:<6} {tier:<12} {state:<9} "
+            f"  {account.user.username:<32} {(account.account_type or account.user.role):<10} {tier:<12} {state:<9} "
             f"since {_when(account.created_at)}"
         )
     print("Open invites:")
     for invite in accounts.invites():
         if invite.used_at is None:
-            print(f"  {invite.id}  {invite.role:<6} {invite.tier or '(default)':<12} until {_when(invite.expires_at)}  {invite.note}")
+            kind = "tester" if invite.account_type == "tester" else invite.role
+            services = f" [{','.join(invite.services)}]" if invite.services else ""
+            print(f"  {invite.id}  {kind:<10}{services} {invite.tier or '(default)':<12} until {_when(invite.expires_at)}  {invite.note}")
 
 
 def _when(timestamp: float) -> str:

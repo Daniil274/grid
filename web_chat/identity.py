@@ -33,11 +33,20 @@ class User:
     role: Role
     #: The plan the user is on (web_chat.entitlements); "" is the server's default tier.
     tier: str = ""
+    #: Тип аккаунта: "" для обычного пользователя или "tester" (при role="user").
+    account_type: str = ""
+    #: Служебные назначения tester, выданные админом в инвайте.
+    services: tuple[str, ...] = ()
 
     @property
     def is_admin(self) -> bool:
         """Admins edit what all users share: the system configs and the accounts."""
         return self.role == "admin"
+
+    @property
+    def is_tester(self) -> bool:
+        """Тестировщик: не админ, служебные назначения только из инвайта."""
+        return self.role != "admin" and self.account_type == "tester"
 
 
 #: Resolves the user a connection acts for, or raises when there is none.

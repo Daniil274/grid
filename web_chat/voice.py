@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import importlib.util
+import inspect
 import logging
 import os
 import re
@@ -50,7 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 import httpx
@@ -173,6 +174,10 @@ class VoiceDisabledError(RuntimeError):
 
 class VoiceUnavailableError(RuntimeError):
     """A dependency or model is missing (actionable message)."""
+
+
+class VoiceForbiddenError(RuntimeError):
+    """Служебное назначение tester не выдано для этой операции."""
 
 
 class SynthesizeRequest(BaseModel):
@@ -1074,7 +1079,24 @@ class VoiceService:
         model_path = Path(str(tts.get("model_path", "")))
         return _module_available("torch") and model_path.is_file()
 
-    async def transcribe(self, wav_bytes: bytes) -> Dict[str, Any]:
+    @staticmethod
+    def _require_service(user: Any, service: str, label: str) -> None:
+        """Tester пользуется речью только по назначению из инвайта."""
+        if user is None:
+            return
+        is_tester = bool(getattr(user, "is_tester", False)) or getattr(user, "account_type", "") == "tester"
+        if not is_tester:
+            return
+        from web_chat.accounts.services import normalize_services
+
+        granted = set(normalize_services(getattr(user, "services", ()) or ()))
+        if service not in granted:
+            raise VoiceForbiddenError(
+                f"{label} is not included in this tester invite."
+            )
+
+    async def transcribe(self, wav_bytes: bytes, *, user: Any = None) -> Dict[str, Any]:
+        self._require_service(user, "stt", "Speech to text (STT)")
         config = self._refresh_processor_config()
         self._ensure_enabled(config)
         if self._stt_is_remote(config):
@@ -1097,7 +1119,8 @@ class VoiceService:
             raise VoiceBusyError("Speech recognition is busy; retry shortly")
         return await self._run_worker("stt", self._stt_work, wav_bytes)
 
-    async def synthesize(self, text: str) -> bytes:
+    async def synthesize(self, text: str, *, user: Any = None) -> bytes:
+        self._require_service(user, "tts", "Text to speech (TTS)")
         config = self._refresh_processor_config()
         self._ensure_enabled(config)
         backend = self._tts_backend(config)
@@ -1124,7 +1147,10 @@ class VoiceService:
             raise VoiceBusyError("Speech synthesis is busy; retry shortly")
         return await self._run_worker("tts", self._tts_work, text)
 
-    async def warmup(self, warm_tts: bool = False) -> Dict[str, Any]:
+    async def warmup(self, warm_tts: bool = False, *, user: Any = None) -> Dict[str, Any]:
+        self._require_service(user, "stt", "Speech to text (STT)")
+        if warm_tts:
+            self._require_service(user, "tts", "Text to speech (TTS)")
         config = self._refresh_processor_config()
         self._ensure_enabled(config)
         if not self._try_acquire("stt"):
@@ -1172,13 +1198,31 @@ def register_voice_routes(
     # Headless Telegram sessions have no request/app from which to retrieve it.
     deployment.voice_service = service
     dependencies = list(dependencies)
+    identify = next(
+        (getattr(dep, "dependency", None) for dep in dependencies
+         if callable(getattr(dep, "dependency", None))),
+        None,
+    )
+    user_dep = Depends(identify) if identify is not None else None
+
+    def _accepts_user(fn: Any) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "user" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    async def _call_service(fn: Any, *args: Any, user: Any = None, **kwargs: Any) -> Any:
+        if _accepts_user(fn):
+            return await fn(*args, user=user, **kwargs)
+        return await fn(*args, **kwargs)
 
     def _error_response(exc: Exception, fallback_detail: str) -> HTTPException:
         if isinstance(exc, VoiceInputError):
             return HTTPException(status_code=exc.status_code, detail=str(exc))
         if isinstance(exc, VoiceBusyError):
             return HTTPException(status_code=429, detail=str(exc))
-        if isinstance(exc, VoiceDisabledError):
+        if isinstance(exc, (VoiceDisabledError, VoiceForbiddenError)):
             return HTTPException(status_code=403, detail=str(exc))
         if isinstance(exc, VoiceUnavailableError):
             return HTTPException(status_code=503, detail=str(exc))
@@ -1186,11 +1230,11 @@ def register_voice_routes(
         return HTTPException(status_code=503, detail=f"{fallback_detail}: {exc}")
 
     @app.get("/api/voice/status", dependencies=dependencies)
-    async def voice_status() -> JSONResponse:
+    async def voice_status(user: Any = user_dep) -> JSONResponse:
         return JSONResponse(service.get_status())
 
     @app.post("/api/voice/transcribe", dependencies=dependencies)
-    async def voice_transcribe(request: Request) -> JSONResponse:
+    async def voice_transcribe(request: Request, user: Any = user_dep) -> JSONResponse:
         content_type = (request.headers.get("content-type") or "").split(";")[0]
         content_type = content_type.strip().lower()
         if content_type == "multipart/form-data":
@@ -1219,7 +1263,7 @@ def register_voice_routes(
         wav_bytes = b"".join(chunks)
 
         try:
-            result = await service.transcribe(wav_bytes)
+            result = await _call_service(service.transcribe, wav_bytes, user=user)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1227,9 +1271,9 @@ def register_voice_routes(
         return JSONResponse(result)
 
     @app.post("/api/voice/synthesize", dependencies=dependencies)
-    async def voice_synthesize(payload: SynthesizeRequest) -> Response:
+    async def voice_synthesize(payload: SynthesizeRequest, user: Any = user_dep) -> Response:
         try:
-            wav_bytes = await service.synthesize(payload.text)
+            wav_bytes = await _call_service(service.synthesize, payload.text, user=user)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1251,10 +1295,10 @@ def register_voice_routes(
         )
 
     @app.post("/api/voice/warmup", dependencies=dependencies)
-    async def voice_warmup(payload: Optional[WarmupRequest] = None) -> JSONResponse:
+    async def voice_warmup(payload: Optional[WarmupRequest] = None, user: Any = user_dep) -> JSONResponse:
         warm_tts = bool(payload is not None and payload.tts)
         try:
-            result = await service.warmup(warm_tts=warm_tts)
+            result = await _call_service(service.warmup, warm_tts=warm_tts, user=user)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

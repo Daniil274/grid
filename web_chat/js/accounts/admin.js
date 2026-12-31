@@ -18,6 +18,20 @@ import { buildLabel, buildTitle } from "./build-info.js";
 import { PerfPanel } from "./perf.js";
 
 const when = (seconds) => new Date(seconds * 1000).toLocaleString();
+const SERVICE_LABELS = {
+  embeddings: "Embeddings",
+  policy_decisions: "Policy decisions",
+  stt: "STT",
+  tts: "TTS",
+};
+// Черновик формы (без секретов) можно пережить reload в localStorage; сам
+// одноразовый код/ссылка — только в sessionStorage, никогда в localStorage.
+const DRAFT_KEY = "grid.admin.inviteDraft";
+const CREATED_KEY = "grid.admin.createdInvite";
+const RESET_KEY = "grid.admin.createdReset";
+const storageGet = (store, key) => { try { return JSON.parse(store.getItem(key) || "null"); } catch { return null; } };
+const storageSet = (store, key, value) => { try { store.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable */ } };
+const storageDel = (store, key) => { try { store.removeItem(key); } catch { /* storage unavailable */ } };
 
 export class AccountsDrawer {
   /**
@@ -65,6 +79,10 @@ export class AccountsDrawer {
       this._createInvite(new FormData(inviteForm));
     });
     inviteForm.elements.credential_kind?.addEventListener("change", () => this._showInviteKeyField());
+    inviteForm.elements.role?.addEventListener("change", () => this._showInviteAccountType());
+    inviteForm.elements.account_type?.addEventListener("change", () => this._showInviteServices());
+    inviteForm.addEventListener("input", () => this._saveInviteDraft());
+    inviteForm.addEventListener("change", () => { this._showInviteServices(); this._saveInviteDraft(); });
     this.nodes.restartButton.addEventListener("click", () => this._restart());
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && drawer.classList.contains("is-open")) this.close();
@@ -97,6 +115,9 @@ export class AccountsDrawer {
     this.kinds = credentialKinds.kinds ?? {};
     this._renderInviteTiers();
     this._renderInviteCredentialKinds();
+    this._restoreInviteDraft();
+    this._restoreCreatedInvite();
+    this._restoreCreatedReset();
     this._renderReviews(reviews);
     this._renderUsers(users);
     this._renderInvites(invites, names);
@@ -232,7 +253,7 @@ export class AccountsDrawer {
               "tr",
               { class: user.disabled ? "is-muted" : "" },
               h("td", {}, h("strong", { text: user.username }), user.id === me ? h("span.adminTable__you", { text: " (you)" }) : null),
-              h("td", { text: user.role }),
+              h("td", { text: user.account_type === "tester" ? "user (tester)" : user.role }),
               this.tiers.length ? h("td", {}, user.role === "admin" ? h("span", { text: "admin" }) : this._tierSelect(user)) : null,
               h("td", { text: user.disabled ? "disabled" : "active" }),
               h("td", { text: String(user.turns_today ?? 0) }),
@@ -244,6 +265,11 @@ export class AccountsDrawer {
                   type: "button",
                   text: `Make ${otherRole}`,
                   on: { click: () => this._act(() => api.updateUser(user.id, { role: otherRole }), `${user.username} is now ${otherRole === "admin" ? "an admin" : "a user"}`) },
+                }),
+                h("button.btn.btn--ghost.btn--xs", {
+                  type: "button",
+                  text: "Reset password",
+                  on: { click: () => this._createPasswordReset(user) },
                 }),
                 user.id === me
                   ? null
@@ -281,7 +307,7 @@ export class AccountsDrawer {
         ? h(
             "table.adminTable",
             {},
-            h("thead", {}, h("tr", {}, ["Note", "Role", ...(this.tiers.length ? ["Plan"] : []), "Key", "Valid until", "State", ""].map((title) => h("th", { text: title })))),
+            h("thead", {}, h("tr", {}, ["Note", "Role", ...(this.tiers.length ? ["Plan"] : []), "Services", "Key", "Valid until", "State", ""].map((title) => h("th", { text: title })))),
             h(
               "tbody",
               {},
@@ -290,8 +316,9 @@ export class AccountsDrawer {
                   "tr",
                   { class: state(invite) === "open" ? "" : "is-muted" },
                   h("td", { text: invite.note || "-" }),
-                  h("td", { text: invite.role }),
+                  h("td", { text: invite.account_type === "tester" ? "user (tester)" : invite.role }),
                   this.tiers.length ? h("td", { text: invite.tier || "default" }) : null,
+                  h("td", { text: (invite.services || []).map((name) => SERVICE_LABELS[name] || name).join(", ") || "—" }),
                   h("td", {}, keyBadge(invite)),
                   h("td", { text: when(invite.expires_at) }),
                   h("td", { text: state(invite) }),
@@ -314,14 +341,133 @@ export class AccountsDrawer {
     );
   }
 
+  _showInviteAccountType() {
+    const form = this.nodes.inviteForm;
+    const role = form.elements.role?.value;
+    const select = form.elements.account_type;
+    if (!select) return;
+    const locked = role === "admin";
+    select.disabled = locked;
+    if (locked) select.value = "";
+    select.closest(".field").hidden = locked;
+    this._showInviteServices();
+  }
+
+  _showInviteServices() {
+    const form = this.nodes.inviteForm;
+    const field = form.querySelector("#admin-invite-services-field");
+    const tester = form.elements.account_type?.value === "tester";
+    if (!field) return;
+    field.hidden = !tester;
+    for (const box of field.querySelectorAll("input[type=checkbox]")) {
+      box.disabled = !tester;
+      if (!tester) box.checked = false;
+    }
+  }
+
+  /** Save only non-secret invite form fields; never save code/secret. */
+  _saveInviteDraft() {
+    const form = this.nodes.inviteForm;
+    const services = [...form.querySelectorAll('input[name=services]:checked')].map((box) => box.value);
+    storageSet(localStorage, DRAFT_KEY, {
+      role: form.elements.role?.value || "user",
+      account_type: form.elements.account_type?.value || "",
+      services,
+      tier: form.elements.tier?.value || "",
+      days: form.elements.days?.value || "7",
+      note: form.elements.note?.value || "",
+      credential_kind: form.elements.credential_kind?.value || "",
+    });
+  }
+
+  _restoreInviteDraft() {
+    const draft = storageGet(localStorage, DRAFT_KEY);
+    if (!draft) return;
+    const form = this.nodes.inviteForm;
+    if (form.elements.role && draft.role) form.elements.role.value = draft.role;
+    if (form.elements.account_type) form.elements.account_type.value = draft.account_type || "";
+    if (form.elements.tier && draft.tier) form.elements.tier.value = draft.tier;
+    if (form.elements.days && draft.days) form.elements.days.value = draft.days;
+    if (form.elements.note && draft.note) form.elements.note.value = draft.note;
+    if (form.elements.credential_kind && draft.credential_kind) form.elements.credential_kind.value = draft.credential_kind;
+    const chosen = new Set(draft.services || []);
+    for (const box of form.querySelectorAll('input[name=services]')) box.checked = chosen.has(box.value);
+    this._showInviteAccountType();
+    this._showInviteKeyField();
+  }
+
+  _showCreated(entry, kind) {
+    if (!entry) return;
+    replace(
+      this.nodes.created,
+      h("p.field__hint", {
+        text: kind === "reset"
+          ? "Send this one-time password reset link. It works once and expires in 30 days; every session is signed out."
+          : "Send this link to the person you invite. It is shown only now.",
+      }),
+      entry.note ? h("p.field__hint", { text: entry.note }) : null,
+      h(
+        "div.inviteLink",
+        {},
+        h("code.inviteLink__url", { text: entry.link }),
+        h("button.btn.btn--primary.btn--xs", { type: "button", text: "Copy", on: { click: () => copyText(entry.link, kind === "reset" ? "Reset link copied" : "Invite link copied") } }),
+      ),
+    );
+    this.nodes.created.hidden = false;
+  }
+
+  _restoreCreatedInvite() {
+    const saved = storageGet(sessionStorage, CREATED_KEY);
+    if (!saved) return;
+    if (saved.expires_at && saved.expires_at * 1000 <= Date.now()) {
+      storageDel(sessionStorage, CREATED_KEY);
+      return;
+    }
+    this._showCreated(saved, "invite");
+  }
+
+  _restoreCreatedReset() {
+    const saved = storageGet(sessionStorage, RESET_KEY);
+    if (!saved) return;
+    if (saved.expires_at && saved.expires_at * 1000 <= Date.now()) {
+      storageDel(sessionStorage, RESET_KEY);
+      return;
+    }
+    this._showCreated(saved, "reset");
+  }
+
+  async _createPasswordReset(user) {
+    if (!window.confirm(`Create a one-time password reset link for ${user.username}?`)) return;
+    try {
+      const response = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/password-reset`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(body?.detail || `Could not create reset (${response.status})`);
+      const entry = { link: `${location.origin}${body.link || `/login#reset=${body.code}`}`, expires_at: body.expires_at, note: `One-time reset for ${user.username} (expires ${when(body.expires_at)}).` };
+      storageSet(sessionStorage, RESET_KEY, entry);
+      this._showCreated(entry, "reset");
+      this._status(`Password reset created for ${user.username}`, "ok");
+    } catch (error) {
+      this._status(error.message, "error");
+    }
+  }
+
   async _createInvite(data) {
     let invite = null;
     // The key never comes back: it is sealed for the invited person's vault alone.
     const credentialKind = String(data.get("credential_kind") ?? "");
     const credentialSecret = credentialKind ? String(data.get("credential_secret") ?? "").trim() : "";
+    const accountType = String(data.get("account_type") ?? "");
+    const services = accountType === "tester" ? data.getAll("services").map(String) : [];
     await this._act(async () => {
       invite = await api.createInvite({
         role: data.get("role"),
+        account_type: accountType,
+        services,
         tier: String(data.get("tier") ?? ""),
         days: Number(data.get("days")),
         note: String(data.get("note") ?? "").trim(),
@@ -331,24 +477,18 @@ export class AccountsDrawer {
     });
     if (!invite) return;
     const link = `${location.origin}/login#invite=${invite.code}`;
-    replace(
-      this.nodes.created,
-      h("p.field__hint", { text: "Send this link to the person you invite. It is shown only now." }),
-      invite.credential_hint
-        ? h("p.field__hint", {
-            text: `It also hands over the key ${invite.credential_hint}`
-              + (invite.credential_note ? ` (${invite.credential_note})` : "") + ".",
-          })
-        : null,
-      h(
-        "div.inviteLink",
-        {},
-        h("code.inviteLink__url", { text: link }),
-        h("button.btn.btn--primary.btn--xs", { type: "button", text: "Copy", on: { click: () => copyText(link, "Invite link copied") } }),
-      ),
-    );
-    this.nodes.created.hidden = false;
+    const note = (invite.credential_hint
+      ? `It also hands over the key ${invite.credential_hint}`
+        + (invite.credential_note ? ` (${invite.credential_note})` : "") + ". "
+      : "")
+      + (services.length ? `Tester services: ${services.map((name) => SERVICE_LABELS[name] || name).join(", ")}.` : "");
+    const entry = { link, expires_at: invite.expires_at, note };
+    // Одноразовая ссылка переживает reload вкладки, но не хранится в localStorage.
+    storageSet(sessionStorage, CREATED_KEY, entry);
+    this._showCreated(entry, "invite");
     this.nodes.inviteForm.reset();
+    this._showInviteAccountType();
     this._showInviteKeyField();
+    storageDel(localStorage, DRAFT_KEY);
   }
 }

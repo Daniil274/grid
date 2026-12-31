@@ -29,9 +29,15 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from web_chat.accounts import passwords, tokens
+from web_chat.accounts.services import (
+    TESTER,
+    decode_services,
+    encode_services,
+    parse_services,
+)
 from web_chat.accounts.store import AccountStore, InviteRecord, UserRecord
 from web_chat.identity import ROLES, Role, User
 
@@ -41,6 +47,8 @@ SESSION_MAX_AGE = 90 * 24 * 3600
 SESSION_TOUCH_INTERVAL = 3600
 INVITE_TTL = 7 * 24 * 3600
 MAX_INVITE_TTL = 90 * 24 * 3600
+#: Одноразовое восстановление пароля живёт не дольше 30 дней.
+PASSWORD_RESET_TTL = 30 * 24 * 3600
 #: A key handed over with an invite is sealed under this name and nothing else.
 INVITE_BINDING = "invite"
 #: A key shorter than this says nothing of itself in a hint.
@@ -87,6 +95,10 @@ class Invite:
     credential_kind: str = ""
     #: What may be said about that key: its kind and last characters, never the secret.
     credential_hint: str = ""
+    #: Тип аккаунта приглашённого: "" или "tester".
+    account_type: str = ""
+    #: Служебные назначения, выданные админом (только для tester).
+    services: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -100,6 +112,8 @@ class Invite:
             "used_at": self.used_at,
             "credential_kind": self.credential_kind,
             "credential_hint": self.credential_hint,
+            "account_type": self.account_type,
+            "services": list(self.services),
         }
 
 
@@ -112,6 +126,8 @@ class Account:
     created_at: float
     turns_today: int = 0
     tokens_today: int = 0
+    account_type: str = ""
+    services: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -123,6 +139,24 @@ class Account:
             "created_at": self.created_at,
             "turns_today": self.turns_today,
             "tokens_today": self.tokens_today,
+            "account_type": self.account_type,
+            "services": list(self.services),
+        }
+
+
+@dataclass(frozen=True)
+class PasswordReset:
+    """Выданная админом ссылка/код восстановления; сам код показывается один раз."""
+
+    user_id: str
+    created_at: float
+    expires_at: float
+
+    def to_dict(self) -> dict:
+        return {
+            "user_id": self.user_id,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
         }
 
 
@@ -131,6 +165,27 @@ def check_tier(tier: str) -> str:
     if tier and not TIER.fullmatch(tier):
         raise AccountError("A tier name is lowercase letters, digits, '_' or '-', starting with a letter.")
     return tier
+
+
+def check_account_type(account_type: str) -> str:
+    """Тип аккаунта: "" или "tester". Tester — не роль, а отдельное поле при role=user."""
+    value = (account_type or "").strip().lower()
+    if value in ("", "user"):
+        return ""
+    if value == TESTER:
+        return TESTER
+    raise AccountError(f"Unknown account type {account_type!r}: use tester or leave empty.")
+
+
+def check_services(services: Iterable[str], *, account_type: str) -> tuple[str, ...]:
+    """Служебные назначения: только tester; иначе AccountError."""
+    try:
+        cleaned = parse_services(services)
+    except ValueError as exc:
+        raise AccountError(str(exc)) from None
+    if cleaned and account_type != TESTER:
+        raise AccountError("Service assignments are available only to tester accounts.")
+    return cleaned
 
 
 def check_username(username: str) -> str:
@@ -209,11 +264,18 @@ class Accounts:
         return self._vault
 
     # -- users ---------------------------------------------------------------------
-    def create_user(self, username: str, password: str, role: Role = "user", tier: str = "") -> User:
+    def create_user(self, username: str, password: str, role: Role = "user", tier: str = "",
+                    account_type: str = "", services: Iterable[str] = ()) -> User:
         """Create a user directly: the operator's bootstrap and tests."""
+        if str(role) == "tester":
+            role, account_type = "user", "tester"
+        account_type = check_account_type(account_type)
+        if role == "admin" and account_type:
+            raise AccountError("An admin account cannot be a tester.")
+        services = check_services(services, account_type=account_type)
         password_hash = self._new_password_hash(username, password)
         with self._store.transaction():
-            return self._add_user(username, password_hash, role, tier)
+            return self._add_user(username, password_hash, role, tier, account_type, services)
 
     @staticmethod
     def _new_password_hash(username: str, password: str) -> str:
@@ -222,12 +284,29 @@ class Accounts:
         passwords.check_strength(password, username=check_username(username))
         return passwords.hash_password(password)
 
-    def _add_user(self, username: str, password_hash: str, role: Role, tier: str = "") -> User:
+    def _add_user(self, username: str, password_hash: str, role: Role, tier: str = "",
+                  account_type: str = "", services: Iterable[str] = ()) -> User:
+        if str(role) == "tester":
+            role, account_type = "user", "tester"
         if role not in ROLES:
             raise AccountError(f"Unknown role {role!r}.")
-        user = User(id=uuid.uuid4().hex, username=check_username(username), role=role, tier=check_tier(tier))
+        account_type = check_account_type(account_type)
+        if role == "admin" and account_type:
+            raise AccountError("An admin account cannot be a tester.")
+        services = check_services(services, account_type=account_type)
+        user = User(
+            id=uuid.uuid4().hex,
+            username=check_username(username),
+            role=role,
+            tier=check_tier(tier),
+            account_type=account_type,
+            services=services,
+        )
         try:
-            self._store.add_user(user, password_hash, self._clock())
+            self._store.add_user(
+                user, password_hash, self._clock(),
+                account_type=account_type, services=services,
+            )
         except sqlite3.IntegrityError:
             raise AccountError("That username is taken.") from None
         return user
@@ -248,6 +327,19 @@ class Accounts:
         record = self._store.user_by_id(user_id)
         return record.user.tier if record else ""
 
+    def services_of(self, user_id: str) -> tuple[str, ...]:
+        """Служебные назначения пользователя, прочитанные из БД (только tester)."""
+        record = self._store.user_by_id(user_id)
+        if record is None or not record.user.is_tester:
+            return ()
+        return record.services
+
+    def has_service(self, user_id: str, service: str) -> bool:
+        """Выдано ли пользователю конкретное служебное назначение."""
+        from web_chat.accounts.services import normalize_service
+        name = normalize_service(service)
+        return name is not None and name in self.services_of(user_id)
+
     def has_users(self) -> bool:
         return self._store.count_users() > 0
 
@@ -265,7 +357,11 @@ class Accounts:
         turns = self._store.turns_by_user(day)
         tokens = self._store.tokens_by_user(day)
         return [
-            Account(r.user, r.disabled, r.created_at, turns.get(r.user.id, 0), tokens.get(r.user.id, 0))
+            Account(
+                r.user, r.disabled, r.created_at,
+                turns.get(r.user.id, 0), tokens.get(r.user.id, 0),
+                r.account_type, r.services,
+            )
             for r in self._store.users()
         ]
 
@@ -324,6 +420,10 @@ class Accounts:
             if record.user.is_admin and not record.disabled:
                 self._keep_an_admin()
             self._store.set_role(user_id, role)
+            if role == "admin":
+                # Админ не может быть tester: тип и назначения снимаются.
+                self._store.set_account_type(user_id, "")
+                self._store.set_services(user_id, ())
             self._store.delete_sessions_of(user_id)
 
     def set_tier(self, user_id: str, tier: str) -> None:
@@ -354,6 +454,8 @@ class Accounts:
         note: str = "",
         credential_kind: str = "",
         credential_secret: str = "",
+        account_type: str = "",
+        services: Iterable[str] = (),
     ) -> tuple[str, Invite]:
         """A new invite: (the code to hand over, the invite as listed).
 
@@ -362,8 +464,14 @@ class Accounts:
         user's vault when they join. The secret is never stored in the clear and
         never read back.
         """
+        if str(role) == "tester":
+            role, account_type = "user", "tester"
         if role not in ROLES:
             raise AccountError(f"Unknown role {role!r}.")
+        account_type = check_account_type(account_type)
+        if role == "admin" and account_type:
+            raise AccountError("An admin account cannot be a tester.")
+        services = check_services(services, account_type=account_type)
         if not 0 < ttl <= MAX_INVITE_TTL:
             raise AccountError(f"An invite lasts between a second and {MAX_INVITE_TTL // 86400} days.")
         credential_kind, credential_secret = _check_invite_credential(credential_kind, credential_secret)
@@ -396,6 +504,8 @@ class Accounts:
             credential_kind=credential_kind,
             credential_hint=hint,
             credential_sealed=sealed,
+            account_type=account_type,
+            services=services,
         )
         code = tokens.new_secret()
         self._store.add_invite(record, tokens.digest(code))
@@ -420,7 +530,10 @@ class Accounts:
             invite = self._store.invite_by_code(tokens.digest(code))
             if invite is None or invite.used_at is not None or invite.expires_at <= self._clock():
                 raise AccountError("This invite is not valid. Ask for a new one.")
-            user = self._add_user(username, password_hash, invite.role, invite.tier)
+            user = self._add_user(
+                username, password_hash, invite.role, invite.tier,
+                invite.account_type, invite.services,
+            )
             if invite.credential_kind:
                 self._hand_over_credential(invite, user)
             if not self._store.mark_invite_used(invite.id, user.id, self._clock()):
@@ -500,6 +613,71 @@ class Accounts:
             self._store.set_password_hash(user.id, new_hash)
             self._store.delete_sessions_of(user.id, except_hash=tokens.digest(token))
 
+    # -- one-time password reset ---------------------------------------------------
+    def request_password_reset(
+        self, actor: User, user_id: str, *, ttl: float = PASSWORD_RESET_TTL
+    ) -> tuple[str, PasswordReset]:
+        """Админ выдаёт одноразовый код/ссылку восстановления (живёт до 30 дней)."""
+        if not actor.is_admin:
+            raise AccountError("Only an admin can issue a password reset.")
+        if not 0 < ttl <= PASSWORD_RESET_TTL:
+            raise AccountError("A password reset lasts between a second and 30 days.")
+        record = self._existing(user_id)
+        now = self._clock()
+        code = tokens.new_secret()
+        reset = PasswordReset(user_id=record.user.id, created_at=now, expires_at=now + ttl)
+        with self._store.transaction():
+            # Прежние неиспользованные ссылки перестают работать.
+            self._store.delete_password_resets_of(user_id, only_unused=True)
+            self._store.add_password_reset(
+                tokens.digest(code), user_id, actor.id, now, now + ttl
+            )
+        return code, reset
+
+    def reset_password(self, code: str, new_password: str) -> User:
+        """Одноразово сменить пароль по коду; все сессии отзываются. Без plaintext."""
+        token_hash = tokens.digest(code)
+        row = self._store.password_reset(token_hash)
+        now = self._clock()
+        if row is None or row.used_at is not None or row.expires_at <= now:
+            raise AccountError("This password reset link is invalid or has expired. Ask an admin for a new one.")
+        record = self._store.user_by_id(row.user_id)
+        if record is None:
+            raise AccountError("This password reset link is invalid or has expired. Ask an admin for a new one.")
+        passwords.check_strength(new_password, username=record.user.username)
+        new_hash = passwords.hash_password(new_password)
+        with self._store.transaction():
+            if not self._store.mark_password_reset_used(token_hash, now):
+                raise AccountError("This password reset link has already been used.")
+            self._store.set_password_hash(record.user.id, new_hash)
+            self._store.delete_sessions_of(record.user.id)
+        return record.user
+
+    def purge_expired_password_resets(self) -> int:
+        return self._store.delete_expired_password_resets(self._clock())
+
+    # -- separate accounting for tester service calls -------------------------------
+    def count_service_usage(self, user_id: str, service: str, *, calls: int = 1,
+                            tokens_in: int = 0, tokens_out: int = 0) -> None:
+        from web_chat.accounts.services import normalize_service
+        name = normalize_service(service)
+        if name is None:
+            raise AccountError(f"Unknown service {service!r}.")
+        self._store.add_service_usage(
+            user_id, self._today(), name,
+            calls=max(0, int(calls)), tokens_in=max(0, int(tokens_in)), tokens_out=max(0, int(tokens_out)),
+        )
+
+    def service_usage(self, user_id: str) -> dict[str, dict[str, int]]:
+        """Отдельный учёт служебных вызовов tester по назначениям (всего)."""
+        totals: dict[str, dict[str, int]] = {}
+        for row in self._store.service_usage(user_id):
+            item = totals.setdefault(row["service"], {"calls": 0, "tokens_in": 0, "tokens_out": 0})
+            item["calls"] += int(row["calls"])
+            item["tokens_in"] += int(row["tokens_in"])
+            item["tokens_out"] += int(row["tokens_out"])
+        return totals
+
     def purge_expired_sessions(self) -> int:
         return self._store.delete_expired_sessions(self._clock())
 
@@ -516,4 +694,6 @@ def _invite(record: InviteRecord) -> Invite:
         used_at=record.used_at,
         credential_kind=record.credential_kind,
         credential_hint=record.credential_hint,
+        account_type=record.account_type,
+        services=record.services,
     )

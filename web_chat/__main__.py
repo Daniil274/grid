@@ -389,6 +389,30 @@ def single_user_options(deployment, args: argparse.Namespace) -> dict:
     }
 
 
+def user_entitlement(plans, accounts, user_id: str):
+    """Entitlement of *user_id*, read from the account at every use.
+
+    The closure is handed to the user's space, so a role, tier, account type or
+    service assignment changed in the accounts database applies on the next
+    lookup without rebuilding the space. A missing account stays a plain
+    non-admin with no service assignments.
+    """
+
+    def current():
+        user = accounts.user(user_id)
+        if user is None:
+            return plans.resolve(admin=False)
+        return plans.resolve(
+            admin=bool(user.is_admin),
+            tier=getattr(user, "tier", "") or "",
+            role=getattr(user, "role", "") or "",
+            account_type=getattr(user, "account_type", "") or "",
+            services=getattr(user, "services", ()) or (),
+        )
+
+    return current
+
+
 def multi_user_options(deployment, args: argparse.Namespace) -> dict:
     from web_chat.accounts.http import SessionAuth
     from web_chat.space import SpaceLayout, UserSpace
@@ -429,18 +453,16 @@ def multi_user_options(deployment, args: argparse.Namespace) -> dict:
         print("GRID_SECRETS_KEY is not set: users cannot store their own keys. Make one: python -m web_chat.vault new-key")
     accounts = Accounts(store, vault=vault)
     usage = UsageStore(data_dir / "usage.db")
+    # SpaceMeter records tester service calls (embeddings, policy decisions) into
+    # the accounts database as well, keyed by the service each call used.
+    usage.accounts = accounts
     usage.import_legacy(accounts.usage_history())
     users_dir = data_dir / "users"
     activity = SystemActivity(data_dir / "systems" / "activity.json")
 
     def entitlement_of(user_id: str):
         """What the user's plan allows, read from their account at every use."""
-
-        def current():
-            user = accounts.user(user_id)
-            return deployment.plans.resolve(admin=bool(user and user.is_admin), tier=user.tier if user else "")
-
-        return current
+        return user_entitlement(deployment.plans, accounts, user_id)
 
     def build(user_id: str) -> UserSpace:
         if not USER_ID.fullmatch(user_id):

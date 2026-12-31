@@ -17,9 +17,26 @@ import fnmatch
 import logging
 import os
 from dataclasses import dataclass
-from typing import Callable, Mapping, Optional, Protocol
+from typing import Callable, Iterable, Mapping, Optional, Protocol
 
-from core.credentials import PROVIDER_PRESETS, Credential, CredentialError, EnvCredentials, preset_for
+from core.credentials import (
+    PROVIDER_PRESETS,
+    Credential,
+    CredentialError,
+    EnvCredentials,
+    OperatorCredentials,
+    allowed_custom_providers,
+    credential_kind_for,
+    preset_for,
+)
+from web_chat.accounts.services import (
+    SERVICE_EMBEDDINGS,
+    SERVICE_POLICY_DECISIONS,
+    SERVICE_STT,
+    SERVICE_TTS,
+    normalize_service,
+    normalize_services,
+)
 from schemas.schemas import GridConfig, UserLimitsPolicy
 
 logger = logging.getLogger(__name__)
@@ -60,13 +77,40 @@ class Entitlement:
     own_credentials: frozenset[str]
     models: tuple[str, ...]
     limits: UserLimitsPolicy
+    #: Служебные назначения tester (пусто для всех остальных).
+    services: frozenset[str] = frozenset()
+    #: Тип аккаунта: "" или "tester".
+    account_type: str = ""
+
+    @property
+    def is_tester(self) -> bool:
+        return self.account_type == "tester"
+
+    def has_service(self, service: str) -> bool:
+        name = normalize_service(service)
+        return name is not None and name in self.services
 
     def permits_model(self, key: str, name: str) -> bool:
         return any(fnmatch.fnmatchcase(candidate, pattern) for pattern in self.models for candidate in (key, name))
 
+    def allows_own(self, kind: Optional[str], *, custom: bool = False) -> bool:
+        """Whether this plan lets the user bring a key of *kind*.
+
+        Presets are named explicitly in the plan. An unrestricted plan (the
+        admin's, or the implicit one on a server without tiers) also accepts
+        the custom endpoints configured by the operator; a restricted tier
+        opts in by listing the custom provider id in ``own_credentials``.
+        """
+        if not kind:
+            return False
+        if kind in self.own_credentials or "*" in self.own_credentials:
+            return True
+        return bool(custom and self.own_credentials == ALL_OWN_CREDENTIALS)
+
     def signature(self) -> str:
         """Changes when the models the user may use change."""
-        return f"{self.tier}|{'|'.join(self.models)}"
+        services = ",".join(sorted(self.services))
+        return f"{self.tier}|{'|'.join(self.models)}|{self.account_type}|{services}"
 
 
 class Plans:
@@ -86,7 +130,58 @@ class Plans:
     def pool(self, name: str) -> Mapping[str, str]:
         return self._config().pools.get(name, {})
 
-    def resolve(self, *, admin: bool, tier: str = "") -> Entitlement:
+    def config(self):
+        """Конфиг оператора: из него берутся ресурсы для служебных назначений tester."""
+        return self._config()
+
+    def service_providers(self, service: str) -> frozenset[str]:
+        """Провайдеры оператора, которые обслуживают конкретное служебное назначение."""
+        name = normalize_service(service)
+        config = self._config()
+        providers: set[str] = set()
+
+        def add_provider(key: object) -> None:
+            key = str(key or "").strip()
+            if not key:
+                return
+            models = getattr(config, "models", None) or {}
+            model = models.get(key) if hasattr(models, "get") else None
+            provider = getattr(model, "provider", "") if model is not None else ""
+            if provider:
+                providers.add(str(provider))
+
+        if name == SERVICE_EMBEDDINGS:
+            memory = getattr(config, "memory", None)
+            embeddings = getattr(memory, "embeddings", None)
+            provider = getattr(embeddings, "provider", "")
+            if provider:
+                providers.add(str(provider))
+        elif name == SERVICE_POLICY_DECISIONS:
+            settings = getattr(config, "settings", None)
+            policy = getattr(settings, "action_policy", None)
+            validator = getattr(policy, "validator", None)
+            routes = getattr(validator, "routes", None)
+            if routes:
+                for key in routes:
+                    add_provider(key)
+            else:
+                add_provider(getattr(validator, "model", ""))
+                for key in getattr(validator, "fallback_models", ()) or ():
+                    add_provider(key)
+        elif name in (SERVICE_STT, SERVICE_TTS):
+            voice = getattr(config, "voice", None)
+            section = getattr(voice, "stt" if name == SERVICE_STT else "tts", None)
+            provider = section.get("provider") if isinstance(section, Mapping) else getattr(section, "provider", None)
+            if provider:
+                providers.add(str(provider))
+        return frozenset(providers)
+
+    def resolve(
+        self, *, admin: bool, tier: str = "", role: str = "",
+        account_type: str = "", services: Iterable[str] = (),
+    ) -> Entitlement:
+        is_tester = (not admin) and (account_type == "tester" or role == "tester")
+        granted = frozenset(normalize_services(services)) if is_tester else frozenset()
         config = self._config()
         if not config.tiers:
             # An admin (and the one local user) may spend the operator's keys and
@@ -95,7 +190,10 @@ class Plans:
             # ~/.grid/.env stay the admin's alone, while a key the user stored -
             # their own, or one an invite gave them - still works.
             pool = DEFAULT_POOL if admin else None
-            return Entitlement(IMPLICIT_TIER, "", pool, ALL_OWN_CREDENTIALS, ("*",), config.user_limits)
+            return Entitlement(
+                IMPLICIT_TIER, "", pool, ALL_OWN_CREDENTIALS, ("*",), config.user_limits,
+                granted, "tester" if is_tester else "",
+            )
         if admin:
             name = ADMIN_TIER
             policy = config.tiers.get(ADMIN_TIER)
@@ -112,10 +210,14 @@ class Plans:
         return Entitlement(
             name,
             policy.label or name,
-            policy.pool,
+            # Tester never gets the operator's pool for agent calls: only the
+            # granted service assignments below may spend operator resources.
+            None if is_tester else policy.pool,
             frozenset(policy.own_credentials),
             tuple(policy.models),
             policy.limits if policy.limits is not None else config.user_limits,
+            granted,
+            "tester" if is_tester else "",
         )
 
 
@@ -158,18 +260,57 @@ class UserCredentials:
         #: user's to spend, so the Claude provider is refused outright.
         self._local_cli_login = local_cli_login
 
+    # -- tester service assignments ------------------------------------------------
+    @property
+    def is_tester(self) -> bool:
+        return self._entitlement().is_tester
+
+    def service_available(self, service: str) -> bool:
+        """Есть ли у tester это служебное назначение (и настроен ли провайдер)."""
+        entitlement = self._entitlement()
+        name = normalize_service(service)
+        if name is None or not entitlement.has_service(name):
+            return False
+        return bool(self._plans.service_providers(name))
+
+    def service_source(self, service: str) -> Optional["ServiceCredentials"]:
+        """Источник ключей оператора только для одного назначения tester; иначе None."""
+        entitlement = self._entitlement()
+        name = normalize_service(service)
+        if name is None or not entitlement.has_service(name):
+            return None
+        providers = self._plans.service_providers(name)
+        if not providers:
+            return None
+        return ServiceCredentials(
+            name,
+            self._plans.config(),
+            providers,
+            self._environ,
+            user_id=self._user_id,
+        )
+
+    def service_denied(self, service: str) -> "UnavailableServiceCredentials":
+        """Источник-отказ для tester без назначения: агент не получает ключ оператора."""
+        name = normalize_service(service) or str(service)
+        return UnavailableServiceCredentials(name, self._plans.config(), self._environ)
+
     # -- own ---------------------------------------------------------------------
+    def _plan_config(self):
+        try:
+            return self._plans.config() if self._plans is not None else None
+        except Exception:  # noqa: BLE001 - no plans context: presets only
+            return None
+
     def _own_kind(self, provider: object, entitlement: Entitlement) -> Optional[str]:
         """The kind of own credential that would serve *provider*, if the plan allows one."""
         if self._own is None or _is_operator_only(provider):
             return None
         if _is_claude(provider):
             return None  # the CLI holds the Claude login; there is nothing for a user to store
-        if getattr(provider, "auth", "api_key") == "chatgpt":
-            kind = CHATGPT
-        else:
-            kind = preset_for(getattr(provider, "base_url", ""))
-        if kind is not None and kind in entitlement.own_credentials and self._own.has(self._user_id, kind):
+        kind = credential_kind_for(provider, self._plan_config())
+        custom = kind is not None and kind not in ALL_OWN_CREDENTIALS
+        if entitlement.allows_own(kind, custom=custom) and self._own.has(self._user_id, kind):
             return kind
         return None
 
@@ -215,7 +356,7 @@ class UserCredentials:
                 "'claude auth login' (a Claude subscription, not an API key)."
             )
         is_plan = getattr(provider, "auth", "api_key") == "chatgpt"
-        kind = CHATGPT if is_plan else preset_for(getattr(provider, "base_url", ""))
+        kind = CHATGPT if is_plan else credential_kind_for(provider, self._plan_config())
         status = getattr(self._own, "status", None)
         if kind is not None and callable(status) and status(self._user_id, kind) not in (None, "ok"):
             label = "ChatGPT sign-in" if is_plan else f"{kind} key"
@@ -253,7 +394,13 @@ class UserCredentials:
         """
         if self._own is None:
             return ""
-        return ",".join(sorted(kind for kind in ALL_OWN_CREDENTIALS if self._own.has(self._user_id, kind)))
+        try:
+            config = self._plan_config()
+            custom = set(allowed_custom_providers(getattr(config, "providers", None)))
+        except Exception:  # noqa: BLE001 - no config context: presets only
+            custom = set()
+        kinds = set(ALL_OWN_CREDENTIALS) | custom
+        return ",".join(sorted(kind for kind in kinds if self._own.has(self._user_id, kind)))
 
     def key_labels(self, provider: object) -> list:
         """The pool keys this user would try, in order; one unnamed entry otherwise.
@@ -324,3 +471,129 @@ class UserCredentials:
                 details={"provider": getattr(provider, "name", ""), "tier": entitlement.tier},
             )
         return pooled
+
+
+class ServiceCredentials:
+    """Ресурсы оператора только для одного служебного назначения tester.
+
+    Источник не отдаёт ключи других провайдеров и не делает пользователя
+    оператором: агенты, субагенты и роутер получают обычный UserCredentials,
+    а этот объект передаётся только конкретной службе (embeddings, policy
+    decisions, STT или TTS).
+    """
+
+    operator_scoped = True
+
+    def __init__(
+        self,
+        service: str,
+        config: object,
+        providers: Iterable[str],
+        environ: Optional[Mapping[str, str]] = None,
+        *,
+        user_id: str = "",
+    ) -> None:
+        self.service = normalize_service(service) or service
+        self._user_id = user_id
+        self._providers = frozenset(str(name) for name in providers)
+        self._operator = OperatorCredentials(config, environ)
+        self._signatures: set[tuple[str, str, str]] = set()
+        declared = getattr(getattr(config, "config", None), "providers", None)
+        if declared is None:
+            declared = getattr(config, "providers", None) or {}
+        for name, provider in getattr(declared, "items", lambda: ())():
+            if str(name) in self._providers or str(getattr(provider, "name", "")) in self._providers:
+                self._signatures.add(self._signature(provider))
+
+    @staticmethod
+    def _signature(provider: object) -> tuple[str, str, str]:
+        return (
+            str(getattr(provider, "name", "") or ""),
+            str(getattr(provider, "base_url", "") or "").rstrip("/"),
+            str(getattr(provider, "api_key_env", None) or ""),
+        )
+
+    def allows(self, provider: object) -> bool:
+        name = str(getattr(provider, "name", "") or "")
+        if name in self._providers:
+            return True
+        return bool(self._signatures and self._signature(provider) in self._signatures)
+
+    def declares(self, provider: object) -> bool:
+        return self.allows(provider) and self._operator.declares(provider)
+
+    def available(self, provider: object) -> bool:
+        return self.allows(provider) and self._operator.available(provider)
+
+    def key_labels(self, provider: object) -> list:
+        if not self.allows(provider):
+            return [""]
+        return self._operator.key_labels(provider)
+
+    def problem(self, provider: object) -> str:
+        if not self.allows(provider):
+            return (
+                f"Provider '{getattr(provider, 'name', '')}' is not the operator resource "
+                f"assigned to service '{self.service}'."
+            )
+        if not self._operator.available(provider):
+            return f"The operator resource for service '{self.service}' has no key configured."
+        return ""
+
+    async def credential(self, provider: object) -> Credential:
+        if not self.allows(provider):
+            raise CredentialError(
+                f"Provider '{getattr(provider, 'name', '')}' is not assigned to service '{self.service}'.",
+                details={"provider": getattr(provider, "name", ""), "service": self.service},
+            )
+        found = await self._operator.credential(provider)
+        return Credential(
+            found.secret,
+            f"service:{self.service}",
+            charged=True,
+            subscription=found.subscription,
+            headers=found.headers,
+        )
+
+    async def credential_for(self, provider: object, label: Optional[str] = None) -> Credential:
+        if not self.allows(provider):
+            return await self.credential(provider)
+        found = await self._operator.credential_for(provider, label)
+        return Credential(
+            found.secret,
+            f"service:{self.service}",
+            charged=True,
+            subscription=found.subscription,
+            headers=found.headers,
+        )
+
+
+class UnavailableServiceCredentials:
+    """Отказ для tester без назначения: политика не падает в ключ оператора."""
+
+    operator_scoped = True
+
+    def __init__(self, service: str, config: object, environ: Optional[Mapping[str, str]] = None) -> None:
+        self.service = normalize_service(service) or service
+        self._operator = OperatorCredentials(config, environ)
+
+    def declares(self, provider: object) -> bool:
+        return self._operator.declares(provider)
+
+    def available(self, provider: object) -> bool:
+        return False
+
+    def key_labels(self, provider: object) -> list:
+        return [""]
+
+    def problem(self, provider: object) -> str:
+        return f"Service '{self.service}' is not included in this tester invite."
+
+    async def credential(self, provider: object) -> Credential:
+        raise CredentialError(
+            f"Service '{self.service}' is not included in this tester invite.",
+            details={"service": self.service},
+        )
+
+    async def credential_for(self, provider: object, label: Optional[str] = None) -> Credential:
+        return await self.credential(provider)

@@ -28,6 +28,7 @@ from dataclasses import replace
 from typing import Any
 
 from core.compact import CompactMessage
+from core.credentials import CredentialError
 from core.compact.compact_conversation import _call_llm_for_summary
 from core.interruption import is_legacy_project_context_seed
 from core.memory import (
@@ -76,19 +77,61 @@ class MemoryUpkeep:
         settings = self.config.get_memory_config().embeddings
         if not settings.provider:
             return None
-        key = (settings.provider, settings.model, settings.query_instruction, settings.batch_size)
+        # Tester с назначением embeddings использует ресурс оператора только
+        # для этой службы; агент по-прежнему ходит своим UserCredentials.
+        # Без назначения источник-отказ поднимает ошибку: тихого возврата к
+        # общему ключу оператора или чужим ключам здесь нет.
+        source = None
+        base_access = getattr(getattr(self, "models", None), "access", None)
+        credentials = getattr(base_access, "credentials", None)
+        resolver = getattr(credentials, "service_source", None)
+        is_tester = bool(getattr(credentials, "is_tester", False))
+        if is_tester:
+            source = resolver("embeddings") if callable(resolver) else None
+            if source is None:
+                denied = getattr(credentials, "service_denied", None)
+                source = denied("embeddings") if callable(denied) else None
+        elif callable(resolver):
+            source = resolver("embeddings")
+        key = (
+            settings.provider, settings.model, settings.query_instruction, settings.batch_size,
+            type(source).__name__ if source is not None else "",
+            getattr(source, "service", ""),
+        )
         cached = self.__dict__.get("_memory_embedder")
         if cached is not None and cached[0] == key:
             return cached[1]
         try:
+            if is_tester and source is None:
+                raise CredentialError(
+                    "Embeddings are not included in this tester invite and no service source is available."
+                )
             provider = self.config.get_provider(settings.provider)
-            client = self.models.make_client(
-                api_key=self.models.access.api_key(self.config, settings.provider),
-                base_url=provider.base_url,
-                timeout=provider.timeout,
-                max_retries=provider.max_retries,
-                provider_key=settings.provider,
-            )
+            if source is not None:
+                from core.model_access import ModelAccess
+
+                access = ModelAccess(
+                    source,
+                    on_spend=getattr(base_access, "_on_spend", None),
+                    prices=getattr(base_access, "_prices", None),
+                    unknown_price=getattr(base_access, "_unknown_price", None),
+                )
+                client = access.client(
+                    self.config,
+                    api_key=access.api_key(self.config, settings.provider),
+                    base_url=provider.base_url,
+                    timeout=provider.timeout,
+                    max_retries=provider.max_retries,
+                    provider_key=settings.provider,
+                )
+            else:
+                client = self.models.make_client(
+                    api_key=self.models.access.api_key(self.config, settings.provider),
+                    base_url=provider.base_url,
+                    timeout=provider.timeout,
+                    max_retries=provider.max_retries,
+                    provider_key=settings.provider,
+                )
             instruction = (DEFAULT_QUERY_INSTRUCTION if settings.query_instruction is None
                            else settings.query_instruction)
             embedder = Embedder(client, settings.model, query_instruction=instruction,

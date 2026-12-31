@@ -352,6 +352,22 @@
                   <option value="admin">admin</option>
                 </select>
               </label>
+              <label class="field">
+                <span class="field__label">Account type</span>
+                <select class="control" name="account_type">
+                  <option value="" selected>user</option>
+                  <option value="tester">tester</option>
+                </select>
+              </label>
+              <fieldset class="field" id="admin-invite-services-field" hidden>
+                <legend class="field__label">Tester service assignments (operator resources)</legend>
+                <input type="hidden" name="services_present" value="1">
+                <label><input type="checkbox" name="services" value="embeddings"> Embeddings</label>
+                <label><input type="checkbox" name="services" value="policy_decisions"> Policy decisions</label>
+                <label><input type="checkbox" name="services" value="stt"> Speech to text (STT)</label>
+                <label><input type="checkbox" name="services" value="tts"> Text to speech (TTS)</label>
+                <span class="field__hint">Only embeddings, policy decisions, STT and TTS on operator resources; no other keys and no router.</span>
+              </fieldset>
               <label class="field" hidden>
                 <span class="field__label">Plan</span>
                 <select class="control" name="tier"></select>

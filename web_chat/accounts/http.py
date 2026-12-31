@@ -45,6 +45,7 @@ from web_chat.accounts.service import (
     SignInFailed,
     provider_kinds,
 )
+from web_chat.accounts.services import all_services
 from web_chat.identity import Role, User, admins_only
 from web_chat.security import OriginGuard, refusal
 
@@ -77,8 +78,17 @@ class UserUpdate(BaseModel):
     tier: Optional[str] = Field(default=None, max_length=32)
 
 
+class PasswordResetBody(BaseModel):
+    code: str = Field(min_length=1, max_length=256)
+    password: str = Field(max_length=MAX_LENGTH)
+
+
 class InviteRequest(BaseModel):
-    role: Literal["admin", "user"] = "user"
+    role: Literal["admin", "user", "tester"] = "user"
+    #: Тип аккаунта: "tester" (не админ, role остаётся user) или "".
+    account_type: Literal["", "tester"] = ""
+    #: Служебные назначения tester: embeddings, policy_decisions, stt, tts.
+    services: list[str] = Field(default_factory=list, max_length=4)
     tier: str = Field(default="", max_length=32)
     days: float = Field(default=7, gt=0, le=90)
     note: str = Field(default="", max_length=200)
@@ -89,7 +99,16 @@ class InviteRequest(BaseModel):
 
 
 def user_payload(user: User) -> dict[str, Any]:
-    return {"id": user.id, "username": user.username, "role": user.role, "tier": user.tier}
+    return {
+        "id": user.id,
+        "username": user.username,
+        "role": user.role,
+        "tier": user.tier,
+        "account_type": user.account_type,
+        "is_tester": user.is_tester,
+        "is_admin": user.is_admin,
+        "services": list(user.services),
+    }
 
 
 def usage_payload(accounts: Accounts, user: User) -> dict[str, Any]:
@@ -97,6 +116,7 @@ def usage_payload(accounts: Accounts, user: User) -> dict[str, Any]:
     return {
         "today": accounts.usage_today(user.id),
         "total": accounts.usage_totals(user.id),
+        "services": accounts.service_usage(user.id),
     }
 
 
@@ -174,6 +194,7 @@ class SessionAuth:
     def maintain(self) -> None:
         """Periodic upkeep: expired sessions and stale failure counts go."""
         self.accounts.purge_expired_sessions()
+        self.accounts.purge_expired_password_resets()
         self._per_account.prune()
         self._per_address.prune()
 
@@ -294,6 +315,22 @@ class SessionAuth:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
             return JSONResponse({"ok": True})
 
+        @public.post("/reset-password")
+        async def reset_password(body: PasswordResetBody, request: Request) -> JSONResponse:
+            """Одноразовая смена пароля по коду/ссылке; все сессии отзываются."""
+            address = request.client.host if request.client else "unknown"
+            keys = (f"{address}|reset|{body.code[:16]}", address)
+            self._refuse_when_limited(keys)
+            try:
+                await asyncio.to_thread(self.accounts.reset_password, body.code, body.password)
+            except (AccountError, WeakPassword) as exc:
+                self._failed(keys)
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+            self._per_account.forget(keys[0])
+            response = JSONResponse({"ok": True})
+            self._clear_cookie(response)
+            return response
+
         @admins.get("/users")
         async def list_users() -> JSONResponse:
             return JSONResponse([account.to_dict() for account in self.accounts.accounts()])
@@ -317,6 +354,11 @@ class SessionAuth:
             """The plans an admin may put a user or an invite on; empty when the config defines none."""
             return JSONResponse({"tiers": self.tier_names()})
 
+        @admins.get("/services")
+        async def list_services() -> JSONResponse:
+            """Четыре служебных назначения tester для формы инвайта."""
+            return JSONResponse({"services": all_services()})
+
         @admins.get("/invites")
         async def list_invites() -> JSONResponse:
             return JSONResponse([invite.to_dict() for invite in self.accounts.invites()])
@@ -328,7 +370,8 @@ class SessionAuth:
 
         @admins.post("/invites")
         async def create_invite(body: InviteRequest, actor: User = Depends(admin)) -> JSONResponse:
-            role: Role = body.role
+            role: Role = "user" if body.role == "tester" else body.role
+            account_type = "tester" if body.role == "tester" else body.account_type
             note = ""
             try:
                 self._check_tier(body.tier)
@@ -336,6 +379,8 @@ class SessionAuth:
                 code, invite = self.accounts.create_invite(
                     actor,
                     role=role,
+                    account_type=account_type,
+                    services=body.services,
                     tier=body.tier,
                     ttl=body.days * 86400,
                     note=body.note,
@@ -354,6 +399,20 @@ class SessionAuth:
             if not self.accounts.revoke_invite(invite_id):
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No unused invite by that id")
             return JSONResponse({"ok": True})
+
+        @admins.post("/users/{user_id}/password-reset")
+        async def create_password_reset(user_id: str, actor: User = Depends(admin)) -> JSONResponse:
+            """Одноразовая ссылка/код восстановления на 30 дней; код показывается один раз."""
+            try:
+                code, reset = await asyncio.to_thread(
+                    self.accounts.request_password_reset, actor, user_id
+                )
+            except AccountError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+            return JSONResponse(
+                {**reset.to_dict(), "code": code, "link": f"/login#reset={code}"},
+                status_code=status.HTTP_201_CREATED,
+            )
 
         for router in (public, signed_in, admins):
             app.include_router(router)

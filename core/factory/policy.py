@@ -67,13 +67,30 @@ class PolicyWiring:
                 policy = base.with_system(system)
             except ValueError as exc:
                 raise ConfigError(f"settings.action_policy.system: {exc}") from exc
+            # Tester получает модель решений политики только при назначении
+            # policy_decisions в инвайте и только на ресурсе оператора; без
+            # назначения источник отказывает, а не падает в общий ключ.
+            credentials = OperatorCredentials(candidate)
+            access = getattr(self, "model_access", None)
+            user_credentials = getattr(access, "credentials", None)
+            if getattr(user_credentials, "is_tester", False):
+                source = user_credentials.service_source("policy_decisions")
+                if source is None:
+                    denied = getattr(user_credentials, "service_denied", None)
+                    if not callable(denied):
+                        raise ConfigError(
+                            "Action policy for a tester needs a service source; "
+                            "policy_decisions is not assigned and no refusal source is available."
+                        )
+                    source = denied("policy_decisions")
+                credentials = source
             gate = ActionGate(
                 policy,
                 validator=ActionValidator.from_config(
                     candidate,
                     policy=policy,
                     # The operator's key, read per request: never a user's.
-                    credentials=OperatorCredentials(candidate),
+                    credentials=credentials,
                 ),
             )
             logger.info(

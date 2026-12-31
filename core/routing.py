@@ -107,6 +107,29 @@ class Router:
         return _parse_choice(response.choices[0].message.content or "")
 
 
+class LocalRouter:
+    """Выбирает кандидата по умолчанию, не делая запроса к модели.
+
+    Нужен для пользователя или тестировщика, у которого нет подходящего
+    ключа для модели роутера: маршрут остаётся локальным и не тратит ключ
+    оператора.
+    """
+
+    model_name = ""
+
+    async def choose(
+        self,
+        task: str,
+        candidates: Dict[str, str],
+        *,
+        default: Optional[str] = None,
+        previous: Optional[str] = None,
+    ) -> str:
+        if not candidates:
+            raise ValueError("No candidates to route between")
+        return default if default in candidates else next(iter(candidates))
+
+
 class DecisionsRouter(Router):
     """Router backed by a decisions model such as typesafe/jev-1.13.
 
@@ -218,17 +241,55 @@ class AutoRouter:
         *,
         working_directory: Optional[str] = None,
         workspace_binding: Optional[str] = None,
+        credentials: Optional[object] = None,
     ) -> Optional["AutoRouter"]:
-        """Build a router from ``routing:`` in *root_config*, or None when routing is off."""
+        """Build a router from ``routing:`` in *root_config*, or None when routing is off.
+
+        Без *credentials* роутер, как и раньше, тратит ключ оператора из его
+        конфига (админ и CLI). Если передан источник пользователя, роутер
+        использует только его ключ и совместимую модель; когда ключа для
+        модели роутера нет, выбирает кандидата локально без запроса.
+        Служебные назначения tester (embeddings, policy decisions, STT/TTS)
+        сюда не передаются и роутер ими не пользуется.
+        """
         model_key = root_config.config.routing.model
         if not model_key:
             return None
-        # The router is the server's own call: it spends the operator's key for
-        # the provider its config names, never a user's (core.credentials).
-        credentials = OperatorCredentials(root_config)
-        if root_config.config.routing.api == "decisions":
+        operator_path = credentials is None
+        if credentials is None:
+            # The router is the server's own call: it spends the operator's key
+            # for the provider its config names, never a user's (core.credentials).
+            credentials = OperatorCredentials(root_config)
+        try:
             model = root_config.get_model(model_key)
             provider = root_config.get_provider(model.provider)
+        except Exception as exc:  # noqa: BLE001
+            if operator_path:
+                raise
+            logger.warning("Routing model '%s' unavailable for this user, choosing locally: %s", model_key, exc)
+            return cls(
+                root_config,
+                LocalRouter(),
+                working_directory=working_directory,
+                workspace_binding=workspace_binding,
+            )
+        if not operator_path:
+            available = getattr(credentials, "available", None)
+            try:
+                usable = bool(callable(available) and available(provider))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Routing key check failed, choosing locally: %s", exc)
+                usable = False
+            if not usable:
+                # Ключа пользователя для модели роутера нет: локальный выбор
+                # без запроса, ключ оператора не расходуется.
+                return cls(
+                    root_config,
+                    LocalRouter(),
+                    working_directory=working_directory,
+                    workspace_binding=workspace_binding,
+                )
+        if root_config.config.routing.api == "decisions":
             base_url = provider.base_url.rstrip("/").removesuffix("/v1")
             http = httpx.AsyncClient(
                 timeout=float(provider.timeout),

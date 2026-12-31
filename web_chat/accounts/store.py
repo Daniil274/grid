@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from web_chat.identity import Role, User
+from web_chat.accounts.services import decode_services, encode_services
 
 MIGRATIONS: tuple[str, ...] = (
     # 1: users, sessions, invites.
@@ -102,6 +103,33 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE users ADD COLUMN early_notice_seen_at REAL;
     """,
+    # 8: tester как отдельное поле (role остаётся user), выбранные админом
+    # служебные назначения, одноразовые сбросы пароля и отдельный учёт служб.
+    # check-ограничения ролей не трогаем: tester не роль, а тип аккаунта.
+    """
+    ALTER TABLE users ADD COLUMN account_type TEXT NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN service_grants TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invites ADD COLUMN account_type TEXT NOT NULL DEFAULT '';
+    ALTER TABLE invites ADD COLUMN service_grants TEXT NOT NULL DEFAULT '';
+    CREATE TABLE password_resets (
+        token_hash TEXT PRIMARY KEY,
+        user_id    TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        created_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        used_at    REAL
+    );
+    CREATE INDEX password_resets_by_user ON password_resets (user_id);
+    CREATE TABLE service_usage (
+        user_id    TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        day        TEXT NOT NULL,
+        service    TEXT NOT NULL,
+        calls      INTEGER NOT NULL DEFAULT 0,
+        tokens_in  INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, day, service)
+    );
+    """,
 )
 
 
@@ -113,6 +141,9 @@ class UserRecord:
     password_hash: str
     disabled: bool
     created_at: float
+    #: Тип аккаунта: "" или "tester" (при role = "user").
+    account_type: str = ""
+    services: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,6 +171,20 @@ class InviteRecord:
     credential_hint: str = ""
     #: The sealed key, until the invite is spent; never leaves the service.
     credential_sealed: Optional[bytes] = None
+    #: Тип аккаунта приглашённого: "" или "tester".
+    account_type: str = ""
+    #: Выбранные админом служебные назначения (только для tester).
+    services: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PasswordResetRecord:
+    token_hash: str
+    user_id: str
+    created_by: Optional[str]
+    created_at: float
+    expires_at: float
+    used_at: Optional[float]
 
 
 @dataclass(frozen=True)
@@ -213,11 +258,14 @@ class AccountStore:
             return self._db.execute(sql, args).rowcount
 
     # -- users -------------------------------------------------------------------
-    def add_user(self, user: User, password_hash: str, created_at: float) -> None:
+    def add_user(self, user: User, password_hash: str, created_at: float, *,
+                 account_type: str = "", services: tuple[str, ...] = ()) -> None:
         """Insert a user; raises sqlite3.IntegrityError when the name is taken."""
         self._write(
-            "INSERT INTO users (id, username, password_hash, role, tier, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, role, tier, created_at, "
+            "account_type, service_grants) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             user.id, user.username, password_hash, user.role, user.tier, created_at,
+            account_type, encode_services(services),
         )
 
     def user_by_id(self, user_id: str) -> Optional[UserRecord]:
@@ -246,6 +294,14 @@ class AccountStore:
 
     def set_tier(self, user_id: str, tier: str) -> bool:
         return self._write("UPDATE users SET tier = ? WHERE id = ?", tier, user_id) == 1
+
+    def set_account_type(self, user_id: str, account_type: str) -> bool:
+        return self._write("UPDATE users SET account_type = ? WHERE id = ?", account_type, user_id) == 1
+
+    def set_services(self, user_id: str, services: tuple[str, ...]) -> bool:
+        return self._write(
+            "UPDATE users SET service_grants = ? WHERE id = ?", encode_services(services), user_id
+        ) == 1
 
     # -- the one-time early-version notice ---------------------------------------
     def early_notice_seen(self, user_id: str) -> bool:
@@ -314,6 +370,65 @@ class AccountStore:
 
     def delete_expired_sessions(self, now: float) -> int:
         return self._write("DELETE FROM sessions WHERE expires_at <= ?", now)
+
+    # -- password resets ---------------------------------------------------------
+    def add_password_reset(self, token_hash: str, user_id: str, created_by: Optional[str],
+                           now: float, expires_at: float) -> None:
+        """Записать одноразовый сброс; хранится только хеш кода."""
+        self._write(
+            "INSERT INTO password_resets (token_hash, user_id, created_by, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            token_hash, user_id, created_by, now, expires_at,
+        )
+
+    def password_reset(self, token_hash: str) -> Optional[PasswordResetRecord]:
+        row = self._one("SELECT * FROM password_resets WHERE token_hash = ?", token_hash)
+        if row is None:
+            return None
+        return PasswordResetRecord(
+            row["token_hash"], row["user_id"], row["created_by"],
+            row["created_at"], row["expires_at"], row["used_at"],
+        )
+
+    def mark_password_reset_used(self, token_hash: str, now: float) -> bool:
+        """Погасить сброс; False, если он уже использован или истёк."""
+        return self._write(
+            "UPDATE password_resets SET used_at = ? "
+            "WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+            now, token_hash, now,
+        ) == 1
+
+    def delete_password_resets_of(self, user_id: str, *, only_unused: bool = True) -> int:
+        if only_unused:
+            return self._write(
+                "DELETE FROM password_resets WHERE user_id = ? AND used_at IS NULL", user_id
+            )
+        return self._write("DELETE FROM password_resets WHERE user_id = ?", user_id)
+
+    def delete_expired_password_resets(self, now: float) -> int:
+        return self._write(
+            "DELETE FROM password_resets WHERE expires_at <= ? OR used_at IS NOT NULL", now
+        )
+
+    # -- service usage (отдельный учёт служебных вызовов tester) ------------------
+    def add_service_usage(self, user_id: str, day: str, service: str, *,
+                          calls: int = 1, tokens_in: int = 0, tokens_out: int = 0) -> None:
+        self._write(
+            "INSERT INTO service_usage (user_id, day, service, calls, tokens_in, tokens_out) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (user_id, day, service) DO UPDATE SET "
+            "calls = calls + excluded.calls, tokens_in = tokens_in + excluded.tokens_in, "
+            "tokens_out = tokens_out + excluded.tokens_out",
+            user_id, day, service, calls, tokens_in, tokens_out,
+        )
+
+    def service_usage(self, user_id: str) -> list[dict]:
+        rows = self._all(
+            "SELECT day, service, calls, tokens_in, tokens_out FROM service_usage "
+            "WHERE user_id = ? ORDER BY day, service",
+            user_id,
+        )
+        return [dict(row) for row in rows]
 
     # -- usage -------------------------------------------------------------------
     def usage_history(self) -> list[dict]:
@@ -387,11 +502,11 @@ class AccountStore:
     def add_invite(self, invite: InviteRecord, code_hash: str) -> None:
         self._write(
             "INSERT INTO invites (id, code_hash, role, tier, note, created_by, created_at, expires_at, "
-            "credential_kind, credential_hint, credential_sealed) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "credential_kind, credential_hint, credential_sealed, account_type, service_grants) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             invite.id, code_hash, invite.role, invite.tier, invite.note, invite.created_by,
             invite.created_at, invite.expires_at, invite.credential_kind, invite.credential_hint,
-            invite.credential_sealed,
+            invite.credential_sealed, invite.account_type, encode_services(invite.services),
         )
 
     def invite_by_code(self, code_hash: str) -> Optional[InviteRecord]:
@@ -415,11 +530,15 @@ class AccountStore:
 def _user(row: Optional[sqlite3.Row]) -> Optional[UserRecord]:
     if row is None:
         return None
+    services = decode_services(row["service_grants"])
     return UserRecord(
-        user=User(id=row["id"], username=row["username"], role=row["role"], tier=row["tier"]),
+        user=User(id=row["id"], username=row["username"], role=row["role"], tier=row["tier"],
+                  account_type=row["account_type"], services=services),
         password_hash=row["password_hash"],
         disabled=bool(row["disabled"]),
         created_at=row["created_at"],
+        account_type=row["account_type"],
+        services=services,
     )
 
 
@@ -448,4 +567,6 @@ def _invite(row: Optional[sqlite3.Row]) -> Optional[InviteRecord]:
         credential_kind=row["credential_kind"],
         credential_hint=row["credential_hint"],
         credential_sealed=bytes(row["credential_sealed"]) if row["credential_sealed"] is not None else None,
+        account_type=row["account_type"],
+        services=decode_services(row["service_grants"]),
     )

@@ -113,6 +113,18 @@ def _key_for(config_path: Path) -> str:
     return config_path.parent.name or stem or "system"
 
 
+class _NoCredentials:
+    """Пустой источник ключей: запрещает авто-роутеру тратить ключ оператора."""
+
+    operator_scoped = True
+
+    def available(self, provider: Any) -> bool:
+        return False
+
+    def problem(self, provider: Any) -> str:
+        return "No credentials are available for this user."
+
+
 class SystemRegistry:
     """Resolves a turn to a system and an agent, and owns a factory per system."""
 
@@ -150,6 +162,7 @@ class SystemRegistry:
         self._customize = customize
         self._confined = confined
         self._credentials = credentials
+        self._admin = admin
         # The configs customized so far, by system key.
         self._customized: Dict[str, Config] = {}
         self._catalog = catalog
@@ -168,11 +181,11 @@ class SystemRegistry:
             catalog or base_config,
             working_directory=working_directory,
             workspace_binding=self._workspace_binding,
+            credentials=self._router_credentials(),
         )
         self._factories: Dict[str, Any] = {}
         self._issues: Dict[str, Tuple[float, List[ToolIssue]]] = {}
         self._base_key = _key_for(base_config.config_path)
-        self._admin = admin
         self._extras_source = extras
         self._extras: Dict[str, ExtraSystem] = {}
         self._extra_configs: Dict[str, Config] = {}
@@ -396,6 +409,21 @@ class SystemRegistry:
             if callable(bind):
                 bind(self._system_access, system_key)
         return self._factories[system_key]
+
+    def _router_credentials(self) -> Any:
+        """Источник ключей для авторовутера: у не-админа без ключей — пустой.
+
+        Возврат None включает админский путь с OperatorCredentials. Для
+        обычного пользователя без собственного источника ключей нужен явный
+        отказ, чтобы роутер выбрал кандидата локально (LocalRouter), а не
+        потратил ключ оператора.
+        """
+        credentials = self._credentials() if self._credentials is not None else None
+        if credentials is not None:
+            return credentials
+        if self._admin:
+            return None
+        return _NoCredentials()
 
     def agents(self, system_key: str) -> Dict[str, Any]:
         """Every agent of a system, routable or not, keyed by agent key."""

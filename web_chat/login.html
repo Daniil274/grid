@@ -56,9 +56,24 @@
       <button class="btn btn--primary authForm__submit" type="submit">Create account</button>
     </form>
 
+    <form class="authForm" id="reset-password" novalidate hidden>
+      <label class="authField">
+        <span>New password</span>
+        <input name="password" type="password" autocomplete="new-password" required minlength="10" maxlength="256">
+        <small>At least 10 characters. The link works once and expires in 30 days.</small>
+      </label>
+      <label class="authField">
+        <span>Repeat the new password</span>
+        <input name="repeat" type="password" autocomplete="new-password" required maxlength="256">
+      </label>
+      <p class="authError" role="alert" hidden></p>
+      <button class="btn btn--primary authForm__submit" type="submit">Set new password</button>
+    </form>
+
     <footer class="authCard__foot">
       <span id="foot-sign-in">No account? Ask an admin of this server for an invite link.</span>
       <span id="foot-sign-up" hidden>Already have an account? <a href="/login">Sign in</a></span>
+      <span id="foot-reset" hidden>Every session is signed out after a reset. <a href="/login">Sign in</a></span>
     </footer>
   </main>
 
