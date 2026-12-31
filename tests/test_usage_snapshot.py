@@ -24,6 +24,7 @@ from web_chat.usage_snapshot import (
     SnapshotError,
     UsageSnapshot,
     fetch_openrouter_key,
+    visible_snapshot,
 )
 
 NOW = 1_800_000_000.0
@@ -492,10 +493,26 @@ def test_the_snapshot_api_serves_every_source_without_a_secret(accounts):
     body = signed_in(server, "bob").get("/api/usage/snapshot").json()
     sources = by_id(body)
     assert body["now"] == NOW
-    assert sources["chatgpt"]["status"] == "unavailable"
+    assert "chatgpt" not in sources  # явно неподключённая личная карточка скрыта
+    assert "key:openai" not in sources
     assert sources["key:openrouter"]["status"] == "unknown"
     assert sources["key:openrouter"]["hint"] == "…1234"
     assert "sk-" not in json.dumps(body)
+
+
+def test_visible_snapshot_hides_server_and_explicitly_disconnected_personal_sources():
+    state = {
+        "now": NOW,
+        "sources": [
+            {"id": "key:openrouter", "kind": "key", "connected": True},
+            {"id": "chatgpt", "kind": "subscription", "connected": False},
+            {"id": "key:openai", "kind": "key", "connected": False},
+            {"id": "server:engine", "kind": "server", "connected": True},
+        ],
+    }
+    visible = visible_snapshot(state, user())
+    assert [source["id"] for source in visible["sources"]] == ["key:openrouter"]
+    assert visible_snapshot(state, admin())["sources"] == state["sources"]
 
 
 # -- rights: whose sources a page may see and read ------------------------------------

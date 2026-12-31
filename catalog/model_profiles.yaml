@@ -1,0 +1,33 @@
+# Значения по умолчанию для типов, профилей и динамического orchestrate.
+# Цепочки типов намеренно не заполнены: профиль custom наследует текущие
+# цепочки конфигов агентов, а остальные профили администратор наполняет сам,
+# не привязываясь к заранее заданным оценкам моделей.
+
+version: 1
+
+types:
+  default: Default
+  fast: Fast
+  strong: Strong
+
+profiles:
+  opencode_go:
+    name: OpenCode Go
+    providers: [opencode]
+    types: {}
+  chatgpt:
+    name: ChatGPT
+    providers: [chatgpt]
+    types: {}
+  openrouter:
+    name: OpenRouter
+    providers: [openrouter]
+    types: {}
+  custom:
+    name: Custom (current config)
+    providers: []
+    types: {}
+
+orchestrate:
+  default: default
+  tiers: {}

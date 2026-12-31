@@ -25,11 +25,12 @@ import base64
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Protocol
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Protocol
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
@@ -40,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 SECRETS_KEY = "GRID_SECRETS_KEY"
 NEEDS_REAUTH = "needs_reauth"
+_SAFE_KIND = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
 class ReauthRequired(Exception):
@@ -240,9 +242,12 @@ class Vault:
         return self._cipher.open(bytes(token), binding)
 
     # -- writing -----------------------------------------------------------------
-    def put_api_key(self, user_id: str, kind: str, secret: str) -> str:
-        """Store the user's key for provider preset *kind*; the hint shown for it."""
-        if kind not in PROVIDER_PRESETS:
+    def put_api_key(
+        self, user_id: str, kind: str, secret: str, *, allowed_kinds: Iterable[str] = ()
+    ) -> str:
+        """Store the user's key for a preset or a caller-approved custom provider id."""
+        approved = kind in allowed_kinds and _SAFE_KIND.fullmatch(str(kind))
+        if kind not in PROVIDER_PRESETS and not approved:
             raise ValueError(f"No provider preset named {kind!r}.")
         hint = "…" + secret[-4:] if len(secret) >= 12 else "…"
         sealed = self._need().seal({"type": "api_key", "secret": secret}, _binding(user_id, kind))

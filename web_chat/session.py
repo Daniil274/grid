@@ -38,7 +38,7 @@ import re
 import time
 import uuid
 from contextlib import suppress
-from typing import Any, Awaitable, Callable, List, Optional, Sequence
+from typing import Any, Awaitable, Callable, List, Mapping, Optional, Sequence
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -1230,6 +1230,35 @@ class AgentTurn:
                 return catalog
         return self._pair_catalog(resolution, chain)
 
+    @staticmethod
+    def _expanded_config_for_exact(config: Any, key: str, spec: Any) -> Any:
+        """Копия Config хода с добавленной exact-моделью вне ``models.use``.
+
+        Общий конфиг реестра не мутируется. None — модель уже есть в конфиге
+        или спецификация не разбирается (тогда вызывающий отказывает строго).
+        """
+        import copy as _copy
+
+        grid = getattr(config, "_config", None)
+        if grid is None or not hasattr(grid, "models") or key in (grid.models or {}):
+            return None
+        try:
+            from schemas.schemas import ModelConfig
+
+            raw = dict(spec or {})
+            raw.setdefault("name", key)
+            model_cfg = ModelConfig(**raw)
+        except Exception:
+            return None
+        try:
+            grid_copy = _copy.deepcopy(grid)
+            grid_copy.models[key] = model_cfg
+            config_copy = _copy.copy(config)
+            config_copy._config = grid_copy
+        except Exception:
+            return None
+        return config_copy
+
     def _expand_factory_for_exact(self, resolution: Resolution, key: str, spec: Any) -> bool:
         """Разрешить exact-модель вне ``models.use`` системы — копией конфига хода.
 
@@ -1242,25 +1271,13 @@ class AgentTurn:
         import copy as _copy
 
         shared_config = getattr(resolution, "config", None)
-        grid = getattr(shared_config, "_config", None)
-        if grid is None or not hasattr(grid, "models") or key in (grid.models or {}):
-            return False
         provider = getattr(getattr(resolution, "factory", None), "models", None)
         if provider is None or not hasattr(provider, "config"):
             return False
-        try:
-            from schemas.schemas import ModelConfig
-
-            raw = dict(spec or {})
-            raw.setdefault("name", key)
-            model_cfg = ModelConfig(**raw)
-        except Exception:
+        config_copy = self._expanded_config_for_exact(shared_config, key, spec)
+        if config_copy is None:
             return False
         try:
-            grid_copy = _copy.deepcopy(grid)
-            grid_copy.models[key] = model_cfg
-            config_copy = _copy.copy(shared_config)
-            config_copy._config = grid_copy
             factory_copy = _copy.copy(resolution.factory)
             provider_copy = _copy.copy(provider)
             provider_copy.config = config_copy
@@ -1274,6 +1291,48 @@ class AgentTurn:
         object.__setattr__(resolution, "config", config_copy)
         object.__setattr__(resolution, "factory", factory_copy)
         return True
+
+    def _revision_config(self, base_config: Any, system: str, agent: str) -> Any:
+        """Конфиг, по которому ревизия судит ход, — та же копия, что уйдёт в фабрику.
+
+        Штатно это конфиг системы. Только strict-manual Exact вне ``models.use``
+        расширяет копию хода (см. ``_expand_factory_for_exact``): без этого
+        предпроверка ревизии видела бы базовый конфиг, а ``admit_turn`` в ядре —
+        расширенную копию, и каждый повторный ход получал бы ложное уведомление
+        о смене конфигурации. Настоящие изменения базового конфига при этом
+        остаются видны: сравнивается именно эффективный конфиг хода.
+        """
+        if base_config is None or not system or not agent:
+            return base_config
+        entry = self._preferences.for_target(system, agent)
+        if not entry.manual:
+            return base_config
+        getter = getattr(self._session.space, "exact_model_catalog", None)
+        catalog: Any = None
+        if callable(getter):
+            try:
+                catalog = getter(context_id=self._session.context_id)
+            except TypeError:
+                try:
+                    catalog = getter()
+                except Exception:
+                    catalog = None
+            except Exception:
+                catalog = None
+        if not isinstance(catalog, dict) or not catalog:
+            return base_config
+        try:
+            resolved, _applied = model_pref.resolve_manual(catalog, entry)
+        except Exception:
+            return base_config
+        try:
+            base_config.get_model(resolved)
+            return base_config
+        except Exception:
+            spec = catalog.get(resolved)
+            if spec is None:
+                return base_config
+            return self._expanded_config_for_exact(base_config, resolved, spec) or base_config
 
     def _manual_override(self, resolution: Resolution) -> Any:
         """Strict-manual запись разрешённой пары -> ModelOverride; иначе None (Auto).
@@ -2930,8 +2989,12 @@ class ChatSession:
             # warm-up, the daily-turn quota and any metadata write: the client gets
             # the machine code, not a generic failure after work has begun. One that
             # only drifted re-pins and continues, with a notice instead.
+            self._revision_turn = turn
             try:
-                notices = await self._check_revision(system_key)
+                try:
+                    notices = await self._check_revision(system_key)
+                finally:
+                    self._revision_turn = None
             except revisions.ContextCompatibilityError as exc:
                 await self.send(revision_error_event(exc))
                 await self.send({"type": "done"})
@@ -3033,6 +3096,46 @@ class ChatSession:
         metadata = manager.get_context_metadata(self.context_id) if manager is not None else {}
         return str(metadata.get("routed_agent") or "")
 
+    def _active_turn(self) -> Optional["AgentTurn"]:
+        """Ход, для которого идёт предпроверка ревизии (если он уже заведён)."""
+        turn = getattr(self, "_revision_turn", None)
+        if turn is not None:
+            return turn
+        try:
+            turns = self._turns
+        except Exception:
+            return None
+        getter = getattr(turns, "running", None)
+        if not callable(getter):
+            return None
+        try:
+            active = getter(self.context_id)
+        except Exception:
+            return None
+        return active[0] if active else None
+
+    @staticmethod
+    def _revision_agent(
+        turn: "AgentTurn", system: str, metadata: Mapping[str, Any], config: Any
+    ) -> Optional[str]:
+        """Агент, чей manual-выбор определяет эффективный конфиг этого хода."""
+        requested_system, requested_agent = getattr(turn, "_requested", (None, None))
+        if isinstance(requested_agent, str) and requested_agent:
+            if not requested_system or requested_system == system:
+                return requested_agent
+        routed_system = metadata.get("routed_system")
+        routed_agent = metadata.get("routed_agent")
+        if (
+            isinstance(routed_agent, str)
+            and routed_agent
+            and (not routed_system or routed_system == system)
+        ):
+            return routed_agent
+        try:
+            return config.get_default_agent()
+        except Exception:
+            return None
+
     async def _check_revision(self, system_key: Any) -> list[dict[str, Any]]:
         """Judge a conversation that cannot run here, before any work.
 
@@ -3062,9 +3165,18 @@ class ChatSession:
             # A transport without configs (tests, a future backend): the turn's
             # own gate still judges before any model call.
             return []
-        config = config_of(pinned_system or registry.default_key())
+        system = pinned_system or registry.default_key()
+        config = config_of(system)
         if getattr(config, "config", None) is None:
             return []
+        # Судим тот же эффективный конфиг, что уйдёт в фабрику хода: strict-
+        # manual Exact вне models.use расширяет его копию, и без этого
+        # повторный ход видел бы ложную смену конфигурации (ядро пинит копию).
+        turn = ChatSession._active_turn(self)
+        preview = getattr(turn, "_revision_config", None)
+        if turn is not None and callable(preview):
+            agent = ChatSession._revision_agent(turn, system, metadata, config)
+            config = preview(config, system, agent)
         decision = revisions.assess(self.manager, self.context_id, config)
         return [decision["notice"]] if decision.get("notice") else []
 

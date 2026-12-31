@@ -729,6 +729,12 @@ class AgentFactory(
         # A key that just ran out moves behind its reserve when the agent is
         # rebuilt (core.key_health.healthy_first); the cache must see that.
         parts.append(f"keys:{key_health.signature()}")
+        profile_sig = getattr(self.config, "model_profile_signature", None)
+        if callable(profile_sig):
+            try:
+                parts.append(f"profiles:{profile_sig()}")
+            except Exception:  # noqa: BLE001
+                pass
         return ";".join(parts)
 
     @staticmethod

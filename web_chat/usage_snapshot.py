@@ -1172,3 +1172,21 @@ def _mode_kind(limits: Optional[Mapping[str, Any]], now: float) -> str:
     if not isinstance(observed, (int, float)):
         return "unknown"
     return "live" if now - observed <= LIVE else "stale"
+
+
+def visible_snapshot(state: Mapping[str, Any], user: Any) -> dict:
+    """Снимок для страницы Usage: не-админу только его собственные источники.
+
+    Ключи оператора (``kind == "server"``) не показываются: они не являются
+    подключениями этого пользователя. Явно неподключённые личные карточки тоже
+    скрываются: на странице остаются только подключённые источники.
+    """
+    if getattr(user, "is_admin", False):
+        return dict(state)
+    sources = [
+        source
+        for source in state.get("sources", ())
+        if source.get("kind") != "server"
+        and source.get("connected") is not False
+    ]
+    return {**state, "sources": sources}

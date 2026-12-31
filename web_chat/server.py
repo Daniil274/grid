@@ -123,6 +123,7 @@ PUBLIC_STATIC_DIRS = ("js", "styles")
 PUBLIC_STATIC_FILES = (
     "voice.js",
     "voice-capture.js",
+    "profiles.css",
     "favicon.svg",
     "favicon.ico",
     "apple-touch-icon.png",
@@ -1491,11 +1492,19 @@ class WebChatServer:
             # Subscriptions, keys and the plan's own limits: opening the page reads the
             # free sources that are older than their TTL, so it never shows stale numbers
             # for a whole visit. Paid reads stay behind the explicit button.
-            return JSONResponse(await self.usage_snapshot.snapshot_live(user), headers={"Cache-Control": "no-store"})
+            from web_chat.usage_snapshot import visible_snapshot
+
+            state = await self.usage_snapshot.snapshot_live(user)
+            return JSONResponse(visible_snapshot(state, user), headers={"Cache-Control": "no-store"})
+
+        # Профили моделей: GET/PUT /api/model-profiles для текущего пользователя.
+        from web_chat.profiles_api import register_model_profile_routes
+
+        register_model_profile_routes(api, current_space, current_user=current_user)
 
         @api.post("/api/usage/refresh")
         async def refresh_usage(body: dict, user: User = Depends(current_user)) -> JSONResponse:
-            from web_chat.usage_snapshot import SnapshotError
+            from web_chat.usage_snapshot import SnapshotError, visible_snapshot
 
             try:
                 state = await self.usage_snapshot.refresh(
@@ -1503,7 +1512,7 @@ class WebChatServer:
                 )
             except SnapshotError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
-            return JSONResponse(state, headers={"Cache-Control": "no-store"})
+            return JSONResponse(visible_snapshot(state, user), headers={"Cache-Control": "no-store"})
 
         @api.get("/api/server/status")
         async def server_status() -> dict:

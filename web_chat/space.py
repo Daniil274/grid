@@ -96,7 +96,9 @@ from core.factory.policy import POLICY_FILTER_KEY
 from core.instruction_snapshot import ProjectInstructionsSnapshot, coerce_snapshot
 from core.managers.container_manager import ContainerManager
 from core.model_access import ModelAccess
+from core.model_profiles import ModelProfiles
 from core.system_store import BuilderAccess, SystemStore
+from schemas import ProviderConfig
 from core.tracker import store as tracker_store
 from web_chat.deployment import Deployment, isolation_enabled
 from web_chat.entitlements import Entitlement, OwnCredentials, UserCredentials
@@ -445,6 +447,8 @@ class UserSpace:
         self._lock = asyncio.Lock()
         # (workspace, system, agent) of the agents built ahead of a turn.
         self._prepared: set[tuple[Path, str, str]] = set()
+        # Профили моделей этого пространства (создаются после загрузки конфига).
+        self._model_profiles: Optional[ModelProfiles] = None
         # The directories chosen for single chats, built on their first turn.
         self._chosen: Dict[Path, ChosenWorkspace] = {}
         self._choosing = asyncio.Lock()
@@ -530,6 +534,9 @@ class UserSpace:
             )
 
         self.config = config
+        if self._model_profiles is None:
+            self._model_profiles = self._make_model_profiles(config)
+        self._attach_model_profiles(config)
         self.container_id = container_id
         self.workspace_path = workspace
         self._move_memory_out_of_workspace()
@@ -779,13 +786,20 @@ class UserSpace:
             build_factory_for_key=build,
             working_directory=workdir,
             workspace_binding=binding,
-            customize=self.personal_agents.apply if self.personal_agents is not None else None,
+            customize=self._customize_system_config,
             confined=self.require_isolation,
             credentials=lambda: self.model_access.credentials,
             extras=functools.partial(self._extra_systems, workdir, binding),
             admin=self.admin,
             rule_audience=self._current_rule_audience,
         )
+
+    def _customize_system_config(self, system_key: str, config: Config) -> Any:
+        """Подключить профили моделей и персональных агентов к конфигу системы."""
+        self._attach_model_profiles(config)
+        if self.personal_agents is not None:
+            return self.personal_agents.apply(system_key, config)
+        return None
 
     def _binding_for(self, roots: Optional[ChatRoots] = None) -> Optional[str]:
         """The directory the space's system configs are bound to, if any.
@@ -803,13 +817,168 @@ class UserSpace:
         """The working directory the space's system configs are loaded with."""
         return str(self.workspace_path) if self.layout else self.deployment.working_directory
 
+    # -- профили моделей (core.model_profiles) -----------------------------
+    def _model_profiles_path(self, config: Config) -> Path:
+        """Файл персональных профилей вне workspace агентов."""
+        if self.layout is not None:
+            return self.layout.conversations.parent / "model_profiles.json"
+        return Path(config.get_logs_directory()) / "model_profiles.json"
+
+    def _make_model_profiles(self, config: Config) -> ModelProfiles:
+        def server_providers() -> Dict[str, Any]:
+            base = getattr(self, "config", None) or config
+            return dict((getattr(base.config, "providers", None) or {}))
+
+        def server_models() -> Dict[str, Any]:
+            base = getattr(self, "config", None) or config
+            return dict((getattr(base.config, "models", None) or {}))
+
+        return ModelProfiles(
+            personal_path=self._model_profiles_path(config),
+            is_admin=self.admin,
+            user_id=self.user_id,
+            server_providers=server_providers,
+            server_models=server_models,
+            connected=self._profile_provider_connected,
+        )
+
+    def model_profile_service(self) -> ModelProfiles:
+        """Сервис профилей этого пространства (лениво после загрузки конфига)."""
+        if self._model_profiles is None:
+            base = getattr(self, "config", None)
+            if base is None:
+                base = self._workspace_config()
+            self._model_profiles = self._make_model_profiles(base)
+        return self._model_profiles
+
+    def _attach_model_profiles(self, config: Optional[Config]) -> None:
+        if config is None:
+            return
+        setter = getattr(config, "set_model_profile_resolver", None)
+        if callable(setter):
+            try:
+                setter(self.model_profile_service())
+            except Exception:  # noqa: BLE001 - конфиг без профилей продолжает работать
+                logger.exception("Не удалось подключить профили моделей к %s", config)
+
+    def sync_model_profiles(self) -> None:
+        """Перечитать конфиги после изменения персональных моделей/провайдеров."""
+        configs: list[tuple[Optional[str], Config]] = []
+        base = getattr(self, "config", None)
+        if base is not None:
+            configs.append((None, base))
+        for system_key, factory in self._built_factories():
+            cfg = getattr(factory, "config", None)
+            if cfg is not None and all(cfg is not existing for _, existing in configs):
+                configs.append((system_key, cfg))
+        for system_key, cfg in configs:
+            try:
+                # reload читает файл системы без секции memory: без повторного
+                # наследования агент теряет общую память пользователя.
+                self._attach_model_profiles(cfg)
+                cfg.reload()
+                self._inherit_memory(cfg, system_key)
+            except Exception:  # noqa: BLE001
+                logger.exception("Не удалось перечитать конфиг профилей")
+        # Профили изменили модели/провайдеров: предупреждения диагностики,
+        # закэшированные на ISSUES_TTL_SECONDS, больше не актуальны.
+        invalidate = getattr(self, "_invalidate_registry_issues", None)
+        if callable(invalidate):
+            invalidate()
+
+    def _profile_provider_connected(self, provider_id: str, spec: Any) -> bool:
+        """Есть ли у этого пользователя право/ключ для провайдера прямо сейчас."""
+        provider = spec
+        if not isinstance(provider, ProviderConfig):
+            if isinstance(spec, Mapping):
+                try:
+                    provider = ProviderConfig(**{k: v for k, v in spec.items() if k in ProviderConfig.model_fields})
+                except Exception:  # noqa: BLE001
+                    provider = None
+            else:
+                provider = None
+        if provider is not None:
+            creds = getattr(self.model_access, "credentials", None)
+            available = getattr(creds, "available", None)
+            if callable(available):
+                # У аккаунта источник ключей авторитетен: False значит, что у
+                # пользователя нет ни своего ключа, ни пула его тарифа. Ключи
+                # оператора из окружения не должны делать провайдера подключённым.
+                try:
+                    return bool(available(provider))
+                except Exception:  # noqa: BLE001
+                    return False
+            # Single-user / прямой ключ в конфиге или окружении.
+            if getattr(provider, "api_key", None):
+                return True
+            env_name = getattr(provider, "api_key_env", None)
+            if env_name and os.environ.get(env_name):
+                return True
+            try:
+                keys = provider.keys()  # type: ignore[attr-defined]
+                for key in keys:
+                    if getattr(key, "api_key", None) or (
+                        getattr(key, "api_key_env", None) and os.environ.get(key.api_key_env)
+                    ):
+                        return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    def _profile_catalog_filter(self, catalog: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """Оставить модели подключённых персональных источников и профиля."""
+        try:
+            service = self.model_profile_service()
+            admin = service.admin_state()
+            personal = service.personal_state()
+            active_id, profile = service.active_profile(admin, personal)
+        except Exception:  # noqa: BLE001 - без профилей поведение прежнее
+            return catalog
+        personal_providers = personal.get("providers") or {}
+        personal_models = personal.get("models") or {}
+        service_admin = bool(getattr(service, "is_admin", False))
+        if (
+            service_admin
+            and not personal_providers
+            and not personal_models
+            and not personal.get("personal")
+        ):
+            return catalog
+        from core.model_profiles import _provider_token_match
+
+        active_is_personal = active_id in (personal.get("personal") or {})
+        allowed = set(profile.get("providers") or []) if active_is_personal else set()
+        server_providers = {}
+        try:
+            server_providers = dict((getattr(self.config.config, "providers", None) or {}))
+        except Exception:  # noqa: BLE001
+            pass
+        result: Dict[str, Dict[str, Any]] = {}
+        for key, spec in catalog.items():
+            provider_id = str(spec.get("provider") or "")
+            provider_spec = personal_providers.get(provider_id) or server_providers.get(provider_id)
+            personal_entry = provider_id in personal_providers or key in personal_models
+            # У не-админа без подключений каталог не показывается целиком:
+            # каждая модель остаётся только при реально доступном провайдере.
+            if personal_entry or not service_admin:
+                if not self._profile_provider_connected(provider_id, provider_spec or {}):
+                    continue
+            if allowed and not any(
+                _provider_token_match(token, provider_id, provider_spec) for token in allowed
+            ):
+                continue
+            result[key] = spec
+        return result
+
     def fresh_config(self, system_key: str) -> Config:
         """A new load of a system's config as its file says, for this space."""
-        return Config(
+        config = Config(
             str(self.deployment.system_config_path(system_key)),
             self._configs_workdir,
             workspace_binding=self._binding_for(),
+            model_profiles=self.model_profile_service(),
         )
+        return config
 
     def _extra_systems(
         self, workdir: Optional[str] = None, binding: Optional[str] = None
@@ -832,7 +1001,10 @@ class UserSpace:
                         description=manifest.description,
                         config_path=path,
                         load=lambda path=path: Config(
-                            str(path), workdir, workspace_binding=binding
+                            str(path),
+                            workdir,
+                            workspace_binding=binding,
+                            model_profiles=self.model_profile_service(),
                         ),
                         routable=False,
                         badge="draft",
@@ -868,7 +1040,9 @@ class UserSpace:
                     description=manifest.description,
                     config_path=self.built_systems.config_path(manifest.key),
                     load=lambda key=manifest.key, access=access: access.load(
-                        key, str(self.workspace_path)
+                        key,
+                        str(self.workspace_path),
+                        model_profiles=self.model_profile_service(),
                     ).bind_workspace(binding),
                     routable=manifest.status == "published",
                     badge="customized" if manifest.override_of else "mine",
@@ -982,6 +1156,7 @@ class UserSpace:
         factory of a chat with a space of its own reaches its other spaces
         (*roots*), and keeps its plan and memory in the user's space.
         """
+        self._attach_model_profiles(config)
         self._inherit_memory(config, system_key)
         factory = AgentFactory(
             config=config,
@@ -2538,7 +2713,7 @@ class UserSpace:
                 for key in keep:
                     filtered[key] = catalog[key]
                 catalog = filtered
-        return catalog
+        return self._profile_catalog_filter(catalog)
 
     def model_preference_catalog(
         self, system_key: Optional[str] = None, context_id: Optional[str] = None
@@ -2690,7 +2865,7 @@ class UserSpace:
         system = system_key or registry.default_key()
         resolved = registry.config(system)
         inner = resolved.config
-        tool_cfg = (getattr(inner, "tools", None) or {}).get(tool_key)
+        tool_cfg = self._resolved_tool_cfg(resolved, tool_key)
         own = self._tool_own_model_keys(tool_cfg) if tool_cfg is not None else None
         if own is None:
             return self.model_preference_catalog(system, context_id=context_id)
@@ -2698,6 +2873,25 @@ class UserSpace:
             inner.models or {}, context_id, keep_keys=own
         )
         return {key: specs[key] for key in own if key in specs}
+
+    @staticmethod
+    def _resolved_tool_cfg(resolved: Any, tool_key: str) -> Any:
+        """ToolConfig с учётом активного профиля (тот же путь, что runtime/PUT).
+
+        Сначала ``resolved.get_tool`` (применяет resolve_tool профилей к
+        models/tiers), при недоступности — сырой конфиг. Источник один для
+        каталога, tiers, деклараций и capabilities попапа.
+        """
+        inner = getattr(resolved, "config", None)
+        getter = getattr(resolved, "get_tool", None)
+        if callable(getter):
+            try:
+                tool_cfg = getter(tool_key)
+            except Exception:  # noqa: BLE001
+                tool_cfg = None
+            if tool_cfg is not None:
+                return tool_cfg
+        return (getattr(inner, "tools", None) or {}).get(tool_key)
 
     @staticmethod
     def _tool_base_model_keys(tool_cfg: Any) -> List[str]:
@@ -2748,8 +2942,8 @@ class UserSpace:
         """
         registry = self.registry_of(context_id) if context_id else self.registry
         system = system_key or registry.default_key()
-        inner = registry.config(system).config
-        tool_cfg = (getattr(inner, "tools", None) or {}).get(tool_key)
+        resolved = registry.config(system)
+        tool_cfg = self._resolved_tool_cfg(resolved, tool_key)
         catalog = self.tool_model_catalog(system, tool_key, context_id=context_id)
         return {
             "base": [key for key in self._tool_base_model_keys(tool_cfg) if key in catalog],
@@ -2766,14 +2960,14 @@ class UserSpace:
         """
         registry = self.registry_of(context_id) if context_id else self.registry
         system = system_key or registry.default_key()
-        inner = registry.config(system).config
-        tools_cfg = getattr(inner, "tools", None) or {}
+        resolved = registry.config(system)
+        inner = resolved.config
         declared: Dict[str, Dict[str, Dict[str, Any]]] = {}
         for agent_cfg in (getattr(inner, "agents", None) or {}).values():
             for tool_key in getattr(agent_cfg, "tools", None) or []:
                 if tool_key in declared:
                     continue
-                tool_cfg = tools_cfg.get(tool_key)
+                tool_cfg = self._resolved_tool_cfg(resolved, tool_key)
                 decl = getattr(tool_cfg, "user_settings", None) if tool_cfg else None
                 if decl:
                     declared[tool_key] = {
@@ -2805,12 +2999,13 @@ class UserSpace:
                 preferences = self.model_preferences(context_id)
             except Exception:
                 preferences = None
-        tools_cfg = getattr(inner, "tools", None) or {}
         agents_out: Dict[str, Any] = {}
         for agent_key, agent_cfg in (getattr(inner, "agents", None) or {}).items():
             entries: List[Dict[str, Any]] = []
             for tool_key in getattr(agent_cfg, "tools", None) or []:
-                tool_cfg = tools_cfg.get(tool_key)
+                # Резолв профиля обязателен: runtime и PUT-валидация берут
+                # get_tool, поэтому сырые models/tiers расходились бы с ними.
+                tool_cfg = self._resolved_tool_cfg(resolved, tool_key)
                 decl = getattr(tool_cfg, "user_settings", None) if tool_cfg else None
                 if not tool_cfg or not decl:
                     continue
@@ -2833,8 +3028,9 @@ class UserSpace:
         """Один инструмент агента: схема полей, опции и текущие значения."""
         catalog: Optional[Dict[str, Dict[str, Any]]] = None
         model_chain: List[str] = []
-        # Сырые tiers конфига решают авто-scope полей model/effort; в выход
-        # группы попадают уже отфильтрованными общим каталогом инструмента.
+        # Resolved tiers инструмента (с учётом активного профиля) решают
+        # авто-scope полей model/effort; в выход группы попадают уже
+        # отфильтрованными общим каталогом инструмента.
         raw_tiers = getattr(tool_cfg, "tiers", None)
         has_tiers = isinstance(raw_tiers, dict) and bool(raw_tiers)
         tiers_map = values.get("tiers") if isinstance(values.get("tiers"), dict) else None

@@ -394,6 +394,10 @@ def ensure_model_keys_resolvable(
     разрешаться как раньше. Возвращает True, если документ изменился.
     """
     section = document.get("models")
+    if section is None:
+        # Секции моделей могло не быть вовсе: профиль вправе сослаться на
+        # модель каталога, и тогда use создаётся с нуля.
+        section = {}
     if not isinstance(section, Mapping):
         return False
     inline = {str(key) for key in section if str(key) not in RESERVED_SECTION_KEYS}
@@ -416,7 +420,7 @@ def ensure_model_keys_resolvable(
         return False
     if not isinstance(section, dict):
         section = dict(section)
-        document["models"] = section
+    document["models"] = section
     if use_present:
         section["use"] = [*use, *missing]
     else:

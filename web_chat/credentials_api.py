@@ -20,7 +20,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from core.credentials import PROVIDER_PRESETS
+from core.credentials import (
+    PROVIDER_PRESETS,
+    allowed_custom_providers,
+    safe_endpoint_url,
+)
 from web_chat.accounts.limits import AttemptLimiter
 from web_chat.entitlements import Plans
 from web_chat.identity import User
@@ -43,11 +47,6 @@ VERIFY_PATHS = {
     "openai": "/models",
     "opencode-go": "/models",
 }
-#: A key can be accepted and still run nothing: the account is out of balance,
-#: the plan does not include the model, the model id is wrong. A model list
-#: answers none of that, so for these presets one tiny completion is sent as
-#: well, and "saved" then means the model the systems use actually answers.
-VERIFY_MODELS = {"kimi-code": "k3.1-pro"}
 LABELS = {
     "kimi": "Kimi (Moonshot AI)",
     "kimi-code": "Kimi Code (Kimi Plus)",
@@ -96,35 +95,36 @@ class KeyBody(BaseModel):
 
 
 async def verify_key(
-    kind: str, secret: str, transport: Optional[httpx.AsyncBaseTransport] = None
+    kind: str,
+    secret: str,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+    *,
+    base_url: Optional[str] = None,
+    label: Optional[str] = None,
 ) -> None:
-    """Ask the provider whether *secret* is a working key; KeyRejected when it says no.
+    """Ask the provider whether *secret* is a working key, without running a model.
 
-    The address is the preset's, never the user's, and redirects are not followed,
-    so the key cannot be sent anywhere else.
+    The address is the preset's or the operator-configured endpoint passed as
+    *base_url* - never one supplied by the user in the same request - and
+    redirects are not followed, so the key cannot be sent anywhere else.
     """
-    base = PROVIDER_PRESETS[kind].rstrip("/")
-    url = base + VERIFY_PATHS[kind]
+    if kind in PROVIDER_PRESETS:
+        base = PROVIDER_PRESETS[kind].rstrip("/")
+        path = VERIFY_PATHS[kind]
+        display = LABELS[kind]
+    else:
+        if not base_url or not safe_endpoint_url(base_url):
+            raise KeyRejected(f"Provider {kind!r} is not an allowed key endpoint.")
+        base = str(base_url).strip().rstrip("/")
+        path = "/models"
+        display = label or kind
     headers = {"Authorization": f"Bearer {secret}"}
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False, transport=transport) as http:
-            response = await http.get(url, headers=headers)
-            _refusal(kind, response)
-            model = VERIFY_MODELS.get(kind)
-            if model is not None:
-                probe = await http.post(
-                    base + "/chat/completions",
-                    headers={**headers, "Content-Type": "application/json"},
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": "ping"}],
-                        "max_tokens": 32,
-                        "stream": False,
-                    },
-                )
-                _refusal(kind, probe, model)
+            response = await http.get(base + path, headers=headers)
+            _refusal(kind, response, label=display)
     except httpx.HTTPError as exc:
-        raise ConnectionError(f"Could not reach {LABELS[kind]} to check the key: {type(exc).__name__}.") from exc
+        raise ConnectionError(f"Could not reach {display} to check the key: {type(exc).__name__}.") from exc
 
 
 def _text_of(value: Any) -> str:
@@ -169,10 +169,13 @@ def _error_of(response: httpx.Response) -> tuple[str, str]:
     return "", response.text[:300]
 
 
-def _refusal(kind: str, response: httpx.Response, model: Optional[str] = None) -> None:
+def _refusal(
+    kind: str, response: httpx.Response, model: Optional[str] = None, *, label: Optional[str] = None
+) -> None:
     """Raise unless *response* says the key (and, for a probe, the model) works."""
     if response.is_success:
         return
+    display = label or LABELS.get(kind, kind)
     error_kind, message = _error_of(response)
     text = f"{error_kind} {message}".lower()
     said = f" {message.strip()}" if message.strip() else ""
@@ -181,43 +184,67 @@ def _refusal(kind: str, response: httpx.Response, model: Optional[str] = None) -
         # body decides: a refusal of the key itself is not a plan problem.
         if any(marker in text for marker in _PLAN_MARKERS) or "access to the model" in text:
             raise KeyUnusable(
-                f"{LABELS[kind]} accepted the key, but this plan does not include {model or 'that model'}:{said}",
+                f"{display} accepted the key, but this plan does not include {model or 'that model'}:{said}",
                 code="plan_lacks_model",
             )
-        raise KeyRejected(f"{LABELS[kind]} did not accept this key.{said}")
+        raise KeyRejected(f"{display} did not accept this key.{said}")
     if any(marker in text for marker in _QUOTA_MARKERS):
         raise KeyUnusable(
-            f"{LABELS[kind]} accepted the key, but the account cannot run {model or 'the model'}:"
+            f"{display} accepted the key, but the account cannot run {model or 'the model'}:"
             f"{said or ' no balance.'} Top up the account or use a key from a plan that includes it.",
             code="quota_exceeded",
         )
     if any(marker in text for marker in _MODEL_MARKERS):
         raise KeyUnusable(
-            f"{LABELS[kind]} accepted the key, but has no model '{model}':{said}",
+            f"{display} accepted the key, but has no model '{model}':{said}",
             code="model_unavailable",
         )
     if any(marker in text for marker in _PLAN_MARKERS):
         raise KeyUnusable(
-            f"{LABELS[kind]} accepted the key, but this plan does not include {model or 'that model'}:{said}",
+            f"{display} accepted the key, but this plan does not include {model or 'that model'}:{said}",
             code="plan_lacks_model",
         )
     if response.status_code in (400, 404, 422) and model is not None:
         raise KeyUnusable(
-            f"{LABELS[kind]} accepted the key, but refused a request for {model}:{said or f' HTTP {response.status_code}.'}",
+            f"{display} accepted the key, but refused a request for {model}:{said or f' HTTP {response.status_code}.'}",
             code="bad_request",
         )
     if response.status_code == 429:
         return  # a real rate limit: the key and the model are fine, try later
     # redirects included: they are never followed
-    raise ConnectionError(f"{LABELS[kind]} answered {response.status_code} when checking the key.")
+    raise ConnectionError(f"{display} answered {response.status_code} when checking the key.")
 
 
-def listed(kind: str, stored: Optional[dict]) -> dict:
+def listed(kind: str, stored: Optional[dict], label: Optional[str] = None) -> dict:
     """One provider as the interface sees it: what is connected, never the secret."""
-    entry = {"kind": kind, "label": LABELS[kind], "connected": stored is not None}
+    entry = {"kind": kind, "label": label or LABELS.get(kind, kind), "connected": stored is not None}
     if stored is not None:
         entry.update({key: stored[key] for key in ("hint", "status", "updated_at")})
     return entry
+
+
+def _custom_providers(plans: Plans) -> dict:
+    """Admin-configured custom endpoints allowed to take a user's personal key."""
+    try:
+        config = plans.config()
+        providers = getattr(config, "providers", None)
+        if providers is None:
+            providers = getattr(getattr(config, "config", None), "providers", None)
+        return dict(allowed_custom_providers(providers or {}))
+    except Exception:  # noqa: BLE001 - a broken config exposes no custom endpoints
+        return {}
+
+
+def _provider_label(kind: str, spec: Any) -> str:
+    if isinstance(spec, Mapping):
+        return str(spec.get("label") or spec.get("name") or kind)
+    return str(getattr(spec, "label", None) or getattr(spec, "name", "") or kind)
+
+
+def _provider_base_url(spec: Any) -> str:
+    if isinstance(spec, Mapping):
+        return str(spec.get("base_url") or "").strip().rstrip("/")
+    return str(getattr(spec, "base_url", "") or "").strip().rstrip("/")
 
 
 def register_credential_routes(
@@ -242,6 +269,13 @@ def register_credential_routes(
         now = clock()
         stored = {row["kind"]: row for row in vault.listing(user.id)}
         kinds = [kind for kind in (*PROVIDER_PRESETS, "chatgpt") if kind in mine.own_credentials]
+        entries = [listed(kind, stored.get(kind)) for kind in kinds]
+        # Custom OpenAI-compatible endpoints declared by the admin: a user may
+        # store a separate key for each one allowed by their plan.
+        for kind, spec in _custom_providers(plans).items():
+            if kind in PROVIDER_PRESETS or not mine.allows_own(kind, custom=True):
+                continue
+            entries.append(listed(kind, stored.get(kind), label=_provider_label(kind, spec)))
         return JSONResponse({
             "tier": mine.tier,
             "label": mine.label or mine.tier,
@@ -252,14 +286,23 @@ def register_credential_routes(
                 "month_usd": spent_micro(user.id, utc_month_start(now)) / 1_000_000,
             },
             "vault_enabled": vault.enabled,
-            "credentials": [listed(kind, stored.get(kind)) for kind in kinds],
+            "credentials": entries,
             "chatgpt_available": chatgpt is not None and "chatgpt" in mine.own_credentials,
         })
 
     @api.put("/api/credentials/{kind}")
     async def store_key(kind: str, body: KeyBody, user: User = Depends(current_user)) -> JSONResponse:
-        if kind not in PROVIDER_PRESETS or kind not in entitlement(user).own_credentials:
+        mine = entitlement(user)
+        custom = _custom_providers(plans) if kind not in PROVIDER_PRESETS else {}
+        custom_spec = custom.get(kind)
+        if kind in PROVIDER_PRESETS:
+            allowed = kind in mine.own_credentials
+        else:
+            allowed = custom_spec is not None and mine.allows_own(kind, custom=True)
+        if not allowed:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Your plan does not take your own key for this provider.")
+        base_url = _provider_base_url(custom_spec) if custom_spec is not None else None
+        label = _provider_label(kind, custom_spec) if custom_spec is not None else None
         if not vault.enabled:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, NO_VAULT)
         if checks.retry_after(user.id):
@@ -267,7 +310,13 @@ def register_credential_routes(
         checks.fail(user.id)  # every check counts, good or bad
         secret = body.secret.strip()
         try:
-            await (verify or verify_key)(kind, secret)
+            if custom_spec is not None:
+                if verify is not None:
+                    await verify(kind, secret)
+                else:
+                    await verify_key(kind, secret, base_url=base_url, label=label)
+            else:
+                await (verify or verify_key)(kind, secret)
         except KeyRejected as exc:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
         except KeyUnusable as exc:
@@ -280,7 +329,10 @@ def register_credential_routes(
         except ConnectionError as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
         try:
-            hint = await asyncio.to_thread(vault.put_api_key, user.id, kind, secret)
+            allowed_kinds = (kind,) if custom_spec is not None else ()
+            hint = await asyncio.to_thread(
+                vault.put_api_key, user.id, kind, secret, allowed_kinds=allowed_kinds
+            )
         except VaultUnavailable as exc:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from None
         return JSONResponse({"kind": kind, "connected": True, "hint": hint, "status": "ok"})

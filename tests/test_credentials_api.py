@@ -1,4 +1,3 @@
-import json
 
 import httpx
 import pytest
@@ -145,23 +144,20 @@ async def test_verification_goes_to_the_presets_address_and_follows_no_redirect(
 
 
 @pytest.mark.asyncio
-async def test_a_kimi_code_key_is_checked_by_running_the_model_it_will_be_asked_for():
-    """A model list is not a working account: the check sends the same request
-    the systems will send, with the short model id Kimi Code expects."""
+async def test_a_kimi_code_key_is_checked_without_generation():
+    """The check reads the model list and never sends a completion request."""
     seen = []
 
     def handler(request):
         seen.append(request)
-        if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "k3.1-pro"}]})
-        return httpx.Response(200, json={"id": "chatcmpl-1", "object": "chat.completion"})
+        assert request.method == "GET"  # no POST /chat/completions and no model call
+        return httpx.Response(200, json={"data": [{"id": "k3.1-pro"}]})
 
     await credentials_api.verify_key("kimi-code", "good", httpx.MockTransport(handler))
     assert [str(request.url) for request in seen] == [
         "https://api.kimi.ai/coding/v1/models",
-        "https://api.kimi.ai/coding/v1/chat/completions",
     ]
-    assert json.loads(seen[1].content)["model"] == "k3.1-pro"
+    assert not hasattr(credentials_api, "VERIFY_MODELS")
 
 
 @pytest.mark.asyncio
@@ -205,8 +201,6 @@ async def test_a_spent_account_and_a_missing_model_are_told_apart():
     assert spent.value.code == "quota_exceeded"
 
     def no_such_model(request):
-        if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": []})
         return httpx.Response(404, json={"error": {"type": "model_not_found", "message": "no such model"}})
 
     with pytest.raises(credentials_api.KeyUnusable) as missing:
@@ -216,10 +210,8 @@ async def test_a_spent_account_and_a_missing_model_are_told_apart():
 
 @pytest.mark.asyncio
 async def test_a_plan_without_the_model_is_not_a_rejected_key():
-    """Kimi Code answers 403 for a plan that lacks the model; the key is fine."""
+    """A 403 about the plan is KeyUnusable, not a rejected key."""
     def planless(request):
-        if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": []})
         return httpx.Response(403, json={"error": {
             "type": "permission_error",
             "message": "Your account doesn't have access to the model",
@@ -274,8 +266,6 @@ def test_a_body_with_no_readable_error_field_falls_back_to_its_text(body):
 async def test_an_odd_error_body_is_a_typed_refusal_not_a_crash(body):
     """Verification may refuse; it may not raise AttributeError/TypeError."""
     def handler(request):
-        if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": []})
         return httpx.Response(400, json=body)
 
     with pytest.raises((ConnectionError, credentials_api.KeyUnusable, credentials_api.KeyRejected)):
@@ -286,8 +276,6 @@ async def test_an_odd_error_body_is_a_typed_refusal_not_a_crash(body):
 async def test_a_string_error_field_still_classifies_the_refusal():
     """A one-line reason is enough to say the account cannot pay."""
     def handler(request):
-        if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": []})
         return httpx.Response(400, json={"error": "Your account has insufficient balance"})
 
     with pytest.raises(credentials_api.KeyUnusable) as refused:
@@ -311,9 +299,7 @@ async def test_an_odd_provider_body_is_a_typed_response_not_a_server_error(parts
     server, vault, _usage, _verified = parts
 
     def handler(request):
-        if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": []})
-        return httpx.Response(400, json=["rate limited"])
+        return httpx.Response(400, json=["rate limited", "insufficient balance"])
 
     async def verify(kind, secret):
         await PRISTINE_VERIFY_KEY(kind, secret, httpx.MockTransport(handler))
@@ -324,8 +310,8 @@ async def test_an_odd_provider_body_is_a_typed_response_not_a_server_error(parts
     response = client.put("/api/credentials/kimi-code", json={"secret": "good-key-123456"})
 
     # A body we cannot read is still the provider's refusal of the request:
-    # typed (402 bad_request), never a 500 from an AttributeError.
+    # typed (402 quota_exceeded), never a 500 from an AttributeError.
     assert response.status_code == 402
-    assert response.json()["code"] == "bad_request"
+    assert response.json()["code"] == "quota_exceeded"
     assert "good-key-123456" not in response.text
     assert not vault.has(user.id, "kimi-code")

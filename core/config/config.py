@@ -29,6 +29,7 @@ class Config:
         working_directory: Optional[str] = None,
         *,
         workspace_binding: Optional[str] = None,
+        model_profiles: Optional[Any] = None,
     ):
         """
         Initialize configuration manager.
@@ -55,8 +56,27 @@ class Config:
         self.project_tools_loader = None
         self._working_directory = working_directory or os.getcwd()
         self._source_stamps: dict = {}
+        self._model_profile_resolver = model_profiles
         self._load_config()
         self._refresh_source_stamps()
+
+    def set_model_profile_resolver(self, resolver: Any) -> None:
+        """Подключить резолвер профилей и перечитать документ с его моделями."""
+        if resolver is self._model_profile_resolver:
+            return
+        self._model_profile_resolver = resolver
+        self.reload()
+
+    def model_profile_signature(self) -> str:
+        """Метка профилей для сброса кэша собранных агентов."""
+        resolver = getattr(self, "_model_profile_resolver", None)
+        getter = getattr(resolver, "config_signature", None)
+        if callable(getter):
+            try:
+                return str(getter())
+            except Exception:  # noqa: BLE001 - подпись не должна ломать сборку
+                return ""
+        return ""
 
     @staticmethod
     def _validated_workspace_binding(binding: Optional[str]) -> Optional[str]:
@@ -166,6 +186,14 @@ class Config:
 
             if not isinstance(raw_config, dict):
                 raise ConfigError("Configuration root must be a YAML mapping")
+            profile_resolver = getattr(self, "_model_profile_resolver", None)
+            if profile_resolver is not None:
+                try:
+                    raw_config = profile_resolver.expand_document(
+                        raw_config, self.config_path.parent
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Не удалось применить профили моделей: %s", exc)
             self._load_action_policy_file(raw_config)
             from core.model_registry import resolve_document
 
@@ -366,18 +394,34 @@ class Config:
         if cleared:
             logger.debug("Cleared %s cached accessor(s) after config reload", cleared)
     
+    def _profile_source_paths(self) -> List[Path]:
+        """Файлы профилей моделей, от которых зависит эта конфигурация."""
+        resolver = getattr(self, "_model_profile_resolver", None)
+        getter = getattr(resolver, "source_paths", None)
+        if not callable(getter):
+            return []
+        try:
+            return [Path(path) for path in getter() if path is not None]
+        except Exception:  # noqa: BLE001 - подпись не должна ломать конфиг
+            return []
+
+    def _watched_sources(self) -> tuple:
+        from core.model_registry import loaded_registry_files
+
+        return (self.config_path, *loaded_registry_files(), *self._profile_source_paths())
+
     def _refresh_source_stamps(self) -> None:
         """Remember the files this config was loaded from as they are now.
 
         A reload re-reads the config file and the catalog files it expands
         from (``catalog/models.yaml`` and friends), so those are watched too:
-        an edit of a model binding applies as soon as this runs again.
+        an edit of a model binding applies as soon as this runs again. Профили
+        моделей читаются тем же путём: их JSON тоже часть конфигурации.
         """
         from core import user_config
-        from core.model_registry import loaded_registry_files
 
         self._source_stamps = {}
-        for path in (self.config_path, *loaded_registry_files()):
+        for path in self._watched_sources():
             self._source_stamps[Path(path)] = user_config.stamp(path)
 
     def _sources_changed(self) -> bool:
@@ -388,9 +432,8 @@ class Config:
         config never read cannot have fed it.
         """
         from core import user_config
-        from core.model_registry import loaded_registry_files
 
-        for path in (self.config_path, *loaded_registry_files()):
+        for path in self._watched_sources():
             stamp = user_config.stamp(path)
             known = self._source_stamps.get(Path(path))
             if known == stamp:
@@ -587,7 +630,11 @@ class Config:
         """Get agent configuration."""
         if agent_key not in self.config.agents:
             raise ConfigError(f"Agent '{agent_key}' not found")
-        return self.config.agents[agent_key]
+        agent = self.config.agents[agent_key]
+        resolver = getattr(self, "_model_profile_resolver", None)
+        if resolver is not None:
+            return resolver.resolve_agent(agent_key, agent, self.config)
+        return agent
     
     def get_default_agent(self) -> str:
         """Get default agent key."""
@@ -605,7 +652,11 @@ class Config:
         """Get tool configuration."""
         if tool_key not in self.config.tools:
             raise ConfigError(f"Tool '{tool_key}' not found")
-        return self.config.tools[tool_key]
+        tool = self.config.tools[tool_key]
+        resolver = getattr(self, "_model_profile_resolver", None)
+        if resolver is not None:
+            return resolver.resolve_tool(tool_key, tool, self.config)
+        return tool
     
     # Prompt methods
     def get_prompt_template(self, template_key: str) -> str:

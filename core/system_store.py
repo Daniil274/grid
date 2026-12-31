@@ -1369,11 +1369,13 @@ class BuilderAccess:
             if root not in package.parents:
                 raise StoreError("A tool package stays inside the private system's directory.")
 
-    def load(self, key: str, working_directory: Optional[str] = None) -> Any:
+    def load(
+        self, key: str, working_directory: Optional[str] = None, *, model_profiles: Optional[Any] = None
+    ) -> Any:
         from core.config import Config
 
         self.validate(self.store.config_text(key), key)
-        config = Config(str(self.store.config_path(key)), working_directory)
+        config = Config(str(self.store.config_path(key)), working_directory, model_profiles=model_profiles)
         if not self.shared:
             # Secrets stay in the trusted config, never in the user's files.
             config.config.providers = {name: self.base_config.config.providers[name].model_copy(deep=True)

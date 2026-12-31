@@ -144,6 +144,14 @@ class ProviderConfig(BaseModel):
         ),
     )
     base_url: str
+    kind: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional provider kind shown to the interface. A custom value marks an "
+            "OpenAI-compatible endpoint; such an endpoint declared by the operator may "
+            "take a user's own key stored in the vault (never the operator's key)"
+        ),
+    )
     api_key_env: Optional[str] = None
     api_key: Optional[str] = None
     api_keys: List[ProviderKeyConfig] = Field(
@@ -523,7 +531,21 @@ class ToolConfig(BaseModel):
 class AgentConfig(BaseModel):
     """Configuration for agents."""
     name: str
-    model: Union[str, List[str]]
+    model: Optional[Union[str, List[str]]] = Field(
+        default=None,
+        description=(
+            "Model key or fallback chain. May be omitted when ``type`` names a "
+            "type resolved through the active model profile."
+        ),
+    )
+    type: Optional[str] = Field(
+        default=None,
+        description=(
+            "Model type of the agent (for example fast or strong): resolved "
+            "through the active model profile. Profiles define chains per type; "
+            "the type itself is declared here, on the agent."
+        ),
+    )
     tools: List[str] = Field(default_factory=list)
     key_agent: bool = Field(
         default=True,
@@ -589,6 +611,8 @@ class AgentConfig(BaseModel):
     @classmethod
     def validate_model_chain(cls, value):
         """Accept one model key or a non-empty ordered fallback chain."""
+        if value is None:
+            return None
         if isinstance(value, str):
             if not value.strip():
                 raise ValueError("Agent model must not be empty")
@@ -600,14 +624,33 @@ class AgentConfig(BaseModel):
             raise ValueError("Agent model fallback list must not contain duplicates")
         return cleaned
 
+    @field_validator("type")
+    @classmethod
+    def validate_type(cls, value):
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            raise ValueError("Agent type must not be empty")
+        return text
+
+    @model_validator(mode="after")
+    def require_model_or_type(self) -> "AgentConfig":
+        if not self.type and not self.model_keys():
+            raise ValueError("Agent needs either model or type")
+        return self
+
     def model_keys(self) -> List[str]:
         """Return the configured model chain in request order."""
+        if self.model is None:
+            return []
         return [self.model] if isinstance(self.model, str) else list(self.model)
 
     @property
     def primary_model(self) -> str:
         """Model key used for metadata and context-window defaults."""
-        return self.model_keys()[0]
+        keys = self.model_keys()
+        return keys[0] if keys else ""
 
 
 class AgentLoggingConfig(BaseModel):

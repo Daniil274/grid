@@ -16,8 +16,10 @@ told to add one, not billed to the operator.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, Mapping, Optional, Protocol
+from urllib.parse import urlparse
 
 import httpx
 
@@ -354,4 +356,93 @@ def preset_for(base_url: str) -> Optional[str]:
     for name, url in PROVIDER_PRESETS.items():
         if url.rstrip("/").lower() == wanted:
             return name
+    return None
+
+
+_SAFE_PROVIDER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def safe_endpoint_url(base_url: str) -> bool:
+    """Whether *base_url* may receive a user's personal key.
+
+    Only HTTPS (or HTTP on loopback for local testing) is accepted, and an
+    address may not carry credentials in its userinfo part.
+    """
+    text = str(base_url or "").strip().rstrip("/")
+    if not text:
+        return False
+    parsed = urlparse(text)
+    if parsed.username or parsed.password:
+        return False
+    if parsed.scheme == "https":
+        return bool(parsed.hostname)
+    if parsed.scheme == "http":
+        return parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    return False
+
+
+def _spec_field(spec: Any, name: str, default: Any = None) -> Any:
+    if isinstance(spec, Mapping):
+        return spec.get(name, default)
+    return getattr(spec, name, default)
+
+
+def _normalized_url(base_url: Any) -> str:
+    return str(base_url or "").strip().rstrip("/")
+
+
+def allowed_custom_providers(providers: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Admin-configured OpenAI-compatible endpoints usable with a personal key.
+
+    A provider declared in the operator's config is an allowed destination;
+    the server's own ``operator_only`` providers and plan logins are excluded,
+    as are preset endpoints (those keep their own preset credential flow).
+    Only an endpoint safe to send a key to is offered.
+    """
+    result: Dict[str, Any] = {}
+    for pid, spec in (providers or {}).items():
+        ident = str(pid).strip()
+        if not _SAFE_PROVIDER_ID.fullmatch(ident):
+            continue
+        if ident in PROVIDER_PRESETS or ident in ("chatgpt", "claude"):
+            continue
+        auth = str(_spec_field(spec, "auth", "api_key") or "api_key")
+        if auth != "api_key":
+            continue
+        if bool(_spec_field(spec, "operator_only", False)):
+            continue
+        base_url = _normalized_url(_spec_field(spec, "base_url", ""))
+        if not base_url or not safe_endpoint_url(base_url):
+            continue
+        if preset_for(base_url) is not None:
+            continue
+        result[ident] = spec
+    return result
+
+
+def credential_kind_for(provider: Any, config: Any = None) -> Optional[str]:
+    """The vault kind that serves *provider*: a preset, chatgpt, or custom id.
+
+    A custom provider is identified only through the operator's config
+    (``allowed_custom_providers``): a profile cannot invent a destination and
+    have a stored key sent there by choosing a different ``base_url``.
+    """
+    auth = str(_spec_field(provider, "auth", "api_key") or "api_key")
+    if auth == "chatgpt":
+        return "chatgpt"
+    if auth == "claude":
+        return None
+    base_url = _normalized_url(_spec_field(provider, "base_url", ""))
+    preset = preset_for(base_url)
+    if preset is not None:
+        return preset
+    custom = allowed_custom_providers(_providers_of(config) if config is not None else {})
+    if not custom:
+        return None
+    name = str(_spec_field(provider, "name", "") or "")
+    if name in custom and _normalized_url(_spec_field(custom[name], "base_url", "")) == base_url:
+        return name
+    for pid, spec in custom.items():
+        if _normalized_url(_spec_field(spec, "base_url", "")) == base_url:
+            return pid
     return None
