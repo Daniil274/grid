@@ -1984,15 +1984,14 @@ class UserSpace:
         self.storage_used()
 
     async def prune_empty_chats(self, older_than: float = EMPTY_CHAT_SECONDS) -> List[str]:
-        """Delete the chats nobody wrote in for *older_than* seconds - at once,
-        those the server made by itself; their ids.
+        """Delete the empty chats the server made by itself - at once; their
+        ids. Chats the user made (created_by_web) are never pruned here, empty
+        or not, whatever their age.
 
         A chat stays while a turn holds it, while it is the root of branches,
         and while its own space holds files (an upload before the first
         message): only what holds nothing goes.
         """
-        from datetime import datetime
-
         busy = set(self.turns.claimed()) | {context for context, _turn, _task in self.turns.running_turns()}
         # The catalog's rows, not the chats: which of them hold nothing is
         # answered by their counts, and no conversation is parsed to find out.
@@ -2002,7 +2001,6 @@ class UserSpace:
             for row in rows
             if (row.get("metadata") or {}).get("branch_root")
         }
-        now = datetime.now()
         doomed: List[str] = []
         for row in rows:
             context_id, metadata = row["id"], row.get("metadata") or {}
@@ -2011,19 +2009,13 @@ class UserSpace:
                 or context_id in busy
                 or context_id in roots
                 or metadata.get("active_branch")
+                # A user's chat, even an empty one: only the user deletes it.
+                or metadata.get("created_by_web")
                 # A reference-only conversation of core.migration is empty by
                 # design: it is the recorded target of a bootstrap, not a chat
                 # nobody wrote in, so pruning it would lose that record.
                 or metadata.get("migration")
             ):
-                continue
-            try:
-                age = (now - datetime.fromisoformat(str(row.get("updated_at")))).total_seconds()
-            except (TypeError, ValueError):
-                continue
-            # One the server made by itself (an older server, at every start) was
-            # never anyone's chat: it goes at once; a "New chat" waits a day.
-            if age < older_than and metadata.get("created_by_web"):
                 continue
             spaces = self.chat_roots(context_id)
             if spaces is not None and spaces.chat.is_dir() and any(spaces.chat.iterdir()):
@@ -2318,6 +2310,7 @@ class UserSpace:
     async def _close_runtime(self, runtime: ChosenWorkspace, *, remove: bool = False) -> None:
         """Close a runtime's systems and stop - or, *remove*, remove - its container."""
         try:
+            await self._drain_memory_tasks(runtime.registry)
             await runtime.registry.close()
         except Exception:
             logger.exception("Closing the systems working in %s failed", runtime.path)
@@ -2325,6 +2318,28 @@ class UserSpace:
             if runtime.manager is not None and runtime.container_id:
                 stop = runtime.manager.remove_container if remove else runtime.manager.stop_container
                 await asyncio.to_thread(stop, self.user_id, runtime.container_id)
+
+    async def _drain_memory_tasks(self, *registries: SystemRegistry) -> None:
+        """Дождаться фоновых записей памяти фабрик до закрытия их backend'ов.
+
+        Выгрузка пространства/чата во время извлечения памяти иначе закрывает
+        SQLite manager под работающей задачей, и запись хода теряется.
+        """
+        tasks = []
+        for registry in registries:
+            if registry is None:
+                continue
+            try:
+                factories = registry.built_factories().values()
+            except Exception:  # noqa: BLE001 - закрытие не должно падать из-за статистики
+                continue
+            for factory in factories:
+                tasks.extend(
+                    task for task in list(getattr(factory, "__dict__", {}).get("_memory_tasks", ()))
+                    if not task.done()
+                )
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _choose(self, directory: Path) -> ChosenWorkspace:
         config = Config(str(self.deployment.config_path), str(directory))
@@ -2452,11 +2467,7 @@ class UserSpace:
 
     def refresh_extras(self) -> None:
         """The space's own systems changed: the registry asks again, built agents go."""
-        registries = [
-            self.registry,
-            *(chosen.registry for chosen in self._chosen.values()),
-            *(runtime.registry for runtime in getattr(self, "_chat_runtimes", {}).values()),
-        ]
+        registries = self._registries()
         before = {system.key for system in self.registry.systems() if system.badge}
         for registry in registries:
             registry.refresh_extras()
@@ -2464,13 +2475,17 @@ class UserSpace:
         self._prepared = {prepared for prepared in self._prepared if prepared[1] not in before | after}
 
     # -- action reviews ----------------------------------------------------
-    def _built_factories(self) -> list[tuple[str, AgentFactory]]:
-        """(system, factory) of every factory built so far, in every workspace."""
-        registries = [
+    def _registries(self) -> list[SystemRegistry]:
+        """Все реестры пространства: основного и рабочих областей."""
+        return [
             self.registry,
             *(chosen.registry for chosen in self._chosen.values()),
             *(runtime.registry for runtime in getattr(self, "_chat_runtimes", {}).values()),
         ]
+
+    def _built_factories(self) -> list[tuple[str, AgentFactory]]:
+        """(system, factory) of every factory built so far, in every workspace."""
+        registries = self._registries()
         return [item for registry in registries for item in registry.built_factories().items()]
 
     def pending_action_reviews(self) -> list[dict[str, Any]]:
@@ -3390,6 +3405,13 @@ class UserSpace:
         """Stop everything the space runs. A space is never rebuilt in place:
         its pool replaces it with a new one (web_chat.spaces)."""
         await self.turns.close()
+        drain = getattr(self, "_drain_memory_tasks", None)
+        if drain is not None:
+            await drain(
+                self.registry,
+                *(chosen.registry for chosen in self._chosen.values()),
+                *(runtime.registry for runtime in getattr(self, "_chat_runtimes", {}).values()),
+            )
         manager = getattr(self, "conversations", None)
         search = getattr(self, "search", None)
         if search is not None:

@@ -2104,6 +2104,10 @@ class ContextManager:
                 **{key: copy.deepcopy(source[key]) for key in self.BRANCH_INHERITED if key in source},
                 "forked_from": context_id,
             }
+            # Новый чат, скопированный из проектного, остаётся в проекте:
+            # его уровни памяти (core.factory.memory) не должны терять проектный.
+            if source.get("project_id"):
+                target["metadata"]["project_id"] = copy.deepcopy(source["project_id"])
             if source.get("title"):
                 target["metadata"]["title"] = f"{source['title']} (fork)"
             self._mark_changed(copy_id)

@@ -53,6 +53,31 @@ def _is_assistant_message(item: Any) -> bool:
     return isinstance(item, dict) and item.get("role") == "assistant" and item.get("type", "message") == "message"
 
 
+async def _replace_session_items(session: Any, items: list, original: list) -> None:
+    """Заменить содержимое сессии, вернув *original* при сбое записи *items*.
+
+    В протоколе SDK Session нет атомарной замены: clear_session + add_items
+    при сбое add_items оставляет сессию пустой и теряет историю. Прежние
+    элементы возвращаются best-effort, а ошибка пробрасывается вызывающему.
+    """
+    await session.clear_session()
+    try:
+        if items:
+            await session.add_items(items)
+    except Exception:
+        logger.warning(
+            "Writing a session replacement failed; restoring the previous items",
+            exc_info=True,
+        )
+        try:
+            if original:
+                await session.clear_session()
+                await session.add_items(original)
+        except Exception:
+            logger.error("Could not restore the previous session items", exc_info=True)
+        raise
+
+
 class SessionUpkeep:
     """Measures, compacts and forks the agents' sessions of a conversation.
 
@@ -193,11 +218,17 @@ class SessionUpkeep:
                 answers = [i for i in range(low, high) if _is_assistant_message(turn_items[i - low])]
                 cut = answers[-1:]
             if cut:
-                kept = await self._session_without(session, turn_items, low, high, total, set(cut))
-                await session.clear_session()
-                if kept:
-                    await session.add_items(kept)
-                context = True
+                kept, original = await self._session_without(
+                    session, turn_items, low, high, total, set(cut)
+                )
+                try:
+                    await _replace_session_items(session, kept, original)
+                    context = True
+                except Exception:
+                    logger.warning(
+                        "Could not remove the turn from the session of %s in %s; its history is kept",
+                        agent, context_id, exc_info=True,
+                    )
 
         removed = [(m.metadata or {}).get("message_id") for m in doomed]
         removed = [mid for mid in removed if mid]
@@ -262,8 +293,8 @@ class SessionUpkeep:
     @staticmethod
     async def _session_without(
         session: Any, items: list, low: int, high: int, total: int, dropped: set
-    ) -> list:
-        """The session's items without those at the absolute positions *dropped*.
+    ) -> tuple[list, list]:
+        """The session's items without those at the absolute positions *dropped*, and the whole.
 
         *items* are the turn's own items, at ``[low, high)`` of the session's
         *total*; the history before and after them is read as two slices, not as
@@ -274,8 +305,8 @@ class SessionUpkeep:
         after = await fast(session, "aitems_slice", high, total)
         if before is None or after is None:
             whole = await session.get_items()
-            return [item for index, item in enumerate(whole) if index not in dropped]
-        return [*before, *kept_turn, *after]
+            return [item for index, item in enumerate(whole) if index not in dropped], whole
+        return [*before, *kept_turn, *after], [*before, *items, *after]
 
     async def _copy_sessions(self, source_id: str, target_id: str, messages: list, index: int) -> None:
         """Give *target_id* each agent's session of *source_id* as it was when
@@ -460,8 +491,14 @@ class SessionUpkeep:
         summary = await self._summary_of(items, model_key, auto=False)
         if summary is None:
             return None
-        await session.clear_session()
-        await session.add_items(summary)
+        try:
+            await _replace_session_items(session, summary, items)
+        except Exception:
+            logger.warning(
+                "Summarizing the session of %s failed to write; the previous session is kept",
+                model_key, exc_info=True,
+            )
+            return None
         tokens_after = request_tokens(summary)
         logger.info("Summarized the session of %s: ~%d -> ~%d tokens", model_key, tokens_before, tokens_after)
         return {"tokens_before": tokens_before, "tokens_after": tokens_after}
@@ -593,8 +630,15 @@ class SessionUpkeep:
                 failures[key] = failures.get(key, 0) + 1
                 return None
         await asyncio.to_thread(self.sync_memory_from_context, items, context_id)
-        await session.clear_session()
-        await session.add_items(compacted_items)
+        try:
+            await _replace_session_items(session, compacted_items, items)
+        except Exception:
+            failures[key] = failures.get(key, 0) + 1
+            logger.warning(
+                "Compacting the session of %s failed to write; the previous session is kept",
+                agent_key, exc_info=True,
+            )
+            return None
         failures.pop(key, None)
         # Turn marks taken before this point no longer count items of this session.
         self._bump_session_epoch(context_id, agent_key)

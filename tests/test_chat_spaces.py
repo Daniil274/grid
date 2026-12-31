@@ -701,9 +701,11 @@ async def test_old_empty_chats_go_and_everything_else_stays(user_space):
     busy = chat()
     space.turns.claim(busy)
 
-    assert sorted(await space.prune_empty_chats()) == sorted([abandoned, made_by_server])
+    # A chat the user made stays even when old and empty; only the empty chat
+    # the server started by itself goes.
+    assert sorted(await space.prune_empty_chats()) == [made_by_server]
     remaining = {view["id"] for view in manager.conversation_views()}
-    assert remaining == {written, with_files, fresh, busy}
+    assert remaining == {abandoned, written, with_files, fresh, busy}
 
 
 def _native(directory):
