@@ -90,6 +90,8 @@ async function load() {
     }
     report = next;
     render();
+    // Админ видит все источники, обычный пользователь — только свои подключённые.
+    if (quotas) renderQuotas($("quotas"), quotas, quotaOptions());
     $("status").textContent = `Updated ${new Date().toLocaleTimeString()} · ${next.scope === "all" ? "Whole server" : "My usage"}`;
   } catch (error) {
     if (error.name === "AbortError" || current !== controller) return;
@@ -100,10 +102,17 @@ async function load() {
   }
 }
 $("filters").addEventListener("submit", event => { event.preventDefault(); void load(); });
+function quotaOptions() {
+  return {
+    onRefresh: refreshSource,
+    busy: quotaBusy,
+    personalOnly: report !== null && !report.can_view_all,
+  };
+}
 async function loadQuotas() {
   try {
     quotas = await api.usageSnapshot();
-    renderQuotas($("quotas"), quotas, { onRefresh: refreshSource, busy: quotaBusy });
+    renderQuotas($("quotas"), quotas, quotaOptions());
   } catch (error) {
     $("quotas").replaceChildren(h("p", { class: "usageEmpty" }, `Cannot read subscriptions and keys: ${error.message}`));
   }
@@ -113,12 +122,12 @@ async function refreshSource(source) {
   if (!action) return;
   if (action.costs_quota && !window.confirm(action.confirm || "This spends a little of the plan's quota. Continue?")) return;
   quotaBusy = source.id;
-  renderQuotas($("quotas"), quotas, { onRefresh: refreshSource, busy: quotaBusy });
+  renderQuotas($("quotas"), quotas, quotaOptions());
   try {
     quotas = await api.refreshUsage(action.source, Boolean(action.costs_quota));
-    renderQuotas($("quotas"), quotas, { onRefresh: refreshSource });
+    renderQuotas($("quotas"), quotas, quotaOptions());
   } catch (error) {
-    renderQuotas($("quotas"), quotas, { onRefresh: refreshSource, error: error.message });
+    renderQuotas($("quotas"), quotas, { ...quotaOptions(), error: error.message });
   } finally {
     quotaBusy = null;
   }

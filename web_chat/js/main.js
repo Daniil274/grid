@@ -22,6 +22,7 @@ import { PlanDrawer } from "./accounts/plan.js";
 import { PersonalAgentsDrawer } from "./agents/drawer.js";
 import { MemoryDrawer } from "./ui/memory-dialog.js";
 import { SettingsDrawer } from "./settings/drawer.js";
+import { ensureProfilesMenuEntry, initProfiles } from "./profiles/index.js";
 import { createRoutePicker } from "./ui/route-picker.js";
 import { createTargetPicker } from "./ui/target-picker.js";
 import { createComposer } from "./ui/composer.js";
@@ -801,10 +802,23 @@ async function boot() {
   });
   plan.start();
 
+  // Профили моделей: GET/PUT /api/model-profiles и событие grid:profile-ready.
+  const profiles = initProfiles();
+
   // -- chrome ------------------------------------------------------------
   // Beside the chat on a wide screen, a folded rail comes back; on a narrow one it slides over.
   const openRail = () => revealRail();
   const closeRail = () => document.body.classList.remove("rail-open");
+  // Постоянный вход в Model profiles в More: создаётся из DOM JS и не зависит
+  // от плана/Vault (кнопка #open-plan появляется только после успешного /api/plan).
+  const profilesEntry = ensureProfilesMenuEntry({
+    menu: $("#rail-more-menu"),
+    onClick: () => {
+      closeRail();
+      void profiles.open();
+    },
+  });
+  if (profilesEntry) paintIcons(profilesEntry);
   $("#toggle-rail").addEventListener("click", openRail);
   $("#sidebar-scrim").addEventListener("click", closeRail);
   $("#open-settings").addEventListener("click", () => settings.open());

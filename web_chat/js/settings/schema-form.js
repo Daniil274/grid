@@ -298,6 +298,7 @@ export class SchemaKit {
   }
 
   _refField(label, hint, node, slot, ref, required) {
+    if (ref.kind === "text") return wrap(label, hint, textInput(slot, node, required));
     const options = ref.options();
     if (ref.kind === "multi") return wrap(label, hint, chips(slot, () => options), "wide");
     if (ref.kind === "ordered") return wrap(label, hint, orderedPicker(slot, options), "wide");
@@ -439,7 +440,8 @@ function orderedPicker(slot, options) {
   };
   const write = (items) => {
     const unique = [...new Set(items)];
-    slot.set(unique.length > 1 ? unique : unique[0] ?? "");
+    // Пустая цепочка у агента с type — это отсутствие model, а не model: "".
+    slot.set(unique.length > 1 ? unique : unique[0] ?? undefined);
   };
   const render = () => {
     const items = read();

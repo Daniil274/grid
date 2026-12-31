@@ -93,8 +93,8 @@ export function createModelMenu({
     Boolean(agentKey) && (systemByKey(store.get(), systemKey)?.agents ?? []).some((a) => a.key === agentKey);
 
   /** Агент области по умолчанию для маршрута (пин или default системы). */
-  function routeAgent(systemKey) {
-    const scope = scopeFor(store.get(), state.prefs);
+  function routeAgent(systemKey, preferences = state.prefs) {
+    const scope = scopeFor(store.get(), preferences);
     return scope.systemKey === systemKey ? scope.agentKey : null;
   }
 
@@ -103,7 +103,11 @@ export function createModelMenu({
     const prefs = state.savedPrefs ?? state.prefs;
     const { systemKey, agentKey } = scopeFor(store.get(), prefs);
     const entry = entryFor(prefs, systemKey, agentKey);
-    if (entry.mode !== "manual" || !entry.model_key) return "Auto";
+    // Чужая/исчезнувшая модель (профиль сменил каталог) не показывается как
+    // Exact, если её нет даже в Exact-каталоге; сохранённый Exact не теряем.
+    if (entry.mode !== "manual" || !entry.model_key || !isSavableModel(entry.model_key)) {
+      return "Auto";
+    }
     const label = exactModelLabel(entry.model_key).split("·")[0].trim() || entry.model_key;
     return [label, entry.effort].filter(Boolean).join(" · ");
   }
@@ -400,9 +404,11 @@ export function createModelMenu({
     const contextChanged = loadedContextKey !== null && loadedContextKey !== contextKey;
     let wanted = agentKey;
     if (!wanted) {
+      // Новый чат/смена чата: старые prefs прошлого чата не подсказывают
+      // агента — берём маршрут/дефолт системы.
       wanted =
         contextChanged || !agentValid(systemKey, state.selectedAgent)
-          ? routeAgent(systemKey)
+          ? routeAgent(systemKey, contextChanged ? null : state.prefs)
           : state.selectedAgent;
     }
     const key = `${contextKey}|${wanted ?? ""}`;
@@ -553,7 +559,9 @@ export function createModelMenu({
 
   function mainSection(systemKey, agentKey) {
     const entry = entryFor(state.prefs, systemKey, agentKey);
-    const manual = entry.mode === "manual";
+    // Exact только для модели из текущего каталога/Exact-каталога, иначе
+    // UI показывает Auto (как и кнопка-подпись) и не расходится с dropdown.
+    const manual = entry.mode === "manual" && isSavableModel(entry.model_key);
     const efforts = manual ? effortsFor(state.modelEfforts, entry.model_key) : effortsFor(state.modelEfforts, null);
     const applyKind = (kind, rawValue) => {
       const value = String(rawValue ?? "");
@@ -714,11 +722,20 @@ export function createModelMenu({
   }
   function tierEffectiveValues(tool, tierName) {
     const flat = toolSettingValues(state.toolSettings, state.systemKey, tool);
-    const tiersMap = flat.tiers && typeof flat.tiers === "object" && !Array.isArray(flat.tiers) ? flat.tiers : {};
-    const hasEntry = Object.prototype.hasOwnProperty.call(tiersMap, tierName);
-    const source = hasEntry
-      ? (tiersMap[tierName] && typeof tiersMap[tierName] === "object" ? tiersMap[tierName] : {})
-      : flat;
+    // Семантика та же, что у ModelPreferences.tool_tier_values: запись
+    // области > явный tiers={} целиком (Auto всем) > легаси-flat. При
+    // непустой карте отсутствующее имя области наследует flat.
+    const hasTiers = flat.tiers && typeof flat.tiers === "object" && !Array.isArray(flat.tiers);
+    const tiersMap = hasTiers ? flat.tiers : null;
+    const hasEntry = tiersMap !== null && Object.prototype.hasOwnProperty.call(tiersMap, tierName);
+    let source = flat;
+    if (tiersMap !== null) {
+      if (hasEntry) {
+        source = tiersMap[tierName] && typeof tiersMap[tierName] === "object" ? tiersMap[tierName] : {};
+      } else if (Object.keys(tiersMap).length === 0) {
+        source = {};
+      }
+    }
     const modelSetting = (tool.settings ?? []).find((s) => s.kind === "model" && isTierScoped(s));
     const effortSetting = (tool.settings ?? []).find((s) => s.kind === "effort" && isTierScoped(s));
     return {
@@ -1159,7 +1176,12 @@ export function createModelMenu({
     positionDropdown(openDropdown);
   };
   document.addEventListener("scroll", repositionDropdown, true);
-  if (typeof globalThis.addEventListener === "function") globalThis.addEventListener("resize", repositionDropdown);
+  if (typeof globalThis.addEventListener === "function") {
+    globalThis.addEventListener("resize", repositionDropdown);
+    // Смена активного профиля меняет каталог/цепочки: подпись композера и
+    // открытый попап должны получить свежие resolved-данные, а не протухшие.
+    globalThis.addEventListener("grid:profile-ready", () => void load({ force: true }));
+  }
 
   if (container) container.hidden = true;
   button?.setAttribute("aria-expanded", "false");

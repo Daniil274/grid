@@ -17,6 +17,7 @@ import { api } from "../net/api.js";
 import { hideOverlay, showOverlay } from "../ui/overlay.js";
 import { toast } from "../ui/toast.js";
 import { CollectionEditor } from "./collection.js";
+import { profilesApi } from "../profiles/api.js";
 import { SchemaKit, blankOf, child, rootSlot } from "./schema-form.js";
 import { TelegramPanel } from "./telegram.js";
 import { invalidUse, modelOptionKeys, modelSources, selectedModelKeys, setModelSelected, wildcardKind } from "./model-selection.js";
@@ -54,6 +55,16 @@ const USER_SETTINGS = [
   "tools_common_rules",
 ];
 
+/** Административные разделы Configuration, открывающие редактор профилей. */
+const PROFILE_SECTION_TABS = [
+  ["model-types", "Model Types", "types"],
+  ["model-profiles", "Model Profiles", "profiles"],
+  ["orchestrate", "Orchestrate", "orchestrate"],
+];
+const PROFILE_SECTIONS = new Map(
+  PROFILE_SECTION_TABS.map(([id, label, section]) => [id, { label, section }]),
+);
+
 export class SettingsDrawer {
   /** @param {Record<string, HTMLElement>} nodes ids resolved by the caller */
   constructor(nodes, { onSaved } = {}) {
@@ -79,14 +90,33 @@ export class SettingsDrawer {
   }
 
   close() {
-    if (this._dirty() && !window.confirm("Discard unsaved changes?")) return;
+    const invalidJson = Boolean(this._invalidJsonControl());
+    if ((this._dirty() || this._chainDirty() || invalidJson) && !window.confirm("Discard unsaved changes?")) {
+      return false;
+    }
     this.nodes.drawer.classList.remove("is-open");
     hideOverlay(this.nodes.drawer);
     document.body.classList.remove("has-overlay");
+    return true;
   }
 
   async load(target) {
-    this._accept(await api.getSettings(target));
+    const payload = await api.getSettings(target);
+    // Типы агентов приходят из профилей моделей: подсказываем их в выборе,
+    // но без профилей (старый сервер, тесты) поле остаётся свободным текстом.
+    this.profileTypes = await this._loadProfileTypes();
+    this._accept(payload);
+  }
+
+  async _loadProfileTypes() {
+    if (typeof globalThis.fetch !== "function") return {};
+    try {
+      const snapshot = await profilesApi.get();
+      const types = snapshot?.types;
+      return types && typeof types === "object" ? types : {};
+    } catch {
+      return {};
+    }
   }
 
   _accept(payload) {
@@ -178,9 +208,15 @@ export class SettingsDrawer {
   }
 
   _tabs() {
+    const admin = this.payload.is_admin !== false;
+    const profileTabs = admin ? PROFILE_SECTION_TABS : [];
     if (["models", "providers"].includes(this.payload.kind)) {
       const section = this.payload.kind;
-      return [[section, capitalize(section), () => this._collectionPane(section, section === "models" ? "ModelConfig" : "ProviderConfig", section.slice(0, -1))], ["yaml", "YAML", () => this._yamlPane()]];
+      return [
+        [section, capitalize(section), () => this._collectionPane(section, section === "models" ? "ModelConfig" : "ProviderConfig", section.slice(0, -1))],
+        ["yaml", "YAML", () => this._yamlPane()],
+        ...profileTabs,
+      ];
     }
     if (this.payload.kind === "catalog") {
       return [
@@ -191,12 +227,12 @@ export class SettingsDrawer {
         ["voice", "Voice", () => this._voicePane()],
         ["telegram", "Telegram", () => this._telegramPane()],
         ["yaml", "YAML", () => this._yamlPane()],
+        ...profileTabs,
       ];
     }
     // An account edits its own version of a system: the forms every system
     // has, and none of the operator's tabs (Telegram, the raw YAML, the
     // server's policy, limits and routing).
-    const admin = this.payload.is_admin !== false;
     const tabs = [
       ["general", "General", () => this._generalPane()],
       ["agents", "Agents", () => this._collectionPane("agents", "AgentConfig", "agent")],
@@ -223,6 +259,7 @@ export class SettingsDrawer {
               : [["compact", "Context compaction"], ["scenarios", "Scenarios"]],
           ),
       ],
+      ...profileTabs,
     ];
     if (admin) {
       tabs.push(["telegram", "Telegram", () => this._telegramPane()], ["yaml", "YAML", () => this._yamlPane()]);
@@ -249,10 +286,48 @@ export class SettingsDrawer {
   }
 
   _switchTab(id) {
+    const profileSection = PROFILE_SECTIONS.get(id);
+    if (profileSection && this.payload.is_admin !== false) {
+      this._openProfilesSection(profileSection.section);
+      return;
+    }
     if (id !== this.activeTab && id !== "chains" && this._chainDirty() && !window.confirm("The model chain has unsaved changes and will be discarded. Switch tab anyway?")) return;
     if (id !== this.activeTab && this._invalidJsonControl() && !window.confirm("A field contains invalid JSON and will be discarded. Switch tab anyway?")) return;
     this.activeTab = id;
     this._renderTabs();
+  }
+
+  /**
+   * Открыть административный редактор профилей отдельной панелью.
+   * Configuration закрывается через close(): несохранённые правки сначала
+   * подтверждаются, а отмена оставляет drawer и не отправляет событие.
+   */
+  _openProfilesSection(section) {
+    if (!section) return;
+    if (!this.close()) return;
+    const detail = { section };
+    const win = typeof window !== "undefined" ? window : globalThis;
+    const Ctor = win?.CustomEvent ?? globalThis.CustomEvent;
+    const makeEvent = (bubbles) =>
+      Ctor
+        ? new Ctor("grid:open-profiles", { detail, bubbles })
+        : { type: "grid:open-profiles", detail, bubbles };
+    // window — публичный контракт навигации; document — слушатель панели
+    // профилей. Второе событие без всплытия, чтобы window не получил дубль.
+    if (typeof win?.dispatchEvent === "function") {
+      try {
+        win.dispatchEvent(makeEvent(true));
+      } catch {
+        /* окружение без событий */
+      }
+    }
+    if (typeof document !== "undefined" && typeof document.dispatchEvent === "function") {
+      try {
+        document.dispatchEvent(makeEvent(false));
+      } catch {
+        /* окружение без событий */
+      }
+    }
   }
 
   _status(text, tone = "info") {
@@ -314,6 +389,9 @@ export class SettingsDrawer {
       "settings.allowed_models": { kind: "multi", options: models },
       "settings.action_policy.validator.model": { kind: "ordered", options: models },
       "agents.*.model": { kind: "ordered", options: models },
+      "agents.*.type": Object.keys(this.profileTypes ?? {}).length
+        ? { kind: "select", options: () => Object.keys(this.profileTypes ?? {}) }
+        : { kind: "text" },
       "agents.*.tools": { kind: "multi", options: keys("tools") },
       "agents.*.base_prompt": { kind: "select", options: () => [...new Set(["base", ...keys("prompt_templates")()])] },
       "tools.*.target_agent": { kind: "select", options: keys("agents") },
@@ -726,7 +804,13 @@ export class SettingsDrawer {
       describe: (key, value) => describeRecord(section, key, value),
       blank: () => this._blank(section, schema),
       renderDetail: (key) =>
-        h("div.pane__form", {}, kit.objectForm(schema, child(child(this._slot(), section), key), [section, "*"])),
+        h(
+          "div.pane__form",
+          {},
+          section === "agents"
+            ? this._agentForm(key, schema)
+            : kit.objectForm(schema, child(child(this._slot(), section), key), [section, "*"]),
+        ),
       onDelete: (key) => this._dropReferences(section, key),
     });
     collection.render();
@@ -736,6 +820,71 @@ export class SettingsDrawer {
       h("div.master__list", {}, h("div.master__head", {}, h("h3", { text: `${capitalize(section)}` }), addButton), list),
       editor,
     );
+  }
+
+  /**
+   * Редактор агента: явный выбор источника модели — тип из активного
+   * профиля либо конкретная цепочка моделей. Неактивное поле убирается,
+   * чтобы агент не хранил одновременно type и model после переключения.
+   */
+  _agentForm(key, schema) {
+    const slot = child(child(this._slot(), "agents"), key);
+    const root = h("div.agentEditor");
+    let mode = slot.get()?.type ? "type" : "chain";
+    const knownTypes = () => Object.keys(this.profileTypes ?? {});
+    const modelOptions = () => selectedModelKeys(this.config, this.payload?.model_catalog);
+
+    const render = () => {
+      const modeSelect = h(
+        "select.control.agentModelMode",
+        { "aria-label": "Model source" },
+        h("option", { value: "type" }, "Model type"),
+        h("option", { value: "chain" }, "Model chain (concrete models)"),
+      );
+      modeSelect.value = mode;
+      modeSelect.addEventListener("change", () => {
+        const next = modeSelect.value === "type" ? "type" : "chain";
+        const agent = slot.get();
+        if (!agent || typeof agent !== "object") return;
+        mode = next;
+        if (next === "type") {
+          delete agent.model;
+          if (!agent.type) {
+            const first = knownTypes()[0];
+            if (first) agent.type = first;
+          }
+        } else {
+          delete agent.type;
+          if (agent.model == null || agent.model === "") {
+            const first = modelOptions()[0];
+            if (first) agent.model = first;
+          }
+        }
+        render();
+      });
+      const typeHint = knownTypes().length
+        ? "Resolved through the active model profile."
+        : "No model types are available yet; enter a type name or create one in Model Types.";
+      const source = h(
+        "label.field.agentModelSource",
+        {},
+        h("span.field__label", { text: "Model source" }),
+        modeSelect,
+        h(
+          "span.field__hint",
+          {
+            text:
+              mode === "type"
+                ? `The agent uses a model type instead of a concrete chain. ${typeHint}`
+                : "The agent tries these exact model keys in order; its type is cleared.",
+          },
+        ),
+      );
+      const form = this.kit.objectForm(schema, slot, ["agents", "*"], mode === "type" ? { skip: ["model"] } : { skip: ["type"] });
+      replace(root, source, form);
+    };
+    render();
+    return root;
   }
 
   _promptsPane() {
@@ -840,8 +989,11 @@ function formatFileRef(ref) {
 function describeRecord(section, key, value) {
   switch (section) {
     case "agents": {
-      const model = Array.isArray(value.model) ? value.model.join(" → ") : value.model || "no model";
-      return { title: value.name || key, meta: `${key} · ${model} · ${(value.tools ?? []).length} tools` };
+      const model = Array.isArray(value.model)
+        ? value.model.join(" → ")
+        : value.model || (value.type ? `type ${value.type}` : "no model");
+      const kind = value.type ? ` · type ${value.type}` : "";
+      return { title: value.name || key, meta: `${key} · ${model}${kind} · ${(value.tools ?? []).length} tools` };
     }
     case "tools":
       return { title: value.name || key, meta: `${key} · ${value.type || "function"}` };

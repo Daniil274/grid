@@ -1,0 +1,710 @@
+/**
+ * Панель «Models & profiles» (web_chat/js/profiles).
+ *
+ * Живёт отдельно от styles/settings.css, использует общие токены и классы
+ * кнопок/полей. Раскладка адаптивная: на узких экранах строки и цепочки
+ * складываются в колонку, ничего не вылезает за drawer.
+ */
+
+.profiles {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.profiles__status {
+  min-height: 18px;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+.profiles__status[data-tone="ok"] { color: var(--ok); }
+.profiles__status[data-tone="error"] { color: var(--danger); }
+
+.profiles__empty,
+.profiles__loading {
+  margin: 0;
+  padding: 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-3);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.profiles__section {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.profiles__section > h3 {
+  margin: 0;
+}
+
+.profiles__section .field__hint {
+  margin: 0;
+}
+
+.profilesActive {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 280px);
+  align-items: center;
+}
+
+.profilesActive__current {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.profilesActive__label {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.profilesActive__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profiles__activeSelect {
+  min-width: 0;
+}
+
+.profilesBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.profilesCards {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.profilesCard {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg-1);
+}
+
+.profilesCard[data-active="true"] {
+  border-color: var(--accent-line);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.profilesCard__head {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.profilesCard__identity {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.profilesCard__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.profilesCard__name {
+  flex: 1 1 160px;
+  min-width: 120px;
+  max-width: 320px;
+}
+
+.profilesCard__id {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-3);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.profilesCard__headActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.profilesCard__activeBadge {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.profilesCard__block {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.profilesCard__blockLabel {
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.profilesProviders {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.profilesProviderCheck {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.profilesProviderCheck:hover {
+  border-color: var(--line-strong);
+}
+
+.profilesProviderCheck__input {
+  accent-color: var(--accent);
+}
+
+.profilesProviderCheck .field__hint {
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.profilesProviderChip {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.profilesProviderDot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+  box-shadow: 0 0 0 2px var(--bg-2);
+}
+
+.profilesProviderDot[data-connected="true"] {
+  background: var(--ok);
+}
+
+.profilesProviderDot[data-connected="false"] {
+  background: var(--danger);
+}
+
+.profilesChains {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.profilesChainBlock {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+}
+
+.profilesChainBlock__head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.profilesChainBlock__head code {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-3);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.profilesChainBlock__head .field__hint {
+  margin-left: auto;
+}
+
+.profilesChain {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.profilesChain__item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-1);
+}
+
+.profilesChains--readonly .profilesChain__item {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.profilesChain__order {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--bg-3);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.profilesChain__model {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+}
+
+.profilesChain__item .btn {
+  min-width: 24px;
+  padding-inline: 6px;
+}
+
+.profilesChain__empty {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.profilesChain__add {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+
+.profilesChain__addSelect {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-block: 4px;
+  font-size: 12px;
+}
+
+.profilesAddRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.profilesAddRow .control {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.profilesAddRow .btn {
+  flex: 0 0 auto;
+}
+
+.profilesSaveRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.profilesSaveRow .field__hint {
+  flex: 1 1 220px;
+  margin: 0;
+}
+
+.profilesTypeList,
+.profilesTierList,
+.profilesProviderList {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.profilesTypeRow,
+.profilesTierRow,
+.profilesProviderRow {
+  display: grid;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+}
+
+.profilesTypeRow {
+  grid-template-columns: minmax(70px, 120px) minmax(0, 1fr) auto;
+}
+
+.profilesTierRow {
+  grid-template-columns: minmax(70px, 140px) auto minmax(0, 1fr) auto;
+}
+
+.profilesProviderRow {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+}
+
+.profilesTypeRow code,
+.profilesTierRow code,
+.profilesProviderRow code {
+  overflow: hidden;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-3);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profilesTypeRow .control,
+.profilesTierRow .control {
+  min-width: 0;
+}
+
+.profilesTierRow__arrow {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.profilesOrchestrateRow {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: minmax(90px, 140px) minmax(0, 1fr);
+  align-items: center;
+}
+
+.profilesKeys__flow {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.profilesKeys__title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.profilesKeys__flow .field {
+  display: grid;
+  gap: 6px;
+}
+
+.profilesKeys__flow .inviteLink {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.profilesKeys__flow .control--secret {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.profilesDrawer .drawer__panel {
+  width: min(920px, 100vw);
+}
+
+.profilesDrawer .drawer__body {
+  padding: 18px 20px;
+}
+
+/* Кнопка перехода из «Keys & billing» в профили. */
+.planProfilesLink {
+  margin-top: 10px;
+}
+
+.planProfilesLink__button {
+  width: 100%;
+  justify-content: center;
+}
+
+@media (max-width: 720px) {
+  .profilesActive {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .profilesTypeRow,
+  .profilesTierRow,
+  .profilesProviderRow,
+  .profilesOrchestrateRow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .profilesTierRow__arrow {
+    display: none;
+  }
+
+  .profilesChain__item {
+    grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  }
+
+  .profilesCard__head {
+    align-items: stretch;
+  }
+
+  .profilesCard__headActions {
+    justify-content: flex-start;
+  }
+
+  .profilesSaveRow {
+    align-items: stretch;
+  }
+
+  .profilesSaveRow .btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .profilesDrawer .drawer__panel {
+    width: 100vw;
+  }
+
+  .profilesDrawer .drawer__body {
+    padding: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .profilesDrawer .drawer__panel,
+  .profilesDrawer .drawer__backdrop {
+    transition: none;
+  }
+}
+
+/* Навигация: More (выбор) и Configuration (админские вкладки). */
+.profilesNav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+}
+
+.profilesNav__tab {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.profilesNav__tab:hover {
+  background: var(--bg-2);
+  color: var(--text-1, var(--text-2));
+}
+
+.profilesNav__tab[data-active="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.profilesNav__tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.profilesNav--admin {
+  background: var(--bg-2);
+}
+
+/* Вкладки по профилям внутри секции. */
+.profilesProfileTabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.profilesProfileTab {
+  padding: 5px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--bg-1);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profilesProfileTab:hover {
+  border-color: var(--line-strong);
+}
+
+.profilesProfileTab[data-active="true"] {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.profilesProfileTab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Общий бар сохранения/отмены черновика. */
+.profilesSaveBar {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+  box-shadow: 0 -4px 14px rgba(0, 0, 0, 0.08);
+}
+
+.profilesSaveBar__status {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.profilesSaveBar__status .field__hint {
+  margin: 0;
+}
+
+.profilesSaveBar__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.profilesDraftStatus {
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.profilesDraftStatus[data-dirty="true"] {
+  color: var(--accent);
+}
+
+.profilesDraftStatus[data-tone="ok"] {
+  color: var(--ok);
+}
+
+/* Предупреждение о типе, который ещё используется. */
+.profilesWarn {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 4px 8px;
+  border-left: 3px solid var(--warn, var(--danger));
+  border-radius: var(--radius-xs);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+
+@media (max-width: 720px) {
+  .profilesNav {
+    width: 100%;
+  }
+
+  .profilesNav__tab {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .profilesSaveBar {
+    align-items: stretch;
+  }
+
+  .profilesSaveBar__actions {
+    width: 100%;
+  }
+
+  .profilesSaveBar__actions .btn {
+    flex: 1 1 140px;
+    justify-content: center;
+  }
+}

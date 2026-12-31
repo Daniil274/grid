@@ -124,15 +124,24 @@ function sourceCard(source, now, onRefresh, busy) {
 
 export function renderQuotas(container, state, options = {}) {
   const now = state?.now ?? Date.now() / 1000;
-  const sources = state?.sources ?? [];
+  const all = state?.sources ?? [];
+  // Не-админу показываем только реально подключённые личные провайдеры:
+  // ключи оператора и неподключённые заготовки — не его источники.
+  const sources = options.personalOnly
+    ? all.filter((source) => source.connected === true && source.kind !== "server")
+    : all;
   const cards = sources.map((source) => sourceCard(source, now, options.onRefresh ?? (() => {}), options.busy));
   container.replaceChildren(...[
     h("div.usageQuotaTitle", {},
       h("div", {},
         h("h2", { text: "Subscriptions and keys" }),
-        h("p", { text: "Every allowance this account has configured. A source that cannot be read says why instead of guessing." }))),
+        h("p", { text: options.personalOnly
+          ? "Your connected providers. Add or connect a key on the Plan page to see its limits here."
+          : "Every allowance this account has configured. A source that cannot be read says why instead of guessing." }))),
     options.error ? h("p.usageQuotaNote", { dataset: { tone: "danger" }, text: options.error }) : null,
     h("div.usageQuotaGrid", {}, ...(state?.plan ? [planCard(state.plan)] : []),
-      ...(cards.length ? cards : [h("p.usageEmpty", {}, "No subscription or key is configured for this account.")])),
+      ...(cards.length ? cards : [h("p.usageEmpty", {}, options.personalOnly
+        ? "No personal provider is connected."
+        : "No subscription or key is configured for this account.")])),
   ].filter(Boolean));
 }
