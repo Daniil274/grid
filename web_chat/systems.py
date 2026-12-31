@@ -346,6 +346,9 @@ class SystemRegistry:
             return False
         if changed:
             self._factories.pop(system_key, None)
+            # Перечитанный конфиг мог изменить модели/провайдеров, а значит и
+            # диагностику инструментов; старый кэш предупреждений не годится.
+            self._issues.pop(system_key, None)
         return changed
 
     def config(self, system_key: str) -> Config:
@@ -388,6 +391,8 @@ class SystemRegistry:
         """
         if self._customize is None:
             return {}
+        # Персональные агенты изменились: прежняя диагностика устарела.
+        self._issues.clear()
         changed = {key: self._customize(key, config) for key, config in self._customized.items()}
         for key, target in self._extra_customized.items():
             config = self._extra_configs.get(key)
@@ -453,6 +458,13 @@ class SystemRegistry:
         return self.has_agent(system_key or self.default_key(), agent_key)
 
     # -- health ------------------------------------------------------------
+    def invalidate_issues(self, system_key: Optional[str] = None) -> None:
+        """Сбросить кэш диагностики после смены профиля или конфигурации."""
+        if system_key is None:
+            self._issues.clear()
+        else:
+            self._issues.pop(system_key, None)
+
     def issues(self, system_key: str) -> List[ToolIssue]:
         """Why tools of a system will fail on this machine; cached briefly."""
         cached = self._issues.get(system_key)

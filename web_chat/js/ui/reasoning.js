@@ -924,8 +924,14 @@ function createAgentRow(step, turnStart, load = null) {
 /**
  * @returns the panel's element plus the handles the transcript drives it with.
  */
-export function createReasoningPanel({ showPublicMessages = false } = {}) {
+export function createReasoningPanel({ showPublicMessages = false, ownerName = null } = {}) {
   const top = createTimeline(h("ol.reasoning__steps"));
+  // Имя родителя (агента хода): сводный заголовок панели начинается с него,
+  // чтобы работа субагента не читалась как работа его блока.
+  const owner = () => {
+    const value = typeof ownerName === "function" ? ownerName() : ownerName;
+    return typeof value === "string" ? value.trim() : "";
+  };
   // The plan is a step of the trace, but the reader follows it outside the
   // panel, which folds away once the turn ends (ui/plan-card.js).
   const plan = createPlanCard();
@@ -981,7 +987,9 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
   const renderHeadline = () => {
     if (running) {
       const now = Date.now();
-      write(headline, top.activity() || "Thinking");
+      const activity = top.activity() || "Thinking";
+      const parent = owner();
+      write(headline, parent ? `${parent} › ${activity}` : activity);
       write(timer, startedAt == null ? "" : duration(now - startedAt));
       top.tick(now);
       return;
@@ -1316,6 +1324,8 @@ export function createReasoningPanel({ showPublicMessages = false } = {}) {
   return {
     el: root,
     planEl: plan.el,
+    /** Перерисовать сводный заголовок, когда сменился автор хода. */
+    refreshHeadline: renderHeadline,
 
     /** Whether this answer shows a plan card. */
     get hasPlan() {

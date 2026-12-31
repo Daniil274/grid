@@ -2483,6 +2483,13 @@ class UserSpace:
             *(runtime.registry for runtime in getattr(self, "_chat_runtimes", {}).values()),
         ]
 
+    def _invalidate_registry_issues(self) -> None:
+        """Сбросить кэш диагностики во всех реестрах после смены профиля."""
+        for registry in self._registries():
+            invalidate = getattr(registry, "invalidate_issues", None)
+            if callable(invalidate):
+                invalidate()
+
     def _built_factories(self) -> list[tuple[str, AgentFactory]]:
         """(system, factory) of every factory built so far, in every workspace."""
         registries = self._registries()

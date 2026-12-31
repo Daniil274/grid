@@ -360,6 +360,11 @@ class _Diagnosis:
 
     # -- agent -------------------------------------------------------------
     def _check_agent(self, agent_key: str, agent: Any) -> None:
+        # The factory builds an agent through Config.get_agent: a type-only
+        # agent gets its model chain from the active profile there, and the
+        # check must see the same chain or it warns about a key it never asked
+        # the resolved model for.
+        agent = self._resolved_agent(agent_key, agent)
         if agent.routable and not agent.description:
             self.add(CONFIG, "has no description, routing to it is blind", agent=agent_key)
         # One rule for a missing skill, shared with the run and activation gates.
@@ -372,31 +377,64 @@ class _Diagnosis:
             if name and name not in agent.tools and name not in self.grid.tools:
                 self.add(CONFIG, f"auto-run tool '{name}' is not declared in tools", agent=agent_key, tool=name)
 
+    def _resolved_agent(self, agent_key: str, fallback: Any = None) -> Any:
+        """Агент в том виде, в каком его собирает фабрика (с профилем моделей)."""
+        getter = getattr(self.config, "get_agent", None)
+        if callable(getter):
+            try:
+                return getter(agent_key)
+            except Exception:  # noqa: BLE001 - диагностика не должна падать из-за профиля
+                pass
+        if fallback is not None:
+            return fallback
+        return self.grid.agents.get(agent_key)
+
     def _check_models(self, agent_key: str, agent: Any) -> None:
-        missing = [key for key in agent.model_keys() if self._model_key_problem(key)]
+        keys = agent.model_keys()
+        if not keys:
+            self.add(CONFIG, "cannot run: model chain is empty", agent=agent_key,
+                     hint=self._empty_chain_hint(agent))
+            return
+        problems = {key: self._model_key_problem(key) for key in keys}
+        missing = [key for key in keys if problems[key]]
         if not missing:
             return
-        keys = agent.model_keys()
         if len(missing) == len(keys):
-            reasons = "; ".join(self._model_key_problem(key) for key in missing)
-            self.add(ENVIRONMENT, f"cannot run, no model is usable: {reasons}", agent=agent_key,
-                     hint=self._model_hint())
-        elif keys[0] in missing:
-            self.add(ENVIRONMENT, f"primary model unusable ({self._model_key_problem(keys[0])}); fallback models will answer",
-                     agent=agent_key, hint=self._model_hint())
+            kind = CONFIG if all(problems[key][0] == CONFIG for key in missing) else ENVIRONMENT
+            reasons = "; ".join(problems[key][1] for key in missing)
+            self.add(kind, f"cannot run, no model is usable: {reasons}", agent=agent_key,
+                     hint=self._chain_hint(problems, agent))
+        elif problems[keys[0]]:
+            kind, reason = problems[keys[0]]
+            self.add(kind, f"primary model unusable ({reason}); fallback models will answer",
+                     agent=agent_key, hint=self._chain_hint(problems, agent))
 
     def _model_hint(self) -> str:
         if self.credentials is None:
             return "Export the API key in the environment or .env"
-        return "Add your own key in the settings, or export the provider's key in the environment or .env"
+        # An account does not read the operator's .env: only its own settings
+        # or an admin can give it a credential.
+        return "Add your own key in the settings, or ask an admin"
 
-    def _model_key_problem(self, model_key: str) -> Optional[str]:
+    def _empty_chain_hint(self, agent: Any) -> str:
+        type_id = str(getattr(agent, "type", None) or "").strip()
+        if type_id:
+            return f"Assign a model chain to type '{type_id}' in the model profiles"
+        return "Set a model chain on the agent or its type"
+
+    def _chain_hint(self, problems: Dict[str, tuple], agent: Any) -> str:
+        if any(problem and problem[0] == ENVIRONMENT for problem in problems.values()):
+            return self._model_hint()
+        return "Check the model keys in the config and the model profiles"
+
+    def _model_key_problem(self, model_key: str) -> Optional[tuple]:
+        """(вид, причина) недоступности модели или None, если она готова."""
         model = self.grid.models.get(model_key)
         if model is None:
-            return None  # an unknown model is rejected when the config loads
+            return CONFIG, f"model '{model_key}' is not declared in models"
         provider = self.grid.providers.get(model.provider)
         if provider is None:
-            return None
+            return CONFIG, f"model '{model_key}' references unknown provider '{model.provider}'"
         if self.credentials is not None:
             # The same source the agents are built from: a key the user stored
             # is a credential, and its absence is the source's own to explain.
@@ -404,14 +442,14 @@ class _Diagnosis:
                 return None
             problem = getattr(self.credentials, "problem", None)
             reason = problem(provider) if callable(problem) else None
-            return reason if isinstance(reason, str) and reason else (
+            return ENVIRONMENT, reason if isinstance(reason, str) and reason else (
                 f"model '{model_key}' has no usable credential (provider '{model.provider}')"
             )
         if provider.api_key or not provider.api_key_env:
             return None
         if os.environ.get(provider.api_key_env):
             return None
-        return f"model '{model_key}' needs {provider.api_key_env} (provider '{model.provider}')"
+        return ENVIRONMENT, f"model '{model_key}' needs {provider.api_key_env} (provider '{model.provider}')"
 
     # -- tools -------------------------------------------------------------
     def _check_tool(self, agent_key: str, agent: Any, tool_name: str) -> None:
@@ -432,10 +470,25 @@ class _Diagnosis:
             self.add(CONFIG, f"calls unknown agent '{target}'", agent=agent_key, tool=tool_name,
                      hint="Set target_agent to an existing agent key")
             return
-        target_agent = self.grid.agents[target]
-        if all(self._model_key_problem(key) for key in target_agent.model_keys()):
-            self.add(ENVIRONMENT, f"subagent '{target}' cannot run: none of its models has an API key",
-                     agent=agent_key, tool=tool_name, hint="Export the API key in the environment or .env")
+        target_agent = self._resolved_agent(target)
+        keys = target_agent.model_keys()
+        if not keys:
+            self.add(CONFIG, f"subagent '{target}' cannot run: model chain is empty",
+                     agent=agent_key, tool=tool_name, hint=self._empty_chain_hint(target_agent))
+            return
+        problems = {key: self._model_key_problem(key) for key in keys}
+        missing = [key for key in keys if problems[key]]
+        if not missing:
+            return
+        if len(missing) == len(keys):
+            kind = CONFIG if all(problems[key][0] == CONFIG for key in missing) else ENVIRONMENT
+            reasons = "; ".join(problems[key][1] for key in missing)
+            self.add(kind, f"subagent '{target}' cannot run: none of its models is usable: {reasons}",
+                     agent=agent_key, tool=tool_name, hint=self._chain_hint(problems, target_agent))
+        elif problems[keys[0]]:
+            kind, reason = problems[keys[0]]
+            self.add(kind, f"subagent '{target}' primary model unusable ({reason}); fallback models will answer",
+                     agent=agent_key, tool=tool_name, hint=self._chain_hint(problems, target_agent))
 
     def _check_mcp_tool(self, agent_key: str, agent: Any, tool_name: str, tool: Any) -> None:
         from core.codeindex import native

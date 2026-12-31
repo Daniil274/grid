@@ -307,7 +307,12 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
 
   /** One execution segment's panel and container, not yet placed or started. */
   const buildExecution = () => {
-    const panel = createReasoningPanel({ showPublicMessages: viewMode === "combined" });
+    const panel = createReasoningPanel({
+      showPublicMessages: viewMode === "combined",
+      // Сводный заголовок панели — от имени агента хода, а не последнего
+      // субагента, чей блок оказался последней строкой.
+      ownerName: () => fallbackAuthor.name,
+    });
     if (rebuildBatch) panel.beginDefer?.();
     if (storedLoader) panel.setStepSource(() => storedLoader);
     else if (stepSource) panel.setStepSource(stepSource);
@@ -1461,6 +1466,7 @@ export function createActivityView({ mode = "segmented", childMessagesOutside = 
 
     setAuthor(name, key = "") {
       fallbackAuthor = resolveAuthor(name, key);
+      for (const entry of executions) entry.panel.refreshHeadline?.();
       for (const block of blocks.values()) {
         // Child replicas never take the turn author's badge, whenever it
         // becomes known; only eligible top-level blocks repaint.
