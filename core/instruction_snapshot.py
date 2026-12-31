@@ -3,13 +3,18 @@
 Хост (web_chat.space) собирает снимок из опубликованных активных правил
 реестра по доверенной привязке корневого чата; фабрика берёт его один раз
 на ход, кладёт в ``GridRunContext`` и компилирует из него секцию промпта
-корня. Дочерние запуски внутри дерева хода получают тот же объект (пин),
-но компилируют только правила, чья явная аудитория (``delivery_systems``)
-содержит ключ системы этого дочернего запуска: владелец выбирает
-конкретные системы, allow-all по умолчанию нет. Правила без аудитории —
-в том числе все старые и legacy — остаются только у корня и аудиторию
-не расширяют; прежний boolean opt-in в список не превращается (неизвестно,
-к каким системам он относился, поэтому сужаем до «только корень»).
+корня. Все внутренние исполнители дерева хода (dynamic-агенты orchestrate,
+configured-делегаты, вложенные потомки) получают весь активный снимок и
+компилируют его как корень — независимо от ``delivery_systems``: это одна
+доверенная ветка владельца, и правило проекта не должно теряться между
+корнем и его внутренним исполнителем.
+
+``delivery_systems`` — строгая аудитория только для межсистемной границы
+(broker): снимок сужается до правил, чья явная аудитория содержит ключ
+системы-получателя, и уже этот суженный снимок целиком (как корень) видят
+все внутренние исполнители принявшей системы. Правила без аудитории — в
+том числе все старые и legacy — через границу не уходят и аудиторию не
+расширяют; прежний boolean opt-in в список не превращается.
 
 Снимок не пишется ни в память, ни в историю, ни в debug/metadata: в
 промпт он попадает только откомпилированной секцией с ``redact_in_debug``.
@@ -133,7 +138,7 @@ class ProjectInstructionsSnapshot:
     def rules_for_system(
         self, system_key: Optional[str]
     ) -> tuple[ProjectInstructionRule, ...]:
-        """Правила с явной аудиторией этой системы: только они уходят её детям."""
+        """Правила с явной аудиторией этой системы: фильтр межсистемной границы."""
         if not system_key:
             return ()
         return tuple(rule for rule in self.rules if system_key in rule.delivery_systems)
@@ -176,9 +181,11 @@ class ProjectInstructionsSnapshot:
     ) -> Optional[str]:
         """Единая компиляция снимка в секцию промпта.
 
-        Корень видит все активные правила (формат прежней секции хода);
-        дочерний запуск — только правила, адресованные именно его системе.
-        Пустая выборка — ``None``: секцию в промпт не добавляем вовсе.
+        Корень и все внутренние исполнители видят все правила активного
+        снимка (формат прежней секции хода). ``for_children`` — низкоуровневый
+        фильтр явной аудитории для межсистемной границы; внутри системы
+        снимок уже сужен брокером и компилируется как корень. Пустая
+        выборка — ``None``: секцию в промпт не добавляем вовсе.
         """
         rules = self.rules_for_system(system_key) if for_children else self.rules
         parts = []
@@ -202,7 +209,7 @@ class ProjectInstructionsSnapshot:
         return self.render(for_children=False)
 
     def render_child(self, system_key: Optional[str] = None) -> Optional[str]:
-        """Секция дочернего запуска: только правила аудитории его системы."""
+        """Секция с фильтром явной аудитории (межсистемная граница/legacy)."""
         return self.render(for_children=True, system_key=system_key)
 
 
@@ -358,16 +365,18 @@ def system_key_of_context(context: Any) -> Optional[str]:
 def child_section_of_context(
     context: Any, audience_fn: Any = None
 ) -> Optional[str]:
-    """Скомпилированная дочерняя секция из контекста призывающего запуска.
+    """Секция внутреннего исполнителя из контекста призывающего запуска.
 
-    Для межсистемного контекста секция считается из снимка, пересечённого
-    с актуальной аудиторией на момент компиляции (отзыв во время
-    подготовки агента виден); обычный пин — как раньше.
+    Внутренний исполнитель получает весь активный снимок как корень,
+    независимо от ``delivery_systems``. Для межсистемного контекста снимок
+    уже сужен брокером и пересекается с актуальной аудиторией на момент
+    компиляции (отзыв во время подготовки агента виден); обычный пин — как
+    есть. Имя сохранено для совместимости вызовов и тестов.
     """
     snapshot = refreshed_snapshot_of_context(context, audience_fn)
     if snapshot is None:
         return None
-    return snapshot.render_child(system_key_of_context(context))
+    return snapshot.render_root()
 
 
 def narrowed_snapshot_of_context(
@@ -416,12 +425,12 @@ def replace_snapshot_section(
     текст остаётся без секции.
     """
     text = instructions or ""
-    fresh = new_snapshot.render_child(system_key) if new_snapshot is not None else None
+    fresh = new_snapshot.render_root() if new_snapshot is not None else None
     if old_section is not _SECTION_NOT_STAMPED:
         candidates = [old_section] if old_section else []
     elif old_snapshot is not None:
         candidates = []
-        for candidate in (old_snapshot.render_child(system_key), old_snapshot.render_root()):
+        for candidate in (old_snapshot.render_root(), old_snapshot.render_child(system_key)):
             if candidate and candidate not in candidates:
                 candidates.append(candidate)
     else:

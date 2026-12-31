@@ -782,6 +782,10 @@ class AgentFactory(
         request (a revoked login, an outage); only allowed models with a login
         are kept.
         """
+        # Роль необязательна (новый orchestrate без agent_system_prompt):
+        # пустая роль — валидный базовый текст, а не None для склейки.
+        if not isinstance(instructions, str):
+            instructions = ""
         resolved_model_key = self.resolve_model_key(model_key)
 
         allowed_models = self.config.config.settings.allowed_models or []
@@ -944,9 +948,8 @@ class AgentFactory(
                 if skill_content:
                     enhanced_instructions = f"## System Skill: {skill_name}\n\n{skill_content}\n\n{enhanced_instructions}"
 
-        # Дочерний запуск внутри дерева хода: только правила пина, чья явная
-        # аудитория содержит систему вызывающего контекста (без контекста
-        # или без системы — как раньше, без секции).
+        # Внутренний исполнитель получает весь активный снимок как корень,
+        # независимо от delivery_systems (без контекста секции как раньше нет).
         # Run init_tools and prepend results to instructions
         if init_tools:
             temp_ctx = self._init_tool_context(
@@ -975,9 +978,10 @@ class AgentFactory(
                     f"init_tools: injected {len(init_tools)} context result(s) into '{name}'"
                 )
 
-        # Секция компилируется после подготовки: отзыв аудитории во время
-        # разрешения инструментов/init_tools виден здесь; для broker-контекста
-        # — пересечение с актуальной аудиторией хоста вызывающей фабрики.
+        # Секция компилируется после подготовки как корневая: отзыв аудитории
+        # во время разрешения инструментов/init_tools виден здесь; для
+        # broker-контекста снимок уже сужен и пересекается с актуальной
+        # аудиторией хоста вызывающей фабрики.
         project_section = child_section_of_context(
             run_context,
             audience_fn=getattr(self, "_project_instruction_audience", None))
@@ -1102,6 +1106,8 @@ class AgentFactory(
 
         This mirrors the logic from Config.build_agent_prompt but for dynamic agents.
         """
+        if not isinstance(base_instructions, str):
+            base_instructions = ""
         # Combine parts
         parts = [base_instructions]
 

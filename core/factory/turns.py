@@ -624,14 +624,15 @@ class TurnRunner:
                 for k, v in (tool_overrides or {}).items()
             },
             # Пин инструкций вызывающего дерева: тот же неизменяемый объект,
-            # дочерняя компиляция внутри этого запуска не расширит аудиторию.
+            # внутренний исполнитель компилирует его как корень; для
+            # broker-дерева объект уже сужен, расширить его нечем.
             project_instructions_snapshot=(
                 project_instructions_snapshot
                 if isinstance(project_instructions_snapshot, ProjectInstructionsSnapshot)
                 else None
             ),
-            # Система этого запуска (доверенная, от фабрики): дочерняя
-            # компиляция пина выбирает правила её явной аудитории.
+            # Система этого запуска (доверенная, от фабрики): ключ для
+            # перепроверки аудитории на межсистемной границе и диагностики.
             system_key=system_key_of_factory(self),
         )
         # Финальная перепроверка границы перед Runner. Отзыв аудитории мог
@@ -652,7 +653,7 @@ class TurnRunner:
             if isinstance(instructions, str):
                 system_key = system_key_of_context(run_ctx)
                 fresh_section = (
-                    refreshed.render_child(system_key) if refreshed is not None else None
+                    refreshed.render_root() if refreshed is not None else None
                 )
                 unstamped = object()
                 stamped = getattr(
@@ -721,7 +722,7 @@ class TurnRunner:
                     record_instruction_delivery(
                         self, snapshot_of_context(run_ctx), path="run_agent_object",
                         agent=agent, context=run_ctx, agent_key=agent_label,
-                        attempt=request_no,
+                        prefer_root=True, attempt=request_no,
                     )
                     request_no += 1
                     result = run_streamed(
@@ -879,6 +880,7 @@ class TurnRunner:
             record_instruction_delivery(
                 self, snapshot_of_context(run_ctx), path="turn_limit_report",
                 agent=reporter, context=run_ctx, agent_key=agent_label,
+                prefer_root=True,
             )
             result = get_runner().run_streamed(
                 starting_agent=reporter,

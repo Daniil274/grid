@@ -11,7 +11,7 @@
  *   GET  /api/projects/{id}/instruction-registry
  *     -> {revision, archived, sections:[{id,title}],
  *         rules:[{id,section_id,title,content,enabled,origin,delivery_systems}],
- *         systems:[{key,name}] (явная аудитория доставки),
+ *         systems:[{key,name}] (системы межсистемной передачи правила),
  *         proposals:[{id,operation,rule_id,before,after,reason,author}],
  *         history:[{id,rule_id,action,author,before,after}]}
  *     (before/after — правило или null; section_id null = «Общие»)
@@ -80,9 +80,9 @@ const STRINGS = {
     ruleTitlePlaceholder: "Optional title",
     ruleContent: "Rule text",
     ruleContentPlaceholder: "What should hold in this project…",
-    delivery: "Child delivery systems",
+    delivery: "Transfer to other systems",
     deliveryHint:
-      "The rule reaches child runs only in the systems you tick here. None ticked — the main chat only.",
+      "Internal executors always receive every published active rule. Ticked systems only limit transfer to other systems; none ticked — the rule is not transferred to any other system.",
     deliveryNoSystems: "No systems available to choose from.",
     proposals: "Proposals",
     proposalsHint:
@@ -100,7 +100,7 @@ const STRINGS = {
     fieldContent: "Text",
     fieldEnabled: "Enabled",
     fieldSection: "Group",
-    fieldDelivery: "Delivery systems",
+    fieldDelivery: "Transfer to other systems",
     operations: {
       create: "Create", create_rule: "Create", update: "Update", update_rule: "Update",
       delete: "Delete", archive_rule: "Archive", replace_block: "Block update",
@@ -186,9 +186,9 @@ const STRINGS = {
     ruleTitlePlaceholder: "Необязательный заголовок",
     ruleContent: "Текст правила",
     ruleContentPlaceholder: "Что должно соблюдаться в этом проекте…",
-    delivery: "Системы дочерней доставки",
+    delivery: "Передача в другие системы",
     deliveryHint:
-      "Правило попадает дочерним запускам только в отмеченных здесь системах. Ничего не отмечено — только основной чат.",
+      "Внутренние исполнители всегда получают все опубликованные активные правила. Отмеченные системы лишь ограничивают передачу в другие системы; ничего не отмечено — правило не передаётся ни в одну другую систему.",
     deliveryNoSystems: "Нет доступных систем для выбора.",
     proposals: "Предложения",
     proposalsHint:
@@ -206,7 +206,7 @@ const STRINGS = {
     fieldContent: "Текст",
     fieldEnabled: "Активность",
     fieldSection: "Группа",
-    fieldDelivery: "Системы доставки",
+    fieldDelivery: "Передача в другие системы",
     operations: {
       create: "Создание", create_rule: "Создание", update: "Изменение", update_rule: "Изменение",
       delete: "Удаление", archive_rule: "В архив", replace_block: "Замена блока",
@@ -960,7 +960,7 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
       ...state.sections.map((section) => h("option", { value: String(section.id) }, section.title)),
     );
     sectionSelect.value = currentSection == null ? "" : String(currentSection);
-    // Аудитория: системы пространства + ключи текущего выбора (система могла
+    // Межсистемная передача: системы пространства + ключи текущего выбора (система могла
     // исчезнуть из реестра — её ключ не теряем, владелец снимет сам).
     const currentDelivery = draft ? (draft.delivery_systems ?? []) : (rule.delivery_systems ?? []);
     const deliveryOptions = [...state.systems];
@@ -1436,7 +1436,7 @@ export function openProjectInstructionsDialog({ project, client = api, locale, c
     // Группа меняется только при явном выборе в детали; null = «Общие».
     const nextSection = selectedSectionId();
     if (nextSection !== (rule.section_id ?? null)) body.section_id = nextSection;
-    // Аудитория меняется только явным выбором владельца в детали.
+    // Выбор систем межсистемной передачи меняется только явным выбором владельца в детали; внутренние исполнители от него не зависят.
     const nextDelivery = selectedDeliverySystems();
     if (!sameKeys(nextDelivery, rule.delivery_systems ?? [])) body.delivery_systems = nextDelivery;
     const ok = await act(body, t.saved, "rule-save");

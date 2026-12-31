@@ -1172,8 +1172,8 @@ class UserSpace:
             # Preserve the default system's historical session IDs. Other
             # systems get distinct IDs even if they reuse its agent keys.
             session_namespace=(system_key if self.layout and system_key != self.registry.default_key() else None),
-            # Ключ системы фабрики: доверенная идентичность для явной
-            # аудитории правил проекта (ставит хост, не аргумент модели).
+            # Ключ системы фабрики: доверенная идентичность для границы
+            # межсистемной передачи правил проекта (ставит хост, не аргумент модели).
             system_key=system_key or None,
             logs_directory=str(self.layout.logs) if self.layout else None,
             confine_tools=self.require_isolation,
@@ -1199,7 +1199,7 @@ class UserSpace:
         # в metadata его корня) резолвится в None - секция туда не попадает.
         factory.project_instructions_snapshot = self.project_instructions_snapshot_for_context
         # Потомки broker-запусков внутри этой фабрики перепроверяют
-        # актуальную аудиторию этим хост-методом перед новым запуском
+        # актуальный выбор систем межсистемной передачи этим хост-методом перед новым запуском
         # (checker живёт только на фабрике, в снимок не встраивается).
         factory._project_instruction_audience = self._current_rule_audience
         # Наблюдаемость доставки: это пространство — владелецский приёмник
@@ -1622,13 +1622,14 @@ class UserSpace:
         }
 
     def _current_rule_audience(self, project_id: str, rule_id: str):
-        """Актуальная аудитория правила из реестра владельца для broker.
+        """Актуальный выбор систем межсистемной передачи правила для broker.
 
-        Пин хода мог устареть: владелец мог убрать систему из аудитории
-        правила или удалить правило после начала хода. Broker пересекает
-        пин с этим текущим состоянием перед межсистемной доставкой.
-        Нет проекта/правила или реестр не читается — ``None`` (отозвано),
-        доставка fail-closed.
+        Пин хода мог устареть: владелец мог убрать систему из списка
+        передачи правила или удалить правило после начала хода. Broker
+        пересекает пин с этим текущим состоянием перед межсистемной
+        доставкой; пустой список означает лишь, что в эту систему правило
+        больше не передаётся. Нет проекта/правила или реестр не читается —
+        ``None`` (отозвано), доставка fail-closed.
         """
         if not project_id or not rule_id:
             return None
@@ -1643,7 +1644,7 @@ class UserSpace:
             return None
         for rule in state.get("rules") or []:
             if isinstance(rule, dict) and rule.get("id") == rule_id:
-                # Disabled — не «аудитория прежняя»: снятое с активности
+                # Disabled — прежний выбор не действует: снятое с активности
                 # правило брокеру не доставляется, как и удалённое.
                 if not rule.get("enabled") or rule.get("_removed"):
                     return ()
@@ -1659,7 +1660,8 @@ class UserSpace:
         гость, чат без проекта и чужой project_id снимка не дают, а
         реестр при этом даже не спрашиваем. Источник — опубликованные
         активные правила реестра; legacy-запасной путь даёт синтетические
-        правила без opt-in (старые правила только корню).
+        правила без выбора систем (без межсистемной передачи; внутренние
+        исполнители получают их как обычные правила пина).
         """
         project_id = self._project_instructions_project_id(context_id)
         if project_id is None:

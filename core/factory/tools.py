@@ -899,10 +899,11 @@ class ToolAssembly:
                 )
             sub_run_ctx.stream_observer = sub_observer
 
-            # Дочерняя компиляция пина: агент на этот вызов — клон, кеш
-            # фабрики с инструкциями этого чата не мутируем и не загрязняем.
+            # Внутренний исполнитель получает весь активный снимок как
+            # корень (для broker-дерева он уже сужен): агент на этот вызов —
+            # клон, кеш фабрики с инструкциями этого чата не мутируем.
             _child_section = (
-                sub_run_ctx.project_instructions_snapshot.render_child(sub_run_ctx.system_key)
+                sub_run_ctx.project_instructions_snapshot.render_root()
                 if sub_run_ctx.project_instructions_snapshot is not None
                 else None
             )
@@ -993,7 +994,7 @@ class ToolAssembly:
                 if _refreshed is not sub_run_ctx.project_instructions_snapshot:
                     sub_run_ctx.project_instructions_snapshot = _refreshed
                     _fresh_section = (
-                        _refreshed.render_child(sub_run_ctx.system_key)
+                        _refreshed.render_root()
                         if _refreshed is not None else None
                     )
                     if _fresh_section and local_sub_agent is _cached_sub_agent:
@@ -1034,6 +1035,7 @@ class ToolAssembly:
                             self, snapshot_of_context(sub_run_ctx),
                             path="configured_delegate", agent=local_sub_agent,
                             context=sub_run_ctx, agent_key=agent_key,
+                            prefer_root=True,
                         )
                         result = get_runner().run_streamed(
                             starting_agent=local_sub_agent,

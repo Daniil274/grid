@@ -188,15 +188,17 @@ def _check_enabled(value: Any) -> Optional[bool]:
     return value
 
 
-#: Токены «все системы» запрещены: аудитория — только конкретные ключи.
+#: Токены «все системы» запрещены: для межсистемной передачи нужны конкретные ключи; пустой список — передачи ни в одну другую систему нет.
 _DELIVERY_WILDCARDS = frozenset({"*", "all"})
 
 
 def _clean_delivery_systems(value: Any) -> List[str]:
-    """Аудитория из хранилища: только строки-ключи, без дублей и wildcard.
+    """Системы межсистемной передачи из хранилища: только строки-ключи,
+    без дублей и wildcard.
 
-    Битое значение сужаем до пустого списка, а не расширяем: правило без
-    валидной аудитории остаётся только у корня. Прежнее поле
+    Битое значение сужаем до пустого списка, а не расширяем: такое правило
+    не передаётся ни в одну другую систему; внутренние исполнители получают
+    его как обычное опубликованное активное правило. Прежнее поле
     ``apply_to_children`` сознательно не читается — boolean нельзя честно
     развернуть в список систем.
     """
@@ -217,11 +219,12 @@ def _clean_delivery_systems(value: Any) -> List[str]:
 def _check_delivery_systems(
     value: Any, known_keys: Optional[set] = None
 ) -> Optional[List[str]]:
-    """Проверка владельческого списка аудиторий: явные конкретные системы.
+    """Проверка владельческого списка систем межсистемной передачи: явные конкретные системы.
 
-    ``None`` — поле не передано (правило не менять / пустая аудитория при
-    создании). Wildcard и пустые/нестроковые элементы отклоняются; если
-    известны ключи систем пространства, неизвестный ключ — ошибка.
+    ``None`` — поле не передано (правило не менять / при создании — пустой
+    список, то есть без передачи в другие системы). Wildcard и
+    пустые/нестроковые элементы отклоняются; если известны ключи систем
+    пространства, неизвестный ключ — ошибка.
     """
     if value is None:
         return None
@@ -311,7 +314,7 @@ def _legacy_block_rules(project_id: str, origin: str, text: str) -> List[Dict[st
             "origin": origin,
             # Происхождение legacy-правила неизвестно: имени не выдумываем.
             "created_by": None,
-            # Старое правило: только корень, аудиторию не расширяем.
+            # Старое правило: без межсистемной передачи, выбор не расширяем.
             "delivery_systems": [],
         }
     ]
@@ -364,7 +367,7 @@ def _normalize_snapshot(snapshot: Any) -> Any:
         "enabled": bool(snapshot.get("enabled", True)),
         "origin": snapshot.get("origin"),
         "created_by": snapshot.get("created_by"),
-        # Снимки, записанные до поля, opt-in не получают задним числом.
+        # Снимки, записанные до поля, межсистемную передачу не получают задним числом.
         "delivery_systems": _clean_delivery_systems(snapshot.get("delivery_systems")),
     }
 
@@ -994,7 +997,8 @@ def _apply_registry_action(
                 "enabled": True if checked_enabled is None else checked_enabled,
                 "origin": "user",
                 "created_by": "owner",
-                # Аудитория только явная от владельца; по умолчанию правило корня.
+                # Межсистемную передачу ставит только владелец явным выбором;
+                # по умолчанию правило ни в одну другую систему не передаётся.
                 "delivery_systems": list(checked_delivery or []),
                 "_seq": _next_seq(rules),
                 "_removed": False,
@@ -1181,8 +1185,9 @@ def _accept(
                 # Создание сейчас: источник — автор принятого предложения.
                 after["created_by"] = _agent_created_by(author)
             if after:
-                # Агентское предложение аудиторию не расширяет: созданное по
-                # нему правило — только корень, что бы ни было в payload.
+                # Агентское предложение межсистемную передачу не расширяет:
+                # созданное по нему правило ни в одну другую систему не передаётся,
+                # что бы ни было в payload.
                 after["delivery_systems"] = []
         _validate_pools([r for r in rules if r["id"] != after["id"]] + [{**after, "_removed": False}])
         conn.execute(
@@ -1267,7 +1272,7 @@ def _accept(
         "enabled": True,
         "origin": "agent",
         "created_by": _agent_created_by(author),
-        # Агентское предложение аудиторию не расширяет: opt-in ставит владелец.
+        # Агентское предложение межсистемную передачу не расширяет: её ставит владелец.
         "delivery_systems": [],
         "_seq": _next_seq(rules),
         "_removed": False,
@@ -1346,7 +1351,7 @@ def propose_rule(
                 "enabled": True if checked_enabled is None else checked_enabled,
                 "origin": "agent",
                 "created_by": _agent_created_by(author_text),
-                # Параметра opt-in у предложения агента нет в принципе.
+                # Параметра межсистемной передачи у предложения агента нет в принципе.
                 "delivery_systems": [],
             }
             target_id = after["id"]

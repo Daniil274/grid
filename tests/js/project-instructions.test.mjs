@@ -351,7 +351,7 @@ test("choosing a group in detail marks a draft; save sends section_id only when 
   }
 });
 
-test("detail delivery checkboxes: draft, dirty and save sends delivery_systems only when changed", async () => {
+test("detail transfer checkboxes: draft, dirty and save sends delivery_systems only when changed", async () => {
   const state = baseState();
   state.systems = [
     { key: "sys-main", name: "Main system" },
@@ -369,13 +369,19 @@ test("detail delivery checkboxes: draft, dirty and save sends delivery_systems o
     assert.deepEqual(inputs.map((n) => n.value), ["sys-main", "sys-other"]);
     assert.deepEqual(inputs.map((n) => n.checked), [false, true]);
     assert.match(dialog.find("instructionRegistry__deliveryField").textContent, /Main system/);
+    // Подсказка детали: внутренние исполнители получают все опубликованные
+    // активные правила, выбор систем ограничивает только передачу в другие системы.
+    const deliveryText = dialog.find("instructionRegistry__deliveryField").textContent;
+    assert.match(deliveryText, /Transfer to other systems/);
+    assert.match(deliveryText, /Internal executors always receive/);
+    assert.doesNotMatch(deliveryText, /main chat only/);
     assert.equal(dialog.find("instructionRegistry__save").disabled, true);
     // Отметка системы владельца — черновик: dirty, кнопка сохранения жива.
     inputs[0].checked = true;
     fire(inputs[0], "change");
     assert.equal(dialog.isDirty(), true);
     assert.equal(dialog.find("instructionRegistry__save").disabled, false);
-    // Черновик аудитории переживает «Назад», как текст и группа.
+    // Черновик выбора систем переживает «Назад», как текст и группа.
     dialog.find("instructionRegistry__back").click();
     dialog.find("instructionRegistry__rowOpen").click();
     assert.deepEqual(
@@ -396,7 +402,22 @@ test("detail delivery checkboxes: draft, dirty and save sends delivery_systems o
   }
 });
 
-test("proposal diff shows a delivery systems change by system name", async () => {
+test("delivery hint: internal executors get every active rule, ticks limit only cross-system transfer (en/ru)", () => {
+  const en = projectInstructionsStrings("en");
+  assert.equal(en.delivery, "Transfer to other systems");
+  assert.match(en.deliveryHint, /Internal executors always receive every published active rule/);
+  assert.match(en.deliveryHint, /none ticked — the rule is not transferred to any other system/);
+  assert.doesNotMatch(en.deliveryHint, /main chat only/);
+  assert.equal(en.fieldDelivery, "Transfer to other systems");
+  const ru = projectInstructionsStrings("ru");
+  assert.equal(ru.delivery, "Передача в другие системы");
+  assert.match(ru.deliveryHint, /Внутренние исполнители всегда получают все опубликованные активные правила/);
+  assert.match(ru.deliveryHint, /ничего не отмечено — правило не передаётся ни в одну другую систему/);
+  assert.doesNotMatch(ru.deliveryHint, /только основной чат/);
+  assert.equal(ru.fieldDelivery, "Передача в другие системы");
+});
+
+test("proposal diff shows a cross-system transfer change by system name", async () => {
   const state = baseState();
   state.systems = [{ key: "sys-main", name: "Main system" }];
   state.proposals = [{
@@ -409,7 +430,7 @@ test("proposal diff shows a delivery systems change by system name", async () =>
   try {
     dialog.find("instructionRegistry__proposalsBtn").click();
     const text = dialog.find("instructionRegistry__proposalsList").textContent;
-    assert.match(text, /Delivery systems/);
+    assert.match(text, /Transfer to other systems/);
     assert.match(text, /Main system/);
   } finally {
     calls.restore();

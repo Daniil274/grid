@@ -681,6 +681,16 @@ async def test_the_executor_is_not_told_any_budget():
 
 
 @pytest.mark.asyncio
+async def test_new_executor_without_role_starts_with_empty_instructions():
+    # Новый orchestrate без agent_system_prompt — отсутствие роли не ошибка:
+    # фабрика получает пустую строку, а не None (иначе склейка частей падает).
+    factory = _tiered_factory()
+    out = json.loads(await _orchestrate(factory))
+    assert out["final"] == "DRAFT"
+    assert factory.create_dynamic_agent.await_args.kwargs["instructions"] == ""
+
+
+@pytest.mark.asyncio
 async def test_a_chosen_model_runs_first_then_the_tiers_models():
     factory = _tiered_factory()
     factory.config.get_tool.return_value.model_choice = True

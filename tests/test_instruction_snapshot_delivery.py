@@ -2,13 +2,14 @@
 """Снимок инструкций проекта: пин корневого хода и доставка дереву исполнения.
 
 Все маркеры синтетические. Покрытие: неизменяемость и непредставимость в
-repr/JSON, корневая компиляция как раньше, child-компиляция только
-правил явной аудитории конкретной системы, пин между correction-retry,
-безопасное возобновление после прерывания, configured/nested/orchestrate/
-parallel/init_tools, межсистемный delegate только с суженным снимком
-получателя (broker, явное разрешение и revoke до доставки),
-доверенная привязка хоста (гость/чужой проект), аудитория в реестре и API
-(старые правила — только корню, wildcard запрещён).
+repr/JSON, корневая компиляция как раньше, полный активный снимок как
+корень у всех внутренних исполнителей независимо от delivery_systems,
+строгая аудитория только на межсистемной границе (broker сужает снимок),
+пин между correction-retry, безопасное возобновление после прерывания,
+configured/nested/orchestrate/parallel/init_tools, отсутствие роли у нового
+orchestrate, отзыв аудитории до доставки, доверенная привязка хоста
+(гость/чужой проект), аудитория в реестре и API (старые правила не уходят
+через границу, wildcard запрещён).
 """
 
 from __future__ import annotations
@@ -433,10 +434,12 @@ async def test_configured_agent_tool_delivers_child_snapshot(monkeypatch):
         }),
     )
     assert out == "child-done"
-    # Клон на вызов несёт child-секцию; кеш и его instructions не тронуты.
+    # Клон на вызов несёт весь активный снимок как корень; кеш и его
+    # instructions не тронуты.
     assert captured["agent"] is not cached
-    assert CHILD_OK in captured["agent"].instructions and AGENT_CHILD in captured["agent"].instructions
-    assert ROOT_ONLY not in captured["agent"].instructions
+    for marker in (ROOT_ONLY, CHILD_OK, AGENT_CHILD, OTHER_OK, ROOT_AGENT):
+        assert marker in captured["agent"].instructions
+    assert captured["agent"].instructions.endswith(snapshot.render_root() or "")
     assert cached.instructions == "BASE"
     # Тот же пин ушёл в контекст запуска и в init_tools подготовку.
     assert captured["context"].project_instructions_snapshot is snapshot
@@ -466,7 +469,7 @@ async def test_orchestrate_pins_snapshot_for_executor_and_its_run():
 
 
 @pytest.mark.asyncio
-async def test_create_dynamic_agent_compiles_only_child_rules(tmp_path, monkeypatch):
+async def test_create_dynamic_agent_compiles_full_snapshot_as_root(tmp_path, monkeypatch):
     factory, _runner = _runtime_factory(tmp_path, monkeypatch)
     captured = {}
 
@@ -479,7 +482,6 @@ async def test_create_dynamic_agent_compiles_only_child_rules(tmp_path, monkeypa
         factory, "_resolve_tools_for_names",
         lambda *a, **k: _resolved_empty(),
     )
-    factory._build_dynamic_agent_instructions = lambda instructions, names: instructions
     factory.models.sdk_models = lambda *a, **k: [
         ("synthetic-sdk-model", SimpleNamespace(provider="openai", vision=None), "")
     ]
@@ -491,10 +493,14 @@ async def test_create_dynamic_agent_compiles_only_child_rules(tmp_path, monkeypa
         name="executor-x", instructions="ROLE", model_key="gpt-4", tool_names=[], run_context=parent
     )
     instructions = captured["instructions"]
-    assert "ROLE" in instructions and CHILD_OK in instructions and AGENT_CHILD in instructions
-    assert ROOT_ONLY not in instructions and ROOT_AGENT not in instructions
+    assert instructions == "ROLE\n\n" + (snapshot.render_root() or "")
+    # Внутренний исполнитель получает весь активный снимок независимо от
+    # delivery_systems: и корневые правила, и правила чужой аудитории.
+    for marker in (ROOT_ONLY, CHILD_OK, AGENT_CHILD, OTHER_OK, ROOT_AGENT):
+        assert marker in instructions
 
-    # Вызывающий контекст другой системы: аудитория sys-main не попадает.
+    # Контекст с другим ключом системы внутри той же фабрики — тоже
+    # внутренний исполнитель: аудитория снимок не режет.
     captured.clear()
     other_parent = GridRunContext(
         factory=factory, project_instructions_snapshot=snapshot, system_key=SYSTEM_OTHER
@@ -503,13 +509,23 @@ async def test_create_dynamic_agent_compiles_only_child_rules(tmp_path, monkeypa
         name="executor-x", instructions="ROLE", model_key="gpt-4", tool_names=[],
         run_context=other_parent,
     )
-    assert CHILD_OK not in captured["instructions"] and OTHER_OK in captured["instructions"]
+    assert captured["instructions"] == "ROLE\n\n" + (snapshot.render_root() or "")
 
+    # Без контекста пина нет — секции нет, как раньше.
     captured.clear()
     await factory.create_dynamic_agent(
         name="executor-y", instructions="ROLE", model_key="gpt-4", tool_names=[]
     )
-    assert CHILD_OK not in captured["instructions"]
+    assert captured["instructions"] == "ROLE"
+
+    # Отсутствие роли (новый orchestrate без agent_system_prompt) не ломает
+    # сборку: базовый текст пустой, секция проекта всё равно приклеена.
+    captured.clear()
+    await factory.create_dynamic_agent(
+        name="executor-z", instructions=None, model_key="gpt-4", tool_names=[],
+        run_context=parent,
+    )
+    assert captured["instructions"] == (snapshot.render_root() or "")
 
 
 async def _resolved_empty():
@@ -743,7 +759,7 @@ async def test_broker_descendant_dynamic_agent_stays_narrowed(runtime, tmp_path,
     init_ctx = factory._init_tool_context("executor", None, child_ctx)
     assert init_ctx.project_instructions_snapshot is narrowed
     assert init_ctx.system_key == "knowledge"
-    section = narrowed.render_child(init_ctx.system_key)
+    section = narrowed.render_root()
     assert KNOWLEDGE_OK in section
     assert ROOT_ONLY not in section and CHILD_OK not in section and OTHER_OK not in section
 
@@ -1016,7 +1032,7 @@ async def _depth2_executor_run(runtime, tmp_path, monkeypatch, *, revoke_before_
     Повторяет две строки orchestrate (executor_ctx — копия контекста
     принявшего агента с пересечённым пином; запуск — с тем же снимком и
     границей вызывающего дерева), но запуск настоящий: агент собран как в
-    create_dynamic_agent (child-секция в конце instructions), Runner
+    create_dynamic_agent (корневая секция в конце instructions), Runner
     перехвачен на границе запуска.
     """
     from agents import Agent, SQLiteSession
@@ -1140,7 +1156,7 @@ async def test_depth2_partial_revoke_rebuilds_only_suffix_section(
                 delivery_systems=("knowledge",)),
         ),
     )
-    old_section = snapshot.render_child("knowledge") or ""
+    old_section = snapshot.render_root() or ""
     base = f"ROLE mentions {KNOWLEDGE_OK} in passing"
     agent = Agent(name="executor-partial", instructions=f"{base}\n\n{old_section}")
     agent._grid_project_instructions_section = old_section
@@ -1164,7 +1180,7 @@ async def test_depth2_partial_revoke_rebuilds_only_suffix_section(
     assert "KNOWLEDGE-SECOND-MARKER" not in started.instructions
     assert started.instructions.count("## Инструкции проекта") == 1
     assert started.instructions.startswith(base)
-    assert started.instructions.endswith(narrowed.render_child("knowledge") or "")
+    assert started.instructions.endswith(narrowed.render_root() or "")
     assert KNOWLEDGE_OK in started.instructions
     # Объект вызывающего не переписан: запуск шёл клоном.
     assert "KNOWLEDGE-SECOND-MARKER" in agent.instructions
@@ -1268,8 +1284,8 @@ async def test_run_agent_object_ordinary_pin_not_rechecked(
         (agent_key, context_id), SQLiteSession(f"ordinary-{agent_key}-{context_id}"))
     _use_obs_runner(monkeypatch)
     snapshot = _snapshot()
-    child = snapshot.render_child(SYSTEM_MAIN) or ""
-    agent = Agent(name="executor-plain", instructions=f"ROLE\n\n{child}")
+    root = snapshot.render_root() or ""
+    agent = Agent(name="executor-plain", instructions=f"ROLE\n\n{root}")
 
     await factory.run_agent_object(
         agent, "task", context_id="ctx-ordinary",
@@ -1279,7 +1295,8 @@ async def test_run_agent_object_ordinary_pin_not_rechecked(
     assert call["context"].system_access_active is False
     assert call["context"].project_instructions_snapshot is snapshot
     assert call["starting_agent"] is agent
-    assert CHILD_OK in call["starting_agent"].instructions
+    assert ROOT_ONLY in call["starting_agent"].instructions
+    assert OTHER_OK in call["starting_agent"].instructions
 
 
 @pytest.mark.asyncio

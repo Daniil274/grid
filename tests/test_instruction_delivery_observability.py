@@ -33,6 +33,8 @@ from tests.test_instruction_snapshot_delivery import (  # noqa: F401
     AGENT_CHILD,
     CHILD_OK,
     ROOT_ONLY,
+    ROOT_AGENT,
+    OTHER_OK,
     SYSTEM_MAIN,
     runtime,
 )
@@ -242,23 +244,34 @@ def test_delivery_event_requires_section_in_instructions():
     snapshot = _snapshot()
     # Снимок есть, применимые правила есть, а секции в инструкциях нет.
     agent = SimpleNamespace(name="a", instructions="BASE")
-    event = build_delivery_event(snapshot, path="run_agent_object", agent=agent, context=_ctx())
+    # Внутренний исполнитель ожидает корневую форму: весь активный снимок.
+    event = build_delivery_event(
+        snapshot, path="run_agent_object", agent=agent, context=_ctx(),
+        prefer_root=True,
+    )
     assert event["included"] is False and event["reason"] == "section_not_in_instructions"
-    # Ожидаемая форма для run_agent_object — дочерняя (sys-main: 1 user + 1 agent).
-    assert event["rules_expected"] == 2 and event["rules_included"] == 0
+    # Ожидаемая форма для внутреннего исполнителя — все 5 правил снимка.
+    assert event["rules_expected"] == 5 and event["rules_included"] == 0
     assert event["rules_user"] == 0 and event["rules_agent"] == 0
     assert event["section_chars"] == 0
     assert event["parent_run_id"] == "run-0" and event["attempt"] is None
+    # Межсистемный получатель (system_delegate) по умолчанию ждёт фильтр
+    # явной аудитории: для sys-main это 1 user + 1 agent, не весь снимок.
+    broker_event = build_delivery_event(
+        snapshot, path="system_delegate", agent=agent, context=_ctx())
+    assert broker_event["rules_expected"] == 2
+    assert broker_event["included"] is False and broker_event["reason"] == "section_not_in_instructions"
 
     # Фактически в инструкциях корневая форма — включение засчитано по факту.
     rooted = SimpleNamespace(
         name="a", instructions="BASE\n\n" + (snapshot.render_root() or "")
     )
     found = build_delivery_event(
-        snapshot, path="run_agent_object", agent=rooted, context=_ctx(), attempt=True
+        snapshot, path="run_agent_object", agent=rooted, context=_ctx(),
+        prefer_root=True, attempt=True,
     )
     assert found["included"] is True and found["reason"] == ""
-    assert found["rules_included"] == 5 and found["rules_expected"] == 2
+    assert found["rules_included"] == 5 and found["rules_expected"] == 5
     assert found["attempt"] is None  # bool не считается номером попытки
     assert build_delivery_event(
         snapshot, path="x", agent=rooted, context=_ctx(), attempt=3
@@ -333,7 +346,7 @@ def _use_obs_runner(monkeypatch, mode="finished"):
 
 
 @pytest.mark.asyncio
-async def test_run_agent_object_records_included_child_section(tmp_path, monkeypatch):
+async def test_run_agent_object_records_included_root_section(tmp_path, monkeypatch):
     from agents import Agent
 
     factory = _obs_factory(tmp_path, monkeypatch)
@@ -341,8 +354,8 @@ async def test_run_agent_object_records_included_child_section(tmp_path, monkeyp
     snapshot = _snapshot()
     events = []
     factory.project_instructions_delivery_sink = events.append
-    child = snapshot.render_child(SYSTEM_MAIN) or ""
-    agent = Agent(name="executor-x", instructions=f"ROLE\n\n{child}")
+    root = snapshot.render_root() or ""
+    agent = Agent(name="executor-x", instructions=f"ROLE\n\n{root}")
 
     outcome = await factory.run_agent_object(
         agent,
@@ -361,9 +374,10 @@ async def test_run_agent_object_records_included_child_section(tmp_path, monkeyp
     assert event["parent_run_id"] == "run-parent-1"
     assert event["context_id"] == "ctx-obs-1" and event["system_key"] == SYSTEM_MAIN
     assert event["agent_key"] == "executor-x"
-    assert event["rules_expected"] == 2 and event["rules_included"] == 2
-    assert event["rules_user"] == 1 and event["rules_agent"] == 1
-    assert event["section_chars"] == len(child)
+    # Внутренний исполнитель: весь активный снимок независимо от аудитории.
+    assert event["rules_expected"] == 5 and event["rules_included"] == 5
+    assert event["rules_user"] == 3 and event["rules_agent"] == 2
+    assert event["section_chars"] == len(root)
     assert all(marker not in json.dumps(event) for marker in MARKERS)
 
 
@@ -384,12 +398,72 @@ async def test_run_agent_object_without_section_or_snapshot(tmp_path, monkeypatc
     assert len(events) == 1
     assert events[0]["included"] is False
     assert events[0]["reason"] == "section_not_in_instructions"
-    assert events[0]["rules_expected"] == 2 and events[0]["rules_included"] == 0
+    assert events[0]["rules_expected"] == 5 and events[0]["rules_included"] == 0
 
     # Без снимка в контексте события нет вовсе.
     events.clear()
     await factory.run_agent_object(plain, "task", context_id="ctx-obs-3")
     assert events == []
+
+
+class _FlakyOnceStream:
+    def __init__(self, fail: bool):
+        self.fail = fail
+        self.final_output = None if fail else "done"
+        self.new_items = []
+        self.context_wrapper = SimpleNamespace(
+            usage=SimpleNamespace(requests=1, input_tokens=10, output_tokens=5)
+        )
+
+    async def stream_events(self):
+        if self.fail:
+            raise RuntimeError("synthetic transient outage")
+        yield SimpleNamespace(
+            type="response.output_text.delta",
+            item=SimpleNamespace(type="message"),
+            delta=self.final_output,
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_agent_object_retry_records_each_attempt_with_root_section(
+    tmp_path, monkeypatch
+):
+    # Повтор после сбоя: каждый фактический запрос Runner получает ту же
+    # полную корневую секцию снимка и отдельное событие с номером попытки.
+    import agents as agents_module
+    from agents import Agent
+
+    import core.factory.turns as turns_module
+
+    factory = _obs_factory(tmp_path, monkeypatch)
+    calls = []
+
+    class _RetryRunner:
+        @classmethod
+        def run_streamed(cls, **kwargs):
+            calls.append(kwargs)
+            return _FlakyOnceStream(fail=len(calls) == 1)
+
+    monkeypatch.setattr(agents_module, "Runner", _RetryRunner)
+    monkeypatch.setattr(turns_module, "retry_backoff_seconds", lambda _n: 0)
+    monkeypatch.setattr(turns_module, "is_retriable", lambda _exc: True)
+    snapshot = _snapshot()
+    events = []
+    factory.project_instructions_delivery_sink = events.append
+    root = snapshot.render_root() or ""
+    agent = Agent(name="executor-retry", instructions=f"ROLE\n\n{root}")
+
+    outcome = await factory.run_agent_object(
+        agent, "task", context_id="ctx-obs-retry",
+        project_instructions_snapshot=snapshot,
+    )
+
+    assert outcome.text == "done"
+    assert len(calls) == 2
+    assert all(call["starting_agent"].instructions.endswith(root) for call in calls)
+    assert [e["attempt"] for e in events] == [0, 1]
+    assert all(e["included"] is True and e["rules_included"] == 5 for e in events)
 
 
 @pytest.mark.asyncio
@@ -401,8 +475,8 @@ async def test_turn_limit_report_is_a_separate_delivery_event(tmp_path, monkeypa
     snapshot = _snapshot()
     events = []
     factory.project_instructions_delivery_sink = events.append
-    child = snapshot.render_child(SYSTEM_MAIN) or ""
-    agent = Agent(name="executor-rl", instructions=f"ROLE\n\n{child}")
+    root = snapshot.render_root() or ""
+    agent = Agent(name="executor-rl", instructions=f"ROLE\n\n{root}")
 
     outcome = await factory.run_agent_object(
         agent,
@@ -416,6 +490,7 @@ async def test_turn_limit_report_is_a_separate_delivery_event(tmp_path, monkeypa
     # Отчёт после лимита — отдельный фактический запрос того же агента.
     assert [e["path"] for e in events] == ["run_agent_object", "turn_limit_report"]
     assert all(e["included"] is True for e in events)
+    assert all(e["rules_included"] == 5 for e in events)
     assert events[1]["attempt"] is None
     assert all(marker not in json.dumps(e) for e in events for marker in MARKERS)
 
@@ -469,13 +544,14 @@ async def test_configured_delegate_records_delivery_at_run(monkeypatch):
     )
 
     assert out == "child-done"
-    assert CHILD_OK in captured["agent"].instructions
+    for marker in (ROOT_ONLY, CHILD_OK, AGENT_CHILD, OTHER_OK, ROOT_AGENT):
+        assert marker in captured["agent"].instructions
     assert len(events) == 1
     event = events[0]
     assert event["path"] == "configured_delegate" and event["included"] is True
     assert event["agent_key"] == "worker" and event["system_key"] == SYSTEM_MAIN
-    assert event["rules_expected"] == 2 and event["rules_included"] == 2
-    assert event["rules_user"] == 1 and event["rules_agent"] == 1
+    assert event["rules_expected"] == 5 and event["rules_included"] == 5
+    assert event["rules_user"] == 3 and event["rules_agent"] == 2
     assert event["context_id"] == captured["context"].context_id
     assert all(marker not in json.dumps(event) for marker in MARKERS)
 

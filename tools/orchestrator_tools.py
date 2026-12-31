@@ -805,7 +805,13 @@ async def orchestrate(
     # called just "Executor" tells a person nothing about the work on it.
     executor_title = _executor_title(handle, task, parsed_init_tools, tier)
 
-    base_instructions = _coerce_optional_str(agent_system_prompt) or previous.get("instructions")
+    # Роль необязательна: новый orchestrate без agent_system_prompt стартует
+    # с пустой ролью (секцию проекта всё равно добавит фабрика).
+    base_instructions = (
+        _coerce_optional_str(agent_system_prompt)
+        or _coerce_optional_str(previous.get("instructions"))
+        or ""
+    )
 
     coerced_system_skills = _coerce_tool_list(system_skills) or previous.get("skills")
 
@@ -831,9 +837,10 @@ async def orchestrate(
     executor_ctx.parent_run_id = getattr(raw_ctx, "run_id", None)
     executor_ctx.task_bindings = []
     # Пин инструкций проекта вызывающего хода — тот же неизменяемый объект;
-    # компиляция child-секции случится внутри create_dynamic_agent, книга
-    # исполнителей (record) тексты правил не хранит. Broker-дерево здесь же
-    # пересекается с актуальной аудиторией хоста фабрики контекста.
+    # компиляция секции (внутренний исполнитель получает весь активный снимок
+    # как корень) случится внутри create_dynamic_agent, книга исполнителей
+    # (record) тексты правил не хранит. Broker-дерево здесь же пересекается с
+    # актуальной аудиторией хоста фабрики контекста.
     executor_ctx.project_instructions_snapshot = refreshed_snapshot_of_context(raw_ctx)
 
     # The executor reports into the caller's view (the web trace, not the

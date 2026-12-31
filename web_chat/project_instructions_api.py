@@ -89,8 +89,11 @@ class InstructionRegistryRequest(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     enabled: Optional[bool] = None
-    # Явная аудитория правила: конкретные ключи систем дочерней доставки.
-    # Пусто/не передано — только корень; wildcard реестр отклоняет.
+    # Системы межсистемной передачи правила: конкретные ключи чужих систем.
+    # Пусто при создании / не передано при обновлении — правило не передаётся
+    # ни в одну другую систему; внутренние исполнители получают все
+    # опубликованные активные правила независимо от этого списка.
+    # Wildcard реестр отклоняет.
     delivery_systems: Optional[list[str]] = None
     proposal_id: Optional[str] = None
     history_id: Optional[str] = None
