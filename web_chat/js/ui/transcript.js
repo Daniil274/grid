@@ -138,13 +138,15 @@ const SETTLE_FRAMES = 8;
 const RESTORE_FRAMES = 8;
 
 export function createTranscript({
-  container, emptyState, jumpButton, onEditMessage, onSpeakMessage, onReportMessage, onContinue, onSwitchVersion,
+  container, emptyState, jumpButton, onEditMessage, onSpeakMessage, onReportMessage, onRateMessage = null, onContinue, onSwitchVersion,
   onDeleteMessage, onForkMessage, onRetryMessage, onContinueInNewChat, onRestoreCheckpoint, executionMode = "segmented", onExecutionModeToggle = null,
   childMessagesOutside = true, onChildMessagesOutsideToggle = null,
   onUiSave = null, onUiSubmit = null, readOnly = false,
 }) {
   /** Live message handles by id - the speech player reports state by id. */
   const messages = new Map();
+  /** Stored quick ratings by message id: {id: 1|-1}. */
+  const ratingsById = new Map();
   let workMode = executionMode;
   let showChildMessagesOutside = childMessagesOutside !== false;
   const scrollFollower = createScrollFollower(container);
@@ -465,7 +467,10 @@ export function createTranscript({
      */
     add(options, { reveal = true } = {}) {
       setEmpty(false);
-      const message = createMessage({ ...options, readOnly, executionMode: workMode, onExecutionModeToggle, childMessagesOutside: showChildMessagesOutside, onChildMessagesOutsideToggle, onContinueInNewChat, onEdit: onEditMessage, onSpeak: onSpeakMessage, onReport: onReportMessage, onRetry: onRetryMessage, onContinue, onSwitchVersion, onDelete: onDeleteMessage, onFork: onForkMessage, onRestore: onRestoreCheckpoint, onUiSave, onUiSubmit });
+      const message = createMessage({ ...options, readOnly, executionMode: workMode, onExecutionModeToggle, childMessagesOutside: showChildMessagesOutside, onChildMessagesOutsideToggle, onContinueInNewChat, onEdit: onEditMessage, onSpeak: onSpeakMessage, onReport: onReportMessage, onRate: onRateMessage, onRetry: onRetryMessage, onContinue, onSwitchVersion, onDelete: onDeleteMessage, onFork: onForkMessage, onRestore: onRestoreCheckpoint, onUiSave, onUiSubmit });
+      if (message.messageId != null && ratingsById.has(String(message.messageId))) {
+        message.setRating?.(ratingsById.get(String(message.messageId)));
+      }
       messages.set(message.id, message);
       container.append(message.el);
       if (options.role === "assistant" && !options.content) makeAnswerLive(message);
@@ -732,6 +737,9 @@ export function createTranscript({
         author: stored[index].author ?? undefined, authorKey: stored[index].author_key || undefined,
         answerModel: stored[index].answer_model ?? null, modelSelection: stored[index].model_selection ?? null, durationMs: stored[index].duration_ms ?? null,
       }));
+      handles.forEach((handle) => {
+        if (handle.messageId != null) handle.setRating?.(ratingsById.get(String(handle.messageId)) ?? 0);
+      });
       return true;
     },
 
@@ -776,9 +784,25 @@ export function createTranscript({
       handle?.acknowledgeUi?.(uiId, patch);
     },
 
+    /** Apply stored quick ratings by message id to the messages on screen. */
+    setRatings(ratings = {}) {
+      ratingsById.clear();
+      for (const [id, value] of Object.entries(ratings || {})) {
+        const number = Number(value) || 0;
+        if (number === 1 || number === -1) ratingsById.set(String(id), number);
+      }
+      for (const message of messages.values()) {
+        const id = message.messageId;
+        if (id != null) message.setRating?.(ratingsById.get(String(id)) ?? 0);
+      }
+    },
+
     /** Insert a message just before *anchor* - a message the user sent mid-turn. */
     addBefore(anchor, options) {
-      const message = createMessage({ ...options, onContinueInNewChat, onEdit: onEditMessage, onSpeak: onSpeakMessage, onReport: onReportMessage, onRetry: onRetryMessage, onContinue, onSwitchVersion, onDelete: onDeleteMessage, onFork: onForkMessage, onRestore: onRestoreCheckpoint, onUiSave, onUiSubmit });
+      const message = createMessage({ ...options, onContinueInNewChat, onEdit: onEditMessage, onSpeak: onSpeakMessage, onReport: onReportMessage, onRate: onRateMessage, onRetry: onRetryMessage, onContinue, onSwitchVersion, onDelete: onDeleteMessage, onFork: onForkMessage, onRestore: onRestoreCheckpoint, onUiSave, onUiSubmit });
+      if (message.messageId != null && ratingsById.has(String(message.messageId))) {
+        message.setRating?.(ratingsById.get(String(message.messageId)));
+      }
       messages.set(message.id, message);
       container.insertBefore(message.el, anchor.el);
       offersContinue();

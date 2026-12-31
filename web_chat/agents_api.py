@@ -66,16 +66,38 @@ def catalog(space: UserSpace) -> dict[str, Any]:
     }
 
 
-def register_personal_agent_routes(router: APIRouter, current_space: Callable[..., Any]) -> None:
+def register_personal_agent_routes(
+    router: APIRouter,
+    current_space: Callable[..., Any],
+    current_user: Callable[..., Any] | None = None,
+) -> None:
+    """Личные агенты — админская поверхность.
+
+    Без *current_user* (старые вызовы в тестах) маршруты не получают
+    дополнительной проверки; сервер передаёт идентификацию и закрывает
+    ``/api/agents*`` для не-админов полностью, включая прямые запросы.
+    """
+    target = router
+    if current_user is not None:
+        def require_admin(user: Any = Depends(current_user)) -> Any:
+            if not getattr(user, "is_admin", False):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Personal agents are available to admins only.",
+                )
+            return user
+
+        target = APIRouter(dependencies=[Depends(require_admin)])
+
     def refused(exc: PersonalAgentError) -> HTTPException:
         code = status.HTTP_404_NOT_FOUND if isinstance(exc, PersonalAgentNotFound) else status.HTTP_400_BAD_REQUEST
         return HTTPException(status_code=code, detail=str(exc))
 
-    @router.get("/api/agents")
+    @target.get("/api/agents")
     async def list_agents(space: UserSpace = Depends(current_space)) -> JSONResponse:
         return JSONResponse(catalog(space))
 
-    @router.post("/api/agents")
+    @target.post("/api/agents")
     async def create_agent(spec: PersonalAgentSpec, space: UserSpace = Depends(current_space)) -> JSONResponse:
         try:
             agent = space.change_personal_agents(lambda agents: agents.create(spec, space.registry.config))
@@ -83,7 +105,7 @@ def register_personal_agent_routes(router: APIRouter, current_space: Callable[..
             raise refused(exc) from None
         return JSONResponse(agent.model_dump(), status_code=status.HTTP_201_CREATED)
 
-    @router.put("/api/agents/{key}")
+    @target.put("/api/agents/{key}")
     async def update_agent(key: str, spec: PersonalAgentSpec, space: UserSpace = Depends(current_space)) -> JSONResponse:
         try:
             agent = space.change_personal_agents(lambda agents: agents.update(key, spec, space.registry.config))
@@ -91,10 +113,13 @@ def register_personal_agent_routes(router: APIRouter, current_space: Callable[..
             raise refused(exc) from None
         return JSONResponse(agent.model_dump())
 
-    @router.delete("/api/agents/{key}")
+    @target.delete("/api/agents/{key}")
     async def delete_agent(key: str, space: UserSpace = Depends(current_space)) -> JSONResponse:
         try:
             space.change_personal_agents(lambda agents: agents.delete(key))
         except PersonalAgentError as exc:
             raise refused(exc) from None
         return JSONResponse({"ok": True, "key": key})
+
+    if target is not router:
+        router.include_router(target)

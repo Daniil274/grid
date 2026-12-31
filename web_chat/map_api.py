@@ -1341,16 +1341,28 @@ def _chat_detail(messages_snapshot: dict[str, Any], executions_snapshot: dict[st
 
 
 def register_map_routes(api: APIRouter, current_space: Any,
-                        build: Optional[Callable[[], dict[str, Any]]] = None) -> None:
+                        build: Optional[Callable[[], dict[str, Any]]] = None,
+                        current_user: Any = None) -> None:
     """Mount the map route on *api*; it resolves the space itself.
 
     *build* returns the build identity the server read at startup (a dict from
     :func:`web_chat.build_info.read_build_info`); without it the map reads the
     checkout itself, once per process.
+
+    Карта проекта — админская поверхность: с *current_user* оба маршрута
+    ``/api/projects/{id}/map*`` отвечают не-админу ``403``.
     """
     read_build = build or _build_info
+    target = api
+    if current_user is not None:
+        def require_admin(user: Any = Depends(current_user)) -> Any:
+            if not getattr(user, "is_admin", False):
+                raise HTTPException(status_code=403, detail="Map is available to admins only.")
+            return user
 
-    @api.get("/api/projects/{project_id}/map")
+        target = APIRouter(dependencies=[Depends(require_admin)])
+
+    @target.get("/api/projects/{project_id}/map")
     async def project_map(
         project_id: str,
         space: Any = Depends(current_space),
@@ -1388,7 +1400,7 @@ def register_map_routes(api: APIRouter, current_space: Any,
             return Response(status_code=304, headers=headers)
         return Response(content=body, media_type="application/json", headers=headers)
 
-    @api.get("/api/projects/{project_id}/map/chats/{chat_id}")
+    @target.get("/api/projects/{project_id}/map/chats/{chat_id}")
     async def project_chat_detail(
         project_id: str,
         chat_id: str,
@@ -1457,3 +1469,6 @@ def register_map_routes(api: APIRouter, current_space: Any,
         if _matches(if_none_match, etag):
             return Response(status_code=304, headers=headers)
         return Response(content=body, media_type="application/json", headers=headers)
+
+    if target is not api:
+        api.include_router(target)

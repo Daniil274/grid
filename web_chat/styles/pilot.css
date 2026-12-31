@@ -1,0 +1,185 @@
+/* Пилот: пять слайдов знакомства и быстрые оценки ответов. */
+
+.pilotOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgb(4 5 9 / 62%);
+  backdrop-filter: blur(6px);
+}
+
+.pilotOverlay[hidden] { display: none; }
+
+.pilotDialog {
+  width: min(660px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  border-radius: var(--radius-lg, 20px);
+  border: 1px solid var(--line-strong, rgb(255 255 255 / 16%));
+  background: var(--bg-1, #111319);
+  box-shadow: var(--shadow-2, 0 18px 44px rgb(0 0 0 / 46%));
+  color: var(--text, #e9ebf2);
+  padding: 18px 22px 20px;
+  animation: pilotIn 220ms var(--ease, ease-out);
+}
+
+@keyframes pilotIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+
+.pilotHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pilotBadge {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent, #8b8cff);
+  background: var(--accent-soft, rgb(139 140 255 / 14%));
+  border: 1px solid var(--accent-line, rgb(139 140 255 / 40%));
+  border-radius: var(--radius-pill, 999px);
+  padding: 5px 11px;
+}
+
+.pilotClose {
+  font-size: 22px;
+  line-height: 1;
+  color: var(--text-2, #a7aec1);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 8px;
+}
+
+.pilotClose:hover { background: var(--bg-3, #1e222c); color: var(--text, #e9ebf2); }
+
+.pilotContent { padding: 14px 0 8px; }
+
+.pilotArt {
+  border-radius: var(--radius-md, 14px);
+  border: 1px solid var(--line, rgb(255 255 255 / 8%));
+  background: radial-gradient(120% 120% at 15% 10%, var(--accent-soft, rgb(139 140 255 / 14%)), transparent 62%), var(--bg-inset, #0d0f14);
+  padding: 10px;
+  margin-bottom: 14px;
+}
+
+.pilotArt svg { display: block; width: 100%; height: auto; }
+
+.pilotStep {
+  display: block;
+  font-size: 12px;
+  color: var(--text-3, #7a8297);
+  margin-bottom: 4px;
+}
+
+.pilotTitle {
+  margin: 0 0 8px;
+  font-size: 20px;
+  line-height: 1.25;
+}
+
+.pilotText {
+  margin: 0;
+  color: var(--text-2, #a7aec1);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.pilotDots {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px 0 6px;
+}
+
+.pilotDot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  background: var(--line-strong, rgb(255 255 255 / 16%));
+  transition: width 180ms var(--ease, ease), background 180ms var(--ease, ease);
+}
+
+.pilotDot[data-active="true"] {
+  width: 24px;
+  border-radius: 999px;
+  background: var(--accent, #8b8cff);
+}
+
+.pilotFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+}
+
+.pilotNav { display: flex; gap: 8px; margin-left: auto; }
+
+.pilotSummary { display: grid; gap: 14px; }
+
+.pilotMetrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+
+.pilotMetric {
+  background: var(--bg-2, #171a22);
+  border: 1px solid var(--line, rgb(255 255 255 / 8%));
+  border-radius: var(--radius-sm, 10px);
+  padding: 10px 12px;
+  display: grid;
+  gap: 4px;
+}
+
+.pilotMetric span { font-size: 12px; color: var(--text-2, #a7aec1); }
+.pilotMetric strong { font-size: 22px; }
+
+.pilotRecent {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  max-height: 210px;
+  overflow: auto;
+}
+
+.pilotRecent li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-2, #171a22);
+  font-size: 13px;
+}
+
+.pilotRecent code { color: var(--text-2, #a7aec1); font-size: 12px; }
+.pilotRecent small { margin-left: auto; color: var(--text-3, #7a8297); }
+.pilotError { color: var(--danger, #ff7d7d); }
+
+/* Быстрые оценки ответа в панели действий сообщения. */
+.msgAction--rateUp.is-active { color: var(--ok, #43cf95); }
+.msgAction--rateDown.is-active { color: var(--danger, #ff7d7d); }
+
+@media (max-width: 560px) {
+  .pilotDialog { padding: 14px 14px 16px; }
+  .pilotFoot { flex-wrap: wrap; }
+  .pilotSummaryBtn { order: 2; }
+  .pilotTitle { font-size: 18px; }
+}

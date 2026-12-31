@@ -204,7 +204,8 @@ def test_a_single_user_space_has_no_personal_agents(deployment):
 def two_user_client(deployment):
     async def identify(connection):
         name = connection.headers["X-Test-User"]
-        return User(id=name, username=name, role="user")
+        role = connection.headers.get("X-Test-Role", "user")
+        return User(id=name, username=name, role=role)
 
     server = WebChatServer(deployment, SpacePool(lambda user_id: space_of(deployment, user_id)), identify=identify,
                            warm_user=None, trusted_hosts=("testserver",))
@@ -213,7 +214,9 @@ def two_user_client(deployment):
 
 def test_the_agents_api(deployment):
     client = two_user_client(deployment)
-    alice, bob = {"X-Test-User": "alice"}, {"X-Test-User": "bob"}
+    alice = {"X-Test-User": "alice", "X-Test-Role": "admin"}
+    bob = {"X-Test-User": "bob"}
+    charlie = {"X-Test-User": "charlie", "X-Test-Role": "admin"}
 
     offered = client.get("/api/agents", headers=alice).json()
     assert offered["enabled"] is True
@@ -230,8 +233,17 @@ def test_the_agents_api(deployment):
     mine = {agent["key"]: agent for agent in systems[0]["agents"]}
     assert mine[key]["personal"] is True and mine["helper"]["personal"] is False
 
-    assert client.put(f"/api/agents/{key}", headers=bob, json=spec().model_dump()).status_code == 404
-    assert client.delete(f"/api/agents/{key}", headers=bob).status_code == 404
+    # Личные агенты — админская поверхность: обычному пользователю закрыт
+    # и API, и бутстрап.
+    assert client.get("/api/agents", headers=bob).status_code == 403
+    assert client.post("/api/agents", headers=bob, json=spec().model_dump()).status_code == 403
+    assert client.put(f"/api/agents/{key}", headers=bob, json=spec().model_dump()).status_code == 403
+    assert client.delete(f"/api/agents/{key}", headers=bob).status_code == 403
+    assert client.put(f"/api/agents/{key}", headers=charlie, json=spec().model_dump()).status_code == 404
+    assert client.delete(f"/api/agents/{key}", headers=charlie).status_code == 404
+    boot_bob = client.get("/api/chat/bootstrap", headers=bob).json()
+    assert boot_bob["is_admin"] is False and boot_bob["personal_agents"] is False
+    assert key not in {agent["key"] for agent in boot_bob["systems"][0]["agents"]}
     refused = client.post("/api/agents", headers=alice, json=spec(model="m3").model_dump())
     assert refused.status_code == 400 and "model" in refused.json()["detail"]
     assert client.delete(f"/api/agents/{key}", headers=alice).status_code == 200
@@ -243,9 +255,10 @@ def test_the_api_says_when_personal_agents_are_off(tmp_path, monkeypatch):
     (tmp_path / "config.yaml").write_text(CONFIG.format(enabled="false", system="solo"), encoding="utf-8")
     deployment = Deployment(config_path=str(tmp_path / "config.yaml"), routing_path=None)
     client = two_user_client(deployment)
+    alice = {"X-Test-User": "alice", "X-Test-Role": "admin"}
 
-    offered = client.get("/api/agents", headers={"X-Test-User": "alice"}).json()
-    created = client.post("/api/agents", headers={"X-Test-User": "alice"}, json=spec().model_dump())
+    offered = client.get("/api/agents", headers=alice).json()
+    created = client.post("/api/agents", headers=alice, json=spec().model_dump())
 
     assert offered["enabled"] is False and offered["templates"] == []
     assert created.status_code == 400 and "not enabled" in created.json()["detail"]

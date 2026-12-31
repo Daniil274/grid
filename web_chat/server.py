@@ -535,6 +535,7 @@ class WebChatServer:
         perf_path: Optional[Path] = None,
         snapshot: Optional[Any] = None,
         local_cli_login: bool = False,
+        pilot: Optional[Any] = None,
     ) -> None:
         """``auth`` is a web_chat.accounts.http.SessionAuth for a server with
         accounts; without it ``identify`` decides, by default the single local
@@ -599,6 +600,15 @@ class WebChatServer:
             spent_micro=self.usage.spent_micro,
             local_cli_login=lambda: local_cli_login,
         )
+        # Пилот: знакомство с интерфейсом и быстрые оценки ответов. База лежит
+        # рядом с остальными файлами сервера; без пути (в тестах) — в памяти.
+        if pilot is not None:
+            self.pilot = pilot
+        else:
+            from web_chat.pilot import PilotStore
+
+            pilot_path = Path(restart_path).parent / "pilot.sqlite" if restart_path is not None else None
+            self.pilot = PilotStore(pilot_path)
         self._mutations = 0
         from web_chat.restart import ServerRestart
 
@@ -732,7 +742,7 @@ class WebChatServer:
         self._register_routes(api)
         from web_chat.agents_api import register_personal_agent_routes
 
-        register_personal_agent_routes(api, self.current_space)
+        register_personal_agent_routes(api, self.current_space, current_user=self.current_user)
         from web_chat.memory_api import register_memory_routes
 
         # The memory panel's API: records of the user's own workspace memory.
@@ -754,7 +764,7 @@ class WebChatServer:
         from web_chat.tasks_api import register_task_routes
 
         # The tracker page's own API: the user's tasks, live from bd.
-        register_task_routes(api, self.current_space)
+        register_task_routes(api, self.current_space, current_user=self.current_user)
         from web_chat.projects_api import register_project_routes
 
         # The projects: the hierarchy over the user's conversations.
@@ -768,7 +778,7 @@ class WebChatServer:
 
         # The visual GRID: one project as a map - its place, tasks, chats and results.
         # The commit it shows is the one this process read at startup, not a new read.
-        register_map_routes(api, self.current_space, build=lambda: self.build_info)
+        register_map_routes(api, self.current_space, build=lambda: self.build_info, current_user=self.current_user)
         from web_chat.export_api import register_export_routes, register_public_share_routes
 
         # A chat as a file, and a chat as a link anyone may read.
@@ -931,6 +941,12 @@ class WebChatServer:
             # never degraded: the agents do not run on the host instead.
             try:
                 async with spaces.use(user.id) as space:
+                    # Личные агенты — админская поверхность. Флаг ставится до
+                    # любого действия в пространстве: не-админу не строятся
+                    # ``my_*`` в реестре и не запускаются прямым запросом.
+                    personal = getattr(space, "personal_agents", None)
+                    if personal is not None and personal.admin_allowed != bool(user.is_admin):
+                        space.change_personal_agents(lambda agents: agents.set_admin(bool(user.is_admin)))
                     yield space
             except IsolationUnavailable as exc:
                 logger.error("Space of %s not built: %s", user.id, exc)
@@ -1345,6 +1361,15 @@ class WebChatServer:
                 headers={"Cache-Control": "no-store"},
             )
 
+        async def page_user(request: Request) -> Optional[User]:
+            """Who asks for a page: the session, or the server's identify hook."""
+            if auth is not None:
+                return auth.user_of(request)
+            try:
+                return await self._identify(request)
+            except Exception:
+                return None
+
         def client_file(path: Path, media_type: str) -> Response:
             """One of the client's own files, as it is on disk, never cached."""
             if not path.exists():
@@ -1398,15 +1423,23 @@ class WebChatServer:
         @app.get("/tasks", response_class=HTMLResponse)
         async def tasks_page(request: Request) -> Any:
             # A shell: what it shows comes through the API, which checks who asks.
-            if auth is not None and auth.user_of(request) is None:
+            # Задачи — админская поверхность: обычного пользователя возвращаем в чат.
+            user = await page_user(request)
+            if user is None and auth is not None:
                 return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+            if user is not None and not user.is_admin:
+                return RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
             return page(TASKS_HTML)
 
         @app.get("/map", response_class=HTMLResponse)
         async def grid_page(request: Request) -> Any:
             # A shell: what it shows comes through the API, which checks who asks.
-            if auth is not None and auth.user_of(request) is None:
+            # Карта проекта — админская поверхность.
+            user = await page_user(request)
+            if user is None and auth is not None:
                 return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+            if user is not None and not user.is_admin:
+                return RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
             return page(GRID_HTML)
 
         @app.get("/sw.js")
@@ -1497,6 +1530,11 @@ class WebChatServer:
             state = await self.usage_snapshot.snapshot_live(user)
             return JSONResponse(visible_snapshot(state, user), headers={"Cache-Control": "no-store"})
 
+        from web_chat.pilot import register_pilot_routes
+
+        # Пилот: состояние знакомства, оценки ответов и админская сводка.
+        register_pilot_routes(api, current_user, self.pilot, admin=admin)
+
         # Профили моделей: GET/PUT /api/model-profiles для текущего пользователя.
         from web_chat.profiles_api import register_model_profile_routes
 
@@ -1585,6 +1623,8 @@ class WebChatServer:
         async def bootstrap(
             space: UserSpace = Depends(current_space), user: User = Depends(current_user)
         ) -> JSONResponse:
+            from web_chat.pilot import SLIDES
+
             registry = space.registry
             personal = space.personal_agents
             show_early_notice = not self._early_notice_seen(user)
@@ -1599,7 +1639,14 @@ class WebChatServer:
                     },
                     "showEarlyNotice": show_early_notice,
                     "accounts": self.auth is not None,
-                    "personal_agents": personal is not None and personal.enabled,
+                    # Админские поверхности: Tasks, Map, My agents и сводка пилота.
+                    "is_admin": bool(user.is_admin),
+                    "personal_agents": bool(user.is_admin) and personal is not None and personal.enabled,
+                    # Знакомство: пройдено ли и что показывать в пяти слайдах.
+                    "pilot": {
+                        "seen": bool(self.pilot.seen(user.id)),
+                        "slides": [dict(slide) for slide in SLIDES],
+                    },
                     # The systems page: admins run it, users build systems of their own there.
                     "systems_page": user.is_admin
                     or (space.user_systems is not None and space.user_systems.enabled)

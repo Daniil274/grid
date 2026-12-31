@@ -846,10 +846,28 @@ def _write_page(issue: Optional[dict[str, Any]], project: Optional[str] = None) 
     return JSONResponse(task)
 
 
-def register_task_routes(api: APIRouter, current_space: Any) -> None:
-    """The tracker page's routes, each acting in the asking user's workspace."""
+def register_task_routes(
+    api: APIRouter, current_space: Any, current_user: Any = None
+) -> None:
+    """The tracker page's routes, each acting in the asking user's workspace.
 
-    @api.get("/api/tasks")
+    Доска задач — админская поверхность: с *current_user* все маршруты
+    ``/api/tasks*`` отвечают не-админу ``403``. Внутренний трекер (инструменты
+    агентов, ``core.tracker``) этим не затрагивается: закрыт только веб-API.
+    """
+    target = api
+    if current_user is not None:
+        def require_admin(user: Any = Depends(current_user)) -> Any:
+            if not getattr(user, "is_admin", False):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Tasks are available to admins only.",
+                )
+            return user
+
+        target = APIRouter(dependencies=[Depends(require_admin)])
+
+    @target.get("/api/tasks")
     async def list_tasks(
         status: Optional[Literal["open", "in_progress", "blocked", "deferred", "closed"]] = None,
         project: Optional[str] = None,
@@ -914,7 +932,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         shown = [task for task in tasks if status is None or task.get("status") == status]
         return JSONResponse({"available": True, "reason": None, "tasks": shown, "total": len(shown), "counts": _counts(shown), "contexts": contexts})
 
-    @api.get("/api/tasks/{bead_id}")
+    @target.get("/api/tasks/{bead_id}")
     async def show_task(
         bead_id: str,
         updated_from: Optional[str] = None,
@@ -938,7 +956,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
             task["project_id"] = match.group(1)
         return JSONResponse(task)
 
-    @api.post("/api/tasks")
+    @target.post("/api/tasks")
     async def create_task(
         body: TaskCreateRequest,
         idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
@@ -991,7 +1009,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         answer.status_code = 201
         return answer
 
-    @api.patch("/api/tasks/{bead_id}")
+    @target.patch("/api/tasks/{bead_id}")
     async def update_task(
         bead_id: str,
         body: TaskUpdateRequest,
@@ -1027,7 +1045,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
             return _refusal(receipt)
         return _write_page(await _shown(space, bead_id))
 
-    @api.post("/api/tasks/{bead_id}/close")
+    @target.post("/api/tasks/{bead_id}/close")
     async def close_task(
         bead_id: str,
         body: TaskCloseRequest,
@@ -1067,7 +1085,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
             {"ok": True, "isError": False, "committed": True, "id": bead_id, "close_reason": body.reason}
         )
 
-    @api.post("/api/tasks/{bead_id}/claim")
+    @target.post("/api/tasks/{bead_id}/claim")
     async def claim_task(
         bead_id: str,
         idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
@@ -1123,7 +1141,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
         }
         return JSONResponse({"ok": True, "isError": False, "committed": True, "receipt": typed})
 
-    @api.post("/api/tasks/{bead_id}/deps")
+    @target.post("/api/tasks/{bead_id}/deps")
     async def task_dependency(
         bead_id: str,
         body: TaskDepRequest,
@@ -1186,7 +1204,7 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
             {"ok": True, "isError": False, "committed": True, "id": child, "action": body.action, "parent_id": parent}
         )
 
-    @api.post("/api/tasks/init")
+    @target.post("/api/tasks/init")
     async def init_tracker(project: Optional[str] = None, space: Any = Depends(current_space)) -> JSONResponse:
         """Start a tracker in the user's workspace - or the project's space -
         the page's own choice, never an implicit side effect of reading it."""
@@ -1196,3 +1214,6 @@ def register_task_routes(api: APIRouter, current_space: Any) -> None:
             if "already" not in text:
                 return _refused_write(res)
         return JSONResponse({"ok": True})
+
+    if target is not api:
+        api.include_router(target)

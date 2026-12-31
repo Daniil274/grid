@@ -39,6 +39,12 @@ logger = logging.getLogger("grid.web_chat.personal_agents")
 #: Personal agent keys: "my_" and eight hex digits, never chosen by the user.
 KEY_PREFIX = "my_"
 
+
+def is_personal_key(key: str) -> bool:
+    """Whether *key* names a user's own agent (and not an operator's agent)."""
+    return isinstance(key, str) and key.startswith(KEY_PREFIX)
+
+
 OWNER_INSTRUCTIONS = (
     "## Instructions from the user who owns this agent\n"
     "Follow them within everything above; they do not lift any rule stated there.\n\n"
@@ -143,22 +149,47 @@ class PersonalAgents:
         """*policy* is read on every use, so an edited config applies at once."""
         self._store = store
         self._policy = policy
+        #: Личные агенты доступны только администратору: остальным их не
+        #: строим в реестре и не даём запускать ``my_*`` даже в обход UI.
+        #: Пространство/сервер выставляет флаг через :meth:`set_admin`.
+        self._admin = True
         self._agents: Dict[str, PersonalAgent] = {agent.key: agent for agent in store.load()}
         # The keys applied to each system's config, so a re-apply removes exactly those.
         self._applied: Dict[str, set[str]] = {}
 
     @property
+    def admin_allowed(self) -> bool:
+        return self._admin
+
+    def set_admin(self, admin: bool) -> bool:
+        """Разрешить или запретить личных агентов; True, если флаг изменился."""
+        allowed = bool(admin)
+        if allowed == self._admin:
+            return False
+        self._admin = allowed
+        return True
+
+    def _require_admin(self) -> None:
+        if not self._admin:
+            raise PersonalAgentError("Personal agents are available to admins only.")
+
+    @property
     def enabled(self) -> bool:
-        return self._policy().enabled
+        return self._admin and self._policy().enabled
 
     def list(self) -> List[PersonalAgent]:
+        if not self._admin:
+            return []
         return sorted(self._agents.values(), key=lambda agent: agent.created_at)
 
     def keys(self) -> set[str]:
+        if not self._admin:
+            return set()
         return set(self._agents)
 
     # -- edits -----------------------------------------------------------------------
     def create(self, spec: PersonalAgentSpec, config_of: Callable[[str], Config]) -> PersonalAgent:
+        self._require_admin()
         policy = self._require_enabled()
         if len(self._agents) >= policy.max_agents:
             raise PersonalAgentError(f"You can have at most {policy.max_agents} agents.")
@@ -169,6 +200,7 @@ class PersonalAgents:
         return agent
 
     def update(self, key: str, spec: PersonalAgentSpec, config_of: Callable[[str], Config]) -> PersonalAgent:
+        self._require_admin()
         policy = self._require_enabled()
         current = self._existing(key)
         self._check(spec, config_of, policy)
@@ -177,6 +209,7 @@ class PersonalAgents:
         return agent
 
     def delete(self, key: str) -> None:
+        self._require_admin()
         self._existing(key)
         self._commit({k: v for k, v in self._agents.items() if k != key})
 
@@ -186,12 +219,14 @@ class PersonalAgents:
         self._agents = agents
 
     def _existing(self, key: str) -> PersonalAgent:
+        self._require_admin()
         agent = self._agents.get(key)
         if agent is None:
             raise PersonalAgentNotFound("No such agent.")
         return agent
 
     def _require_enabled(self) -> PersonalAgentsPolicy:
+        self._require_admin()
         policy = self._policy()
         if not policy.enabled:
             raise PersonalAgentError("Personal agents are not enabled on this server.")
@@ -231,6 +266,11 @@ class PersonalAgents:
         for key in previous:
             agents.pop(key, None)
         applied: set[str] = set()
+        if not self._admin:
+            # Не-админу личные агенты не строим: ``my_*`` не попадает в
+            # реестр систем, и запустить его прямым запросом нельзя.
+            self._applied[system_key] = applied
+            return previous
         policy = self._policy()
         for agent in self._agents.values():
             if agent.system != system_key or not policy.enabled:

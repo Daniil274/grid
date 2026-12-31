@@ -166,6 +166,9 @@ function contextSize(tokens) {
  *   read this message aloud
  * @param {(answer: {id: string, text: string}) => void} [options.onReport] assistant
  *   messages only: report a problem with this answer for review
+ * @param {(answer: {id: string, rating: number}) => void} [options.onRate] assistant
+ *   messages only: a quick "+" / "−" rating of the answer (1, -1 or 0 to clear)
+ * @param {number} [options.rating] assistant messages only: the stored rating
  * @param {() => void} [options.onContinue] resumes an interrupted turn
  * @param {(target: {id: string, role: string}) => void} [options.onDelete] deletes a
  *   stored message from the chat and the agent's context
@@ -206,7 +209,7 @@ function contextSize(tokens) {
  *   messages only: flip `childMessagesOutside` for every message on screen
  */
 export function createMessage({
-  role, content = "", author = "", authorKey = "", timestamp, onEdit, onSpeak, onReport, onContinue, onSwitchVersion, onDelete, onFork,
+  role, content = "", author = "", authorKey = "", timestamp, onEdit, onSpeak, onReport, onRate = null, rating = 0, onContinue, onSwitchVersion, onDelete, onFork,
   onRetry, onContinueInNewChat, onRestore, kind = null, compaction = null, context = null, images = [], messageId = null, versions = null,
   checkpoint = null, events = [], executionMode = "segmented", onExecutionModeToggle = null,
   ui = [], origin = null, onUiSave = null, onUiSubmit = null, contextTokens = null, readOnly = false,
@@ -258,6 +261,7 @@ export function createMessage({
   let refusalBox = null;
   let resumable = false;
   let storedId = messageId;
+  let currentRating = Number(rating) || 0;
   let editing = false;
 
   // Both sides of the conversation can be read aloud: a request is worth
@@ -398,6 +402,12 @@ export function createMessage({
     speakButton,
     executionModeButton,
     childMessagesOutsideButton,
+    isAssistant && onRate
+      ? actionButton("Хороший ответ", ICONS.thumbUp, () => startRate(1), "msgAction--rateUp")
+      : null,
+    isAssistant && onRate
+      ? actionButton("Плохой ответ", ICONS.thumbDown, () => startRate(-1), "msgAction--rateDown")
+      : null,
     isAssistant && onReport
       ? actionButton("Сообщить о баге или проблеме с ответом", ICONS.bug, () => startReport(), "msgAction--report")
       : null,
@@ -720,6 +730,34 @@ export function createMessage({
     onReport({ id: storedId, text });
   };
 
+  // Быстрые оценки ответа: «+» / «−» переключаются и снимаются без отчётов.
+  const rateUp = actions.querySelector(".msgAction--rateUp");
+  const rateDown = actions.querySelector(".msgAction--rateDown");
+  const syncRate = () => {
+    if (rateUp) {
+      rateUp.classList.toggle("is-active", currentRating === 1);
+      rateUp.setAttribute("aria-pressed", String(currentRating === 1));
+    }
+    if (rateDown) {
+      rateDown.classList.toggle("is-active", currentRating === -1);
+      rateDown.setAttribute("aria-pressed", String(currentRating === -1));
+    }
+  };
+  const setRating = (value) => {
+    currentRating = value === 1 || value === -1 ? value : 0;
+    syncRate();
+  };
+  const startRate = (value) => {
+    if (!storedId) {
+      body.append(h("p.msg__notice", { text: "This answer can be rated once its turn is saved." }));
+      return;
+    }
+    const next = currentRating === value ? 0 : value;
+    setRating(next);
+    onRate?.({ id: storedId, rating: next });
+  };
+  syncRate();
+
   /** The text becomes an editor in place; saving sends it into a new branch. */
   const startEdit = () => {
     if (editing) return;
@@ -783,6 +821,14 @@ export function createMessage({
     get messageId() {
       return storedId;
     },
+
+    /** The quick rating of this answer: 1, -1 or 0. */
+    get rating() {
+      return currentRating;
+    },
+
+    /** Reflect the stored rating without sending it again. */
+    setRating,
 
     /** Versions of this edited message, or null. */
     get versions() {

@@ -32,6 +32,7 @@ import { createPolicySwitch } from "./ui/policy-switch.js";
 import { createQueueTray } from "./ui/queue.js";
 import { createConversationList } from "./ui/sidebar.js";
 import { createAlerts } from "./ui/alerts.js";
+import { createPilot, loadRatings, saveRating } from "./ui/pilot.js";
 import { createRailShell, revealRail } from "./ui/rail.js";
 import { createProjectContext, setActiveProject, storedProject, trackActiveProject } from "./ui/projects.js";
 import { SpeechPlayer, synthesizeSentence } from "./ui/speech.js";
@@ -87,6 +88,10 @@ const store = createStore({
   isolated: false,
   // The signed-in user ({id, username, role}); `accounts` is false on a one-user server.
   user: null,
+  // Админские поверхности (Tasks, Map, My agents, сводка пилота).
+  isAdmin: false,
+  // Пилот: знакомство уже пройдено (bootstrap.pilot.seen).
+  pilotSeen: false,
   // The one-time notice of the site's early version (ui/early-banner.js).
   showEarlyNotice: false,
   accounts: false,
@@ -236,6 +241,12 @@ async function boot() {
   // the same player the messages do, so there is only ever one voice speaking.
   globalThis.GridSpeech = speech;
 
+  // Пилот: пять слайдов знакомства (после grid:profile-ready) и повторы из More.
+  const pilot = createPilot({
+    getAdmin: () => store.get().isAdmin,
+    onSeen: () => store.set({ pilotSeen: true }),
+  });
+
   let workMode = readWorkMode();
   let childMessagesOutside = readChildMessagesOutside();
   const transcript = createTranscript({
@@ -263,6 +274,14 @@ async function boot() {
     onSpeakMessage: (id) => chat.toggleSpeech(id),
     onReportMessage: ({ id }) => {
       openBugReport({ contextId: store.get().contextId, messageId: id });
+    },
+    onRateMessage: ({ id, rating }) => {
+      const contextId = store.get().contextId;
+      if (!contextId) return;
+      saveRating(contextId, id, rating).catch((error) => {
+        toast(`Не удалось сохранить оценку: ${error.message}`, { tone: "error" });
+        void refreshRatings(contextId);
+      });
     },
     onContinue: () => chat.continueTurn(),
     onContinueInNewChat: () => void chat.continueInNewChat(),
@@ -918,6 +937,8 @@ async function boot() {
       // and never again - not on another browser either.
       showEarlyNotice: Boolean(bootstrap.showEarlyNotice ?? bootstrap.user?.show_early_notice),
       accounts: Boolean(bootstrap.accounts),
+      isAdmin: Boolean(bootstrap.is_admin ?? bootstrap.user?.role === "admin"),
+      pilotSeen: Boolean(bootstrap.pilot?.seen),
       personalAgents: Boolean(bootstrap.personal_agents),
       systemsPage: Boolean(bootstrap.systems_page),
       voice: Boolean(bootstrap.voice),
@@ -927,13 +948,30 @@ async function boot() {
     });
     await refreshConversations();
     await refreshProjects();
+    // Знакомство: bootstrap уже знает, пройдено ли; показать после profile-ready.
+    pilot.update({
+      seen: Boolean(bootstrap.pilot?.seen),
+      admin: Boolean(bootstrap.is_admin ?? bootstrap.user?.role === "admin"),
+    });
+  }
+
+  async function refreshRatings(contextId) {
+    if (!contextId) { transcript.setRatings?.({}); return; }
+    try {
+      transcript.setRatings?.(await loadRatings(contextId));
+    } catch { /* оценки — необязательная деталь */ }
   }
 
   // Who is signed in, on a server with accounts. Configuration is open to
   // everyone: an admin edits the server's files where they live, everyone else
   // edits their own version of a preset (web_chat.user_settings).
-  store.subscribe(({ user, accounts, personalAgents: ownAgents, reviews, systemsPage }) => {
+  store.subscribe(({ user, accounts, isAdmin, personalAgents: ownAgents, reviews, systemsPage }) => {
     $("#account").hidden = !accounts;
+    // Tasks and Map — админские поверхности; не-админу не показываем входы.
+    const tasksLink = $("#open-tasks");
+    if (tasksLink) tasksLink.hidden = !isAdmin;
+    const gridLink = $("#open-grid");
+    if (gridLink) gridLink.hidden = !isAdmin;
     $("#account-name").textContent = user?.username ?? "";
     // The change-password form names its account, so no other field is taken for the username.
     $("#password-username").value = user?.username ?? "";
@@ -987,6 +1025,19 @@ async function boot() {
   });
 
   await reloadRuntime();
+  // Первый вход: сначала рабочий выбор профиля и подключение, слайды
+  // знакомства ждут события grid:profile-ready и не открываются заранее.
+  await profiles.ready;
+  if (profiles.state.snapshot && !store.get().pilotSeen && !profiles.isReady()) {
+    profiles.open();
+    const leaveOnboarding = () => {
+      window.removeEventListener("grid:profile-ready", leaveOnboarding);
+      profiles.close();
+    };
+    window.addEventListener("grid:profile-ready", leaveOnboarding);
+  }
+  void refreshRatings(store.get().contextId);
+  store.watch(["contextId"], ({ contextId }) => { void refreshRatings(contextId); });
   // A chat opened straight from the address bar: which device it works on, and
   // the devices it may switch to, are the server's to say.
   if (store.get().contextId) void chat.refreshExecutionTarget();
