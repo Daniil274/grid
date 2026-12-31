@@ -18,7 +18,8 @@ from uuid import uuid4
 
 from agents import Agent
 
-from core.action_policy import is_policy_block, policy_block_reason
+from core.action_policy import is_policy_block, policy_block_payload, policy_block_reason
+from core.system_access import is_cross_system_tool
 from core.factory.preparation import (
     BLOCKED,
     DONE,
@@ -43,9 +44,26 @@ logger = logging.getLogger("grid.agent_factory")
 #: it is worded. The unified structured contract the tracker tools will adopt
 #: (``ok``/``success``/``status``/``error``) is read here already; ``❌`` is the
 #: legacy text contract of the beads tools until then.
-_FAILED_STATUSES = frozenset({"error", "failed", "failure", "denied", "refused"})
+#: ``blocked`` входит в отказы: результат со статусом blocked не является
+#: успешной подготовкой и не вклеивается в инструкции как её результат.
+_FAILED_STATUSES = frozenset(
+    {"error", "failed", "failure", "denied", "refused", "blocked"}
+)
 _SUCCESS_FLAGS = ("success", "ok")
 _LEGACY_ERROR_MARK = "❌"
+
+
+def _is_gate_block(value: Any) -> bool:
+    """Whether *value* is the action gate's own blocked answer.
+
+    Отказ межсистемного брокера тоже несёт ``{"status": "blocked"}``, но у
+    него есть ``reason`` и нет ``rule`` политики. Его нельзя принимать за
+    policy-block (который не вклеивается и повторяется): это провал шага.
+    """
+    if not is_policy_block(value):
+        return False
+    payload = policy_block_payload(value)
+    return isinstance(payload, Mapping) and "rule" in payload
 
 
 class PreparationFailed(RuntimeError):
@@ -265,6 +283,25 @@ class AutoRunTools:
                 result[k] = v
         return result
 
+    def _may_run_cross_system_tool(self, run_context: Any) -> bool:
+        """Whether this run may use the cross-system tools at all.
+
+        Только ключевой агент верхнего уровня в фабрике, привязанной к
+        реестру пользователя. Неключевой, вложенный (action_depth > 0),
+        принявший делегацию (system_access_active) или динамический агент
+        без agent_id получает False: права не расширяем и отсутствующий
+        agent_id ключевым не подменяем.
+        """
+        broker = getattr(self, "_system_access_broker", None)
+        source = getattr(self, "_system_access_key", None)
+        if broker is None or source is None or run_context is None:
+            return False
+        try:
+            return bool(broker.caller_allowed(self, source, run_context))
+        except Exception:  # noqa: BLE001 - проверка прав не должна ломать подготовку
+            logger.debug("Cross-system authority check failed", exc_info=True)
+            return False
+
     async def _execute_auto_run_tools(
         self,
         agent_key: str,
@@ -287,17 +324,36 @@ class AutoRunTools:
             a call the action policy blocked is neither injected nor counted
             as done, so one-time tools are tried again on the next run.
         """
-        specs = [
-            spec
-            for spec in agent_config.auto_run_tools or []
-            if bool(spec.get("every_run", False)) == every_run
-        ]
+        allow_cross_system = self._may_run_cross_system_tool(run_context)
+        specs = []
+        for spec in agent_config.auto_run_tools or []:
+            if bool(spec.get("every_run", False)) != every_run:
+                continue
+            if is_cross_system_tool(spec.get("name")) and not allow_cross_system:
+                # Ненужный автозапуск межсистемного инструмента у неключевого,
+                # вложенного или динамического агента исключаем: не запускаем,
+                # не вклеиваем blocked и не считаем шагом подготовки.
+                logger.info(
+                    "Skipping cross-system auto_run tool '%s' for agent '%s': "
+                    "only a top-level key agent may use it",
+                    spec.get("name"), agent_key,
+                )
+                continue
+            specs.append(spec)
         steps = plan_steps(specs)
         observer = getattr(run_context, "stream_observer", None) or self._stream_observer
 
         async def run_one(step: Step) -> Tuple[str, str]:
             auto_tool = step.spec
             tool_name = auto_tool.get("name")
+            # Один уникальный id на вызов auto-run шага, как у init_tools:
+            # им же связываются строка trace (start/finish) и вердикт policy
+            # через AutoRunToolContext.tool_call_id. Два одновременных шага
+            # с одинаковым run_id и именем инструмента не склеиваются.
+            call_id = (
+                f"auto:{getattr(run_context, 'run_id', '') or id(run_context)}"
+                f":{step.index}:{tool_name}:{uuid4().hex[:8]}"
+            )
             # The tool is resolved before its folder: where it runs (the device
             # or the server) is what the tool itself declares, not its name.
             target_tool = next(
@@ -319,17 +375,21 @@ class AutoRunTools:
                 try:
                     if hasattr(observer, "tool_call_started"):
                         observer.tool_call_started(
-                            agent_key, tool_name, tool_params, startup=True
+                            agent_key, tool_name, tool_params,
+                            call_id=call_id, startup=True,
                         )
                     tool_ctx_wrapper = AutoRunToolContext(
-                        run_context, tool_name=tool_name, operator_configured=True
+                        run_context,
+                        tool_name=tool_name,
+                        operator_configured=True,
+                        tool_call_id=call_id,
                     )
                     tool_result = await target_tool.on_invoke_tool(
                         tool_ctx_wrapper, json.dumps(tool_params)
                     )
                     if hasattr(observer, "tool_call_finished"):
                         observer.tool_call_finished(
-                            agent_key, tool_name, tool_result
+                            agent_key, tool_name, tool_result, call_id=call_id
                         )
                     # Log the full result of the auto-run tool call in verbose mode
                     Logger("agent_factory").log_verbose(
@@ -340,7 +400,7 @@ class AutoRunTools:
                             else str(tool_result)
                         ),
                     )
-                    if is_policy_block(tool_result):
+                    if _is_gate_block(tool_result):
                         logger.warning(
                             f"⚠️ Auto-run tool '{tool_name}' blocked by action policy"
                         )
@@ -360,15 +420,19 @@ class AutoRunTools:
                         f"\n\n=== AUTO-RUN TOOL RESULT '{tool_name}' ===\n{tool_result}\n",
                         DONE,
                     )
-                except StepDidNotSucceed:
-                    return "", FAILED
+                except StepDidNotSucceed as exc:
+                    # Причина отказа остаётся в итогах подготовки, а не
+                    # теряется как пустой failed.
+                    return "", FAILED, str(exc)
                 except Exception as tool_err:
                     logger.warning(
                         f"⚠️ Error in auto-run tool '{tool_name}': {tool_err}"
                     )
                     if hasattr(observer, "tool_call_finished"):
                         observer.tool_call_finished(
-                            agent_key, tool_name, f"❌ {type(tool_err).__name__}: {tool_err}"
+                            agent_key, tool_name,
+                            f"❌ {type(tool_err).__name__}: {tool_err}",
+                            call_id=call_id,
                         )
                     return "", FAILED
             logger.warning(
@@ -378,6 +442,7 @@ class AutoRunTools:
                 observer.tool_call_finished(
                     agent_key, tool_name,
                     f"❌ Auto-run tool '{tool_name}' is not a function tool of this system",
+                    call_id=call_id,
                 )
             return "", FAILED
 
@@ -502,7 +567,22 @@ class AutoRunTools:
             or getattr(getattr(run_context, "context", None), "agent_key", None)
             or "dynamic-agent"
         )
-        steps = plan_steps(init_tools)
+        allow_cross_system = self._may_run_cross_system_tool(run_context)
+        effective_init_tools = []
+        for spec in init_tools or []:
+            if (
+                isinstance(spec, Mapping)
+                and is_cross_system_tool(spec.get("name"))
+                and not allow_cross_system
+            ):
+                logger.info(
+                    "Skipping cross-system init_tool '%s' for this run: "
+                    "only a top-level key agent may use it",
+                    spec.get("name"),
+                )
+                continue
+            effective_init_tools.append(spec)
+        steps = plan_steps(effective_init_tools)
 
         async def run_one(step: Step) -> Tuple[Any, ...]:
             spec = step.spec
@@ -551,7 +631,7 @@ class AutoRunTools:
                         f"INIT TOOL RESULT: {tool_name}",
                         result if isinstance(result, str) else str(result),
                     )
-                    if is_policy_block(result):
+                    if _is_gate_block(result):
                         # A refusal is not context: injected into the
                         # instructions it only misleads the agent. The reason
                         # (rule=review_timeout, declined…) still reaches the

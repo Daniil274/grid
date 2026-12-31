@@ -55,6 +55,7 @@ from core.interruption import RunControl
 from core.managers.session_manager import FileSQLiteSession
 from core.model_access import ModelAccess, ModelNotInPlan
 from core.run_stream import ConsoleStreamObserver, StreamObserver
+from core.system_access import is_cross_system_tool
 from core.tracing.config import ImmediateTraceProcessor, get_tracing_config
 from utils.exceptions import AgentError, ConfigError
 
@@ -867,8 +868,23 @@ class AgentFactory(
 
         tools: List[Any] = []
         mcp_servers_list: List[Any] = []
-        effective_tool_names = tool_names or []
+        requested_tool_names = list(tool_names or [])
+        # Динамический агент (исполнитель orchestrate, делегированный worker)
+        # никогда не бывает ключевым агентом системы: межсистемные инструменты
+        # ему не выдаём, а честно сообщаем вызывающему как отсутствующие.
+        cross_system_requested = [
+            key for key in requested_tool_names if is_cross_system_tool(key)
+        ]
+        effective_tool_names = [
+            key for key in requested_tool_names if not is_cross_system_tool(key)
+        ]
         missing_tool_names: List[str] = []
+        if cross_system_requested:
+            logger.info(
+                "Dynamic agent '%s' is not given cross-system tools: %s",
+                name, ", ".join(dict.fromkeys(cross_system_requested)),
+            )
+            missing_tool_names.extend(dict.fromkeys(cross_system_requested))
 
         # Gather all tool names (including MCP)
         all_tool_names = list(effective_tool_names)
@@ -876,9 +892,10 @@ class AgentFactory(
             all_tool_names.extend(mcp_tool_names)
 
         if effective_tool_names:
-            tools, inferred_mcp, missing_tool_names = await self._resolve_tools_for_names(
+            tools, inferred_mcp, unresolved = await self._resolve_tools_for_names(
                 effective_tool_names
             )
+            missing_tool_names.extend(unresolved)
             if inferred_mcp:
                 mcp_tool_names = list(
                     dict.fromkeys([*(mcp_tool_names or []), *inferred_mcp])

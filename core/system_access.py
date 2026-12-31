@@ -78,6 +78,15 @@ nothing was done; it is not retried automatically."""
 #: The agent of a system that may see and call the other systems' agents.
 KEY_AGENT_ATTRIBUTE = "key_agent"
 
+#: Инструменты межсистемного доступа: их можно запускать только у ключевого
+#: агента верхнего уровня, и никогда у неключевого, вложенного или динамического.
+CROSS_SYSTEM_TOOL_NAMES = frozenset({"systems_list", "system_delegate"})
+
+
+def is_cross_system_tool(name: Any) -> bool:
+    """Whether a tool name belongs to the cross-system access tools."""
+    return isinstance(name, str) and name in CROSS_SYSTEM_TOOL_NAMES
+
 
 
 class SystemAccessDenied(Exception):
@@ -120,6 +129,20 @@ class SystemAccessBroker:
         if system not in self._keys() or agent != self._default_agent(system):
             return False
         return bool(getattr(self._agents(system).get(agent), KEY_AGENT_ATTRIBUTE, True))
+
+    def caller_allowed(self, source_factory: Any, source: str, context: Any) -> bool:
+        """Whether *context* may use the cross-system tools of *source* at all.
+
+        Тот же рубеж, что и :meth:`_check_context`, но без исключения: нужен
+        подготовке (auto_run_tools/init_tools), чтобы не запускать ненужный
+        инструмент у неключевого, вложенного или динамического агента. Права
+        не расширяет и отсутствующий agent_id ключевым не подменяет.
+        """
+        try:
+            self._check_context(source_factory, source, context)
+            return True
+        except SystemAccessDenied:
+            return False
 
     def systems(self, source: str) -> list[dict]:
         """The other systems of this user's registry, with their key agents."""
@@ -324,7 +347,9 @@ class SystemAccessBroker:
         return delivered
 
     def _check_context(self, source_factory: Any, source: str, context: Any) -> GridRunContext:
-        raw = getattr(context, "context", None)
+        # Принимаем и обёртку ToolContext, и сам GridRunContext (подготовка
+        # передаёт его напрямую, без SDK-обёртки).
+        raw = context if isinstance(context, GridRunContext) else getattr(context, "context", None)
         if not isinstance(raw, GridRunContext) or raw.factory is not source_factory:
             raise SystemAccessDenied("A trusted caller runtime is required")
         if getattr(source_factory, "_system_access_broker", None) is not self:

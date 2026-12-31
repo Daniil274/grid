@@ -29,6 +29,7 @@ from core.instruction_snapshot import refreshed_snapshot_of_context
 from core.model_access import tally_spend
 from core.pricing import MICRO
 from core.run_stream import STOPPED_ERROR, RunOutcome
+from core.system_access import is_cross_system_tool
 
 logger = logging.getLogger(__name__)
 verbose_logger = logging.getLogger("grid.verbose")
@@ -273,6 +274,23 @@ def _configured_models(factory: Any, tier: Optional[str] = None) -> List[str]:
     if not isinstance(models, (str, list)):
         return []
     return _coerce_tool_list(models) or []
+
+
+def _models_explicitly_set(factory: Any, tier: Optional[str] = None) -> bool:
+    """Задана ли цепочка инструмента явно (даже пустая), а не «по умолчанию».
+
+    ``models=None`` (или отсутствие инструмента) — легаси-контракт «модель
+    дефолтного агента». Пустой список — явное назначение (например,
+    активный профиль отфильтровал назначенную цепочку в ноль): откатываться
+    на чужую legacy-модель нельзя.
+    """
+    tool = _orchestrate_config(factory)
+    if tool is None:
+        return False
+    if tier:
+        tiers = getattr(tool, "tiers", None)
+        return isinstance(tiers, dict) and tier in tiers
+    return getattr(tool, "models", None) is not None
 
 
 def _chosen_models(factory: Any, model: str, model_keys: List[str]) -> List[str]:
@@ -672,8 +690,19 @@ async def orchestrate(
     )
 
     # A continued executor keeps how it was made unless this call says otherwise.
-    tier = _coerce_optional_str(tier) or previous.get("tier")
-    model = _coerce_optional_str(model) or previous.get("model")
+    # Явная смена tier — это новое назначение цепочки: старый per-call model
+    # из записи исполнителя не переносим, иначе он подавит новую цепочку
+    # (или упадёт на проверке offered). Обычный resume без tier сохраняет
+    # и tier, и model.
+    requested_tier = _coerce_optional_str(tier)
+    requested_model = _coerce_optional_str(model)
+    previous_tier = _coerce_optional_str(previous.get("tier"))
+    if requested_tier is not None and requested_tier != previous_tier:
+        tier = requested_tier
+        model = requested_model
+    else:
+        tier = requested_tier or previous_tier
+        model = requested_model or _coerce_optional_str(previous.get("model"))
 
     # The executor's models come from the orchestrate tool config only, in
     # order: the caller's own models are not the executor's, so when none of
@@ -693,8 +722,6 @@ async def orchestrate(
             f"system's config: {', '.join(unknown)}."
         )
     run_timeout = _executor_timeout(factory, timeout_seconds)
-    resolved_model_key = factory.resolve_model_key(model_keys[0] if model_keys else None)
-    fallback_model_keys = model_keys[1:]
     # Строгий manual-выбор orchestrate из настроек чата (v2) побеждает выбор
     # модели вызовом: исполнитель строится ровно на нём, без fallback-списка.
     # Недоступный в этой системе ключ — отказ шага, а не подмена моделью тира.
@@ -715,6 +742,21 @@ async def orchestrate(
         resolved_model_key = factory.resolve_model_key(orchestrate_override.key)
         fallback_model_keys = []
         orchestrate_effort = orchestrate_override.effort
+    elif model_keys:
+        resolved_model_key = factory.resolve_model_key(model_keys[0])
+        fallback_model_keys = model_keys[1:]
+    elif _models_explicitly_set(factory, tier):
+        # Явно назначенная пустая цепочка (профиль отфильтровал все модели)
+        # не должна молча откатиться к модели дефолтного агента.
+        source = f"tier '{tier}'" if tier else "tools.orchestrate.models"
+        return (
+            f"❌ orchestrate: {source} has no available models in this "
+            "system's config; the executor did not start."
+        )
+    else:
+        # Легаси-контракт: models не заданы — модель дефолтного агента.
+        resolved_model_key = factory.resolve_model_key(None)
+        fallback_model_keys = []
     coerced_executor_tools = _coerce_tool_list(executor_tools) or previous.get("tools")
 
     # Parse init_tools JSON (optional context-gathering tools)
@@ -741,6 +783,22 @@ async def orchestrate(
         # Run again on a continued executor: what they read (its task in the
         # tracker, say) is current, and they belong to its instructions.
         parsed_init_tools = previous.get("init_tools")
+
+    # Динамический исполнитель не является ключевым агентом системы:
+    # межсистемные инструменты в его подготовке не запускаем и в запись
+    # исполнителя не сохраняем (автозапуск у него и так исключён).
+    if parsed_init_tools:
+        kept_init_tools = [
+            spec
+            for spec in parsed_init_tools
+            if not (isinstance(spec, dict) and is_cross_system_tool(spec.get("name")))
+        ]
+        if len(kept_init_tools) != len(parsed_init_tools):
+            logger.info(
+                "orchestrate: cross-system init_tools excluded from executor %s",
+                handle,
+            )
+        parsed_init_tools = kept_init_tools or None
 
     # The name this sub-agent goes by: in the caller's trace (the ``agent``
     # step under the orchestrate call) and on the office map, where a desk
