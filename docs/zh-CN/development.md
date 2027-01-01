@@ -32,28 +32,38 @@ python -m context_inspector --help
 
 | 路径 | 用途 |
 |---|---|
-| `agent_chat.py` | 对话 CLI（`agent-chat`），支持 `--message` 单次请求 |
-| `grid.py` | `grid` 工具命令，包括 `grid serve-mcp` |
-| `grid_mcp.py` | 供兼容客户端启动 Grid workers 的 MCP 服务器 |
-| `web_chat/` | Web 聊天：FastAPI/uvicorn 服务器（`server.py`、`__main__.py`）、空间（`space.py`、`spaces.py`）、账户（`accounts/`）、聊天与存储、上传、导出、搜索（`search/`）、review、Telegram（`telegram/`）、设备、语音、推送、UI JS/CSS/HTML |
-| `core/` | 智能体核心：配置（`config/`）、工厂与回合（`factory/`）、上下文/检查点（`context.py`、`checkpoints.py`）、动作与策略（`action_policy.py`、`factory/policy.py`）、模型（`model_*`、`fallback_model.py`、`metering.py`、`pricing.py`）、记忆（`memory/`）、任务跟踪（`tracker/`）、代码索引（`codeindex/`）、工具（`tool_backends/`、`tool_packages/`）、隔离（`managers/container_manager.py`）、上下文压缩（`compact/`）、lazy 模式（`lazy/`）、追踪（`tracing/`）、设备（`devices/`）、加密（`crypto/`）、修订（`revisions.py`） |
-| `core/application/` | 应用运行时支持组装 |
-| `utils/` | 共享工具：路径（`grid_paths.py`）、受限文件（`confined_fs.py`）、进程限制（`process_limits.py`）、工具线程（`tool_threads.py`）、工具隔离（`tool_isolation.py`）、日志、文本补丁 |
-| `tools/` | 智能体工具（文件、git、搜索、记忆、追踪、设备、代码地图、UI、视觉）和检查脚本（`release_check.py`、`portability_check.py`） |
-| `schemas/` | 配置与合约的 Pydantic schema |
-| `grid_control/` | 自我改进控制器：服务、策略、验证器、实验 Docker 容器、存储 |
-| `grid_node/`、`grid_node_go/` | 设备节点（Python 侧含浏览器驱动；Go 节点） |
-| `timeline/`、`context_inspector/` | 运行时间线查看器与已保存上下文检查器 |
+| `src/grid/core/` | 智能体核心：配置（`config/`）、工厂与回合（`factory/`）、上下文/检查点（`context.py`、`checkpoints.py`）、动作与策略（`action_policy.py`、`factory/policy.py`）、模型（`model_*`、`fallback_model.py`、`metering.py`、`pricing.py`）、记忆（`memory/`）、任务跟踪（`tracker/`）、代码索引（`codeindex/`）、工具（`tool_backends/`、`tool_packages/`）、隔离（`managers/container_manager.py`）、上下文压缩（`compact/`）、lazy 模式（`lazy/`）、追踪（`tracing/`）、设备（`devices/`）、加密（`crypto/`）、修订（`revisions.py`） |
+| `src/grid/core/application/` | 应用运行时支持组装 |
+| `src/grid/utils/` | 共享工具：路径（`grid_paths.py`）、受限文件（`confined_fs.py`）、进程限制（`process_limits.py`）、工具线程（`tool_threads.py`）、工具隔离（`tool_isolation.py`）、日志、文本补丁 |
+| `src/grid/tools/` | 智能体工具（文件、git、搜索、记忆、追踪、设备、代码地图、UI、视觉）及其运行时（`runtime/`） |
+| `src/grid/schemas/` | 配置与合约的 Pydantic schema |
+| `apps/web_chat/` | Web 聊天：FastAPI/uvicorn 服务器（`server.py`、`__main__.py`）、空间（`space.py`、`spaces.py`）、账户（`accounts/`）、聊天与存储、上传、导出、搜索（`search/`）、review、Telegram（`telegram/`）、设备、语音、推送、UI JS/CSS/HTML |
+| `apps/cli/agent_chat.py` | 对话 CLI（`agent-chat`），支持 `--message` 单次请求 |
+| `apps/cli/grid.py` | `grid` 工具命令，包括 `grid serve-mcp` |
+| `apps/cli/grid_mcp.py` | 供兼容客户端启动 Grid workers 的 MCP 服务器 |
+| `apps/cli/grid_control/` | 自我改进控制器：服务、策略、验证器、实验 Docker 容器、存储 |
+| `apps/cli/timeline/`、`apps/cli/context_inspector/` | 运行时间线查看器与已保存上下文检查器 |
+| `apps/node/grid_node/`、`apps/node/grid_node_go/` | 设备节点（Python 侧含浏览器驱动；Go 节点） |
+| `scripts/` | 离线检查与工具：`release_check.py`、`portability_check.py`、`wheel_check.py`、`check_docs.py`、`check_config.py`、`bench_memory_search.py` |
 | `examples/`、`systems/` | 示例智能体系统（含 `config.yaml`、skills、eval）；用户/已发布系统 |
 | `deploy/` | systemd unit 和 slice、Caddyfile、路由、可选 BBR ingress |
 | `docker/` | 沙箱镜像（`agent/Dockerfile`）和浏览器机器镜像 |
 | `policies/`、`ACTION_POLICY.md` | 操作策略（audit/block） |
 | `evals/` | 聊天搜索评估与自我改进评估（`evals/search`、`evals/self_improvement`） |
 | `tests/` | pytest 测试、JS 测试（`.test.mjs`、`.test.cjs`、`tests/js/`） |
-| `releases/manifest.json`、`core/__init__.py` | 机器可读发布 manifest 与 `__version__` |
+| `releases/manifest.json`、`src/grid/core/__init__.py` | 机器可读发布 manifest 与 `__version__` |
+| `core/`、`utils/`、`tools/`、`schemas/`、`web_chat/`、`grid_control/`、`timeline/`、`context_inspector/`、`grid_node/`、`agent_chat.py`、`grid.py`、`grid_mcp.py` | checkout 中的薄兼容垫片；见[仓库布局与迁移边界](#layout) |
 | `CHANGELOG.md`、`AGENTS.md`、`CODEX_WORKERS.md`、`CLAUDE.md` | 变更历史和智能体指令（文档修改时不要移除） |
 
-关键入口：`web_chat/__main__.py`（服务器参数和模式）、`web_chat/accounts/cli.py`（运维命令）、`core/factory/turns.py`（外部操作前的修订 gate）、`core/revisions.py`（合约与修订 manifest）、`core/conversation/conversation_store.py`（聊天存储）、`core/crypto/`（GRC2、迁移、PQ 备份）、`utils/process_limits.py`（cgroup）、`web_chat/files/download_origin.py` 与 `deploy/bbr-ingress/`（可选 BBR）。
+关键入口：`apps/web_chat/__main__.py`（服务器参数和模式）、`apps/web_chat/accounts/cli.py`（运维命令）、`src/grid/core/factory/turns.py`（外部操作前的修订 gate）、`src/grid/core/revisions.py`（合约与修订 manifest）、`src/grid/core/conversation/conversation_store.py`（聊天存储）、`src/grid/core/crypto/`（GRC2、迁移、PQ 备份）、`src/grid/utils/process_limits.py`（cgroup）、`apps/web_chat/files/download_origin.py` 与 `deploy/bbr-ingress/`（可选 BBR）。
+
+## <a id="layout"></a>仓库布局与迁移边界
+
+- 库代码位于 `src/grid/`：`core/`、`tools/`、`utils/`、`schemas/`；应用位于 `apps/web_chat/`、`apps/cli/`（`agent_chat.py`、`grid.py`、`grid_mcp.py`、`grid_control/`、`timeline/`、`context_inspector/`）和 `apps/node/`（`grid_node/`、`grid_node_go/`）。没有副本或符号链接：每个实现只有一个物理文件。
+- 根目录包（`core/`、`utils/`、`tools/`、`schemas/`、`web_chat/`、`grid_control/`、`timeline/`、`context_inspector/`、`grid_node/`）和根模块 `agent_chat.py`、`grid.py`、`grid_mcp.py` 是 checkout 中的薄兼容垫片，把导入、`python -m ...` 模块调用和直接运行脚本重定向到新路径；`tools/release_check.py` 和 `tools/portability_check.py` 是 `scripts/` 的薄包装。wheel 不包含这些垫片和包装：`pyproject.toml` 将 `src/grid` 和 `apps/...` 映射回历史顶层模块名（`core`、`tools`、`utils`、`schemas`、`web_chat`、`grid_node`、CLI 模块），因此安装后的导入和控制台命令保持不变（`agent-chat`、`grid`、`grid-web-chat`、`grid-timeline`、`grid-control`、`grid-workshop`）。
+- `src/grid/core/paths.py` 在 checkout 与已安装 wheel 下解析项目根、库根和应用路径，兼容 `__file__` 和 Windows。`resolve_tools_directory` 只会在 checkout 中把相对模式 `../../tools/...` 重写到 `src/grid/tools/...`；用户自己的 `./tools` 目录保持不变。
+- Docker 与 Go：`docker/browser-machine/Dockerfile` 复制 `apps/node/grid_node`，其 `.dockerignore` 允许该路径，`apps/node/grid_node_go/build.sh` 把二进制输出到 `dist/grid-node`。服务器在 `dist/grid-node`、`apps/node/grid_node/bin`（checkout）和 `grid_node/bin`（wheel）或 `GRID_NODE_BIN_DIR` 中查找节点二进制。
+- 迁移边界：根垫片是为旧导入和旧路径有意保留的；不要把新代码放进根垫片——库代码放 `src/grid/`，应用放 `apps/`。不要依赖符号链接（Windows 和 wheel 不会保留）。wheel 不包含根包装和 `scripts/`；由 `python scripts/wheel_check.py` 检查。
 
 ## 测试与检查
 
@@ -65,6 +75,7 @@ node --test tests/*.test.mjs tests/*.test.cjs tests/js/*.test.mjs
 ruff check . --select E9,F63,F7,F82 --output-format github
 python scripts/portability_check.py
 python scripts/release_check.py --json
+python scripts/check_docs.py
 ```
 
 与 CI 相同的完整运行（报告所有失败、严格 marker、超时）：
@@ -110,7 +121,7 @@ python evals/search/run_eval.py --validate-only
 
 发布步骤：
 
-1. 更新 `core/__init__.py` 和 `releases/manifest.json` 条目（版本、日期、变更、测试、修订合约）；让 `status`/`activation` 如实描述状态（0.2.0 为 `prepared`，尚未激活）。
+1. 更新 `src/grid/core/__init__.py` 和 `releases/manifest.json` 条目（版本、日期、变更、测试、修订合约）；让 `status`/`activation` 如实描述状态（0.2.0 为 `prepared`，尚未激活）。
 2. `python scripts/release_check.py --json` —— `ok: true`、`failed: []`；检查 schema、无密钥、版本唯一、`current == core.__version__`、合约 digest、`permissions_authority=action_policy`、`legacy_conversations=read-only`、`repin=never`、无 replay/exactly-once 声明、列出的测试文件存在。
 3. 运行完整检查，并使用不含生产 `.env` 的干净 checkout。
 4. `git tag v1.2.3 && git push <remote> v1.2.3` —— CD 发布包、镜像和 release。只有所有者要求时才 push。

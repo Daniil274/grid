@@ -30,6 +30,14 @@ agent-chat --routing routing.yaml --path . -m "Say hello in one sentence."
 
 Windows PowerShell: `py -3 -m venv .venv`, `.\.venv\Scripts\Activate.ps1`; details in the [quickstart](docs/en/quickstart.md).
 
+## Repository layout
+
+- `src/grid/` — the library: `core/` (agent runtime), `tools/`, `utils/`, `schemas/`.
+- `apps/` — applications: `web_chat/`, `cli/` (`agent_chat.py`, `grid.py`, `grid_mcp.py`, `grid_control/`, `timeline/`, `context_inspector/`), `node/` (`grid_node/`, `grid_node_go/`).
+- `scripts/` — offline checks and utilities (`release_check.py`, `portability_check.py`, `wheel_check.py`, `check_docs.py`); `examples/`, `systems/`, `docker/`, `deploy/`, `tests/`, `evals/` keep their roles.
+
+Root `core/`, `utils/`, `tools/`, `schemas/`, `web_chat/`, `grid_control/`, `timeline/`, `context_inspector/`, `grid_node/` and `agent_chat.py`, `grid.py`, `grid_mcp.py` are thin compatibility shims kept for old imports and direct script runs; implementations live only under `src/grid/` and `apps/`. The wheel maps the new paths back to the historical module names, so imports and `agent-chat`, `grid`, `grid-web-chat`, `grid-timeline`, `grid-control` console scripts do not change. Details and migration limits are in [Development](docs/en/development.md#layout).
+
 ## Scenarios
 
 | Goal | Command or path |
@@ -41,6 +49,6 @@ Windows PowerShell: `py -3 -m venv .venv`, `.\.venv\Scripts\Activate.ps1`; detai
 | Local Docker mode | `docker compose up --build` |
 | Multi-user site with sign-in and per-user containers | Docker or systemd, then `grid-web-chat accounts --data-dir /data create-admin --username admin`; see [Deployment](docs/en/deployment.md) |
 | Backups, upgrades, restart, optional BBR | [Maintenance](docs/en/maintenance.md) |
-| Tests, lint and releases | [Development](docs/en/development.md) |
+| Tests, lint, layout and releases | [Development](docs/en/development.md#layout) |
 
 `--unsafe-single-user` makes every connection the local administrator; use it only on a machine nobody else can reach. Everything else — working directory and uploads, MCP and web search, Telegram and devices, systems, built-in tools — is covered in the [documentation index](docs/en/README.md).

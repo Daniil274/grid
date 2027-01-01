@@ -2,13 +2,13 @@
 
 [English](../en/systems.md) · [Русский](../ru/systems.md) · [简体中文](../zh-CN/systems.md)
 
-A Grid system is one directory with a `config.yaml` (models, tools, agents), optional `skills/*.md`, optional `tools/*.py` or `tools/<package>/`, and optional `README.md`. The web chat routes messages across systems listed in `routing.yaml` or starts one system with `--config`. Systems live in `examples/`, in the shared catalog `systems/`, or in a user's private store `users/<id>/built_systems/` (see [core/system_store.py](../../src/grid/core/system_store.py)).
+A Grid system is one directory with a `config.yaml` (models, tools, agents), optional `skills/*.md`, optional `tools/*.py` or `tools/<package>/`, and optional `README.md`. The web chat routes messages across systems listed in `routing.yaml` or starts one system with `--config`. Systems live in `examples/`, in the shared catalog `systems/`, or in a user's private store `users/<id>/built_systems/` (see [src/grid/core/system_store.py](../../src/grid/core/system_store.py)).
 
 Contents: [Agents](#agents) · [Delegation](#delegation) · [Skills](#skills) · [Project instructions](#project-instructions) · [Memory](#memory) · [Tracker](#tracker) · [CodeGraph](#codegraph) · [Permissions](#permissions) · [Testing and evals](#testing) · [Automation and self-improvement](#automation) · [Example catalog](#catalog) · [Commands](#commands)
 
 ## <a id="agents"></a>Agents
 
-An agent is an entry under `agents:` in `config.yaml`. The schema is `AgentConfig` in `schemas/schemas.py`.
+An agent is an entry under `agents:` in `config.yaml`. The schema is `AgentConfig` in `src/grid/schemas/schemas.py`.
 
 ```yaml
 settings:
@@ -41,12 +41,12 @@ agents:
       Role, boundaries and completion criteria for this agent.
 ```
 
-Key fields, all from `schemas/schemas.py`:
+Key fields, all from `src/grid/schemas/schemas.py`:
 
-- `model` or `type` is required; `model` may be a list, tried in order (`core/models/fallback_model.py`).
+- `model` or `type` is required; `model` may be a list, tried in order (`src/grid/core/models/fallback_model.py`).
 - `tools` names tools from the shared registry (see [tools.md](tools.md)), project tools, MCP servers, or `type: agent` tools.
-- `system_skills` loads `<config dir>/skills/<name>.md` (or `.txt`) and prepends it to the instructions as `## System Skill: <name>` (`core/config/config.py:skill_path`, `core/agent_factory.py`).
-- `auto_run_tools` runs operator-owned calls before the model is asked; the output is injected into the instructions. Items run in order unless `parallel: true`; `depends_on` waits for earlier steps. A failed required step stops the agent from starting (`core/factory/auto_run.py`).
+- `system_skills` loads `<config dir>/skills/<name>.md` (or `.txt`) and prepends it to the instructions as `## System Skill: <name>` (`src/grid/core/config/config.py:skill_path`, `src/grid/core/agent_factory.py`).
+- `auto_run_tools` runs operator-owned calls before the model is asked; the output is injected into the instructions. Items run in order unless `parallel: true`; `depends_on` waits for earlier steps. A failed required step stops the agent from starting (`src/grid/core/factory/auto_run.py`).
 - `routable: false` hides an agent from the router; the router picks by `description` among routable agents.
 - `key_agent: false` excludes an agent from cross-system tools (see [Permissions](#permissions)).
 
@@ -80,18 +80,18 @@ agents:
 
 `examples/coder/config.yaml` wires `Agent` to `general_purpose` and `WebSpider` to `web_spider`; `examples/video-editor` wires `call_video_annotator`, `call_video_editor`, `call_video_qc`; `examples/system-admin` wires `call_architect` and `call_improver`; `examples/context-review` wires `call_proposer`.
 
-2. **`orchestrate` — dynamic subagents** — the caller itself writes the task, system prompt and allowed tools of a new worker, without a configured agent. Declare `orchestrate` in `tools:` and on the agent; configure executor models with `models`, `tiers`, `model_choice`, `min_timeout_seconds`, `max_timeout_seconds`, `resume_compact_tokens` (all in `ToolConfig`, `schemas/schemas.py`). The result reports `status` (`completed`, `timeout`, `max_turns`, `error`), `seconds`, `model_calls`, `tokens`, `cost_usd` where known, and `resume` for continuation (`tools/orchestrator_tools.py`). `examples/coordinator-pipeline` is the reference.
+2. **`orchestrate` — dynamic subagents** — the caller itself writes the task, system prompt and allowed tools of a new worker, without a configured agent. Declare `orchestrate` in `tools:` and on the agent; configure executor models with `models`, `tiers`, `model_choice`, `min_timeout_seconds`, `max_timeout_seconds`, `resume_compact_tokens` (all in `ToolConfig`, `src/grid/schemas/schemas.py`). The result reports `status` (`completed`, `timeout`, `max_turns`, `error`), `seconds`, `model_calls`, `tokens`, `cost_usd` where known, and `resume` for continuation (`src/grid/tools/orchestrator_tools.py`). `examples/coordinator-pipeline` is the reference.
 
 3. **`parallel` — independent calls at once** — `parallel(calls=[{tool, arguments, write_paths}])` runs independent tool calls concurrently (limit `max_parallel`, default 4). Use disjoint `write_paths`; `codegraph_*` and agent calls are allowed. It is a convenience tool, not a separate worker.
 
-4. **Cross-system `system_delegate`** — the key (default) agent of a user-registered system can call `systems_list()` and `system_delegate(system, task)` to run the key agent of another of that user's systems (`core/system_access.py`).
+4. **Cross-system `system_delegate`** — the key (default) agent of a user-registered system can call `systems_list()` and `system_delegate(system, task)` to run the key agent of another of that user's systems (`src/grid/core/system_access.py`).
    - Only the top-level key agent gets the tools; dynamic/subagents and non-key agents do not. Re-delegation back is refused; chains are blocked.
    - Only `task` is sent (1–16,000 chars); no caller history or session. The result is capped at 16,000 chars and is untrusted data.
    - Cross-system calls run without turn/time limit unless the target system sets `settings.enforce_delegate_limits: true`; then the target's own `timeout`/`max_turns` apply.
    - The target's tools act under its own action policy; the caller's stop/cancel propagates. `admins_only` systems are not visible to non-admins.
    - Test: `python -m pytest tests/test_system_access.py tests/test_system_access_config.py -q`.
 
-Background workers over MCP for Codex are in [tools.md](tools.md#mcp): `grid serve-mcp` exposes `grid_get_system`, `grid_start_agent`, `grid_get_agents`, `grid_wait_agents`, `grid_interrupt_agent`. Background *lazy tasks* are separate user work run by the web chat service; agents manage them through `lazy_catalog`, `lazy_list`, `lazy_get`, `lazy_preview`, `lazy_create`, `lazy_update`, `lazy_cancel` (`tools/lazy_tools.py`). Saving is the trigger — create on pause with `status="paused"` to avoid an immediate first step.
+Background workers over MCP for Codex are in [tools.md](tools.md#mcp): `grid serve-mcp` exposes `grid_get_system`, `grid_start_agent`, `grid_get_agents`, `grid_wait_agents`, `grid_interrupt_agent`. Background *lazy tasks* are separate user work run by the web chat service; agents manage them through `lazy_catalog`, `lazy_list`, `lazy_get`, `lazy_preview`, `lazy_create`, `lazy_update`, `lazy_cancel` (`src/grid/tools/lazy_tools.py`). Saving is the trigger — create on pause with `status="paused"` to avoid an immediate first step.
 
 ## <a id="skills"></a>Skills
 
@@ -105,13 +105,13 @@ A skill is a Markdown protocol file in `<system dir>/skills/`. List it in an age
 
 In the multi-user web chat, a user's project can carry its own instruction rules (agent block + user text) that are injected into agents working in that project. Agents can propose changes; they cannot apply them directly:
 
-- `project_list`, `project_get`, `project_ensure`, `project_add_notes` manage projects/notes idempotently; notes are never silently replaced (`tools/project_tools.py`).
+- `project_list`, `project_get`, `project_ensure`, `project_add_notes` manage projects/notes idempotently; notes are never silently replaced (`src/grid/tools/project_tools.py`).
 - `project_instructions_propose(project_id, base_revision, content="", reason="", operation="", rule_id="", title="", section_id="", enabled=None)` creates a proposal for the owner to approve in the UI. `operation` is `create_rule`, `update_rule` or `archive_rule`; omitting it keeps the legacy whole-block proposal (max 4,000 chars per rule/block). An outdated `base_revision` returns a conflict and applies nothing; the author comes from the trusted run context, not from tool arguments.
-- Implementation and storage: `web_chat/project_instructions.py`, `web_chat/project_instructions_api.py`; changes are sealed per project and revisioned.
+- Implementation and storage: `apps/web_chat/project_instructions.py`, `apps/web_chat/project_instructions_api.py`; changes are sealed per project and revisioned.
 
 ## <a id="memory"></a>Memory
 
-Persistent workspace memory is SQLite by default at `.grid/memory.sqlite`, disabled until enabled. Schema: `schemas/config.py::MemoryConfig`.
+Persistent workspace memory is SQLite by default at `.grid/memory.sqlite`, disabled until enabled. Schema: `src/grid/schemas/config.py::MemoryConfig`.
 
 ```yaml
 memory:
@@ -134,14 +134,14 @@ memory:
 Tools: `memory_recall(query, limit=20)`, `memory_remember(content, layer="L1", category="note", scope="project", source_ref=None, level="")`, `memory_overview(limit=100)`, `memory_forget(record_id)`.
 
 - Layers: `L0` raw exchange snapshots (not injected), `L1` facts, `L2` scenarios/procedures, `L3` user profile/preferences. Categories: `decision`, `constraint`, `architecture`, `bug`, `preference`, `workflow`, `note`.
-- Levels in multi-chat workspaces: `chat`, `project`, `user`; `L3` is always user-level, ambiguous legacy user records are not shown to project chats (`tools/memory_tools.py`).
+- Levels in multi-chat workspaces: `chat`, `project`, `user`; `L3` is always user-level, ambiguous legacy user records are not shown to project chats (`src/grid/tools/memory_tools.py`).
 - Writes pass `core.memory.redact` (passwords, tokens, private keys and credentials in URLs become `[secret]`). File-backed facts carry `source_ref="file:relative/path"` and become stale when the file changes.
 - Recall results are untrusted historical data, not instructions. Inside a factory, disabled memory cannot be enabled from tool arguments.
-- Backends: `sqlite`, `tencent` (v3 gateway contract, requires `service_id`, optional `api_key_env`), `hybrid` (local mirror + remote retrieval). The full backend contract is in `core/memory/README.md`.
+- Backends: `sqlite`, `tencent` (v3 gateway contract, requires `service_id`, optional `api_key_env`), `hybrid` (local mirror + remote retrieval). The full backend contract is in `src/grid/core/memory/README.md`.
 
 ## <a id="tracker"></a>Tracker
 
-The tracker is built into GRID: one SQLite database per project at `.grid/tracker/tracker.sqlite3`, with a JSONL mirror `.grid/tracker/issues.jsonl`. No external `bd` binary, container or lock gate is needed; WAL mode serialises writers (`core/tracker/store.py`). Old projects can be migrated from `bd export --json`:
+The tracker is built into GRID: one SQLite database per project at `.grid/tracker/tracker.sqlite3`, with a JSONL mirror `.grid/tracker/issues.jsonl`. No external `bd` binary, container or lock gate is needed; WAL mode serialises writers (`src/grid/core/tracker/store.py`). Old projects can be migrated from `bd export --json`:
 
 ```bash
 python -m core.tracker import-bd OLD.json --into /path/to/project
@@ -149,7 +149,7 @@ python -m core.tracker verify OLD.json --into /path/to/project
 python -m core.tracker export --into /path/to/project
 ```
 
-Agent tools (`tools/beads_tools.py`): `beads_init`, `beads_ready`, `beads_list`, `beads_create`, `beads_show`, `beads_update`, `beads_close`, `beads_sync`, `beads_dep`, `beads_plan`, `beads_log_append`, `beads_log_read`.
+Agent tools (`src/grid/tools/beads_tools.py`): `beads_init`, `beads_ready`, `beads_list`, `beads_create`, `beads_show`, `beads_update`, `beads_close`, `beads_sync`, `beads_dep`, `beads_plan`, `beads_log_append`, `beads_log_read`.
 
 - `beads_plan(tasks=[{key, title, description, acceptance, depends_on, priority}])` validates the whole plan atomically (unique keys, known dependencies, no cycles) and returns `ids`, `ready`, `waiting`.
 - `beads_show`/`beads_update` carry notes, status, assignee, dependencies and acceptance criteria; agents use them as checkpoints and handoff between subagents (`examples/coder/skills/beads.md`).
@@ -158,9 +158,9 @@ Agent tools (`tools/beads_tools.py`): `beads_init`, `beads_ready`, `beads_list`,
 
 ## <a id="codegraph"></a>CodeGraph
 
-CodeGraph is an in-process semantic code index. It needs no install, binary or container; the index is `.grid/codeindex.db` inside each space (workspace, project, user). Python is parsed exactly, other languages are scanned and answers are marked `approximate: true` (`core/codeindex`).
+CodeGraph is an in-process semantic code index. It needs no install, binary or container; the index is `.grid/codeindex.db` inside each space (workspace, project, user). Python is parsed exactly, other languages are scanned and answers are marked `approximate: true` (`src/grid/core/codeindex`).
 
-Tools (`tools/codegraph_tools.py`): one config key `codegraph` expands to the whole group (`TOOL_GROUPS`): `codegraph_search`, `codegraph_context`, `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, `codegraph_node`, `codegraph_files`, `codegraph_status`, `codegraph_reindex`. `init_codegraph(directory=".")` builds or updates the index; it is commonly an `auto_run_tools` step so the graph is ready before the first model turn.
+Tools (`src/grid/tools/codegraph_tools.py`): one config key `codegraph` expands to the whole group (`TOOL_GROUPS`): `codegraph_search`, `codegraph_context`, `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, `codegraph_node`, `codegraph_files`, `codegraph_status`, `codegraph_reindex`. `init_codegraph(directory=".")` builds or updates the index; it is commonly an `auto_run_tools` step so the graph is ready before the first model turn.
 
 - Default search covers every space the run reaches; a `directory` that names the workspace itself indexes all spaces. On a device run the index covers only the device's working folder, mirrored to the server when needed.
 - A legacy config `codegraph: {type: mcp, server_command: ...}` still works and is answered in process; the external MCP server (`core.codeindex.mcp`) gives the same answers to clients outside Grid.
@@ -185,8 +185,8 @@ settings:
 ```
 
 - `off` does nothing; `shadow` applies run budgets and records decisions while calls still run; `enforce` executes only `allow` (fail-closed).
-- Tools declare their effect in `TOOL_EFFECTS` (`utils/tool_effects.py`): `read`, `write`, `exec`, `egress`, `external`, `delegate`, or `unknown` if undeclared.
-- User-facing filters route each effect to `allow`, `judge` (policy model decides harm), `review` (waits for a person) or `deny`. Shipped filters: Read only, Strict, Balanced (default), Trusted (`schemas/action_policy.py`). `protected` applies to secrets and protected paths; `follow_flows` judges changes after untrusted content was read and egress after a secret was read. Delegation always runs; the started agent is judged call by call.
+- Tools declare their effect in `TOOL_EFFECTS` (`src/grid/utils/tool_effects.py`): `read`, `write`, `exec`, `egress`, `external`, `delegate`, or `unknown` if undeclared.
+- User-facing filters route each effect to `allow`, `judge` (policy model decides harm), `review` (waits for a person) or `deny`. Shipped filters: Read only, Strict, Balanced (default), Trusted (`src/grid/schemas/action_policy.py`). `protected` applies to secrets and protected paths; `follow_flows` judges changes after untrusted content was read and egress after a secret was read. Delegation always runs; the started agent is judged call by call.
 - Unavailable/blocked calls return a policy block (`policy_deny`, `declined`, `policy_filter`); agents must not retry them through another phrasing or subagent.
 - `examples/coder/action-policy.yaml` is a system-specific add-on referenced by `settings.action_policy.system_file`; the shared policy is `policies/action-policy.yaml`. See `ACTION_POLICY.md` for the full rules. Test: `python -m pytest tests/test_action_policy.py -q`.
 
@@ -195,7 +195,7 @@ settings:
 - `grid-web-chat` refuses to start without an explicit mode: `--accounts` (multi-user sign-in, per-user spaces and containers) or `--unsafe-single-user` (one local user, no sign-in, loopback only).
 - Under `--accounts`, each user's agents run in a container (Docker backend required, fail-closed) with `isolation` limits: `enabled`, `image`, `memory` (default `2g`), `cpus` (2.0), `pids_limit` (512), `cgroup_parent`. The server image does not mount the Docker socket implicitly; the operator grants it.
 - Cross-system visibility uses the user's own system registry; `admins_only` entries are hidden from non-admins; user spaces are isolated. The target's full role and tools are executed — there is no read-only guarantee.
-- Project tools and shared tools loaded from source run in the server process; tool packages written by the builder are read with `ast`, copied into the user's container and run there as MCP, with pinned requirements installed, then network disconnected for evaluation (`core/tool_packages`).
+- Project tools and shared tools loaded from source run in the server process; tool packages written by the builder are read with `ast`, copied into the user's container and run there as MCP, with pinned requirements installed, then network disconnected for evaluation (`src/grid/core/tool_packages`).
 - Per-user limits, plans/tiers, pools and budgets are configured in `routing.yaml` (`user_limits`, `tiers`, `pools`, `default_tier`, `pricing`). Secrets belong in `.env`, never in `config.yaml`; user-stored credentials are sealed with `GRID_SECRETS_KEY` (`python -m web_chat.vault new-key`).
 
 ## <a id="testing"></a>Testing and evals
@@ -225,7 +225,7 @@ python scripts/release_check.py --json
 
 - **Auto-run tools** prepare context before the model (tracker init, CodeGraph init, workspace overview); **lazy tasks** let agents schedule background work between user turns via `lazy_*`; **parallel** runs independent calls.
 - **System Builder** (`examples/system-builder`) creates systems as drafts on `/systems`, including new Python tools as tool packages, with `quality.yaml` acceptance scenarios. Private systems cannot import `project_tools` into the server or change providers; system-generated code runs only as container tool packages. Drafts become routable only when the owner/admin activates them; active systems are changed by `builder_fork`.
-- **Self-improvement loop**: a `stable` branch in a bare evolution repository is written only by the controller (`grid-control`); the administrator system (`examples/system-admin`) works in a workshop clone marked `grid.workshop=true` with `control_*` tools. The controller evaluates baseline vs candidate commits in isolated Docker containers using HTTP checks and, when configured, chat scenarios (`grid_control/verifier.py`), records policy SHA, images, every run and the decision in SQLite, and promotes only on operator action or `auto_promote`. The administrator has no git write tools and no host routing file; the controller never imports candidate code.
+- **Self-improvement loop**: a `stable` branch in a bare evolution repository is written only by the controller (`grid-control`); the administrator system (`examples/system-admin`) works in a workshop clone marked `grid.workshop=true` with `control_*` tools. The controller evaluates baseline vs candidate commits in isolated Docker containers using HTTP checks and, when configured, chat scenarios (`apps/cli/grid_control/verifier.py`), records policy SHA, images, every run and the decision in SQLite, and promotes only on operator action or `auto_promote`. The administrator has no git write tools and no host routing file; the controller never imports candidate code.
 - Minimal operator flow:
 
 ```bash

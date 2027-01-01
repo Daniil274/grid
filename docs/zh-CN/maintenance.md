@@ -72,7 +72,7 @@ sudo systemctl start grid-web-chat
 
 - **会话存储**：每个聊天一个文件 `<data>/conversations/<id>.grc`（gzip）；设置 `GRID_SECRETS_KEY` 后还使用 AES-GCM 加密（密钥通过 HKDF 派生）。目录只有包含 `manifest.json` 才算完整。丢失密钥即丢失加密聊天。
 - **用户密钥**：提供商密钥用 Fernet 和 `GRID_SECRETS_KEY` 加密后存于 `accounts.db`，从不返回界面。`python -m web_chat.vault new-key` 输出新密钥。轮换：新密钥在前，旧密钥逗号分隔在后；所有密钥都可读取，第一个用于加密。
-- **受保护 GRC2 模式**（`web_chat/encryption.py`）：`GRID_ENCRYPTION_MODE=protected` 启用 GRC2；`GRID_ENCRYPTION_REQUIRED=1` 强制要求（无 ROOT 或处于 legacy 时 fail closed）；`GRID_ENCRYPTION_LEGACY_READ=1` 在迁移期间显式开放 legacy 读取；`GRID_ENCRYPTION_KEYRING` 指定 `keys.sqlite` 路径。根密钥：多用户为 `GRID_SECRETS_KEY`，单用户为 `secrets.key`（0600）。
+- **受保护 GRC2 模式**（`apps/web_chat/encryption.py`）：`GRID_ENCRYPTION_MODE=protected` 启用 GRC2；`GRID_ENCRYPTION_REQUIRED=1` 强制要求（无 ROOT 或处于 legacy 时 fail closed）；`GRID_ENCRYPTION_LEGACY_READ=1` 在迁移期间显式开放 legacy 读取；`GRID_ENCRYPTION_KEYRING` 指定 `keys.sqlite` 路径。根密钥：多用户为 `GRID_SECRETS_KEY`，单用户为 `secrets.key`（0600）。
 - **迁移/状态**（环境中需有 ROOT 或 `secrets.key`；否则退出码 3）：
 
 ```bash
@@ -81,7 +81,7 @@ python -m core.crypto.cli migrate --root <space_root> --user <user_id>          
 python -m core.crypto.cli migrate --root <space_root> --user <user_id> --apply
 ```
 
-- **迁移空间**到另一路径/服务器：使用 `core.crypto.cli` 的 `preflight`、`transfer`、`verify`；ROOT 不包含在数据归档中。部分产物按设计保持明文（timeline、checkpoints、trash、exports、uploads、智能体/系统配置、日志、legacy 行、迁移期间的 shares/search）——不会把它们宣称为受保护；清单见 `web_chat/encryption.py` 的 `PLAINTEXT_BY_DESIGN`。在 protected+required 模式下，未设置 `GRID_ENCRYPTION_ALLOW_PLAINTEXT_TIMELINE=1` 时不会连接 timeline。
+- **迁移空间**到另一路径/服务器：使用 `core.crypto.cli` 的 `preflight`、`transfer`、`verify`；ROOT 不包含在数据归档中。部分产物按设计保持明文（timeline、checkpoints、trash、exports、uploads、智能体/系统配置、日志、legacy 行、迁移期间的 shares/search）——不会把它们宣称为受保护；清单见 `apps/web_chat/encryption.py` 的 `PLAINTEXT_BY_DESIGN`。在 protected+required 模式下，未设置 `GRID_ENCRYPTION_ALLOW_PLAINTEXT_TIMELINE=1` 时不会连接 timeline。
 - **PQ 备份**（`python -m core.crypto.backup_cli`，CMS AuthEnvelopedData + ML-KEM-768）：需要支持 ML-KEM-768 的 OpenSSL >= 3.6.5；不具备能力时拒绝操作（fail closed，无回退）。恢复私钥（`--key`）必须离线保存，权限 0600/0400，且不在 data-dir 或备份中：
 
 ```bash

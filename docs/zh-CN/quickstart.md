@@ -2,7 +2,7 @@
 
 [English](../en/quickstart.md) · [Русский](../ru/quickstart.md) · [简体中文](../zh-CN/quickstart.md) · [目录](README.md)
 
-本路径从干净的 checkout 开始，先通过 CLI、再通过浏览器得到第一个模型回答。命令已对照 `agent_chat.py`、`web_chat/__main__.py` 和 `pyproject.toml` 核对。
+本路径从干净的 checkout 开始，先通过 CLI、再通过浏览器得到第一个模型回答。命令已对照 `apps/cli/agent_chat.py`、`apps/web_chat/__main__.py` 和 `pyproject.toml` 核对。
 
 ## 环境要求
 
@@ -53,7 +53,7 @@ agent-chat --help
 grid-web-chat --help
 ```
 
-如果命令行脚本不在 `PATH` 中，使用 `python agent_chat.py --help` 和 `python -m web_chat --help`。
+如果命令行脚本不在 `PATH` 中，使用 `python apps/cli/agent_chat.py --help`（根目录 `agent_chat.py` 是兼容垫片）和 `python -m web_chat --help`。
 
 ## 密钥
 

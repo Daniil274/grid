@@ -56,7 +56,7 @@ Sign-in uses a loopback callback (`http://127.0.0.1:PORT/auth/callback`) and wor
 
 ### Claude Code CLI subscription
 
-The `claude` provider (`auth: claude`) uses a Claude subscription through the official Claude Code CLI instead of an API key. Grid stores no Claude credential: the CLI's own login authorizes every call and is checked before each request. Install the CLI and run `claude auth login` on the host; the binary is `claude` on `PATH`, `GRID_CLAUDE_BINARY`, or `claude_binary` in the provider block. Every API-key and cloud-provider variable is removed from the CLI environment, and the CLI's own tools, MCP servers and host settings are disabled; organization-managed Claude Code settings cannot be switched off this way. The bridge takes text and images and function tools only. The login belongs to the machine's operator: such models are available to admins and on the local single-user server, not to ordinary accounts. See `core/models/claude_model.py` and `core/models/claude_cli.py`.
+The `claude` provider (`auth: claude`) uses a Claude subscription through the official Claude Code CLI instead of an API key. Grid stores no Claude credential: the CLI's own login authorizes every call and is checked before each request. Install the CLI and run `claude auth login` on the host; the binary is `claude` on `PATH`, `GRID_CLAUDE_BINARY`, or `claude_binary` in the provider block. Every API-key and cloud-provider variable is removed from the CLI environment, and the CLI's own tools, MCP servers and host settings are disabled; organization-managed Claude Code settings cannot be switched off this way. The bridge takes text and images and function tools only. The login belongs to the machine's operator: such models are available to admins and on the local single-user server, not to ordinary accounts. See `src/grid/core/models/claude_model.py` and `src/grid/core/models/claude_cli.py`.
 
 ## Models
 
@@ -121,7 +121,7 @@ An agent's `model` may be a list; Grid wraps it in one `FallbackModel` used for 
 
 ## Limits
 
-Per system in `settings:` (values in `schemas/schemas.py`):
+Per system in `settings:` (values in `src/grid/schemas/schemas.py`):
 
 - `max_history` — messages kept in history (default 15, 1–1000).
 - `max_turns` — agent steps per run (default 10; `0` removes the limit, max 300). Per-agent `max_turns` overrides it.
@@ -132,7 +132,7 @@ Per system in `settings:` (values in `schemas/schemas.py`):
 
 Per provider: `timeout` and `max_retries`. Per model: `request_timeout`, `max_tokens`, `context_window`.
 
-On a multi-user server (`web_chat/billing/limits.py`, schema `UserLimitsPolicy`), `user_limits:` caps one user:
+On a multi-user server (`apps/web_chat/billing/limits.py`, schema `UserLimitsPolicy`), `user_limits:` caps one user:
 
 ```yaml
 user_limits:

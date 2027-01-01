@@ -2,17 +2,17 @@
 
 [English](../en/tools.md) · [Русский](../ru/tools.md) · [简体中文](../zh-CN/tools.md)
 
-Tools are what agents call. Grid loads Python function tools (shared, project, or package), MCP servers, and other configured agents exposed as tools. Every call is checked by the action policy when it is enabled; a tool declares what it does rather than being guessed by name (`utils/tool_effects.py`).
+Tools are what agents call. Grid loads Python function tools (shared, project, or package), MCP servers, and other configured agents exposed as tools. Every call is checked by the action policy when it is enabled; a tool declares what it does rather than being guessed by name (`src/grid/utils/tool_effects.py`).
 
 Contents: [Declaring tools](#declaration) · [Shared registry](#registry) · [Project tools](#project-tools) · [Tool packages](#tool-packages) · [Shared tool catalog](#catalog) · [MCP](#mcp) · [Agent tools and orchestration](#agent-tools) · [Effects and policy](#policy) · [Testing tools](#testing)
 
 ## <a id="declaration"></a>Declaring tools in `config.yaml`
 
-Every tool an agent may call must be declared under `tools:`; the agent's `tools:` list names keys from that section. `ToolConfig` in `schemas/schemas.py`:
+Every tool an agent may call must be declared under `tools:`; the agent's `tools:` list names keys from that section. `ToolConfig` in `src/grid/schemas/schemas.py`:
 
 ```yaml
 tools:
-  # 1. shared function tool (registry in tools/*_tools.py)
+  # 1. shared function tool (registry in src/grid/tools/*_tools.py)
   file_read:
     type: function
     description: "Read a workspace file"
@@ -65,7 +65,7 @@ Useful global settings: `settings.mcp_enabled` (master switch for MCP tools), `s
 
 ## <a id="registry"></a>Shared tool registry
 
-`tools/function_tools.py` auto-discovers every `tools/*_tools.py` module and loads its `FOO_TOOLS` dict (`FOO` = module name in upper case). `file_tools` and `git_tools` are loaded eagerly; later modules lazily. A module declares:
+`src/grid/tools/function_tools.py` auto-discovers every `src/grid/tools/*_tools.py` module and loads its `FOO_TOOLS` dict (`FOO` = module name in upper case). `file_tools` and `git_tools` are loaded eagerly; later modules lazily. A module declares:
 
 - `*_TOOLS` — `{name: FunctionTool}` exposed to configs;
 - `TOOL_GROUPS` — optional group key expanding to a list of tool names (e.g. `{"codegraph": [...]}`);
@@ -75,7 +75,7 @@ Useful global settings: `settings.mcp_enabled` (master switch for MCP tools), `s
 - `TOOL_EXECUTES_ON_DEVICE` — tools that run on the chat's device instead of the server;
 - `TOOL_BACKENDS` — executor/backend report for health.
 
-To add a shared tool: create `tools/<name>_tools.py`, decorate functions with `@function_tool` from `agents`, export `NAME_TOOLS`, and declare effects/isolation. Verify `python -m pytest tests/test_tool_check.py tests/test_tool_backends.py -q`.
+To add a shared tool: create `src/grid/tools/<name>_tools.py`, decorate functions with `@function_tool` from `agents`, export `NAME_TOOLS`, and declare effects/isolation. Verify `python -m pytest tests/test_tool_check.py tests/test_tool_backends.py -q`.
 
 ## <a id="project-tools"></a>Project tools
 
@@ -89,7 +89,7 @@ settings:
     base_tools: []          # optional extra shared tool names
 ```
 
-The loader scans `*.py` in `tools_directory` (skipping names starting with `_`), imports each module, and registers functions that are `agents` `FunctionTool` objects, wrapped functions, or callables defined in that module. It also collects `TOOL_REQUIREMENTS`, `TOOL_ISOLATION`, `TOOL_EFFECTS` and `TOOL_EXECUTES_ON_DEVICE`. Modules that shadow a top-level package import under a unique internal name, so several systems can be loaded in one process (`core/managers/project_tools_loader.py`).
+The loader scans `*.py` in `tools_directory` (skipping names starting with `_`), imports each module, and registers functions that are `agents` `FunctionTool` objects, wrapped functions, or callables defined in that module. It also collects `TOOL_REQUIREMENTS`, `TOOL_ISOLATION`, `TOOL_EFFECTS` and `TOOL_EXECUTES_ON_DEVICE`. Modules that shadow a top-level package import under a unique internal name, so several systems can be loaded in one process (`src/grid/core/managers/project_tools_loader.py`).
 
 Example tool module:
 
@@ -108,11 +108,11 @@ TOOL_EFFECTS = {"word_count": effects.read("path")}
 TOOL_REQUIREMENTS = {}
 ```
 
-`examples/coder/tools/`, `examples/video-editor/tools/`, `examples/windows-computer-use/tools/` and `examples/context-review/tools/` are project tools. They execute in the **server process** with the space's filesystem rights: only reviewed, trusted code belongs here. The actions still pass the action policy through their declared effects. Private systems built in the web chat cannot import project tools (`core/system_store.py`).
+`examples/coder/tools/`, `examples/video-editor/tools/`, `examples/windows-computer-use/tools/` and `examples/context-review/tools/` are project tools. They execute in the **server process** with the space's filesystem rights: only reviewed, trusted code belongs here. The actions still pass the action policy through their declared effects. Private systems built in the web chat cannot import project tools (`src/grid/core/system_store.py`).
 
 ## <a id="tool-packages"></a>Tool packages (generated/untrusted Python)
 
-A tool package is a directory of Python modules with `@tool` functions, `test_*.py` beside them and an optional pinned `requirements.txt`. The server never imports it: it reads it with `ast` for checks, copies it with the runtime (`grid_tool.py`) into the user's container, installs pinned requirements, and starts it there as an MCP server; every call passes the action policy (`core/tool_packages/__init__.py`).
+A tool package is a directory of Python modules with `@tool` functions, `test_*.py` beside them and an optional pinned `requirements.txt`. The server never imports it: it reads it with `ast` for checks, copies it with the runtime (`grid_tool.py`) into the user's container, installs pinned requirements, and starts it there as an MCP server; every call passes the action policy (`src/grid/core/tool_packages/__init__.py`).
 
 ```python
 # tools/words/word_tools.py
@@ -138,11 +138,11 @@ def test_count(tmp_path):
     assert word_count(str(p))["words"] == 3
 ```
 
-Declare it as a single MCP tool (`type: mcp, tool_package: tools/words`) or expose individual functions to individual agents (`type: function, name: word_count, tool_package: tools/words`). One package is capped at 60 files, 512 KiB per file, 2 MiB total; requirements must be pinned to one version. Tests run offline in a throwaway container (`builder_test_tools`); on a one-user server without isolation the package may run from a host cache (`~/.grid/tool-packages`). See `tools/system_builder_tools.py` for `builder_test_tools`.
+Declare it as a single MCP tool (`type: mcp, tool_package: tools/words`) or expose individual functions to individual agents (`type: function, name: word_count, tool_package: tools/words`). One package is capped at 60 files, 512 KiB per file, 2 MiB total; requirements must be pinned to one version. Tests run offline in a throwaway container (`builder_test_tools`); on a one-user server without isolation the package may run from a host cache (`~/.grid/tool-packages`). See `src/grid/tools/system_builder_tools.py` for `builder_test_tools`.
 
 ## <a id="catalog"></a>Shared tool catalog
 
-Tools loaded from `tools/*.py` (module → tools):
+Tools loaded from `src/grid/tools/*.py` (module → tools):
 
 | Module | Tools | Notes |
 |---|---|---|
@@ -174,7 +174,7 @@ Grid is an MCP **client** for configured servers and a minimal MCP **server** fo
 Client side:
 
 - `type: mcp` + `server_command` starts a stdio MCP server; `env_vars` are passed; `add_working_directory` appends the run's workspace; `prompt_addition` is added to the agent's instructions when the tool is declared; `settings.mcp_enabled` (and per-agent `mcp_enabled`) must be true.
-- A server that fails to start marks its requested tools unavailable; config health reports missing tools/servers (`core/managers/mcp_manager.py`, `core/factory/mcp.py`).
+- A server that fails to start marks its requested tools unavailable; config health reports missing tools/servers (`src/grid/core/managers/mcp_manager.py`, `src/grid/core/factory/mcp.py`).
 - An operator can classify MCP tool names by effect: `tool_effects: {"codegraph_*": read}` in the action policy; undeclared MCP tools are `unknown` and normally judged.
 - `codegraph` is special: an old `type: mcp, server_command: [..., "-m", "core.codeindex.mcp", ...]` declaration is recognized and answered in process by native tools; no child is spawned.
 - Tool packages are exposed over MCP on stdio from the container (`grid_tool.py serve <package>`).
@@ -186,11 +186,11 @@ grid serve-mcp --config config.yaml --tools-dir examples/coder/tools --provider 
   --workdir /path/to/repo --max-concurrency 4 --default-timeout 300 --max-timeout 900
 ```
 
-This stdio MCP server (`grid_mcp.py`, `MCP` server name `grid-codex-workers`) provides `grid_get_system` (model keys, worker tools, limits, two-step launch contract), `grid_start_agent(model, task, tools, timeout_seconds?)`, `grid_get_agents`, `grid_wait_agents`, `grid_interrupt_agent`. It lets Codex start Grid worker agents in the background. For other external clients, `python -m core.codeindex.mcp --path .` serves the CodeGraph index; it uses the interpreter that can import `core`.
+This stdio MCP server (`apps/cli/grid_mcp.py`, `MCP` server name `grid-codex-workers`) provides `grid_get_system` (model keys, worker tools, limits, two-step launch contract), `grid_start_agent(model, task, tools, timeout_seconds?)`, `grid_get_agents`, `grid_wait_agents`, `grid_interrupt_agent`. It lets Codex start Grid worker agents in the background. For other external clients, `python -m core.codeindex.mcp --path .` serves the CodeGraph index; it uses the interpreter that can import `core`.
 
 ## <a id="agent-tools"></a>Agent tools and orchestration
 
-- `type: agent` — starts a configured agent (see `schemas/schemas.py::ToolConfig`: `target_agent`, `context_strategy`, `context_depth`, `include_tool_history`). A subagent's prose is only a tool result; `say_public` is the way it speaks to people (injected automatically for dynamic agents).
+- `type: agent` — starts a configured agent (see `src/grid/schemas/schemas.py::ToolConfig`: `target_agent`, `context_strategy`, `context_depth`, `include_tool_history`). A subagent's prose is only a tool result; `say_public` is the way it speaks to people (injected automatically for dynamic agents).
 - `orchestrate` — the caller creates a worker at runtime: task, system prompt and allowed tools. Configuration on the tool: `models` (ordered fallback chain), `tiers` (named chains, selected by `tier`), `model_choice` (allow `model` key selection, listed in instructions), `min_timeout_seconds` (default 600), `max_timeout_seconds`, `resume_compact_tokens` (default 50,000). The worker has no configured agent and cannot be routed to by users; the caller receives status/usage/resume info.
 - `parallel` — `parallel(calls=[{tool, arguments, write_paths}])` runs independent calls concurrently (`max_parallel`, default 4); use disjoint `write_paths`; do not use for steps that depend on each other.
 - Cross-system `system_delegate` is described in [systems.md](systems.md#delegation); it is restricted to the top-level key agent and never available to subagents or dynamic executors.
@@ -198,12 +198,12 @@ This stdio MCP server (`grid_mcp.py`, `MCP` server name `grid-codex-workers`) pr
 
 ## <a id="policy"></a>Effects and the action policy
 
-Every mediated call (function tool, delegation, MCP tool) is routed before it runs. Declare an effect per tool in its module (`TOOL_EFFECTS`); a tool that declares nothing is `unknown` and normally judged. Effect kinds (`utils/tool_effects.py`): `read`, `write`, `exec`, `egress`, `external`, `delegate`.
+Every mediated call (function tool, delegation, MCP tool) is routed before it runs. Declare an effect per tool in its module (`TOOL_EFFECTS`); a tool that declares nothing is `unknown` and normally judged. Effect kinds (`src/grid/utils/tool_effects.py`): `read`, `write`, `exec`, `egress`, `external`, `delegate`.
 
-- Policy is configured in `routing.yaml` (`settings.action_policy`) or a system config; modes `off`, `shadow`, `enforce`. In `enforce` only `allow` runs; blocks are fail-closed (`core/action_policy.py`).
+- Policy is configured in `routing.yaml` (`settings.action_policy`) or a system config; modes `off`, `shadow`, `enforce`. In `enforce` only `allow` runs; blocks are fail-closed (`src/grid/core/action_policy.py`).
 - User filter routes per effect: `allow`, `judge` (validator model asks "would this cause harm the user did not agree to?"), `review` (waits for a person), `deny`; `protected` covers secret/protected paths; `follow_flows` tracks untrusted input and secret reads. Delegation always runs and the started agent is judged call by call.
 - Policy files: shared `policies/action-policy.yaml`; system add-on via `settings.action_policy.system_file` (e.g. `examples/coder/action-policy.yaml`, `examples/coordinator-pipeline/action-policy.yaml`).
-- Private user systems cannot set policy filters, protected paths or tool effects (`core/system_store.py::privatize_document`); their MCP tools are judged unless the operator declared them.
+- Private user systems cannot set policy filters, protected paths or tool effects (`src/grid/core/system_store.py::privatize_document`); their MCP tools are judged unless the operator declared them.
 - Focused checks: `python -m pytest tests/test_action_policy.py -q`; `ACTION_POLICY.md` documents rules and filters.
 
 ## <a id="testing"></a>Testing tools

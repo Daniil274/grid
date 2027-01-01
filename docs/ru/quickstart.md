@@ -2,7 +2,7 @@
 
 [English](../en/quickstart.md) · [Русский](../ru/quickstart.md) · [简体中文](../zh-CN/quickstart.md) · [Оглавление](README.md)
 
-Этот маршрут ведёт от чистого checkout до первого ответа модели: сначала в CLI, затем в браузере. Команды сверены с `agent_chat.py`, `web_chat/__main__.py` и `pyproject.toml`.
+Этот маршрут ведёт от чистого checkout до первого ответа модели: сначала в CLI, затем в браузере. Команды сверены с `apps/cli/agent_chat.py`, `apps/web_chat/__main__.py` и `pyproject.toml`.
 
 ## Что нужно
 
@@ -53,7 +53,7 @@ agent-chat --help
 grid-web-chat --help
 ```
 
-Если консольных команд нет в `PATH`, используйте `python agent_chat.py --help` и `python -m web_chat --help`.
+Если консольных команд нет в `PATH`, используйте `python apps/cli/agent_chat.py --help` (корневой `agent_chat.py` — шим совместимости) и `python -m web_chat --help`.
 
 ## Ключи
 

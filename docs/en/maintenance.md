@@ -72,7 +72,7 @@ Verify: the server starts, old chats open, encrypted chats decrypt, a new turn w
 
 - **Conversation store**: one file per chat `<data>/conversations/<id>.grc` (gzip); with `GRID_SECRETS_KEY` set it is additionally encrypted with AES-GCM (key derived via HKDF). The directory is complete only with `manifest.json`. Losing the key means losing encrypted chats.
 - **User secrets**: provider keys are encrypted with Fernet using `GRID_SECRETS_KEY` and stored in `accounts.db`; they are never returned to the UI. `python -m web_chat.vault new-key` prints a new key. Rotation: new key first, old ones after it separated by commas; all are readable, the first encrypts.
-- **Protected GRC2 mode** (`web_chat/encryption.py`): `GRID_ENCRYPTION_MODE=protected` enables GRC2; `GRID_ENCRYPTION_REQUIRED=1` requires it (fail closed without ROOT or in legacy); `GRID_ENCRYPTION_LEGACY_READ=1` opens an explicit legacy-read window during migration; `GRID_ENCRYPTION_KEYRING` sets the `keys.sqlite` path. Root key: multi-user — `GRID_SECRETS_KEY`, single-user — `secrets.key` (0600).
+- **Protected GRC2 mode** (`apps/web_chat/encryption.py`): `GRID_ENCRYPTION_MODE=protected` enables GRC2; `GRID_ENCRYPTION_REQUIRED=1` requires it (fail closed without ROOT or in legacy); `GRID_ENCRYPTION_LEGACY_READ=1` opens an explicit legacy-read window during migration; `GRID_ENCRYPTION_KEYRING` sets the `keys.sqlite` path. Root key: multi-user — `GRID_SECRETS_KEY`, single-user — `secrets.key` (0600).
 - **Migration/status** (with ROOT in the environment or `secrets.key`; otherwise exit code 3):
 
 ```bash
@@ -81,7 +81,7 @@ python -m core.crypto.cli migrate --root <space_root> --user <user_id>          
 python -m core.crypto.cli migrate --root <space_root> --user <user_id> --apply
 ```
 
-- **Moving a space** to another path/server: `preflight`, `transfer`, `verify` from `core.crypto.cli`; ROOT is not included in the data archive. Some artifacts stay plaintext by design (timeline, checkpoints, trash, exports, uploads, agent/system configs, logs, legacy rows, shares/search during migration) — they are not presented as protected; see `PLAINTEXT_BY_DESIGN` in `web_chat/encryption.py`. In protected+required mode the timeline is not connected without `GRID_ENCRYPTION_ALLOW_PLAINTEXT_TIMELINE=1`.
+- **Moving a space** to another path/server: `preflight`, `transfer`, `verify` from `core.crypto.cli`; ROOT is not included in the data archive. Some artifacts stay plaintext by design (timeline, checkpoints, trash, exports, uploads, agent/system configs, logs, legacy rows, shares/search during migration) — they are not presented as protected; see `PLAINTEXT_BY_DESIGN` in `apps/web_chat/encryption.py`. In protected+required mode the timeline is not connected without `GRID_ENCRYPTION_ALLOW_PLAINTEXT_TIMELINE=1`.
 - **PQ backups** (`python -m core.crypto.backup_cli`, CMS AuthEnvelopedData + ML-KEM-768): requires OpenSSL >= 3.6.5 with ML-KEM-768; without capability the operations are refused (fail closed, no fallback). The private recovery key (`--key`) is offline, mode 0600/0400, outside data-dir and backups:
 
 ```bash

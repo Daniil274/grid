@@ -2,17 +2,17 @@
 
 [English](../en/tools.md) · [Русский](../ru/tools.md) · [简体中文](../zh-CN/tools.md)
 
-工具是智能体调用的接口。Grid 加载 Python 函数工具（共享、项目或工具包）、MCP 服务器，以及作为工具暴露的其他已配置智能体。启用动作策略后每次调用都会经过检查；工具要声明自己在做什么，而不是靠名字猜测（`utils/tool_effects.py`）。
+工具是智能体调用的接口。Grid 加载 Python 函数工具（共享、项目或工具包）、MCP 服务器，以及作为工具暴露的其他已配置智能体。启用动作策略后每次调用都会经过检查；工具要声明自己在做什么，而不是靠名字猜测（`src/grid/utils/tool_effects.py`）。
 
 目录：[在配置中声明](#declaration) · [共享注册表](#registry) · [项目工具](#project-tools) · [工具包](#tool-packages) · [共享工具目录](#catalog) · [MCP](#mcp) · [智能体工具与编排](#agent-tools) · [效果与策略](#policy) · [测试](#testing)
 
 ## <a id="declaration"></a>在 `config.yaml` 中声明工具
 
-智能体可调用的每个工具都必须在 `tools:` 下声明；智能体的 `tools:` 列表引用该节的键。模式见 `schemas/schemas.py::ToolConfig`：
+智能体可调用的每个工具都必须在 `tools:` 下声明；智能体的 `tools:` 列表引用该节的键。模式见 `src/grid/schemas/schemas.py::ToolConfig`：
 
 ```yaml
 tools:
-  # 1. 共享函数工具（tools/*_tools.py 注册表）
+  # 1. 共享函数工具（src/grid/tools/*_tools.py 注册表）
   file_read:
     type: function
     description: "读取工作区文件"
@@ -65,7 +65,7 @@ tools:
 
 ## <a id="registry"></a>共享工具注册表
 
-`tools/function_tools.py` 自动发现每个 `tools/*_tools.py` 模块并加载其 `FOO_TOOLS` 字典（`FOO` 为模块名大写）。`file_tools` 与 `git_tools` 立即加载，其余懒加载。模块声明：
+`src/grid/tools/function_tools.py` 自动发现每个 `src/grid/tools/*_tools.py` 模块并加载其 `FOO_TOOLS` 字典（`FOO` 为模块名大写）。`file_tools` 与 `git_tools` 立即加载，其余懒加载。模块声明：
 
 - `*_TOOLS` — 暴露给配置的 `{名称: FunctionTool}`；
 - `TOOL_GROUPS` — 可选组键，展开为工具列表（如 `{"codegraph": [...]}`）；
@@ -75,7 +75,7 @@ tools:
 - `TOOL_EXECUTES_ON_DEVICE` — 在对话设备而非服务器运行的工具；
 - `TOOL_BACKENDS` — 供健康报告使用的执行器信息。
 
-新增共享工具：创建 `tools/<name>_tools.py`，用 `agents` 的 `@function_tool` 装饰函数，导出 `NAME_TOOLS`，声明效果与隔离。验证：`python -m pytest tests/test_tool_check.py tests/test_tool_backends.py -q`。
+新增共享工具：创建 `src/grid/tools/<name>_tools.py`，用 `agents` 的 `@function_tool` 装饰函数，导出 `NAME_TOOLS`，声明效果与隔离。验证：`python -m pytest tests/test_tool_check.py tests/test_tool_backends.py -q`。
 
 ## <a id="project-tools"></a>项目工具
 
@@ -89,7 +89,7 @@ settings:
     base_tools: []          # 可选的额外共享工具名
 ```
 
-加载器扫描 `tools_directory` 中的 `*.py`（跳过 `_` 开头），导入模块并注册符合以下条件的函数：`agents` 的 `FunctionTool`、带包装属性的可调用对象，或定义于该模块的可调用对象。它还收集 `TOOL_REQUIREMENTS`、`TOOL_ISOLATION`、`TOOL_EFFECTS` 与 `TOOL_EXECUTES_ON_DEVICE`。与顶层包重名的模块会用唯一内部名称导入，因此一个进程可同时加载多个系统（`core/managers/project_tools_loader.py`）。
+加载器扫描 `tools_directory` 中的 `*.py`（跳过 `_` 开头），导入模块并注册符合以下条件的函数：`agents` 的 `FunctionTool`、带包装属性的可调用对象，或定义于该模块的可调用对象。它还收集 `TOOL_REQUIREMENTS`、`TOOL_ISOLATION`、`TOOL_EFFECTS` 与 `TOOL_EXECUTES_ON_DEVICE`。与顶层包重名的模块会用唯一内部名称导入，因此一个进程可同时加载多个系统（`src/grid/core/managers/project_tools_loader.py`）。
 
 示例模块：
 
@@ -108,11 +108,11 @@ TOOL_EFFECTS = {"word_count": effects.read("path")}
 TOOL_REQUIREMENTS = {}
 ```
 
-`examples/coder/tools/`、`examples/video-editor/tools/`、`examples/windows-computer-use/tools/`、`examples/context-review/tools/` 是项目工具。它们在**服务器进程**中执行，拥有空间文件系统权限：这里只放已审查的可信代码。调用仍通过声明的效果接受动作策略检查。Web 对话中创建的私有系统不能导入项目工具（`core/system_store.py`）。
+`examples/coder/tools/`、`examples/video-editor/tools/`、`examples/windows-computer-use/tools/`、`examples/context-review/tools/` 是项目工具。它们在**服务器进程**中执行，拥有空间文件系统权限：这里只放已审查的可信代码。调用仍通过声明的效果接受动作策略检查。Web 对话中创建的私有系统不能导入项目工具（`src/grid/core/system_store.py`）。
 
 ## <a id="tool-packages"></a>工具包（生成/不可信 Python）
 
-工具包是包含 `@tool` 函数的 Python 模块目录，旁边有 `test_*.py`，可选固定版本的 `requirements.txt`。服务器从不导入它：用 `ast` 检查，与运行时（`grid_tool.py`）一起复制到用户容器，安装固定依赖并以 MCP 服务器运行；每次调用都经过动作策略（`core/tool_packages/__init__.py`）。
+工具包是包含 `@tool` 函数的 Python 模块目录，旁边有 `test_*.py`，可选固定版本的 `requirements.txt`。服务器从不导入它：用 `ast` 检查，与运行时（`grid_tool.py`）一起复制到用户容器，安装固定依赖并以 MCP 服务器运行；每次调用都经过动作策略（`src/grid/core/tool_packages/__init__.py`）。
 
 ```python
 # tools/words/word_tools.py
@@ -142,7 +142,7 @@ def test_count(tmp_path):
 
 ## <a id="catalog"></a>共享工具目录
 
-来自 `tools/*.py` 的工具（模块 → 工具）：
+来自 `src/grid/tools/*.py` 的工具（模块 → 工具）：
 
 | 模块 | 工具 | 说明 |
 |---|---|---|
@@ -174,7 +174,7 @@ Grid 既是已配置服务器的 MCP **客户端**，也是 Codex 工作者的�
 客户端：
 
 - `type: mcp` + `server_command` 启动 stdio MCP 服务器；`env_vars` 传入；`add_working_directory` 追加本次运行的工作区；声明工具时 `prompt_addition` 加入智能体指令；`settings.mcp_enabled`（及智能体的 `mcp_enabled`）必须为真。
-- 启动失败的服务器会把所需工具标为不可用；配置健康检查报告缺失工具/服务器（`core/managers/mcp_manager.py`、`core/factory/mcp.py`）。
+- 启动失败的服务器会把所需工具标为不可用；配置健康检查报告缺失工具/服务器（`src/grid/core/managers/mcp_manager.py`、`src/grid/core/factory/mcp.py`）。
 - 操作者可在动作策略中用 `tool_effects: {"codegraph_*": read}` 给 MCP 工具名指定效果；未声明的 MCP 工具为 `unknown`，通常由策略判断。
 - `codegraph` 特殊：旧的 `type: mcp, server_command: [..., "-m", "core.codeindex.mcp", ...]` 声明会被识别并由进程内原生工具回答，不再启动子进程。
 - 工具包在容器中通过 stdio MCP 暴露（`grid_tool.py serve <package>`）。
@@ -186,11 +186,11 @@ grid serve-mcp --config config.yaml --tools-dir examples/coder/tools --provider 
   --workdir /path/to/repo --max-concurrency 4 --default-timeout 300 --max-timeout 900
 ```
 
-这个 stdio MCP 服务器（`grid_mcp.py`，服务器名 `grid-codex-workers`）提供 `grid_get_system`（模型键、工作者工具、限制、两步启动契约）、`grid_start_agent(model, task, tools, timeout_seconds?)`、`grid_get_agents`、`grid_wait_agents`、`grid_interrupt_agent`，让 Codex 在后台启动 Grid 工作者智能体。其他外部客户端可用 `python -m core.codeindex.mcp --path .` 获取 CodeGraph 索引；需使用能导入 `core` 的解释器。
+这个 stdio MCP 服务器（`apps/cli/grid_mcp.py`，服务器名 `grid-codex-workers`）提供 `grid_get_system`（模型键、工作者工具、限制、两步启动契约）、`grid_start_agent(model, task, tools, timeout_seconds?)`、`grid_get_agents`、`grid_wait_agents`、`grid_interrupt_agent`，让 Codex 在后台启动 Grid 工作者智能体。其他外部客户端可用 `python -m core.codeindex.mcp --path .` 获取 CodeGraph 索引；需使用能导入 `core` 的解释器。
 
 ## <a id="agent-tools"></a>智能体工具与编排
 
-- `type: agent` — 启动已配置智能体（`schemas/schemas.py::ToolConfig`：`target_agent`、`context_strategy`、`context_depth`、`include_tool_history`）。子智能体的正文只是工具结果；`say_public` 是它对人们说话的方式（动态智能体自动注入）。
+- `type: agent` — 启动已配置智能体（`src/grid/schemas/schemas.py::ToolConfig`：`target_agent`、`context_strategy`、`context_depth`、`include_tool_history`）。子智能体的正文只是工具结果；`say_public` 是它对人们说话的方式（动态智能体自动注入）。
 - `orchestrate` — 调用方在运行时创建工作者的任务、系统提示与允许工具。工具配置：`models`（有序回退链）、`tiers`（按 `tier` 选择的命名链）、`model_choice`（允许选择 `model` 键，列表写入指令）、`min_timeout_seconds`（默认 600）、`max_timeout_seconds`、`resume_compact_tokens`（默认 50,000）。工作者没有已配置智能体，用户无法通过路由器选择它；调用方获得状态/用量/resume 信息。
 - `parallel` — `parallel(calls=[{tool, arguments, write_paths}])` 并发运行独立调用（`max_parallel`，默认 4）；使用互不相交的 `write_paths`；不要用于有依赖的步骤。
 - 跨系统 `system_delegate` 见 [systems.md](systems.md#delegation)；仅顶层关键智能体可用，永远不提供给子智能体或动态执行者。
@@ -198,12 +198,12 @@ grid serve-mcp --config config.yaml --tools-dir examples/coder/tools --provider 
 
 ## <a id="policy"></a>效果与动作策略
 
-每个受控调用（函数工具、委派、MCP 工具）在执行前都会路由。效果在工具模块中声明（`TOOL_EFFECTS`）；未声明的工具为 `unknown`，通常会被策略判断。效果类型（`utils/tool_effects.py`）：`read`、`write`、`exec`、`egress`、`external`、`delegate`。
+每个受控调用（函数工具、委派、MCP 工具）在执行前都会路由。效果在工具模块中声明（`TOOL_EFFECTS`）；未声明的工具为 `unknown`，通常会被策略判断。效果类型（`src/grid/utils/tool_effects.py`）：`read`、`write`、`exec`、`egress`、`external`、`delegate`。
 
-- 策略在 `routing.yaml`（`settings.action_policy`）或系统配置中设置；模式 `off`、`shadow`、`enforce`。`enforce` 下只执行 `allow`；阻断为失败即关闭（`core/action_policy.py`）。
+- 策略在 `routing.yaml`（`settings.action_policy`）或系统配置中设置；模式 `off`、`shadow`、`enforce`。`enforce` 下只执行 `allow`；阻断为失败即关闭（`src/grid/core/action_policy.py`）。
 - 用户过滤器按效果路由：`allow`、`judge`（校验模型判断是否造成用户未同意的伤害）、`review`（等待人工）、`deny`；`protected` 覆盖密钥/受保护路径；`follow_flows` 跟踪不可信输入与密钥读取。委派总是执行，启动的智能体逐调用受审。
 - 策略文件：共享 `policies/action-policy.yaml`；系统补充通过 `settings.action_policy.system_file`（如 `examples/coder/action-policy.yaml`、`examples/coordinator-pipeline/action-policy.yaml`）。
-- 用户私有系统不能更改策略过滤器、受保护路径或工具效果（`core/system_store.py::privatize_document`）；除非操作者声明，其 MCP 工具由策略判断。
+- 用户私有系统不能更改策略过滤器、受保护路径或工具效果（`src/grid/core/system_store.py::privatize_document`）；除非操作者声明，其 MCP 工具由策略判断。
 - 定向检查：`python -m pytest tests/test_action_policy.py -q`；规则与过滤器见 `ACTION_POLICY.md`。
 
 ## <a id="testing"></a>测试工具

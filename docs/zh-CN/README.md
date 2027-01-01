@@ -16,7 +16,7 @@ Grid 用来运行由 AI 智能体组成的系统：一个 YAML 配置描述智�
 | 内置工具、项目工具和工具包，以及工具调用权限 | [工具](tools.md) |
 | Docker 镜像、systemd 和 Caddy、带账号的服务器 | [部署](deployment.md) |
 | 日志、轨迹、备份、更新和重启 | [维护](maintenance.md) |
-| 测试、lint、仓库结构和发布流程 | [开发](development.md) |
+| 测试、lint、仓库结构、迁移边界和发布流程 | [开发](development.md#layout) |
 
 ## 组件入口
 
@@ -26,6 +26,6 @@ Grid 用来运行由 AI 智能体组成的系统：一个 YAML 配置描述智�
 |---|---|
 | 示例系统 | [coder](../../examples/coder/README.md)、[context-review](../../examples/context-review/README.md)、[system-admin](../../examples/system-admin/README.md)、[system-builder](../../examples/system-builder/README.md)、[video-editor](../../examples/video-editor/README.md)、[voice-assistant](../../examples/voice-assistant/README.md) 及其 [eval](../../examples/voice-assistant/eval/README.md)、[windows-computer-use](../../examples/windows-computer-use/README.md) |
 | 系统存储 | [systems/README.md](../../systems/README.md) |
-| 记忆 | [core/memory/README.md](../../src/grid/core/memory/README.md) |
+| 记忆 | [src/grid/core/memory/README.md](../../src/grid/core/memory/README.md) |
 | BBR ingress | [deploy/bbr-ingress/README.md](../../deploy/bbr-ingress/README.md)、[PILOT.md](../../deploy/bbr-ingress/PILOT.md) |
 | 自我改进评估 | [evals/self_improvement/README.md](../../evals/self_improvement/README.md) |

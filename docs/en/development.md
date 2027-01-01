@@ -32,28 +32,38 @@ Do not point test or debug runs at live data or the production `.env`; live chec
 
 | Path | Purpose |
 |---|---|
-| `agent_chat.py` | conversational CLI (`agent-chat`), one-shot `--message` |
-| `grid.py` | `grid` utility commands, including `grid serve-mcp` |
-| `grid_mcp.py` | MCP server for launching Grid workers from a compatible client |
-| `web_chat/` | web chat: FastAPI/uvicorn server (`server.py`, `__main__.py`), spaces (`space.py`, `spaces.py`), accounts (`accounts/`), chats and store, uploads, export, search (`search/`), review, Telegram (`telegram/`), devices, voice, push, UI JS/CSS/HTML |
-| `core/` | agent core: config (`config/`), factories and turns (`factory/`), context/checkpoints (`context.py`, `checkpoints.py`), actions and policy (`action_policy.py`, `factory/policy.py`), models (`model_*`, `fallback_model.py`, `metering.py`, `pricing.py`), memory (`memory/`), tracker (`tracker/`), code index (`codeindex/`), tools (`tool_backends/`, `tool_packages/`), isolation (`managers/container_manager.py`), compaction (`compact/`), lazy mode (`lazy/`), tracing (`tracing/`), devices (`devices/`), crypto (`crypto/`), revisions (`revisions.py`) |
-| `core/application/` | application runtime support assembly |
-| `utils/` | shared utilities: paths (`grid_paths.py`), confined files (`confined_fs.py`), process limits (`process_limits.py`), tool threads (`tool_threads.py`), tool isolation (`tool_isolation.py`), logger, text patching |
-| `tools/` | agent tools (files, git, search, memory, tracker, devices, code map, UI, vision) and checks (`release_check.py`, `portability_check.py`) |
-| `schemas/` | Pydantic schemas for configuration and contracts |
-| `grid_control/` | self-improvement controller: service, policy, verifier, experiment Docker containers, store |
-| `grid_node/`, `grid_node_go/` | device node (Python side with browser driver; Go node) |
-| `timeline/`, `context_inspector/` | run timeline viewer and saved-context inspector |
+| `src/grid/core/` | agent core: config (`config/`), factories and turns (`factory/`), context/checkpoints (`context.py`, `checkpoints.py`), actions and policy (`action_policy.py`, `factory/policy.py`), models (`model_*`, `fallback_model.py`, `metering.py`, `pricing.py`), memory (`memory/`), tracker (`tracker/`), code index (`codeindex/`), tools (`tool_backends/`, `tool_packages/`), isolation (`managers/container_manager.py`), compaction (`compact/`), lazy mode (`lazy/`), tracing (`tracing/`), devices (`devices/`), crypto (`crypto/`), revisions (`revisions.py`) |
+| `src/grid/core/application/` | application runtime support assembly |
+| `src/grid/utils/` | shared utilities: paths (`grid_paths.py`), confined files (`confined_fs.py`), process limits (`process_limits.py`), tool threads (`tool_threads.py`), tool isolation (`tool_isolation.py`), logger, text patching |
+| `src/grid/tools/` | agent tools (files, git, search, memory, tracker, devices, code map, UI, vision) and their runtime (`runtime/`) |
+| `src/grid/schemas/` | Pydantic schemas for configuration and contracts |
+| `apps/web_chat/` | web chat: FastAPI/uvicorn server (`server.py`, `__main__.py`), spaces (`space.py`, `spaces.py`), accounts (`accounts/`), chats and store, uploads, export, search (`search/`), review, Telegram (`telegram/`), devices, voice, push, UI JS/CSS/HTML |
+| `apps/cli/agent_chat.py` | conversational CLI (`agent-chat`), one-shot `--message` |
+| `apps/cli/grid.py` | `grid` utility commands, including `grid serve-mcp` |
+| `apps/cli/grid_mcp.py` | MCP server for launching Grid workers from a compatible client |
+| `apps/cli/grid_control/` | self-improvement controller: service, policy, verifier, experiment Docker containers, store |
+| `apps/cli/timeline/`, `apps/cli/context_inspector/` | run timeline viewer and saved-context inspector |
+| `apps/node/grid_node/`, `apps/node/grid_node_go/` | device node (Python side with browser driver; Go node) |
+| `scripts/` | offline checks and utilities: `release_check.py`, `portability_check.py`, `wheel_check.py`, `check_docs.py`, `check_config.py`, `bench_memory_search.py` |
 | `examples/`, `systems/` | example agent systems with `config.yaml`, skills and eval; user/published systems |
 | `deploy/` | systemd unit and slices, Caddyfile, routing, optional BBR ingress |
 | `docker/` | sandbox image (`agent/Dockerfile`) and browser machine image |
 | `policies/`, `ACTION_POLICY.md` | action policy (audit/block) |
 | `evals/` | chat search evaluation and self-improvement evaluation (`evals/search`, `evals/self_improvement`) |
 | `tests/` | pytest tests, JS tests (`.test.mjs`, `.test.cjs`, `tests/js/`) |
-| `releases/manifest.json`, `core/__init__.py` | machine release manifest and `__version__` |
+| `releases/manifest.json`, `src/grid/core/__init__.py` | machine release manifest and `__version__` |
+| `core/`, `utils/`, `tools/`, `schemas/`, `web_chat/`, `grid_control/`, `timeline/`, `context_inspector/`, `grid_node/`, `agent_chat.py`, `grid.py`, `grid_mcp.py` | thin compatibility shims in the checkout; see [Repository layout and migration boundaries](#layout) |
 | `CHANGELOG.md`, `AGENTS.md`, `CODEX_WORKERS.md`, `CLAUDE.md` | change history and agent instructions (not removed by doc edits) |
 
-Key entry points: `web_chat/__main__.py` (server arguments and modes), `web_chat/accounts/cli.py` (operator commands), `core/factory/turns.py` (revision gate before external operations), `core/revisions.py` (contracts and revision manifest), `core/conversation/conversation_store.py` (chat store), `core/crypto/` (GRC2, transfer, PQ backup), `utils/process_limits.py` (cgroup), `web_chat/files/download_origin.py` and `deploy/bbr-ingress/` (opt-in BBR).
+Key entry points: `apps/web_chat/__main__.py` (server arguments and modes), `apps/web_chat/accounts/cli.py` (operator commands), `src/grid/core/factory/turns.py` (revision gate before external operations), `src/grid/core/revisions.py` (contracts and revision manifest), `src/grid/core/conversation/conversation_store.py` (chat store), `src/grid/core/crypto/` (GRC2, transfer, PQ backup), `src/grid/utils/process_limits.py` (cgroup), `apps/web_chat/files/download_origin.py` and `deploy/bbr-ingress/` (opt-in BBR).
+
+## <a id="layout"></a>Repository layout and migration boundaries
+
+- The library lives in `src/grid/`: `core/`, `tools/`, `utils/`, `schemas/`; applications live in `apps/web_chat/`, `apps/cli/` (`agent_chat.py`, `grid.py`, `grid_mcp.py`, `grid_control/`, `timeline/`, `context_inspector/`) and `apps/node/` (`grid_node/`, `grid_node_go/`). There are no copies or symlinks: each implementation has one physical file.
+- Root packages (`core/`, `utils/`, `tools/`, `schemas/`, `web_chat/`, `grid_control/`, `timeline/`, `context_inspector/`, `grid_node/`) and root modules `agent_chat.py`, `grid.py`, `grid_mcp.py` are thin compatibility shims in the checkout. They redirect imports, `python -m ...` module invocations and direct script runs to the new paths; `tools/release_check.py` and `tools/portability_check.py` are thin wrappers over `scripts/`. Those shims and wrappers are not shipped in the wheel: `pyproject.toml` maps `src/grid` and `apps/...` back to the historical top-level module names (`core`, `tools`, `utils`, `schemas`, `web_chat`, `grid_node`, CLI modules), so installed imports and console scripts are unchanged (`agent-chat`, `grid`, `grid-web-chat`, `grid-timeline`, `grid-control`, `grid-workshop`).
+- `src/grid/core/paths.py` resolves the project root, library root and applications for both a checkout and an installed wheel, including `__file__` and Windows paths. `resolve_tools_directory` rewrites only the relative `../../tools/...` pattern to `src/grid/tools/...` in a checkout; a user's `./tools` directory is left untouched.
+- Docker and Go: `docker/browser-machine/Dockerfile` copies `apps/node/grid_node`, its `.dockerignore` allows that path, and `apps/node/grid_node_go/build.sh` writes binaries to `dist/grid-node`. The server looks for node binaries in `dist/grid-node`, `apps/node/grid_node/bin` (checkout) and `grid_node/bin` (wheel), or `GRID_NODE_BIN_DIR`.
+- Migration limits: the root shims are kept intentionally for old imports and paths; do not add code there — put library code in `src/grid/` and applications in `apps/`. Do not rely on symlinks (Windows and wheels do not preserve them). The wheel excludes root wrappers and `scripts/`; `python scripts/wheel_check.py` verifies that.
 
 ## Tests and checks
 
@@ -65,6 +75,7 @@ node --test tests/*.test.mjs tests/*.test.cjs tests/js/*.test.mjs
 ruff check . --select E9,F63,F7,F82 --output-format github
 python scripts/portability_check.py
 python scripts/release_check.py --json
+python scripts/check_docs.py
 ```
 
 Full run as in CI (report all failures, strict markers, timeout):
@@ -110,7 +121,7 @@ Check boundaries:
 
 Releasing a version:
 
-1. Update `core/__init__.py` and the `releases/manifest.json` entry (version, date, changes, tests, revision contracts); make `status`/`activation` honestly describe the state (0.2.0 is `prepared`, not activated).
+1. Update `src/grid/core/__init__.py` and the `releases/manifest.json` entry (version, date, changes, tests, revision contracts); make `status`/`activation` honestly describe the state (0.2.0 is `prepared`, not activated).
 2. `python scripts/release_check.py --json` — `ok: true`, `failed: []`; it checks schema, no secrets, unique versions, `current == core.__version__`, contract digests, `permissions_authority=action_policy`, `legacy_conversations=read-only`, `repin=never`, no replay/exactly-once claims, and existence of listed test files.
 3. Run full checks and a clean checkout without the production `.env`.
 4. `git tag v1.2.3 && git push <remote> v1.2.3` — CD publishes the package, images and release. Push only when the owner asks.

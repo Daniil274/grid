@@ -2,7 +2,7 @@
 
 [English](../en/quickstart.md) · [Русский](../ru/quickstart.md) · [简体中文](../zh-CN/quickstart.md) · [Contents](README.md)
 
-This route starts from a clean checkout and ends with a first model answer, first in the CLI and then in the browser. Commands were checked against `agent_chat.py`, `web_chat/__main__.py` and `pyproject.toml`.
+This route starts from a clean checkout and ends with a first model answer, first in the CLI and then in the browser. Commands were checked against `apps/cli/agent_chat.py`, `apps/web_chat/__main__.py` and `pyproject.toml`.
 
 ## Requirements
 
@@ -53,7 +53,7 @@ agent-chat --help
 grid-web-chat --help
 ```
 
-If the console scripts are not on `PATH`, use `python agent_chat.py --help` and `python -m web_chat --help`.
+If the console scripts are not on `PATH`, use `python apps/cli/agent_chat.py --help` (the root `agent_chat.py` is a compatibility shim) and `python -m web_chat --help`.
 
 ## Keys
 

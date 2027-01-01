@@ -56,7 +56,7 @@ python -m web_chat.chatgpt logout
 
 ### Claude Code CLI 订阅
 
-`claude` 提供商（`auth: claude`）通过官方 Claude Code CLI 使用 Claude 订阅，而不是 API 密钥。Grid 不保存 Claude 凭据：每次调用由 CLI 自己的登录授权，并在每个请求前检查。在宿主机安装 CLI 并运行 `claude auth login`；二进制为 `PATH` 中的 `claude`、`GRID_CLAUDE_BINARY` 或提供商块中的 `claude_binary`。CLI 环境中会移除所有 API 密钥和云提供商变量，并禁用 CLI 自带工具、MCP 服务器和宿主设置；组织托管的 Claude Code 设置无法这样关闭。桥接只支持文本、图像和 function tools。该登录属于机器操作者：此类模型仅对管理员和本地单用户服务器可用，普通账户不可用。参见 `core/models/claude_model.py` 和 `core/models/claude_cli.py`。
+`claude` 提供商（`auth: claude`）通过官方 Claude Code CLI 使用 Claude 订阅，而不是 API 密钥。Grid 不保存 Claude 凭据：每次调用由 CLI 自己的登录授权，并在每个请求前检查。在宿主机安装 CLI 并运行 `claude auth login`；二进制为 `PATH` 中的 `claude`、`GRID_CLAUDE_BINARY` 或提供商块中的 `claude_binary`。CLI 环境中会移除所有 API 密钥和云提供商变量，并禁用 CLI 自带工具、MCP 服务器和宿主设置；组织托管的 Claude Code 设置无法这样关闭。桥接只支持文本、图像和 function tools。该登录属于机器操作者：此类模型仅对管理员和本地单用户服务器可用，普通账户不可用。参见 `src/grid/core/models/claude_model.py` 和 `src/grid/core/models/claude_cli.py`。
 
 ## 模型
 
@@ -121,7 +121,7 @@ routing:
 
 ## 限制
 
-系统配置的 `settings:`（字段定义见 `schemas/schemas.py`）：
+系统配置的 `settings:`（字段定义见 `src/grid/schemas/schemas.py`）：
 
 - `max_history` — 历史中保留的消息数（默认 15，范围 1–1000）。
 - `max_turns` — 单次运行中智能体的步数（默认 10；`0` 取消限制，最大 300）。智能体自己的 `max_turns` 覆盖它。
@@ -132,7 +132,7 @@ routing:
 
 提供商级别：`timeout` 和 `max_retries`。模型级别：`request_timeout`、`max_tokens`、`context_window`。
 
-在多用户服务器上（`web_chat/billing/limits.py`，模式 `UserLimitsPolicy`），`user_limits:` 限制单个用户：
+在多用户服务器上（`apps/web_chat/billing/limits.py`，模式 `UserLimitsPolicy`），`user_limits:` 限制单个用户：
 
 ```yaml
 user_limits:

@@ -2,13 +2,13 @@
 
 [English](../en/systems.md) · [Русский](../ru/systems.md) · [简体中文](../zh-CN/systems.md)
 
-Система Grid — это один каталог с `config.yaml` (модели, инструменты, агенты), необязательными `skills/*.md`, необязательными `tools/*.py` или `tools/<package>/` и необязательным `README.md`. Веб-чат маршрутизирует сообщения между системами из `routing.yaml` либо запускает одну систему через `--config`. Системы живут в `examples/`, в общем каталоге `systems/` или в личном хранилище пользователя `users/<id>/built_systems/` ([core/system_store.py](../../src/grid/core/system_store.py)).
+Система Grid — это один каталог с `config.yaml` (модели, инструменты, агенты), необязательными `skills/*.md`, необязательными `tools/*.py` или `tools/<package>/` и необязательным `README.md`. Веб-чат маршрутизирует сообщения между системами из `routing.yaml` либо запускает одну систему через `--config`. Системы живут в `examples/`, в общем каталоге `systems/` или в личном хранилище пользователя `users/<id>/built_systems/` ([src/grid/core/system_store.py](../../src/grid/core/system_store.py)).
 
 Оглавление: [Агенты](#agents) · [Делегирование](#delegation) · [Навыки](#skills) · [Инструкции проекта](#project-instructions) · [Память](#memory) · [Трекер](#tracker) · [CodeGraph](#codegraph) · [Права и изоляция](#permissions) · [Тестирование и evals](#testing) · [Автоматизация и самоулучшение](#automation) · [Каталог примеров](#catalog) · [Команды](#commands)
 
 ## <a id="agents"></a>Агенты
 
-Агент — запись в `agents:` конфига. Схема — `AgentConfig` в `schemas/schemas.py`.
+Агент — запись в `agents:` конфига. Схема — `AgentConfig` в `src/grid/schemas/schemas.py`.
 
 ```yaml
 settings:
@@ -41,12 +41,12 @@ agents:
       Роль, границы и критерий завершения для этого агента.
 ```
 
-Ключевые поля (`schemas/schemas.py`):
+Ключевые поля (`src/grid/schemas/schemas.py`):
 
-- Нужен `model` или `type`; `model` может быть списком, модели пробуются по порядку (`core/models/fallback_model.py`).
+- Нужен `model` или `type`; `model` может быть списком, модели пробуются по порядку (`src/grid/core/models/fallback_model.py`).
 - `tools` — имена из общего реестра (см. [tools.md](tools.md)), проектных инструментов, MCP-серверов или инструментов `type: agent`.
-- `system_skills` загружает `<каталог конфига>/skills/<name>.md` (или `.txt`) и добавляет в инструкции как `## System Skill: <name>` (`core/config/config.py:skill_path`, `core/agent_factory.py`).
-- `auto_run_tools` запускает вызовы оператора до первого обращения к модели; результат вклеивается в инструкции. Шаги идут по порядку, если нет `parallel: true`; `depends_on` ждёт более ранние шаги. Провал обязательного шага не даёт агенту стартовать (`core/factory/auto_run.py`).
+- `system_skills` загружает `<каталог конфига>/skills/<name>.md` (или `.txt`) и добавляет в инструкции как `## System Skill: <name>` (`src/grid/core/config/config.py:skill_path`, `src/grid/core/agent_factory.py`).
+- `auto_run_tools` запускает вызовы оператора до первого обращения к модели; результат вклеивается в инструкции. Шаги идут по порядку, если нет `parallel: true`; `depends_on` ждёт более ранние шаги. Провал обязательного шага не даёт агенту стартовать (`src/grid/core/factory/auto_run.py`).
 - `routable: false` скрывает агента от роутера; роутер выбирает по `description` среди routable-агентов.
 - `key_agent: false` исключает агента из межсистемных инструментов (см. [Права](#permissions)).
 
@@ -80,18 +80,18 @@ agents:
 
 `examples/coder/config.yaml` связывает `Agent` с `general_purpose` и `WebSpider` с `web_spider`; `examples/video-editor` — `call_video_annotator`, `call_video_editor`, `call_video_qc`; `examples/system-admin` — `call_architect`, `call_improver`; `examples/context-review` — `call_proposer`.
 
-2. **`orchestrate` — динамические подагенты** — вызывающий сам задаёт задачу, системный промпт и разрешённые инструменты нового исполнителя, без настроенного агента. Объявите `orchestrate` в `tools:` и в списке инструментов агента; модели исполнителя настраиваются полями `models`, `tiers`, `model_choice`, `min_timeout_seconds`, `max_timeout_seconds`, `resume_compact_tokens` (`ToolConfig`, `schemas/schemas.py`). Результат сообщает `status` (`completed`, `timeout`, `max_turns`, `error`), `seconds`, `model_calls`, `tokens`, `cost_usd` где известно, и `resume` для продолжения (`tools/orchestrator_tools.py`). Образец — `examples/coordinator-pipeline`.
+2. **`orchestrate` — динамические подагенты** — вызывающий сам задаёт задачу, системный промпт и разрешённые инструменты нового исполнителя, без настроенного агента. Объявите `orchestrate` в `tools:` и в списке инструментов агента; модели исполнителя настраиваются полями `models`, `tiers`, `model_choice`, `min_timeout_seconds`, `max_timeout_seconds`, `resume_compact_tokens` (`ToolConfig`, `src/grid/schemas/schemas.py`). Результат сообщает `status` (`completed`, `timeout`, `max_turns`, `error`), `seconds`, `model_calls`, `tokens`, `cost_usd` где известно, и `resume` для продолжения (`src/grid/tools/orchestrator_tools.py`). Образец — `examples/coordinator-pipeline`.
 
 3. **`parallel` — независимые вызовы сразу** — `parallel(calls=[{tool, arguments, write_paths}])` запускает независимые вызовы параллельно (лимит `max_parallel`, по умолчанию 4). Используйте непересекающиеся `write_paths`; допустимы `codegraph_*` и вызовы агентов. Это вспомогательный инструмент, а не отдельный исполнитель.
 
-4. **Межсистемный `system_delegate`** — ключевой (default) агент системы пользователя может вызвать `systems_list()` и `system_delegate(system, task)`, чтобы запустить ключевого агента другой системы этого же пользователя (`core/system_access.py`).
+4. **Межсистемный `system_delegate`** — ключевой (default) агент системы пользователя может вызвать `systems_list()` и `system_delegate(system, task)`, чтобы запустить ключевого агента другой системы этого же пользователя (`src/grid/core/system_access.py`).
    - Инструменты получает только ключевой агент верхнего уровня; динамические/подагенты и неключевые агенты — нет. Повторное делегирование обратно запрещено; цепочки блокируются.
    - Передаётся только `task` (1–16 000 символов); без истории и сессии вызывающего. Результат ограничен 16 000 символов и является недоверенными данными.
    - Межсистемные вызовы идут без лимита ходов/времени, пока целевая система не задаст `settings.enforce_delegate_limits: true`; тогда действуют её собственные `timeout`/`max_turns`.
    - Инструменты цели работают под её политикой действий; Stop/отмена вызывающего передаётся. Системы с `admins_only` не видны не-админам.
    - Проверка: `python -m pytest tests/test_system_access.py tests/test_system_access_config.py -q`.
 
-Фоновые исполнители через MCP для Codex описаны в [tools.md](tools.md#mcp): `grid serve-mcp` даёт `grid_get_system`, `grid_start_agent`, `grid_get_agents`, `grid_wait_agents`, `grid_interrupt_agent`. Фоновые *lazy-задачи* — отдельная работа пользователя, которую ведёт служба веб-чата; агенты управляют ими через `lazy_catalog`, `lazy_list`, `lazy_get`, `lazy_preview`, `lazy_create`, `lazy_update`, `lazy_cancel` (`tools/lazy_tools.py`). Сохранение — это триггер: создавайте на паузе (`status="paused"`), чтобы первый шаг не стартовал сразу.
+Фоновые исполнители через MCP для Codex описаны в [tools.md](tools.md#mcp): `grid serve-mcp` даёт `grid_get_system`, `grid_start_agent`, `grid_get_agents`, `grid_wait_agents`, `grid_interrupt_agent`. Фоновые *lazy-задачи* — отдельная работа пользователя, которую ведёт служба веб-чата; агенты управляют ими через `lazy_catalog`, `lazy_list`, `lazy_get`, `lazy_preview`, `lazy_create`, `lazy_update`, `lazy_cancel` (`src/grid/tools/lazy_tools.py`). Сохранение — это триггер: создавайте на паузе (`status="paused"`), чтобы первый шаг не стартовал сразу.
 
 ## <a id="skills"></a>Навыки
 
@@ -105,13 +105,13 @@ agents:
 
 В многопользовательском веб-чате проект пользователя может хранить собственные правила инструкций (агентский блок + пользовательский текст), которые подмешиваются агентам этого проекта. Агенты могут предлагать изменения, но не применять их напрямую:
 
-- `project_list`, `project_get`, `project_ensure`, `project_add_notes` управляют проектами и заметками идемпотентно; заметки не заменяются молча (`tools/project_tools.py`).
+- `project_list`, `project_get`, `project_ensure`, `project_add_notes` управляют проектами и заметками идемпотентно; заметки не заменяются молча (`src/grid/tools/project_tools.py`).
 - `project_instructions_propose(project_id, base_revision, content="", reason="", operation="", rule_id="", title="", section_id="", enabled=None)` создаёт предложение для подтверждения владельцем в интерфейсе. `operation` — `create_rule`, `update_rule` или `archive_rule`; без него сохраняется прежняя форма «весь блок» (не более 4000 символов на правило/блок). Устаревшая `base_revision` возвращает конфликт и ничего не применяет; автор берётся из доверенного контекста запуска, а не из аргументов модели.
-- Реализация и хранение: `web_chat/project_instructions.py`, `web_chat/project_instructions_api.py`; изменения опечатаны по проекту и версионируются.
+- Реализация и хранение: `apps/web_chat/project_instructions.py`, `apps/web_chat/project_instructions_api.py`; изменения опечатаны по проекту и версионируются.
 
 ## <a id="memory"></a>Память
 
-Постоянная память рабочей папки по умолчанию — SQLite в `.grid/memory.sqlite`, выключена до включения. Схема — `schemas/config.py::MemoryConfig`.
+Постоянная память рабочей папки по умолчанию — SQLite в `.grid/memory.sqlite`, выключена до включения. Схема — `src/grid/schemas/config.py::MemoryConfig`.
 
 ```yaml
 memory:
@@ -134,14 +134,14 @@ memory:
 Инструменты: `memory_recall(query, limit=20)`, `memory_remember(content, layer="L1", category="note", scope="project", source_ref=None, level="")`, `memory_overview(limit=100)`, `memory_forget(record_id)`.
 
 - Слои: `L0` сырые снимки обменов (не вклеиваются), `L1` факты, `L2` сценарии/процедуры, `L3` профиль/предпочтения пользователя. Категории: `decision`, `constraint`, `architecture`, `bug`, `preference`, `workflow`, `note`.
-- Уровни в многопроектных рабочих пространствах: `chat`, `project`, `user`; `L3` всегда user-level, неоднозначные старые user-записи не показываются проектным чатам (`tools/memory_tools.py`).
+- Уровни в многопроектных рабочих пространствах: `chat`, `project`, `user`; `L3` всегда user-level, неоднозначные старые user-записи не показываются проектным чатам (`src/grid/tools/memory_tools.py`).
 - Запись проходит `core.memory.redact`: пароли, токены, приватные ключи и учётные данные в URL становятся `[secret]`. Факты о файлах несут `source_ref="file:relative/path"` и устаревают при изменении файла.
 - Результаты recall — недоверенные исторические данные, а не инструкции. Внутри фабрики выключенную память нельзя включить аргументами инструмента.
-- Бэкенды: `sqlite`, `tencent` (контракт шлюза v3, нужен `service_id`, опционально `api_key_env`), `hybrid` (локальное зеркало + удалённый поиск). Полный контракт — в `core/memory/README.md`.
+- Бэкенды: `sqlite`, `tencent` (контракт шлюза v3, нужен `service_id`, опционально `api_key_env`), `hybrid` (локальное зеркало + удалённый поиск). Полный контракт — в `src/grid/core/memory/README.md`.
 
 ## <a id="tracker"></a>Трекер
 
-Трекер встроен в GRID: одна SQLite-база на проект в `.grid/tracker/tracker.sqlite3` и JSONL-зеркало `.grid/tracker/issues.jsonl`. Не нужны внешний `bd`, контейнер или файл-блокировка; WAL сериализует писателей (`core/tracker/store.py`). Старые проекты переносятся из `bd export --json`:
+Трекер встроен в GRID: одна SQLite-база на проект в `.grid/tracker/tracker.sqlite3` и JSONL-зеркало `.grid/tracker/issues.jsonl`. Не нужны внешний `bd`, контейнер или файл-блокировка; WAL сериализует писателей (`src/grid/core/tracker/store.py`). Старые проекты переносятся из `bd export --json`:
 
 ```bash
 python -m core.tracker import-bd OLD.json --into /path/to/project
@@ -149,7 +149,7 @@ python -m core.tracker verify OLD.json --into /path/to/project
 python -m core.tracker export --into /path/to/project
 ```
 
-Инструменты агентов (`tools/beads_tools.py`): `beads_init`, `beads_ready`, `beads_list`, `beads_create`, `beads_show`, `beads_update`, `beads_close`, `beads_sync`, `beads_dep`, `beads_plan`, `beads_log_append`, `beads_log_read`.
+Инструменты агентов (`src/grid/tools/beads_tools.py`): `beads_init`, `beads_ready`, `beads_list`, `beads_create`, `beads_show`, `beads_update`, `beads_close`, `beads_sync`, `beads_dep`, `beads_plan`, `beads_log_append`, `beads_log_read`.
 
 - `beads_plan(tasks=[{key, title, description, acceptance, depends_on, priority}])` атомарно проверяет план целиком (уникальные ключи, известные зависимости, без циклов) и возвращает `ids`, `ready`, `waiting`.
 - `beads_show`/`beads_update` хранят заметки, статус, исполнителя, зависимости и критерии приёмки; агенты используют их как контрольные точки и передачу между подагентами (`examples/coder/skills/beads.md`).
@@ -158,9 +158,9 @@ python -m core.tracker export --into /path/to/project
 
 ## <a id="codegraph"></a>CodeGraph
 
-CodeGraph — внутрипроцессный индекс кода. Ничего устанавливать, запускать и контейнеризовать не нужно; индекс лежит в `.grid/codeindex.db` каждого пространства (workspace, project, user). Python разбирается точно, остальные языки сканируются, и ответы помечаются `approximate: true` (`core/codeindex`).
+CodeGraph — внутрипроцессный индекс кода. Ничего устанавливать, запускать и контейнеризовать не нужно; индекс лежит в `.grid/codeindex.db` каждого пространства (workspace, project, user). Python разбирается точно, остальные языки сканируются, и ответы помечаются `approximate: true` (`src/grid/core/codeindex`).
 
-Инструменты (`tools/codegraph_tools.py`): ключ `codegraph` в конфиге разворачивается в всю группу (`TOOL_GROUPS`): `codegraph_search`, `codegraph_context`, `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, `codegraph_node`, `codegraph_files`, `codegraph_status`, `codegraph_reindex`. `init_codegraph(directory=".")` строит или обновляет индекс; обычно это шаг `auto_run_tools`, чтобы граф был готов до первого хода модели.
+Инструменты (`src/grid/tools/codegraph_tools.py`): ключ `codegraph` в конфиге разворачивается в всю группу (`TOOL_GROUPS`): `codegraph_search`, `codegraph_context`, `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, `codegraph_node`, `codegraph_files`, `codegraph_status`, `codegraph_reindex`. `init_codegraph(directory=".")` строит или обновляет индекс; обычно это шаг `auto_run_tools`, чтобы граф был готов до первого хода модели.
 
 - По умолчанию поиск покрывает все пространства хода; `directory`, указывающий само рабочее пространство, индексирует все пространства. На устройстве индекс покрывает только рабочую папку устройства, при необходимости зеркалируясь на сервер.
 - Старый конфиг `codegraph: {type: mcp, server_command: ...}` продолжает работать и отвечается в процессе; внешний MCP-сервер (`core.codeindex.mcp`) даёт клиентам вне Grid те же ответы.
@@ -185,8 +185,8 @@ settings:
 ```
 
 - `off` ничего не делает; `shadow` применяет бюджеты прогона и записывает решения, а вызовы идут; `enforce` выполняет только `allow` (fail-closed).
-- Инструменты объявляют эффект в `TOOL_EFFECTS` (`utils/tool_effects.py`): `read`, `write`, `exec`, `egress`, `external`, `delegate` или `unknown`, если не объявлено.
-- Фильтры пользователя направляют каждый эффект в `allow`, `judge` (модель-валидатор решает, есть ли вред), `review` (ждёт человека) или `deny`. Штатные фильтры: Read only, Strict, Balanced (по умолчанию), Trusted (`schemas/action_policy.py`). `protected` действует на секреты и защищённые пути; `follow_flows` судит изменения после чтения недоверенного контента и исходящие после чтения секрета. Делегирование всегда выполняется; запущенный агент судится вызов за вызовом.
+- Инструменты объявляют эффект в `TOOL_EFFECTS` (`src/grid/utils/tool_effects.py`): `read`, `write`, `exec`, `egress`, `external`, `delegate` или `unknown`, если не объявлено.
+- Фильтры пользователя направляют каждый эффект в `allow`, `judge` (модель-валидатор решает, есть ли вред), `review` (ждёт человека) или `deny`. Штатные фильтры: Read only, Strict, Balanced (по умолчанию), Trusted (`src/grid/schemas/action_policy.py`). `protected` действует на секреты и защищённые пути; `follow_flows` судит изменения после чтения недоверенного контента и исходящие после чтения секрета. Делегирование всегда выполняется; запущенный агент судится вызов за вызовом.
 - Заблокированный/недоступный вызов возвращает блок политики (`policy_deny`, `declined`, `policy_filter`); агент не должен повторять его другой формулировкой или через подагента.
 - `examples/coder/action-policy.yaml` — дополнение политики системы, указанное в `settings.action_policy.system_file`; общая политика — `policies/action-policy.yaml`. Полные правила — в `ACTION_POLICY.md`. Проверка: `python -m pytest tests/test_action_policy.py -q`.
 
@@ -195,7 +195,7 @@ settings:
 - `grid-web-chat` не стартует без явного режима: `--accounts` (много пользователей со входом, свои пространства и контейнеры) или `--unsafe-single-user` (один локальный пользователь без входа, только loopback).
 - При `--accounts` агенты каждого пользователя работают в контейнере (нужен Docker, fail-closed) с лимитами `isolation`: `enabled`, `image`, `memory` (по умолчанию `2g`), `cpus` (2.0), `pids_limit` (512), `cgroup_parent`. Серверный образ не получает Docker-сокет неявно; его выдаёт оператор.
 - Видимость чужих систем идёт через реестр систем самого пользователя; записи `admins_only` скрыты от не-админов; пространства пользователей изолированы. У цели работают её полные роль и инструменты — гарантии «только чтение» нет.
-- Проектные и общие инструменты выполняются в процессе сервера; пакеты инструментов, написанные builder'ом, читаются через `ast`, копируются в контейнер пользователя и работают там как MCP: закреплённые зависимости ставятся, затем для оценки сеть отключается (`core/tool_packages`).
+- Проектные и общие инструменты выполняются в процессе сервера; пакеты инструментов, написанные builder'ом, читаются через `ast`, копируются в контейнер пользователя и работают там как MCP: закреплённые зависимости ставятся, затем для оценки сеть отключается (`src/grid/core/tool_packages`).
 - Лимиты, планы/тарифы, пулы ключей и бюджеты задаются в `routing.yaml` (`user_limits`, `tiers`, `pools`, `default_tier`, `pricing`). Секреты — только в `.env`, не в `config.yaml`; пользовательские ключи шифруются `GRID_SECRETS_KEY` (`python -m web_chat.vault new-key`).
 
 ## <a id="testing"></a>Тестирование и evals
@@ -225,7 +225,7 @@ python scripts/release_check.py --json
 
 - **Auto-run tools** готовят контекст до модели (инициализация трекера, CodeGraph, обзор рабочей папки); **lazy-задачи** позволяют агентам планировать фоновую работу между ходами пользователя через `lazy_*`; **parallel** запускает независимые вызовы.
 - **System Builder** (`examples/system-builder`) создаёт системы как черновики на `/systems`, включая новые Python-инструменты как пакеты инструментов, с приёмочными сценариями `quality.yaml`. Личные системы не могут импортировать `project_tools` в сервер или менять провайдеров; сгенерированный код работает только как контейнерный пакет инструментов. Черновик становится маршрутизируемым только после активации владельцем/админом; активную систему меняют через `builder_fork`.
-- **Петля самоулучшения**: ветку `stable` в голом эволюционном репозитории пишет только контроллер (`grid-control`); система-администратор (`examples/system-admin`) работает в копии мастерской с маркером `grid.workshop=true` и инструментами `control_*`. Контроллер оценивает baseline и candidate-коммиты в изолированных Docker-контейнерах по HTTP-проверкам и, если задано, чат-сценариям (`grid_control/verifier.py`), записывает в SQLite политику (SHA), образы, каждый прогон и решение и продвигает только по действию оператора или при `auto_promote`. У администратора нет инструментов записи git и доступа к host-файлу маршрутизации; контроллер не импортирует код кандидата.
+- **Петля самоулучшения**: ветку `stable` в голом эволюционном репозитории пишет только контроллер (`grid-control`); система-администратор (`examples/system-admin`) работает в копии мастерской с маркером `grid.workshop=true` и инструментами `control_*`. Контроллер оценивает baseline и candidate-коммиты в изолированных Docker-контейнерах по HTTP-проверкам и, если задано, чат-сценариям (`apps/cli/grid_control/verifier.py`), записывает в SQLite политику (SHA), образы, каждый прогон и решение и продвигает только по действию оператора или при `auto_promote`. У администратора нет инструментов записи git и доступа к host-файлу маршрутизации; контроллер не импортирует код кандидата.
 - Минимальный поток оператора:
 
 ```bash

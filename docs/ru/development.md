@@ -32,28 +32,38 @@ python -m context_inspector --help
 
 | Путь | Назначение |
 |---|---|
-| `agent_chat.py` | диалоговый CLI (`agent-chat`), одноразовые запросы `--message` |
-| `grid.py` | служебные команды `grid`, включая `grid serve-mcp` |
-| `grid_mcp.py` | MCP-сервер запуска Grid workers из совместимого клиента |
-| `web_chat/` | веб-чат: FastAPI/uvicorn сервер (`server.py`, `__main__.py`), пространства (`space.py`, `spaces.py`), аккаунты (`accounts/`), чаты и хранилище, загрузки, экспорт, поиск (`search/`), review, Telegram (`telegram/`), devices, голос, push, JS/CSS/HTML интерфейса |
-| `core/` | ядро агентов: конфиг (`config/`), фабрики и ходы (`factory/`), контекст/чекпоинты (`context.py`, `checkpoints.py`), действия и политики (`action_policy.py`, `factory/policy.py`), модели (`model_*`, `fallback_model.py`, `metering.py`, `pricing.py`), память (`memory/`), трекер (`tracker/`), индекс кода (`codeindex/`), инструменты (`tool_backends/`, `tool_packages/`), изоляция (`managers/container_manager.py`), компактизация (`compact/`), lazy-режим (`lazy/`), трассировка (`tracing/`), устройства (`devices/`), крипто (`crypto/`), ревизии (`revisions.py`) |
-| `core/application/` | сборка runtime-поддержки приложения |
-| `utils/` | общие утилиты: пути (`grid_paths.py`), ограничение файлов (`confined_fs.py`), лимиты процессов (`process_limits.py`), потоки инструментов (`tool_threads.py`), изоляция инструментов (`tool_isolation.py`), логгер, патчи текста |
-| `tools/` | инструменты агентов (файлы, git, поиск, память, трекер, устройства, кодовая карта, UI, vision) и служебные проверки (`release_check.py`, `portability_check.py`) |
-| `schemas/` | Pydantic-схемы конфигурации и контрактов |
-| `grid_control/` | контроллер самоулучшения: сервис, политика, верификатор, Docker-контейнеры экспериментов, хранилище |
-| `grid_node/`, `grid_node_go/` | узел устройства (Python-сторона с драйвером браузера; Go-узел) |
-| `timeline/`, `context_inspector/` | просмотр трасс выполнения и сохранённого контекста |
+| `src/grid/core/` | ядро агентов: конфиг (`config/`), фабрики и ходы (`factory/`), контекст/чекпоинты (`context.py`, `checkpoints.py`), действия и политики (`action_policy.py`, `factory/policy.py`), модели (`model_*`, `fallback_model.py`, `metering.py`, `pricing.py`), память (`memory/`), трекер (`tracker/`), индекс кода (`codeindex/`), инструменты (`tool_backends/`, `tool_packages/`), изоляция (`managers/container_manager.py`), компактизация (`compact/`), lazy-режим (`lazy/`), трассировка (`tracing/`), устройства (`devices/`), крипто (`crypto/`), ревизии (`revisions.py`) |
+| `src/grid/core/application/` | сборка runtime-поддержки приложения |
+| `src/grid/utils/` | общие утилиты: пути (`grid_paths.py`), ограничение файлов (`confined_fs.py`), лимиты процессов (`process_limits.py`), потоки инструментов (`tool_threads.py`), изоляция инструментов (`tool_isolation.py`), логгер, патчи текста |
+| `src/grid/tools/` | инструменты агентов (файлы, git, поиск, память, трекер, устройства, кодовая карта, UI, vision) и их рантайм (`runtime/`) |
+| `src/grid/schemas/` | Pydantic-схемы конфигурации и контрактов |
+| `apps/web_chat/` | веб-чат: FastAPI/uvicorn сервер (`server.py`, `__main__.py`), пространства (`space.py`, `spaces.py`), аккаунты (`accounts/`), чаты и хранилище, загрузки, экспорт, поиск (`search/`), review, Telegram (`telegram/`), devices, голос, push, JS/CSS/HTML интерфейса |
+| `apps/cli/agent_chat.py` | диалоговый CLI (`agent-chat`), одноразовые запросы `--message` |
+| `apps/cli/grid.py` | служебные команды `grid`, включая `grid serve-mcp` |
+| `apps/cli/grid_mcp.py` | MCP-сервер запуска Grid workers из совместимого клиента |
+| `apps/cli/grid_control/` | контроллер самоулучшения: сервис, политика, верификатор, Docker-контейнеры экспериментов, хранилище |
+| `apps/cli/timeline/`, `apps/cli/context_inspector/` | просмотр трасс выполнения и сохранённого контекста |
+| `apps/node/grid_node/`, `apps/node/grid_node_go/` | узел устройства (Python-сторона с драйвером браузера; Go-узел) |
+| `scripts/` | офлайн-проверки и утилиты: `release_check.py`, `portability_check.py`, `wheel_check.py`, `check_docs.py`, `check_config.py`, `bench_memory_search.py` |
 | `examples/`, `systems/` | примеры агентных систем с `config.yaml`, скиллами и eval; пользовательские/опубликованные системы |
 | `deploy/` | systemd-юнит и слайсы, Caddyfile, маршрутизация, опциональный BBR-ingress |
 | `docker/` | образы песочницы (`agent/Dockerfile`) и браузерной машины |
 | `policies/`, `ACTION_POLICY.md` | политика действий (аудит/блокировка) |
 | `evals/` | оценка поиска чатов и самоулучшения (`evals/search`, `evals/self_improvement`) |
 | `tests/` | pytest-тесты, JS-тесты (`.test.mjs`, `.test.cjs`, `tests/js/`) |
-| `releases/manifest.json`, `core/__init__.py` | машинный манифест выпуска и `__version__` |
+| `releases/manifest.json`, `src/grid/core/__init__.py` | машинный манифест выпуска и `__version__` |
+| `core/`, `utils/`, `tools/`, `schemas/`, `web_chat/`, `grid_control/`, `timeline/`, `context_inspector/`, `grid_node/`, `agent_chat.py`, `grid.py`, `grid_mcp.py` | тонкие шимы совместимости в checkout; см. [Раскладка репозитория и границы миграции](#layout) |
 | `CHANGELOG.md`, `AGENTS.md`, `CODEX_WORKERS.md`, `CLAUDE.md` | история изменений и инструкции агентов (не удалять при правках документации) |
 
-Точки входа важных подсистем: `web_chat/__main__.py` (аргументы и режимы сервера), `web_chat/accounts/cli.py` (команды оператора), `core/factory/turns.py` (ревизионный gate перед внешними операциями), `core/revisions.py` (контракты и манифест ревизии), `core/conversation/conversation_store.py` (хранилище чатов), `core/crypto/` (GRC2, перенос, PQ-бэкап), `utils/process_limits.py` (cgroup), `web_chat/files/download_origin.py` и `deploy/bbr-ingress/` (opt-in BBR).
+Точки входа важных подсистем: `apps/web_chat/__main__.py` (аргументы и режимы сервера), `apps/web_chat/accounts/cli.py` (команды оператора), `src/grid/core/factory/turns.py` (ревизионный gate перед внешними операциями), `src/grid/core/revisions.py` (контракты и манифест ревизии), `src/grid/core/conversation/conversation_store.py` (хранилище чатов), `src/grid/core/crypto/` (GRC2, перенос, PQ-бэкап), `src/grid/utils/process_limits.py` (cgroup), `apps/web_chat/files/download_origin.py` и `deploy/bbr-ingress/` (opt-in BBR).
+
+## <a id="layout"></a>Раскладка репозитория и границы миграции
+
+- Библиотека лежит в `src/grid/`: `core/`, `tools/`, `utils/`, `schemas/`; приложения — в `apps/web_chat/`, `apps/cli/` (`agent_chat.py`, `grid.py`, `grid_mcp.py`, `grid_control/`, `timeline/`, `context_inspector/`) и `apps/node/` (`grid_node/`, `grid_node_go/`). Копий и симлинков нет: у каждой реализации один физический файл.
+- Корневые пакеты (`core/`, `utils/`, `tools/`, `schemas/`, `web_chat/`, `grid_control/`, `timeline/`, `context_inspector/`, `grid_node/`) и корневые модули `agent_chat.py`, `grid.py`, `grid_mcp.py` — тонкие шимы совместимости в checkout. Они перенаправляют импорты, запуск модулей через `python -m ...` и прямой запуск скриптов на новые пути; `tools/release_check.py` и `tools/portability_check.py` — тонкие обёртки над `scripts/`. В wheel эти шимы и обёртки не поставляются: `pyproject.toml` отображает `src/grid` и `apps/...` обратно в исторические имена модулей верхнего уровня (`core`, `tools`, `utils`, `schemas`, `web_chat`, `grid_node`, модули CLI), поэтому импорты и консольные команды после установки не меняются (`agent-chat`, `grid`, `grid-web-chat`, `grid-timeline`, `grid-control`, `grid-workshop`).
+- `src/grid/core/paths.py` определяет корень проекта, корень библиотеки и пути приложений для checkout и установленного wheel, учитывая `__file__` и Windows. `resolve_tools_directory` переписывает только относительный шаблон `../../tools/...` в `src/grid/tools/...` для checkout; пользовательский каталог `./tools` не трогается.
+- Docker и Go: `docker/browser-machine/Dockerfile` копирует `apps/node/grid_node`, его `.dockerignore` разрешает этот путь, а `apps/node/grid_node_go/build.sh` пишет бинарники в `dist/grid-node`. Сервер ищет бинарники ноды в `dist/grid-node`, `apps/node/grid_node/bin` (checkout) и `grid_node/bin` (wheel) либо в `GRID_NODE_BIN_DIR`.
+- Границы миграции: корневые шимы оставлены намеренно для старых импортов и путей; не добавляйте код в них — библиотечный код кладите в `src/grid/`, приложения в `apps/`. Не полагайтесь на симлинки (Windows и wheel их не сохраняют). Wheel исключает корневые обёртки и `scripts/`; это проверяет `python scripts/wheel_check.py`.
 
 ## Тесты и проверки
 
@@ -65,6 +75,7 @@ node --test tests/*.test.mjs tests/*.test.cjs tests/js/*.test.mjs
 ruff check . --select E9,F63,F7,F82 --output-format github
 python scripts/portability_check.py
 python scripts/release_check.py --json
+python scripts/check_docs.py
 ```
 
 Полный прогон как в CI (все ошибки, маркеры, таймаут):
@@ -110,7 +121,7 @@ python evals/search/run_eval.py --validate-only
 
 Выпуск версии:
 
-1. Обновите `core/__init__.py` и запись в `releases/manifest.json` (версия, дата, изменения, тесты, контракты ревизий); убедитесь, что `status`/`activation` честно описывают состояние (0.2.0 — `prepared`, не активирована).
+1. Обновите `src/grid/core/__init__.py` и запись в `releases/manifest.json` (версия, дата, изменения, тесты, контракты ревизий); убедитесь, что `status`/`activation` честно описывают состояние (0.2.0 — `prepared`, не активирована).
 2. `python scripts/release_check.py --json` — `ok: true`, `failed: []`; проверяются схема, отсутствие секретов, уникальность версий, `current == core.__version__`, digest'ы контрактов, `permissions_authority=action_policy`, `legacy_conversations=read-only`, `repin=never`, отсутствие replay/exactly-once, существование файлов тестов.
 3. Полные проверки и чистый checkout без боевого `.env`.
 4. `git tag v1.2.3 && git push <remote> v1.2.3` — CD публикует пакет, образы и релиз. Push выполняется только по просьбе владельца.

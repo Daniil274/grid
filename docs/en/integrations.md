@@ -42,7 +42,7 @@ For a device or browser machine with a browser driver, **Watch** opens the live 
 
 ### Node updates
 
-A node replaces its own binary when the server offers a newer build. On every connection the server compares the node's version with the binary it serves at `/node/bin/<target>` and its version file (built by `grid_node_go/build.sh`); if the server's is newer, it sends one update message with the URL and sha256. The node downloads, verifies the checksum and replaces itself. Supported served targets: Linux amd64/ARM64, Android ARM64, Windows amd64. If no binary, version file or server URL exists, no offer is made and the device keeps working. A failed update is logged and does not drop the connection requirement.
+A node replaces its own binary when the server offers a newer build. On every connection the server compares the node's version with the binary it serves at `/node/bin/<target>` and its version file (built by `apps/node/grid_node_go/build.sh`); if the server's is newer, it sends one update message with the URL and sha256. The node downloads, verifies the checksum and replaces itself. Supported served targets: Linux amd64/ARM64, Android ARM64, Windows amd64. If no binary, version file or server URL exists, no offer is made and the device keeps working. A failed update is logged and does not drop the connection requirement.
 
 Expected result: an outdated node reconnects and the device card shows the newer version after the update. To control the binaries offered, set `GRID_NODE_BIN_DIR` to the directory with the built node and its version file.
 
@@ -171,7 +171,7 @@ On an accounts server, **Keys & billing** shows the user's plan, usage and the c
 | Pairing code rejected | The code expired (10 minutes) or was already used; generate a new one on `/devices` |
 | Device shows paired but offline | The node process is not running or cannot reach the server; check the install service log on the computer |
 | Tools still change server files | The chat target is **Cloud**; choose the device in the target picker |
-| Node never updates | The server has no newer binary/version file in `dist/grid-node` or `grid_node/bin` (or `GRID_NODE_BIN_DIR`), or the platform target is not served |
+| Node never updates | The server has no newer binary/version file in `dist/grid-node`, `apps/node/grid_node/bin` (checkout) or `grid_node/bin` (wheel) (or `GRID_NODE_BIN_DIR`), or the platform target is not served |
 | Telegram token save fails | `GRID_SECRETS_KEY` is missing or the token does not look like a BotFather token |
 | Telegram link code refused | Wrong/expired code or too many attempts (5 per 15 minutes); request a new code |
 | Telegram answers are split | Messages are capped near 4000 characters and split on paragraph breaks; this is expected |

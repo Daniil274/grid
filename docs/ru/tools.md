@@ -2,17 +2,17 @@
 
 [English](../en/tools.md) · [Русский](../ru/tools.md) · [简体中文](../zh-CN/tools.md)
 
-Инструменты — то, что вызывают агенты. Grid загружает Python-функции (общие, проектные или пакетные), MCP-серверы и другие настроенные агенты как инструменты. Каждый вызов при включённой политике проверяется ею; инструмент объявляет, что делает, а не определяется по имени (`utils/tool_effects.py`).
+Инструменты — то, что вызывают агенты. Grid загружает Python-функции (общие, проектные или пакетные), MCP-серверы и другие настроенные агенты как инструменты. Каждый вызов при включённой политике проверяется ею; инструмент объявляет, что делает, а не определяется по имени (`src/grid/utils/tool_effects.py`).
 
 Оглавление: [Объявление в конфиге](#declaration) · [Общий реестр](#registry) · [Проектные инструменты](#project-tools) · [Пакеты инструментов](#tool-packages) · [Каталог общих инструментов](#catalog) · [MCP](#mcp) · [Инструменты-агенты и оркестрация](#agent-tools) · [Эффекты и политика](#policy) · [Тестирование](#testing)
 
 ## <a id="declaration"></a>Объявление инструментов в `config.yaml`
 
-Каждый инструмент, доступный агенту, объявляется в `tools:`; список `tools:` агента называет ключи из этого раздела. Схема — `ToolConfig` в `schemas/schemas.py`:
+Каждый инструмент, доступный агенту, объявляется в `tools:`; список `tools:` агента называет ключи из этого раздела. Схема — `ToolConfig` в `src/grid/schemas/schemas.py`:
 
 ```yaml
 tools:
-  # 1. общий function-инструмент (реестр tools/*_tools.py)
+  # 1. общий function-инструмент (реестр src/grid/tools/*_tools.py)
   file_read:
     type: function
     description: "Прочитать файл рабочей папки"
@@ -65,7 +65,7 @@ tools:
 
 ## <a id="registry"></a>Общий реестр инструментов
 
-`tools/function_tools.py` автоматически находит каждый `tools/*_tools.py` и загружает его словарь `FOO_TOOLS` (`FOO` — имя модуля заглавными). `file_tools` и `git_tools` грузятся сразу, остальные лениво. Модуль объявляет:
+`src/grid/tools/function_tools.py` автоматически находит каждый `src/grid/tools/*_tools.py` и загружает его словарь `FOO_TOOLS` (`FOO` — имя модуля заглавными). `file_tools` и `git_tools` грузятся сразу, остальные лениво. Модуль объявляет:
 
 - `*_TOOLS` — `{имя: FunctionTool}` для конфигов;
 - `TOOL_GROUPS` — необязательный ключ-группа, разворачивающийся в список имён (например `{"codegraph": [...]}`);
@@ -75,7 +75,7 @@ tools:
 - `TOOL_EXECUTES_ON_DEVICE` — инструменты, работающие на устройстве чата, а не на сервере;
 - `TOOL_BACKENDS` — отчёт об исполнителе для здоровья.
 
-Чтобы добавить общий инструмент: создайте `tools/<name>_tools.py`, декорируйте функции `@function_tool` из `agents`, экспортируйте `NAME_TOOLS`, объявите эффекты и изоляцию. Проверка: `python -m pytest tests/test_tool_check.py tests/test_tool_backends.py -q`.
+Чтобы добавить общий инструмент: создайте `src/grid/tools/<name>_tools.py`, декорируйте функции `@function_tool` из `agents`, экспортируйте `NAME_TOOLS`, объявите эффекты и изоляцию. Проверка: `python -m pytest tests/test_tool_check.py tests/test_tool_backends.py -q`.
 
 ## <a id="project-tools"></a>Проектные инструменты
 
@@ -89,7 +89,7 @@ settings:
     base_tools: []          # необязательные дополнительные общие инструменты
 ```
 
-Загрузчик сканирует `*.py` в `tools_directory` (пропуская имена на `_`), импортирует модуль и регистрирует функции, являющиеся `FunctionTool` из `agents`, обёрнутыми функциями или callable из этого модуля. Он также собирает `TOOL_REQUIREMENTS`, `TOOL_ISOLATION`, `TOOL_EFFECTS` и `TOOL_EXECUTES_ON_DEVICE`. Модули, затеняющие пакет верхнего уровня, импортируются под уникальным внутренним именем, поэтому несколько систем могут жить в одном процессе (`core/managers/project_tools_loader.py`).
+Загрузчик сканирует `*.py` в `tools_directory` (пропуская имена на `_`), импортирует модуль и регистрирует функции, являющиеся `FunctionTool` из `agents`, обёрнутыми функциями или callable из этого модуля. Он также собирает `TOOL_REQUIREMENTS`, `TOOL_ISOLATION`, `TOOL_EFFECTS` и `TOOL_EXECUTES_ON_DEVICE`. Модули, затеняющие пакет верхнего уровня, импортируются под уникальным внутренним именем, поэтому несколько систем могут жить в одном процессе (`src/grid/core/managers/project_tools_loader.py`).
 
 Пример модуля:
 
@@ -108,11 +108,11 @@ TOOL_EFFECTS = {"word_count": effects.read("path")}
 TOOL_REQUIREMENTS = {}
 ```
 
-`examples/coder/tools/`, `examples/video-editor/tools/`, `examples/windows-computer-use/tools/` и `examples/context-review/tools/` — проектные инструменты. Они выполняются в **процессе сервера** с правами файловой системы пространства: сюда идёт только проверенный доверенный код. Вызовы всё равно проходят политику действий через объявленные эффекты. Личные системы из веб-чата не могут импортировать проектные инструменты (`core/system_store.py`).
+`examples/coder/tools/`, `examples/video-editor/tools/`, `examples/windows-computer-use/tools/` и `examples/context-review/tools/` — проектные инструменты. Они выполняются в **процессе сервера** с правами файловой системы пространства: сюда идёт только проверенный доверенный код. Вызовы всё равно проходят политику действий через объявленные эффекты. Личные системы из веб-чата не могут импортировать проектные инструменты (`src/grid/core/system_store.py`).
 
 ## <a id="tool-packages"></a>Пакеты инструментов (сгенерированный/недоверенный Python)
 
-Пакет инструментов — каталог Python-модулей с функциями `@tool`, `test_*.py` рядом и необязательным `requirements.txt` с закреплёнными версиями. Сервер его не импортирует: читает через `ast` для проверок, копирует вместе с рантаймом (`grid_tool.py`) в контейнер пользователя, ставит закреплённые зависимости и запускает там как MCP-сервер; каждый вызов проходит политику действий (`core/tool_packages/__init__.py`).
+Пакет инструментов — каталог Python-модулей с функциями `@tool`, `test_*.py` рядом и необязательным `requirements.txt` с закреплёнными версиями. Сервер его не импортирует: читает через `ast` для проверок, копирует вместе с рантаймом (`grid_tool.py`) в контейнер пользователя, ставит закреплённые зависимости и запускает там как MCP-сервер; каждый вызов проходит политику действий (`src/grid/core/tool_packages/__init__.py`).
 
 ```python
 # tools/words/word_tools.py
@@ -142,7 +142,7 @@ def test_count(tmp_path):
 
 ## <a id="catalog"></a>Каталог общих инструментов
 
-Инструменты из `tools/*.py` (модуль → инструменты):
+Инструменты из `src/grid/tools/*.py` (модуль → инструменты):
 
 | Модуль | Инструменты | Примечания |
 |---|---|---|
@@ -174,7 +174,7 @@ Grid — MCP-**клиент** для настроенных серверов и 
 Сторона клиента:
 
 - `type: mcp` + `server_command` запускает stdio MCP-сервер; `env_vars` передаются; `add_working_directory` добавляет рабочую папку хода; `prompt_addition` добавляется в инструкции агента при объявлении инструмента; `settings.mcp_enabled` (и `mcp_enabled` агента) должны быть включены.
-- Сервер, который не стартовал, помечает запрошенные инструменты недоступными; проверка конфига показывает отсутствующие инструменты/серверы (`core/managers/mcp_manager.py`, `core/factory/mcp.py`).
+- Сервер, который не стартовал, помечает запрошенные инструменты недоступными; проверка конфига показывает отсутствующие инструменты/серверы (`src/grid/core/managers/mcp_manager.py`, `src/grid/core/factory/mcp.py`).
 - Оператор может задать эффект для имён MCP-инструментов: `tool_effects: {"codegraph_*": read}` в политике действий; необъявленные MCP-инструменты — `unknown` и обычно судятся.
 - `codegraph` особый: старое объявление `type: mcp, server_command: [..., "-m", "core.codeindex.mcp", ...]` распознаётся и отвечается в процессе нативными инструментами; дочерний процесс не запускается.
 - Пакеты инструментов поднимаются как MCP по stdio в контейнере (`grid_tool.py serve <package>`).
@@ -186,11 +186,11 @@ grid serve-mcp --config config.yaml --tools-dir examples/coder/tools --provider 
   --workdir /path/to/repo --max-concurrency 4 --default-timeout 300 --max-timeout 900
 ```
 
-Этот stdio MCP-сервер (`grid_mcp.py`, имя сервера `grid-codex-workers`) даёт `grid_get_system` (ключи моделей, инструменты воркера, лимиты, двухшаговый контракт запуска), `grid_start_agent(model, task, tools, timeout_seconds?)`, `grid_get_agents`, `grid_wait_agents`, `grid_interrupt_agent`. Он позволяет Codex запускать фоновых воркеров Grid. Для прочих внешних клиентов `python -m core.codeindex.mcp --path .` отдаёт индекс CodeGraph; нужен интерпретатор, способный импортировать `core`.
+Этот stdio MCP-сервер (`apps/cli/grid_mcp.py`, имя сервера `grid-codex-workers`) даёт `grid_get_system` (ключи моделей, инструменты воркера, лимиты, двухшаговый контракт запуска), `grid_start_agent(model, task, tools, timeout_seconds?)`, `grid_get_agents`, `grid_wait_agents`, `grid_interrupt_agent`. Он позволяет Codex запускать фоновых воркеров Grid. Для прочих внешних клиентов `python -m core.codeindex.mcp --path .` отдаёт индекс CodeGraph; нужен интерпретатор, способный импортировать `core`.
 
 ## <a id="agent-tools"></a>Инструменты-агенты и оркестрация
 
-- `type: agent` — запускает настроенного агента (`schemas/schemas.py::ToolConfig`: `target_agent`, `context_strategy`, `context_depth`, `include_tool_history`). Проза подагента — лишь результат инструмента; `say_public` — способ сказать людям (автоматически добавляется динамическим агентам).
+- `type: agent` — запускает настроенного агента (`src/grid/schemas/schemas.py::ToolConfig`: `target_agent`, `context_strategy`, `context_depth`, `include_tool_history`). Проза подагента — лишь результат инструмента; `say_public` — способ сказать людям (автоматически добавляется динамическим агентам).
 - `orchestrate` — вызывающий создаёт исполнителя в рантайме: задачу, системный промпт и разрешённые инструменты. Настройки инструмента: `models` (упорядоченная цепочка fallback), `tiers` (именованные цепочки, выбор по `tier`), `model_choice` (разрешить выбор ключа `model`, список в инструкциях), `min_timeout_seconds` (по умолчанию 600), `max_timeout_seconds`, `resume_compact_tokens` (по умолчанию 50 000). У воркера нет настроенного агента, роутер не может выбрать его пользователю; вызывающий получает статус/использование/resume.
 - `parallel` — `parallel(calls=[{tool, arguments, write_paths}])` запускает независимые вызовы параллельно (`max_parallel`, по умолчанию 4); используйте непересекающиеся `write_paths`; не применяйте к зависимым шагам.
 - Межсистемный `system_delegate` описан в [systems.md](systems.md#delegation); доступен только ключевому агенту верхнего уровня и никогда подагентам или динамическим исполнителям.
@@ -198,12 +198,12 @@ grid serve-mcp --config config.yaml --tools-dir examples/coder/tools --provider 
 
 ## <a id="policy"></a>Эффекты и политика действий
 
-Каждый опосредованный вызов (функция, делегирование, MCP) маршрутизируется до выполнения. Эффект объявляется в модуле инструмента (`TOOL_EFFECTS`); инструмент без объявления — `unknown` и обычно судится. Виды эффектов (`utils/tool_effects.py`): `read`, `write`, `exec`, `egress`, `external`, `delegate`.
+Каждый опосредованный вызов (функция, делегирование, MCP) маршрутизируется до выполнения. Эффект объявляется в модуле инструмента (`TOOL_EFFECTS`); инструмент без объявления — `unknown` и обычно судится. Виды эффектов (`src/grid/utils/tool_effects.py`): `read`, `write`, `exec`, `egress`, `external`, `delegate`.
 
-- Политика настраивается в `routing.yaml` (`settings.action_policy`) или конфиге системы; режимы `off`, `shadow`, `enforce`. В `enforce` выполняется только `allow`; блокировки fail-closed (`core/action_policy.py`).
+- Политика настраивается в `routing.yaml` (`settings.action_policy`) или конфиге системы; режимы `off`, `shadow`, `enforce`. В `enforce` выполняется только `allow`; блокировки fail-closed (`src/grid/core/action_policy.py`).
 - Фильтр пользователя направляет эффекты: `allow`, `judge` (модель-валидатор спрашивает, будет ли вред, на который пользователь не соглашался), `review` (ждёт человека), `deny`; `protected` — секреты/защищённые пути; `follow_flows` отслеживает недоверенный ввод и чтение секретов. Делегирование всегда выполняется, запущенный агент судится вызов за вызовом.
 - Файлы политики: общий `policies/action-policy.yaml`; дополнение системы через `settings.action_policy.system_file` (например `examples/coder/action-policy.yaml`, `examples/coordinator-pipeline/action-policy.yaml`).
-- Личные системы пользователя не могут менять фильтры, защищённые пути или эффекты инструментов (`core/system_store.py::privatize_document`); их MCP-инструменты судятся, если оператор не объявил их.
+- Личные системы пользователя не могут менять фильтры, защищённые пути или эффекты инструментов (`src/grid/core/system_store.py::privatize_document`); их MCP-инструменты судятся, если оператор не объявил их.
 - Точечная проверка: `python -m pytest tests/test_action_policy.py -q`; правила и фильтры — в `ACTION_POLICY.md`.
 
 ## <a id="testing"></a>Тестирование инструментов

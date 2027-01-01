@@ -16,7 +16,7 @@ Grid запускает системы из AI-агентов: один YAML-к�
 | Встроенные, проектные и пакетные инструменты, права на вызовы | [Инструменты](tools.md) |
 | Docker-образ, systemd и Caddy, сервер с аккаунтами | [Развёртывание](deployment.md) |
 | Логи, трассы, резервные копии, обновления и перезапуск | [Обслуживание](maintenance.md) |
-| Тесты, линтер, устройство репозитория и выпуск версий | [Разработка](development.md) |
+| Тесты, линтер, устройство репозитория, границы миграции и выпуск версий | [Разработка](development.md#layout) |
 
 ## Точки входа компонентов
 
@@ -26,6 +26,6 @@ Grid запускает системы из AI-агентов: один YAML-к�
 |---|---|
 | Примеры систем | [coder](../../examples/coder/README.md), [context-review](../../examples/context-review/README.md), [system-admin](../../examples/system-admin/README.md), [system-builder](../../examples/system-builder/README.md), [video-editor](../../examples/video-editor/README.md), [voice-assistant](../../examples/voice-assistant/README.md) и его [eval](../../examples/voice-assistant/eval/README.md), [windows-computer-use](../../examples/windows-computer-use/README.md) |
 | Хранилище систем | [systems/README.md](../../systems/README.md) |
-| Память | [core/memory/README.md](../../src/grid/core/memory/README.md) |
+| Память | [src/grid/core/memory/README.md](../../src/grid/core/memory/README.md) |
 | BBR ingress | [deploy/bbr-ingress/README.md](../../deploy/bbr-ingress/README.md), [PILOT.md](../../deploy/bbr-ingress/PILOT.md) |
 | Оценки самоулучшения | [evals/self_improvement/README.md](../../evals/self_improvement/README.md) |

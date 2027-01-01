@@ -42,7 +42,7 @@
 
 ### 节点更新
 
-当服务器提供更新的构建时，节点会替换自己的二进制。每次连接时服务器比较节点版本与它通过 `/node/bin/<target>` 提供的二进制及其版本文件（由 `grid_node_go/build.sh` 生成）；如果服务器的更新，就发送一条带 URL 和 sha256 的更新消息。节点下载、校验校验和并替换自己。支持的目标：Linux amd64/ARM64、Android ARM64、Windows amd64。没有二进制、版本文件或服务器 URL 时不提供更新，设备继续工作。更新失败会记录日志，不会断开连接要求。
+当服务器提供更新的构建时，节点会替换自己的二进制。每次连接时服务器比较节点版本与它通过 `/node/bin/<target>` 提供的二进制及其版本文件（由 `apps/node/grid_node_go/build.sh` 生成）；如果服务器的更新，就发送一条带 URL 和 sha256 的更新消息。节点下载、校验校验和并替换自己。支持的目标：Linux amd64/ARM64、Android ARM64、Windows amd64。没有二进制、版本文件或服务器 URL 时不提供更新，设备继续工作。更新失败会记录日志，不会断开连接要求。
 
 预期结果：过期的节点重新连接后，设备卡片显示更新后的版本。要控制提供的二进制，将 `GRID_NODE_BIN_DIR` 设为包含构建好的节点及版本文件的目录。
 
@@ -171,7 +171,7 @@ grid serve-mcp --config config.yaml --workdir . --provider opencode
 | 配对码被拒绝 | 代码过期（10 分钟）或已使用；在 `/devices` 生成新码 |
 | 设备已配对但离线 | 节点进程未运行或无法连接服务器；检查计算机上的服务日志 |
 | 工具仍在改服务器文件 | 聊天目标仍是 **Cloud**；在目标选择器中选择设备 |
-| 节点从不更新 | 服务器在 `dist/grid-node`、`grid_node/bin`（或 `GRID_NODE_BIN_DIR`）没有更新的二进制/版本文件，或平台不受支持 |
+| 节点从不更新 | 服务器在 `dist/grid-node`、`apps/node/grid_node/bin`（checkout）或 `grid_node/bin`（wheel）（或 `GRID_NODE_BIN_DIR`）没有更新的二进制/版本文件，或平台不受支持 |
 | Telegram 令牌保存失败 | 缺少 `GRID_SECRETS_KEY` 或令牌不像 BotFather 令牌 |
 | Telegram 关联码被拒绝 | 代码错误/过期或尝试过多（每 15 分钟 5 次）；请求新码 |
 | Telegram 回答被拆分 | 消息上限约 4000 字符并按段落拆分；属正常现象 |
