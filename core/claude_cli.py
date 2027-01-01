@@ -110,7 +110,7 @@ CLI_STRUCTURED_OUTPUT_TOOL = "StructuredOutput"
 #: context. ``--tools ""`` covers built-in tools only - the CLI reference says
 #: so and names this flag for MCP - and a bare ``"*"`` would also remove the
 #: internal ``StructuredOutput`` tool that ``--json-schema`` relies on, so the
-#: deny is scoped to MCP. See docs/claude-subscription.md.
+#: deny is scoped to MCP. See docs/en/configuration.md#keys-and-providers.
 DENIED_TOOL_FLAGS: tuple[str, ...] = ("--disallowedTools", "mcp__*")
 
 #: The words a ``tool_result`` uses when the CLI held no such tool: it answered
@@ -119,7 +119,7 @@ NO_SUCH_TOOL = "no such tool"
 
 #: Flags that keep host ``user``/``project``/``local`` settings - hooks,
 #: plugins, ``env`` overrides and an ``apiKeyHelper`` - from running during
-#: generation. The empty value means "load none"; see docs/claude-subscription.md.
+#: generation. The empty value means "load none"; see docs/en/configuration.md#keys-and-providers.
 #: ``claude auth status`` rejects them (2.1.310 takes only ``--json``/``--text``).
 SETTING_SOURCES_FLAGS: tuple[str, ...] = ("--setting-sources", "")
 

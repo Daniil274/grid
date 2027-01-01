@@ -1,93 +1,35 @@
-# System Administrator
+# System admin
 
-Система Grid, которая создаёт новые системы и улучшает существующие, включая сам
-Grid. Работает только в **мастерской**: в контейнере со своим клоном ветки
-`stable` из репозитория эволюции контроллера. Каждое изменение проходит как
-эксперимент. Кандидата оценивает независимый контроллер `grid_control`, а в
-`stable` его переносит оператор.
+En: [Systems → System admin](../../docs/en/systems.md#system-admin) · Ru: [Системы → System admin](../../docs/ru/systems.md#system-admin) · 中文: [系统 → System admin](../../docs/zh-CN/systems.md#system-admin)
+Self-improvement: [English](../../docs/en/systems.md#automation) · [Русский](../../docs/ru/systems.md#automation) · [简体中文](../../docs/zh-CN/systems.md#automation)
 
-```
-мастерская (контейнер)          контроллер (хост)                оператор
-control_begin  ── bundle stable ◄─ GET /source
-правки специалистов
-control_trial  ── снимок работы ──► POST /trials → открытые сценарии, подробности
-control_submit ── bundle кандидата ─► refs/candidates/<sha> → закрытые сценарии в Docker
-control_status ◄──────────────────── accepted / rejected / failed
-                                     grid-control promote <id> ◄── подтверждение
-                                     stable → кандидат
-```
+## Contents
 
-## Агенты
+- [What it is](#what-it-is)
+- [Run](#run)
+- [Layout](#layout)
+- [Limits](#limits)
 
-| Агент | Роль | Инструменты |
-|---|---|---|
-| `administrator` | Вход системы. Ставит задачу и критерий успеха, открывает эксперимент, поручает изменение специалисту, проверяет его и отправляет кандидата | каталог и проверка систем, чтение файлов, история git, `control_*` (begin, diff, revert, scenarios, trial, submit, status, tasks, take_task), вызов специалистов |
-| `architect` | Проектирует и пишет новую систему по образцу существующих и регистрирует её в `routing.yaml` | каталог и проверка систем, чтение, точечная правка, создание и удаление файлов, `control_diff` |
-| `improver` | Находит причину провала существующей системы и вносит минимальную правку | каталог и проверка систем, чтение, точечная правка, создание и удаление файлов, `control_diff` |
+## What it is
 
-Администратор файлы не правит; специалисты видят только `control_diff` (чтение), git и
-остальные `control_*` им недоступны. Ни у
-кого нет инструментов коммита: коммит, bundle и отправку делает только
-`control_submit`, и только в репозитории, помеченном как мастерская
-(`grid.workshop=true`). В любом другом репозитории инструменты `control_*`
-отказываются работать.
+The Grid administrator that works inside an evolution workshop clone. `administrator` coordinates, `architect` designs new systems, `improver` fixes failing systems. It reads the system catalog and health checks (`grid_systems_catalog`, `grid_check_system`), edits files with full effects/checks, and runs the experiment protocol through `control_*` tools (`control_begin`, `control_trial`, `control_submit`, `control_status`, `control_tasks`, `control_take_task`, `control_diff`, `control_revert`). Skills: `diagnosis`, `editing`, `experiment`, `grid-system`.
 
-| Скилл | Кому | О чём |
-|---|---|---|
-| `skills/grid-system.md` | всем | устройство системы: каталог, `config.yaml`, типы инструментов, описания для роутера, регистрация |
-| `skills/experiment.md` | администратору | цикл begin → изменение → проверка → trial → submit, статусы, границы |
-| `skills/diagnosis.md` | улучшателю | где искать причину провала и как её доказать |
-| `skills/editing.md` | специалистам | точечная правка (`file_replace`, `file_edit_patch`), чего не делать с файлами |
+## Run
 
-## Инструменты
+First prepare the evolution repository and a workshop, then start it against the workshop path:
 
-- `tools/grid_systems_tools.py`: `grid_systems_catalog` и `grid_check_system`
-  (та же проверка, что выполняет роутер при старте). Только читают.
-- `tools/control_tools.py`: `control_begin`, `control_diff`, `control_revert`,
-  `control_scenarios`, `control_trial`, `control_submit`, `control_status` поверх
-  `core/workshop.py`. `control_diff` сравнивает всю работу с baseline (а не с
-  последним коммитом), `control_revert` возвращает файлы к baseline.
-  `control_tasks` и `control_take_task` — задачи от оператора: предложения из
-  разборов ответов агентов в веб-чате; `control_submit(message, task_id)` связывает
-  с задачей эксперимент.
-- `tools/file_tools.py`: `file_replace` (точная замена фрагмента),
-  `file_edit_patch` (unified diff, блоки ищутся по контексту), `file_write`,
-  `file_delete`. Переводы строк файла сохраняются, содержимое `.git` менять
-  нельзя.
-- Служебные файлы администратора (`.grid/`, `logs/`, базы данных, кэши) в
-  кандидата не попадают: мастерская исключает их в `.git/info/exclude`. SHA агент не
-  видит и не вводит, их вычисляет мастерская. `control_trial` прогоняет
-  незавершённую работу на открытых сценариях и показывает подробности, а
-  приёмка идёт на закрытом наборе (`docs/self-improvement.md`).
-
-## Запуск
-
-Установка и настройка контура целиком (образы, репозиторий эволюции, политика и
-сценарии, токен, контроллер, мастерская, выкатка, обслуживание) описаны в
-[docs/evolution-setup.md](../../docs/evolution-setup.md). Коротко:
-
-```powershell
-grid-control init --repo C:\grid-evolution\evolution.git --from . --ref HEAD
-grid-control --state C:\grid-evolution\experiments.db serve --repo C:\grid-evolution\evolution.git --policy C:\grid-evolution\policy.json --port 8010
-docker compose --profile evolution up -d workshop     # http://localhost:8001
-grid-control --state C:\grid-evolution\experiments.db promote <id>
+```bash
+grid-control init --repo /srv/grid-evolution.git --from /srv/grid --ref main
+grid-workshop init /workshop                      # needs GRID_CONTROL_URL / GRID_CONTROL_TOKEN
+agent-chat --config examples/system-admin/config.yaml --agent administrator --path /workshop
 ```
 
-В роутере хоста (`routing.yaml`) этой системы нет намеренно: она меняет Grid и
-не должна работать с рабочей копией.
+The workshop container is defined in `docker-compose.yml` (`docker compose --profile evolution up workshop`, UI on `:8001`); the controller policy JSON names the runtime/verifier images (`runtime_image`, `verifier_image`). Intentionally absent from `routing.yaml`: it changes Grid and must not run against the live copy.
 
-## Примеры запросов
+## Layout
 
-- «Сделай систему для разбора PDF-счетов: извлечь реквизиты и суммы в таблицу».
-- «Роутер отправляет вопросы про ffmpeg в engineering вместо video. Почини».
-- «Агент desktop не может закрыть окно — добавь ему это действие».
+`config.yaml` — administrator/architect/improver agents, compaction settings, models; `skills/` — the four protocols; tools are shared `control_*`, `grid_systems_tools`, file tools, `git_log`.
 
-## Ограничения
+## Limits
 
-- `accepted` значит, что кандидат прошёл проверки и сценарии оператора не хуже
-  baseline. Сценарии проверяют маршрут, вызванные инструменты и ответ, но не
-  качество работы целиком: что не описано в сценариях, то не оценено.
-- Логи рабочей установки мастерской не видны. Диагностика опирается на
-  доказательства из запроса.
-- Новые зависимости Python и внешние программы требуют от оператора нового
-  runtime. Система только сообщает о такой необходимости.
+Only works in a git repository marked `grid.workshop=true` with a reachable controller (`GRID_CONTROL_URL`, `GRID_CONTROL_TOKEN`). It has no git write/push tools and no access to the host routing file; commits, SHAs, publishing and promotion belong to the controller/operator. Candidate evaluation needs Docker images (`runtime_image`, `verifier_image`). Scenario/HTTP evaluation is evidence, not a proof of agent quality.

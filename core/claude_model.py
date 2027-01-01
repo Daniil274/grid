@@ -55,7 +55,7 @@ and the lockdown itself is broken. Input the
 CLI cannot take - audio, files, hosted tools - is refused with an explicit
 error rather than silently dropped. The one limit that cannot be
 closed from here is organization-managed Claude Code settings, which override
-anything Grid passes; see docs/claude-subscription.md.
+anything Grid passes; see docs/en/configuration.md#keys-and-providers.
 """
 
 from __future__ import annotations

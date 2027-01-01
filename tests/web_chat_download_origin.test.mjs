@@ -23,7 +23,7 @@ import { installFakeDom } from "./fake_dom.mjs";
 installFakeDom();
 // The downloader reads the page's own origin to decide what it may move; a
 // browser always has one, Node does not.
-globalThis.location ??= { origin: "https://geocrs.ru", search: "" };
+globalThis.location ??= { origin: "https://grid.test", search: "" };
 
 const {
   DOWNLOAD_ORIGIN_META,
@@ -41,8 +41,8 @@ const {
   strongEtag,
 } = await import("../web_chat/js/files/transfer.js");
 
-const SPEED = "https://geocrs.ru:18443";
-const PAGE = "https://geocrs.ru";
+const SPEED = "https://grid.test:18443";
+const PAGE = "https://grid.test";
 const FILE = "/api/workspace/files/projects/p/clip.mov?context=abc";
 
 // -- fakes --------------------------------------------------------------------
@@ -147,20 +147,20 @@ const bytes = (count, byte = 7) => new Uint8Array(count).fill(byte);
 // -- the administrator's value ------------------------------------------------
 
 test("only a bare https origin is a speed origin", () => {
-  assert.equal(normalizeDownloadOrigin("https://geocrs.ru:18443"), "https://geocrs.ru:18443");
-  assert.equal(normalizeDownloadOrigin("https://geocrs.ru"), "https://geocrs.ru");
-  assert.equal(normalizeDownloadOrigin("  https://geocrs.ru:18443  "), "https://geocrs.ru:18443");
-  assert.equal(normalizeDownloadOrigin("HTTPS://GeoCRS.ru:18443"), "https://geocrs.ru:18443");
+  assert.equal(normalizeDownloadOrigin("https://grid.test:18443"), "https://grid.test:18443");
+  assert.equal(normalizeDownloadOrigin("https://grid.test"), "https://grid.test");
+  assert.equal(normalizeDownloadOrigin("  https://grid.test:18443  "), "https://grid.test:18443");
+  assert.equal(normalizeDownloadOrigin("HTTPS://GRID.TEST:18443"), "https://grid.test:18443");
   for (const bad of [
     "",
     null,
     undefined,
-    "geocrs.ru:18443",
-    "http://geocrs.ru:18443",
-    "https://geocrs.ru:18443/files",
-    "https://geocrs.ru:18443?context=x",
-    "https://geocrs.ru:18443#top",
-    "https://user:pass@geocrs.ru:18443",
+    "grid.test:18443",
+    "http://grid.test:18443",
+    "https://grid.test:18443/files",
+    "https://grid.test:18443?context=x",
+    "https://grid.test:18443#top",
+    "https://user:pass@grid.test:18443",
   ]) {
     assert.equal(normalizeDownloadOrigin(bad), "", String(bad));
   }
@@ -173,7 +173,7 @@ test("the origin comes from the page's meta, never from anywhere else", () => {
       selector === `meta[name="${DOWNLOAD_ORIGIN_META}"]` ? { getAttribute: () => content } : null,
   });
   assert.equal(downloadOrigin(doc(SPEED)), SPEED);
-  assert.equal(downloadOrigin(doc("http://geocrs.ru:18443")), "");
+  assert.equal(downloadOrigin(doc("http://grid.test:18443")), "");
   assert.equal(downloadOrigin(doc(null)), "");
   // the shipped page has no such tag, so the mode is off
   assert.equal(downloadOrigin(), "");
@@ -384,18 +384,18 @@ test("a file that changed under us restarts from zero and keeps the new bytes", 
 
 test("only another port of the page's own host is a speed origin", () => {
   assert.equal(sameHost(SPEED, PAGE), true);
-  assert.equal(sameHost(SPEED, "https://geocrs.ru:443"), true, "the port is what differs");
+  assert.equal(sameHost(SPEED, "https://grid.test:443"), true, "the port is what differs");
   assert.equal(sameHost("https://other.test:18443", PAGE), false);
-  assert.equal(sameHost("https://cdn.geocrs.ru:18443", PAGE), false, "a subdomain is another host");
+  assert.equal(sameHost("https://cdn.grid.test:18443", PAGE), false, "a subdomain is another host");
   assert.equal(sameHost(SPEED, ""), false);
   assert.equal(sameHost(SPEED, "not a url"), false);
-  assert.equal(hostnameOf("https://GeoCRS.ru:18443"), "geocrs.ru");
+  assert.equal(hostnameOf("https://Grid.Test:18443"), "grid.test");
   // a tag naming another host is ignored outright, not "corrected"
   assert.equal(downloadUrlOnOrigin(FILE, "https://other.test:18443", PAGE), "");
-  assert.equal(downloadUrlOnOrigin(FILE, "https://cdn.geocrs.ru:18443", PAGE), "");
+  assert.equal(downloadUrlOnOrigin(FILE, "https://cdn.grid.test:18443", PAGE), "");
   // without a page origin nothing can be proven about the host
   assert.equal(downloadUrlOnOrigin(FILE, SPEED, ""), "");
-  assert.equal(downloadUrlOnOrigin(FILE, "https://GEOCRS.RU:18443", PAGE), `${SPEED}${FILE}`);
+  assert.equal(downloadUrlOnOrigin(FILE, "https://GRID.TEST:18443", PAGE), `${SPEED}${FILE}`);
 });
 
 test("a validator is strong only when it is a quoted entity tag", () => {

@@ -1,75 +1,32 @@
-# Video Editor Agent System
+# Video editor
 
-Agentic example for video annotation and editing inside GRID. It adds a local toolset around FFmpeg/FFprobe and a small multi-agent workflow:
+En: [Systems → Video editor](../../docs/en/systems.md#video-editor) · Ru: [Системы → Video editor](../../docs/ru/systems.md#video-editor) · 中文: [系统 → Video editor](../../docs/zh-CN/systems.md#video-editor)
+Tools: [English](../../docs/en/tools.md#catalog) · [Русский](../../docs/ru/tools.md#catalog) · [简体中文](../../docs/zh-CN/tools.md#catalog)
 
-- `video_director` coordinates the task.
-- `video_annotator` probes media, samples frames, detects scenes, and writes annotation JSON.
-- `video_editor` builds cutlists, previews, SRT files, and final renders.
-- `video_qc` checks rendered outputs before handoff.
+## Contents
 
-## Requirements
+- [What it is](#what-it-is)
+- [Run](#run)
+- [Layout](#layout)
+- [Limits](#limits)
 
-Install FFmpeg and ensure both `ffmpeg` and `ffprobe` are available on `PATH`.
+## What it is
 
-The Python dependencies are inherited from the root project; no extra package is required for this example.
-
-## Layout
-
-```text
-examples/video-editor/
-  config.yaml
-  skills/video_pipeline.md
-  tools/
-    _video_common.py
-    video_info_tools.py
-    video_edit_tools.py
-  workspace/
-    inputs/        # put source videos here
-    frames/        # sampled stills and contact sheets
-    annotations/   # scene detection, annotation JSON, reports
-    edits/         # cutlists and SRT sidecars
-    renders/       # previews and final videos
-```
+The `video` route: a video-director workflow built on FFmpeg. `video_director` (default agent) coordinates three specialists through agent tools: `video_annotator` (probe, frames, scene detection, annotation template), `video_editor` (cutlists, previews, subtitles, renders, concatenation) and `video_qc` (quality review of rendered output). Tools live in `tools/` as project tools.
 
 ## Run
 
-From the repository root:
+Requires `ffmpeg` and `ffprobe` on `PATH`. Models come from `catalog/providers.yaml` (set the matching provider keys in `.env`).
 
-```powershell
-$env:PYTHONPATH = "."
-python agent_chat.py --config examples/video-editor/config.yaml --message "Probe inputs/source.mp4, create an annotation template, and make a 20 second preview."
+```bash
+agent-chat --config examples/video-editor/config.yaml --agent video_director --path /path/to/footage -m "Build a cutlist for the interview"
+# or through routing.yaml (route key: video)
 ```
 
-Interactive:
+## Layout
 
-```powershell
-$env:PYTHONPATH = "."
-python agent_chat.py --config examples/video-editor/config.yaml
-```
+`config.yaml` — agents and tool declarations; `tools/video_info_tools.py` and `tools/video_edit_tools.py` — project tools; `skills/video_pipeline.md` — the working protocol; `requirements.txt` notes the external FFmpeg dependency.
 
-## Useful prompts
+## Limits
 
-```text
-Analyze inputs/interview.mp4, detect scenes, sample frames every 8 seconds, and create annotations/interview_annotation.json.
-```
-
-```text
-Create a 60 second highlight reel from inputs/event.mp4. Keep the strongest visual moments, render a preview first, then render the final MP4.
-```
-
-```text
-Using edits/cutlist.json, render the final video to renders/final.mp4 and run QC.
-```
-
-## Tool formats
-
-`video_create_annotation_template` creates a JSON file with `shots[]` and `recommended_cutlist.segments[]`.
-
-`video_build_cutlist` accepts any of:
-
-- a direct JSON array of `{start, end, label, notes}` segments;
-- a JSON object with `segments[]`;
-- an annotation object with `recommended_cutlist.segments[]`;
-- an annotation object with `shots[]` where selected shots have `"include": true`.
-
-`video_render_cutlist` renders each segment with H.264/AAC and concatenates the result into a final MP4.
+FFmpeg with `ffmpeg`/`ffprobe` is mandatory; project tools run in the server process; large footage costs time and disk and renders can be long; no live capture or network editing; outputs must be stored in the workspace. When adding this system to a routing catalog, set `requires: [ffmpeg]`.

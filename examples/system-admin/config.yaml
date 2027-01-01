@@ -5,7 +5,7 @@
 # experiment, hands the change to the architect (new system) or the improver
 # (existing system), checks it and submits the candidate to the independent
 # controller (grid_control), which evaluates it; the operator promotes it.
-# See README.md and docs/self-improvement.md.
+# See README.md and docs/en/systems.md#automation.
 
 isolation:
   enabled: false

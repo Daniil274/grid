@@ -18,8 +18,8 @@ const { createBbrFetch, enable, enabled, toBbrUrl, DOWNLOAD_PATH } = await impor
   "../deploy/bbr-ingress/client/bbr-download.js"
 );
 
-const PAGE = "https://geocrs.ru";
-const BBR = "https://geocrs.ru:18443";
+const PAGE = "https://grid.test";
+const BBR = "https://grid.test:18443";
 const FILE = "/api/workspace/files/user/big.bin?context=abc";
 
 /** A fetch that records calls and answers from a table of (url -> response). */
@@ -55,7 +55,7 @@ test("toBbrUrl refuses other paths, empty file paths and other hosts", () => {
   assert.equal(toBbrUrl("/api/workspace/media-probe/x.mp4", BBR, PAGE), null);
   assert.equal(toBbrUrl("/api/workspace/files/../../etc/passwd", BBR, PAGE), null);
   assert.equal(toBbrUrl("https://elsewhere.example/api/workspace/files/x", BBR, PAGE), null);
-  assert.equal(toBbrUrl(FILE, "http://geocrs.ru:18443", PAGE), null);
+  assert.equal(toBbrUrl(FILE, "http://grid.test:18443", PAGE), null);
 });
 
 test("a GET/HEAD download is routed to the BBR origin and keeps its headers", async () => {

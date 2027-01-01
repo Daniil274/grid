@@ -10,7 +10,7 @@ services:
     # This host only: --unsafe-single-user is the explicit one-user mode with no
     # sign-in, and its agents run commands. Reach it through an SSH tunnel. A
     # site for several users runs --accounts behind HTTPS, not this service
-    # (README, "Сайт для нескольких пользователей"; docs/security.md).
+    # (docs/en/deployment.md#multi-user-site).
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

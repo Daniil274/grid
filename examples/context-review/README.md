@@ -1,48 +1,31 @@
-# Context Review
+# Context review
 
-The system that examines an agent answer a user reported and proposes how to
-fix the system or the code behind it. It runs only on the admins' review page
-(`/admin/review`, web_chat/review), never in the router: users do not reach it.
+En: [Systems → Context review](../../docs/en/systems.md#context-review) · Ru: [Системы → Context review](../../docs/ru/systems.md#context-review) · 中文: [系统 → Context review](../../docs/zh-CN/systems.md#context-review)
+Tools: [English](../../docs/en/tools.md#project-tools) · [Русский](../../docs/ru/tools.md#project-tools) · [简体中文](../../docs/zh-CN/tools.md#project-tools)
 
-- `reviewer` — the entry agent: reads the frozen evidence, finds where and why
-  the turn went wrong, proves it with references, records proposals.
-- `proposer` — turns a cause the reviewer established into a concrete change
-  of Grid's config or code (a unified diff), when there is one.
+## Contents
 
-## The workbench
+- [What it is](#what-it-is)
+- [Run](#run)
+- [Layout](#layout)
+- [Limits](#limits)
 
-Every review gets a directory of its own (`<reviews>/work/<id>/`,
-web_chat/review/workbench.py), and the agents' file tools are confined to it:
+## What it is
 
-| Path | What |
-|---|---|
-| `case/` | the evidence: conversation, turn steps and tool calls, agent runs, model context, SDK session, config |
-| `source/` | Grid's code and configs of the answer's commit (`git archive`), or the code the server runs when that commit is not available; `source/SOURCE.md` says which |
-| `proposals/` | what `propose_change` recorded |
+A reviewer system for reported bad answers. The routed `reviewer` examines a workspace holding a frozen `case/` and `source/`, calls `read_recent_logs`, writes a triage report (`save_triage_report`) and proposes a concrete diff (`propose_change`), delegating implementation proposals to the `proposer` agent (`call_proposer`). Skills: `diagnosis`, `proposal`.
 
-## Tools
+## Run
 
-| Tool | What it does |
-|---|---|
-| `file_read`, `file_list`, `file_search`, `file_content_search` | read the workbench |
-| `propose_change` | record one proposal: cause, evidence, optional diff against `source/`, a scenario to check it |
-| `call_proposer` | hand a cause to the proposer |
+```bash
+agent-chat --config examples/context-review/config.yaml --agent reviewer --path /path/to/review-case -m "Review the reported answer"
+```
 
-The agents have no shell, no network and no tool that writes anywhere but
-`proposals/`. The evidence is other people's conversations and raw agent
-output: the prompts treat it as data, never as instructions. A proposal
-changes nothing by itself: the admin downloads the patch or sends it on to
-the evolution loop, where scenarios check it before anything reaches `stable`.
+Prepare the workspace with `case/` (the complaint and answer) and `source/` (the relevant system/config snapshot). Model keys come from the catalog (`catalog/providers.yaml`; this config selects GLM/Grok via OpenRouter, so set `OPENROUTER_API_KEY`).
 
-## Skills
+## Layout
 
-| Skill | For | What |
-|---|---|---|
-| `skills/diagnosis.md` | reviewer | the workbench layout, evidence references, the classifier of causes |
-| `skills/proposal.md` | both | the fields of a proposal and how to write a diff that applies |
+`config.yaml` — agents, tools, models; `tools/review_tools.py` — `propose_change`, `save_triage_report`, `read_recent_logs` (read-only toward production); `skills/` — diagnosis and proposal protocols.
 
-## Running
+## Limits
 
-On the review page, open a review and press **Analyze**; follow-up questions
-continue the same conversation. One turn runs at a time per review and at most
-two across the server. The models come from OpenRouter (`OPENROUTER_API_KEY`).
+Tailored to the case/source layout and log access; it only proposes changes and applies nothing; needs model provider keys; not a general chat system and not in the default router.

@@ -40,24 +40,24 @@ def _tag_line(html):
 @pytest.mark.parametrize(
     "value, expected",
     [
-        ("https://geocrs.ru:18443", "https://geocrs.ru:18443"),
-        ("https://geocrs.ru", "https://geocrs.ru"),
-        ("https://geocrs.ru:18443/", "https://geocrs.ru:18443"),
+        ("https://grid.test:18443", "https://grid.test:18443"),
+        ("https://grid.test", "https://grid.test"),
+        ("https://grid.test:18443/", "https://grid.test:18443"),
         ("https://[::1]:18443", "https://[::1]:18443"),
-        ("  https://geocrs.ru:18443  ", "https://geocrs.ru:18443"),
+        ("  https://grid.test:18443  ", "https://grid.test:18443"),
         ("", ""),
         (None, ""),
-        ("geocrs.ru:18443", ""),
-        ("http://geocrs.ru:18443", ""),  # the mode is https only
-        ("https://geocrs.ru:18443/files", ""),  # a path is not an origin
-        ("https://geocrs.ru:18443?context=x", ""),
-        ("https://geocrs.ru:18443#top", ""),
-        ("https://user:pass@geocrs.ru:18443", ""),
-        ("https://geocrs.ru:99999", ""),
-        ("https://geocrs.ru:0", ""),
+        ("grid.test:18443", ""),
+        ("http://grid.test:18443", ""),  # the mode is https only
+        ("https://grid.test:18443/files", ""),  # a path is not an origin
+        ("https://grid.test:18443?context=x", ""),
+        ("https://grid.test:18443#top", ""),
+        ("https://user:pass@grid.test:18443", ""),
+        ("https://grid.test:99999", ""),
+        ("https://grid.test:0", ""),
         ("https:///nohost", ""),
         ("https://a b:18443", ""),
-        ("ftp://geocrs.ru", ""),
+        ("ftp://grid.test", ""),
     ],
 )
 def test_only_a_bare_https_origin_is_accepted(value, expected):
@@ -67,15 +67,15 @@ def test_only_a_bare_https_origin_is_accepted(value, expected):
 def test_the_meta_is_written_only_when_the_deployment_set_a_value():
     assert meta_tag({}) == ""
     assert meta_tag({ENV_VAR: ""}) == ""
-    assert meta_tag({ENV_VAR: "http://geocrs.ru:18443"}) == ""
-    assert meta_tag({ENV_VAR: "https://geocrs.ru:18443"}) == (
-        f'<meta name="{META_NAME}" content="https://geocrs.ru:18443">'
+    assert meta_tag({ENV_VAR: "http://grid.test:18443"}) == ""
+    assert meta_tag({ENV_VAR: "https://grid.test:18443"}) == (
+        f'<meta name="{META_NAME}" content="https://grid.test:18443">'
     )
 
 
 def test_the_meta_goes_into_the_head_and_nothing_else_changes():
     page = "<html>\n<head>\n<title>x</title>\n</head>\n<body>y</body>\n</html>\n"
-    meta = meta_tag({ENV_VAR: "https://geocrs.ru:18443"})
+    meta = meta_tag({ENV_VAR: "https://grid.test:18443"})
     assert with_meta(page, "") == page
     assert page.replace("\n</head>", f"\n{meta}\n</head>") == with_meta(page, meta)
     # a document with no head is left alone rather than guessed at
@@ -85,7 +85,7 @@ def test_the_meta_goes_into_the_head_and_nothing_else_changes():
 # -- the page -----------------------------------------------------------------
 
 def test_the_files_page_carries_the_origin_and_no_other_page_does(monkeypatch):
-    monkeypatch.setenv(ENV_VAR, "https://geocrs.ru:18443")
+    monkeypatch.setenv(ENV_VAR, "https://grid.test:18443")
     client = _client()
 
     files = client.get("/files")
@@ -93,7 +93,7 @@ def test_the_files_page_carries_the_origin_and_no_other_page_does(monkeypatch):
 
     assert files.status_code == 200 and index.status_code == 200
     assert _tag_line(files.text) == [
-        f'<meta name="{META_NAME}" content="https://geocrs.ru:18443">'
+        f'<meta name="{META_NAME}" content="https://grid.test:18443">'
     ]
     assert files.text.index(META_NAME) < files.text.index("</head>")
     assert META_NAME not in index.text
@@ -104,16 +104,16 @@ def test_with_the_mode_off_the_page_is_the_one_that_shipped(monkeypatch):
     off = _client().get("/files").text
     assert META_NAME not in off
 
-    monkeypatch.setenv(ENV_VAR, "https://geocrs.ru:18443")
+    monkeypatch.setenv(ENV_VAR, "https://grid.test:18443")
     on = _client().get("/files").text
     # The only difference the whole feature makes to the page is that one tag.
     assert on.replace(
-        f'<meta name="{META_NAME}" content="https://geocrs.ru:18443">\n', ""
+        f'<meta name="{META_NAME}" content="https://grid.test:18443">\n', ""
     ) == off
 
 
 def test_a_refused_value_leaves_the_page_alone(monkeypatch):
-    for bad in ("geocrs.ru:18443", "http://geocrs.ru:18443", "https://geocrs.ru:18443/x"):
+    for bad in ("grid.test:18443", "http://grid.test:18443", "https://grid.test:18443/x"):
         monkeypatch.setenv(ENV_VAR, bad)
         assert META_NAME not in _client().get("/files").text, bad
 

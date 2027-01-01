@@ -45,7 +45,7 @@ function isDownloadPath(pathname) {
  * a request this wrapper should touch.
  *
  * @param {string|URL} input a relative download URL (the app's form)
- * @param {string} origin e.g. "https://geocrs.ru:18443"
+ * @param {string} origin e.g. "https://grid.test:18443"
  * @param {string} [pageOrigin] the page's origin, to refuse other hosts
  */
 export function toBbrUrl(input, origin, pageOrigin) {
@@ -85,7 +85,7 @@ function urlOf(input) {
  * A `fetch` that routes downloads through the BBR origin.
  *
  * @param {object} options
- * @param {string} options.origin the BBR origin, e.g. "https://geocrs.ru:18443"
+ * @param {string} options.origin the BBR origin, e.g. "https://grid.test:18443"
  * @param {Function} [options.fetchImpl] the fetch to wrap (tests inject one)
  * @param {string} [options.pageOrigin] defaults to `location.origin`
  * @param {number[]} [options.fallbackStatuses]

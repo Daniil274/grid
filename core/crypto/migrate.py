@@ -61,7 +61,7 @@ _UNSUPPORTED_DETAIL = {
     "memory": "legacy rows are read explicitly; re-encrypt via re-remember (manual)",
     "trace_steps": "legacy rows are read explicitly; new steps are GRC2 (manual)",
     "sessions": "legacy rows are read explicitly; new messages are GRC2 (manual)",
-    "timeline": "timeline runtime path is not owner-bound by default; see docs/chat-encryption.md",
+    "timeline": "timeline runtime path is not owner-bound by default; see docs/en/maintenance.md#encryption-and-keys",
     "search": "protected profile rebuilds the index (purge + reindex), no in-place migration",
     "shares": "protected ShareStore migrates legacy token files on open",
     "uploads": "live workspace/uploads stay plaintext-by-design; cold blobs are opt-in",

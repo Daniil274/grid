@@ -11,7 +11,6 @@ IFACE=${IFACE:-ens3}
 PUBLIC_PORT=${PUBLIC_PORT:-18443}
 NFT=${NFT:-bbr-ingress}
 STATE=${STATE:-/run/bbr-ingress}
-SERVER_NAME=${SERVER_NAME:-geocrs.ru}
 UPSTREAM=${UPSTREAM:-https://10.99.0.1:443}
 HOST_CC_EXPECTED=${HOST_CC_EXPECTED:-cubic}
 LIVE_CONF=${LIVE_CONF:-/etc/nginx}
@@ -36,7 +35,8 @@ ck "config refuses non-GET/HEAD" grep -q 'if (\$bbr_read_method = 0) { return 40
 ck "config refuses foreign Origins" grep -q 'if (\$bbr_origin_bad) { return 403; }' "$CFG"
 ck "config echoes an exact origin, never *" bash -c "! grep -q 'Access-Control-Allow-Origin \\*' '$CFG' && grep -Eq 'Access-Control-Allow-Origin[[:space:]]+\\\$bbr_cors_origin' '$CFG'"
 ck "config falls back to the ordinary origin" grep -q 'error_page 502 504 = @bbr_fallback;' "$CFG"
-ck "fallback is a 307 to $SERVER_NAME" grep -q 'return 307 https://' "$CFG"
+# Домен здесь не нужен: он не проверяется, только форма редиректа.
+ck "fallback is a 307 to https://<server_name>" grep -q 'return 307 https://' "$CFG"
 ck "no direct Grid upstream in the namespace" bash -c "! ip netns exec $NS ss -tn state established '( dport = :8000 )' | grep -q 8000"
 
 # -- the live side did not change -------------------------------------------

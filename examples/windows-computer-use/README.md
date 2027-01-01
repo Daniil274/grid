@@ -1,73 +1,32 @@
-# Windows Computer Use
+# Windows computer use
 
-Autonomous Windows desktop agent that can perceive and control any application on the user's machine.
+En: [Systems → Windows computer use](../../docs/en/systems.md#windows-computer-use) · Ru: [Системы → Windows computer use](../../docs/ru/systems.md#windows-computer-use) · 中文: [系统 → Windows computer use](../../docs/zh-CN/systems.md#windows-computer-use)
+Tools: [English](../../docs/en/tools.md#project-tools) · [Русский](../../docs/ru/tools.md#project-tools) · [简体中文](../../docs/zh-CN/tools.md#project-tools)
 
-## Architecture
+## Contents
 
-### Hybrid perception (fast semantic + vision fallback)
+- [What it is](#what-it-is)
+- [Run](#run)
+- [Tools](#tools)
+- [Limits](#limits)
 
-| Method | When used | Latency | Token cost |
-|--------|-----------|---------|------------|
-| `uia_inspect` — Windows UI Automation tree | Primary: buttons, fields, menus | <1s | Zero |
-| `screenshot(som=True)` — annotated view | Secondary: visually complex UI | 1–3s | Low |
-| `screenshot()` — clean capture | Fallback: canvas, games, RDP | 1–3s | Medium |
+## What it is
 
-The agent uses the accessibility tree as its first choice. Vision is only engaged
-when UIA returns no elements (canvas apps, legacy software, remote desktop).
-
-### Tools
-
-| Tool | Purpose |
-|------|---------|
-| `uia_inspect` | Read accessibility tree → exact click coordinates |
-| `screenshot` | Capture screen; `som=True` overlays numbered markers |
-| `active_window` | Get title, position, size of foreground window |
-| `list_windows` | Enumerate all visible top-level windows |
-| `focus_window` | Bring a window to foreground by title |
-| `mouse` | click / double_click / drag / scroll |
-| `keyboard` | Type text (Unicode/Cyrillic safe) or press hotkeys |
-| `run_command` | Execute PowerShell/CMD; destructive ops auto-blocked |
-| `scratchpad_write/read/append` | Persistent session notepad for long tasks |
-
-### ReAct cycle
-
-Every non-trivial action follows **Perceive → Think → Act → Observe**:
-
-1. `uia_inspect()` or `screenshot()` — understand current state
-2. Reason about target element and action
-3. Execute one atomic action (click / type / hotkey / command)
-4. Verify result before next step
-
-## Setup
-
-```bash
-pip install -r requirements.txt
-```
-
-Requirements: `PyAutoGUI`, `Pillow`, `pywin32` — all available on standard Python Windows installs.
-UIA elements are read via PowerShell's built-in .NET `UIAutomationClient` — no extra packages needed.
+Autonomous Windows desktop agent (`windows_operator`, `desktop` route) that perceives and controls applications on the user's machine. Perception is hybrid: the UI Automation tree is primary, an annotated screenshot is the visual fallback. One model turn can carry several actions plus a final `perceive()` because `parallel_tool_calls` is enabled.
 
 ## Run
 
 ```bash
-python agent_chat.py \
-  --config examples/windows-computer-use/config.yaml \
-  --agent windows_operator
+pip install -r examples/windows-computer-use/requirements.txt
+python agent_chat.py --config examples/windows-computer-use/config.yaml --agent windows_operator
 ```
 
-PowerShell one-shot smoke test:
+Set `--path` or `settings.working_directory` to choose the workspace (default `./workspace` holds `scratchpad.md` and `screenshots/`). Tools declare `TOOL_REQUIREMENTS` (Windows, PowerShell, Python modules) so health checks explain missing pieces before a bare import error.
 
-```powershell
-python agent_chat.py `
-  --config examples/windows-computer-use/config.yaml `
-  --agent windows_operator `
-  --message "Inspect the current screen and report the active window. Do not click or type."
-```
+## Tools
 
-## Key design decisions
+`perceive` — UIA element tree plus annotated screenshot saved under `screenshots/`; `click` — by UIA element name with x,y fallback; `type_into` — Unicode/Cyrillic-safe text input; `hotkey`, `scroll`, `drag`; `list_windows`, `focus_window`, `active_window`; `scratchpad_write`, `scratchpad_read`, `scratchpad_append` for file-based session memory across context compaction. Nothing else shows the screen: call `perceive` last in the response that needs the result.
 
-- **UIA via PowerShell** — zero Python dependencies for accessibility; works on any Windows version.
-- **Set-of-Marks** — numbered element overlays eliminate coordinate hallucination for complex UIs.
-- **Scratchpad** — file-based working memory survives context compaction in long sessions.
-- **Destructive command guard** — `run_command` auto-blocks known destructive patterns and requires user confirmation.
-- **Positive system prompt** — all instructions state what TO DO, not what to avoid, reducing LLM confusion.
+## Limits
+
+Windows only, interactive desktop session (not headless). Requires `PyAutoGUI`, `Pillow`, `pywin32`; UIA is read through PowerShell's .NET `UIAutomationClient`. Operates the real desktop: use the action policy and avoid unattended destructive actions. `pyautogui.FAILSAFE` is disabled in the tools, so stopping must come from the agent loop or UI. One agent only.

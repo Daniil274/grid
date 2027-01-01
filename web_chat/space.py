@@ -674,7 +674,7 @@ class UserSpace:
         (``python -m core.crypto.cli migrate ... --apply``). Явное окно
         GRID_ENCRYPTION_LEGACY_READ=1 снимает запрет на legacy-строки.
         Остальные plaintext-by-design пути перечислены в
-        ``web_chat.encryption.PLAINTEXT_BY_DESIGN`` и docs/chat-encryption.md.
+        ``web_chat.encryption.PLAINTEXT_BY_DESIGN`` и docs/ru/maintenance.md#шифрование-и-ключи.
         """
         if self.encryption is None:
             return

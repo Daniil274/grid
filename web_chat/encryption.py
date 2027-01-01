@@ -52,7 +52,7 @@ class EncryptionUnavailable(RuntimeError):
 
 #: Полный перечень runtime-путей, которые остаются plaintext-by-design и в
 #: protected-режиме. Любой путь вне этого списка обязан быть зашифрован;
-#: неподдерживаемое не выдаётся за защищённое (см. docs/chat-encryption.md).
+#: неподдерживаемое не выдаётся за защищённое (см. docs/ru/maintenance.md#шифрование-и-ключи).
 PLAINTEXT_BY_DESIGN = (
     ("timeline", "глобальный ExecutionTracer не привязан к владельцу; в required-режиме "
                  f"не подключается без {ALLOW_TIMELINE_ENV}=1"),

@@ -25,7 +25,7 @@ WORKDIR /app
 COPY . /app
 # /data is where the accounts server keeps its state (CMD below); it belongs to
 # the unprivileged user the server runs as. A mounted volume or host directory
-# over it must be writable by that uid 1000 (README, "Запуск в контейнере").
+# over it must be writable by that uid 1000 (docs/en/deployment.md#docker).
 RUN --mount=type=cache,target=/root/.cache/pip python -m pip install . \
     && mkdir -p /config /data /workspace \
     && chown -R grid:grid /config /data /workspace
@@ -45,8 +45,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # of their own, which needs a Docker backend: without one the server refuses to
 # start (fail closed) instead of running commands on this machine. The image
 # never mounts a Docker socket by itself - reaching a daemon is a deployment
-# decision with its own risks (docs/security.md).
+# decision with its own risks (docs/en/deployment.md#network-and-isolation).
 #
 # For one local user with no sign-in, pass --unsafe-single-user explicitly and
-# publish the port on loopback only; see README, "Запуск в контейнере".
+# publish the port on loopback only; see docs/en/deployment.md#docker.
 CMD ["grid-web-chat", "--accounts", "--data-dir", "/data", "--routing", "/app/routing.yaml", "--host", "0.0.0.0", "--port", "8000"]

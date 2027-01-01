@@ -21,10 +21,12 @@ STATE=${STATE:-/run/bbr-ingress}
 NFT=${NFT:-bbr-ingress}
 # The only upstream: the live nginx of THIS host (authorization stays there).
 UPSTREAM=${UPSTREAM:-https://10.99.0.1:443}
-SERVER_NAME=${SERVER_NAME:-geocrs.ru}
-CORS_ORIGINS=${CORS_ORIGINS:-https://geocrs.ru}
-TLS_CERT=${TLS_CERT:-/etc/letsencrypt/live/geocrs.ru/fullchain.pem}
-TLS_KEY=${TLS_KEY:-/etc/letsencrypt/live/geocrs.ru/privkey.pem}
+# Имя, origin и TLS-пути конкретной инсталляции по умолчанию не заданы:
+# скрипт не привязан к какому-либо домену и требует их явно.
+SERVER_NAME=${SERVER_NAME:-}
+CORS_ORIGINS=${CORS_ORIGINS:-}
+TLS_CERT=${TLS_CERT:-}
+TLS_KEY=${TLS_KEY:-}
 SSL_TRUST=${SSL_TRUST:-/etc/ssl/certs/ca-certificates.crt}
 SSL_VERIFY=${SSL_VERIFY:-on}
 SSL_VERIFY_DEPTH=${SSL_VERIFY_DEPTH:-5}
@@ -36,6 +38,15 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 die() { echo "setup: $*" >&2; exit 1; }
 
+# Ранний и безопасный отказ: проверяем обязательную конфигурацию до любых
+# привилегированных действий и побочных эффектов.
+missing=()
+# Имя и origin не должны быть пустыми или состоять из одних пробелов.
+[ -n "${SERVER_NAME//[[:space:]]/}" ] || missing+=("SERVER_NAME")
+[ -n "${CORS_ORIGINS//[[:space:]]/}" ] || missing+=("CORS_ORIGINS")
+[ -n "$TLS_CERT" ] || missing+=("TLS_CERT")
+[ -n "$TLS_KEY" ] || missing+=("TLS_KEY")
+[ "${#missing[@]}" -eq 0 ] || die "required and nonempty: ${missing[*]} (pass the installation settings via the environment)"
 [ "$(id -u)" = 0 ] || die "run as root"
 grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control || die "bbr not available in kernel"
 [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ] || die "ip_forward=0; enabling it would be a global change - refusing"
@@ -57,9 +68,12 @@ esac
 [ "$SSL_VERIFY" = on ] && { [ -r "$SSL_TRUST" ] || die "SSL_TRUST $SSL_TRUST not readable"; }
 
 # exact origins only (never a scheme-less or wildcard entry)
+cors_count=0
 for origin in $CORS_ORIGINS; do
   echo "$origin" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$' || die "bad CORS origin: $origin"
+  cors_count=$((cors_count + 1))
 done
+[ "$cors_count" -gt 0 ] || die "CORS_ORIGINS has no valid origin"
 
 if [ "$LIVE_CHECK" = 1 ]; then
   ss -ltn | awk '{print $4}' | grep -q ':443$' || die "live nginx is not listening on :443"

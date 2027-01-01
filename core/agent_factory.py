@@ -495,7 +495,7 @@ class AgentFactory(
                         logging.getLogger("grid.tracing").error(
                             "Plaintext timeline is disabled in protected+required mode; "
                             "set GRID_ENCRYPTION_ALLOW_PLAINTEXT_TIMELINE=1 to accept "
-                            "plaintext timeline (see docs/chat-encryption.md)"
+                            "plaintext timeline (see docs/en/maintenance.md#encryption-and-keys)"
                         )
                     else:
                         timeline_exporter = get_tracer()

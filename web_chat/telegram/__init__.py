@@ -25,7 +25,7 @@ Modules:
 - ``reminders`` - a tick loop, one-off and repeating reminders;
 - ``http``      - ``/api/telegram/*`` and ``/api/admin/telegram``, and the ``/telegram`` page.
 
-``docs/telegram.md`` is the step-by-step way to turn it on.
+``docs/en/integrations.md#telegram`` is the step-by-step way to turn it on.
 """
 
 from __future__ import annotations

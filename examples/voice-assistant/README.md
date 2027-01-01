@@ -1,98 +1,41 @@
-# Local voice for Grid
+# Voice assistant
 
-The existing web chat now has continuous microphone capture and spoken answers. Audio recognition and synthesis run on this computer.
-The example uses **Mercury 2.5 and Jev through OpenRouter** for conversation and
-semantic turn control and agent selection: recognized text is sent to that provider while the conversation is enabled.
+En: [Systems → Voice assistant](../../docs/en/systems.md#voice-assistant) · Ru: [Системы → Voice assistant](../../docs/ru/systems.md#voice-assistant) · 中文: [系统 → Voice assistant](../../docs/zh-CN/systems.md#voice-assistant)
 
-## Start
+## Contents
 
-From the repository root on Windows:
+- [What it is](#what-it-is)
+- [Run](#run)
+- [Layout](#layout)
+- [Conversation flow](#conversation-flow)
+- [Speech settings](#speech-settings)
+- [Limits](#limits)
 
-```powershell
-.venv\Scripts\python.exe -m web_chat --config examples/voice-assistant/config.yaml.example --path . --port 8000
+## What it is
+
+Voice front end for the web chat: continuous microphone capture, local faster-whisper STT, OpenRouter TTS, model-based turn control (`voice.decision_model: jev`) and optional routing (`voice.auto_route`) between `assistant` (read/search only, `../coder/tools`) and `engineer` (edit/run). Recognized text and decision requests go to OpenRouter while a conversation is open.
+
+## Run
+
+```bash
+# Windows: .venv\Scripts\python.exe -m web_chat --config examples/voice-assistant/config.yaml.example --path . --port 8000
+python -m web_chat --config examples/voice-assistant/config.yaml.example --path . --port 8000
 ```
 
-Open <http://127.0.0.1:8000>. The launcher loads credentials from the repository's
-`.env`; set `OPENROUTER_API_KEY` there or in the environment. Existing agent configs
-also work: pass their path with `--config` and add a `voice:` section if needed.
+Open <http://127.0.0.1:8000>, click **Начать разговор** once to grant the microphone, then speak. Set `OPENROUTER_API_KEY` in the repository `.env` or environment. Install speech extras with `python -m pip install -e ".[voice]"`; for CUDA use a CUDA-enabled PyTorch and the CUDA/cuDNN runtime required by your faster-whisper/CTranslate2 version.
 
-For a new environment, install the project dependencies and the speech packages:
+## Layout
 
-```powershell
-python -m pip install -e ".[voice]"
-```
+`config.yaml.example` — models (`mercury`, `jev`), agents, `voice:` section, project tools from `../coder/tools`; `eval/` — Russian synthetic speech corpus, generator and WER/CER evaluator (see `eval/README.md`).
 
-For CUDA, use a CUDA-enabled PyTorch installation and the CUDA/cuDNN runtime
-required by your installed faster-whisper/CTranslate2 version. Models are lazy
-loaded. The first Whisper call may download its selected model if not cached;
-later calls use the local cache. Status checks never load or download a model.
+## Conversation flow
 
-## Conversation control
+An acoustic detector segments speech; 750 ms silence is an ASR boundary, not a reply trigger. Whisper transcribes, then `/api/voice/decide` asks `jev` to choose `wait` (keep listening), `respond` (submit a turn; queue if busy), `interrupt` (cancel active work, optionally send a replacement) or `ignore` (background speech/acknowledgement; paused playback resumes). New speech pauses playback locally; stale decisions are discarded; a decision error keeps the text and shows an error. Spoken requests preserve a typed draft.
 
-Click **Начать разговор** once to grant microphone access. The microphone stays
-open until disabled or the conversation changes. There is no per-utterance stop
-or send button. Spoken requests preserve any typed draft.
+## Speech settings
 
-An acoustic detector collects speech and uses 750 ms silence as an ASR boundary,
-not as permission to respond. Whisper transcribes locally. Jev receives accumulated
-fragments and recent assistant text via `/api/voice/decide`, then chooses:
+STT defaults in the example: `large-v3-turbo`, CUDA `device_index: 0`, `int8_float16`, Russian, beam 5, with an `initial_prompt` of project terms. Use `device: cpu`, `compute_type: int8` for CPU-only. TTS `backend` supports `auto`, `silero` and `windows` (the example uses `openrouter` with `x-ai/grok-voice-tts-1.0`, voice `eve`, `pronunciations` overrides). Silero expects a trusted local PyTorch model (`speech-text/model.pt` by default); Windows voices are an offline fallback with process startup overhead. Models are lazy-loaded and status checks never download; restart after changing speech settings.
 
-- `wait`: retain the unfinished thought and listen for continuation;
-- `respond`: submit a complete turn (queue if the agent is busy);
-- `interrupt`: cancel active execution, discard queued requests, optionally submit
-  the replacement instruction that Jev identifies;
-- `ignore`: discard background speech or a non-actionable acknowledgement.
+## Limits
 
-New speech immediately pauses playback locally; semantic cancellation of an agent
-requires Jev's decision. Stale decisions are discarded if speech resumes. A decision
-error retains the text and shows an error instead of dispatching work automatically.
-The next spoken fragment retries evaluation with the retained text.
-
-Microphone access requires localhost or HTTPS. Acoustic detection currently uses
-adaptive energy thresholds with browser echo cancellation, not a neural VAD.
-ASR works on acoustic segments, not streaming partial tokens. TTS speaks chunks
-of completed answers. If Jev classifies the speech as an acknowledgement/background (`ignore`), paused
-audio resumes. Incomplete thoughts keep it paused; a new request replaces it. Noise and speaker echo require testing
-with the actual microphone. Full background-agent steering remains separate from
-this turn controller: additional requests wait, explicit corrections cancel.
-
-## Models and resources
-
-The example starts with Whisper `small`, CUDA `int8_float16`, Russian, beam size 1.
-Set `voice.stt.device: cpu` and `compute_type: int8` for a CPU-only installation.
-For multiple GPUs, select `voice.stt.device_index`. Silero defaults to CPU so it
-does not compete with recognition for GPU memory.
-
-Silero uses a trusted local PyTorch package at `speech-text/model.pt`. Download a
-Russian voice from the [official model catalog](https://github.com/snakers4/silero-models/blob/master/models.yml).
-An explicitly configured relative `voice.tts.model_path` resolves against the
-configuration file's directory. The default resolves against the repository root.
-Do not substitute an untrusted PyTorch package.
-
-`voice.tts.backend` supports `auto`, `silero`, and `windows` (the example selects
-`auto`; other configs keep the Silero default). In auto mode, a local
-Silero model is preferred; on Windows without that file, an installed Russian
-Windows voice is used offline. Windows speech adds process startup overhead and
-is a fallback, not a neural streaming synthesizer. Install a Russian voice in
-Windows speech settings if necessary. On other systems, install the Silero model.
-The interface reports missing speech dependencies without disabling text chat.
-
-`voice.auto_route: true` lets Jev choose between the default conversational
-assistant and the engineer within this configuration. Choosing a specialist
-explicitly bypasses routing. The route is remembered per conversation; routing
-has a two-second deadline and falls back to the requested assistant.
-Set it to `false` to remove the routing round trip.
-
-Restart the server after changing speech settings or installing a model. The web
-settings editor preserves the `voice:` section.
-
-## Verification
-
-```powershell
-.venv\Scripts\python.exe -m pytest tests/test_web_voice.py tests/test_web_chat_session.py tests/test_web_space.py tests/test_web_ui_routes.py tests/test_windows_speech.py tests/test_voice_turns.py -q
-node --test tests/voice_client.test.cjs tests/voice_conversation.test.cjs
-```
-
-The automated tests mock inference and providers. They check malformed/truncated
-WAV input, bounds, cancellation, stale UI results and the actual audio encoding
-helpers. They do not measure microphone quality or guarantee a particular latency.
+Microphone access requires localhost or HTTPS; detector is adaptive energy thresholds with browser echo cancellation, not a neural VAD; ASR works on segments, not streaming tokens. Automated tests mock inference and do not measure microphone quality or latency. Voice routes target single-user servers (not `--accounts`) and `voice.enabled` is off in `routing.yaml`. `eval/` requires `ffmpeg`/`ffprobe` and, for generation, `OPENROUTER_API_KEY`.

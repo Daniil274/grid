@@ -8,6 +8,8 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/root/grid/deploy/bbr-ingress
+# setup.sh требует SERVER_NAME, CORS_ORIGINS, TLS_CERT и TLS_KEY конкретной
+# инсталляции; передавайте их снаружи (drop-in с Environment=/EnvironmentFile=).
 ExecStartPre=/root/grid/deploy/bbr-ingress/setup.sh
 ExecStart=/root/grid/deploy/bbr-ingress/start.sh
 ExecStop=/root/grid/deploy/bbr-ingress/teardown.sh

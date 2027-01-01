@@ -23,8 +23,8 @@
       "kind": "additive-foundation",
       "summary": "Immutable per-conversation revision manifests: first-turn pinning, fail-closed compatibility gate before execution, machine-readable release manifest and validator.",
       "documentation": [
-        "docs/revisions.md",
-        "docs/release-process.md",
+        "docs/en/maintenance.md#upgrade-and-rollback",
+        "docs/en/development.md#cicd-and-releases",
         "CHANGELOG.md"
       ],
       "changes": [

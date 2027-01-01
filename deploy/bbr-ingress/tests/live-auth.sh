@@ -2,7 +2,7 @@
 # The read-only BBR origin in front of the REAL live nginx.
 #
 # The upstream here is the live nginx on this host (:443) with its real
-# geocrs.ru certificate: this test proves that the authorization of the live
+# certificate for SERVER_NAME: this test proves that the authorization of the live
 # app is what decides every download, that the origin has no way around it,
 # and that the live side does not change.
 #
@@ -16,12 +16,23 @@ PORT=${PORT:-18545}
 NS=${NS:-grid-bbr-live-test}; HOST_VETH=${HOST_VETH:-gbl-host}; NS_VETH=${NS_VETH:-gbl-ns}
 STATE=${STATE:-/run/bbr-ingress-live-test}; WORK=${WORK:-/tmp/bbr-ingress-live-test}
 NODE_IP=${NODE_IP:-10.99.0.1}; NS_IP=${NS_IP:-10.99.0.2}
-SERVER_NAME=${SERVER_NAME:-geocrs.ru}
-ORIGIN=${ORIGIN:-https://geocrs.ru}
-TLS_CERT=${TLS_CERT:-/etc/letsencrypt/live/geocrs.ru/fullchain.pem}
-TLS_KEY=${TLS_KEY:-/etc/letsencrypt/live/geocrs.ru/privkey.pem}
+SERVER_NAME=${SERVER_NAME:-}
+ORIGIN=${ORIGIN:-}
+TLS_CERT=${TLS_CERT:-}
+TLS_KEY=${TLS_KEY:-}
 ACCESS_LOG=${ACCESS_LOG:-/var/log/nginx/access.log}
 NFT=bbr-ingress-live-test
+# Ранний отказ до trap/cleanup и любых действий: параметры живой инсталляции
+# задаются снаружи и не имеют встроенного домена.
+missing=()
+[ -n "$SERVER_NAME" ] || missing+=("SERVER_NAME")
+[ -n "$ORIGIN" ] || missing+=("ORIGIN")
+[ -n "$TLS_CERT" ] || missing+=("TLS_CERT")
+[ -n "$TLS_KEY" ] || missing+=("TLS_KEY")
+if [ "${#missing[@]}" -ne 0 ]; then
+  echo "live-auth: required and nonempty: ${missing[*]} (pass the installation settings via the environment)" >&2
+  exit 1
+fi
 fail=0
 ok(){ echo "PASS $*"; }
 bad(){ echo "FAIL $*"; fail=1; }
