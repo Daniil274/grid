@@ -178,6 +178,13 @@ def test_a_version_1_database_gains_the_usage_table(tmp_path):
         # v7 noted when the user saw the one-time early-version notice.
         db.execute("ALTER TABLE users DROP COLUMN early_notice_seen_at")
         db.execute("DROP TABLE credentials")
+        # v8: tester-тип, служебные назначения, сбросы пароля и учёт служб.
+        db.execute("ALTER TABLE users DROP COLUMN account_type")
+        db.execute("ALTER TABLE users DROP COLUMN service_grants")
+        db.execute("ALTER TABLE invites DROP COLUMN account_type")
+        db.execute("ALTER TABLE invites DROP COLUMN service_grants")
+        db.execute("DROP TABLE password_resets")
+        db.execute("DROP TABLE service_usage")
         db.execute("PRAGMA user_version = 1")
 
     store = AccountStore(path)
