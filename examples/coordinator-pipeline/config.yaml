@@ -37,7 +37,7 @@ settings:
 
   project_tools:
     enabled: true
-    tools_directory: "../../examples/coder/tools"
+    tools_directory: "../../tools/runtime"
 
 # Persistent agent memory (core/memory): the workspace's SQLite store, the same one
 # the web chat's Memory panel shows. Every finished turn is distilled into it

@@ -13,13 +13,11 @@ from pathlib import Path
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from tools import (
-    bash_tool,
-    file_read, file_write, file_edit, file_append,
-    glob_tool, grep_tool,
-    notebook_create, notebook_read, notebook_edit,
-    todo_write, todo_list, todo_clear
-)
+from tools.runtime.bash_tool import bash_tool
+from tools.runtime.file_tools import file_read, file_write, file_edit, file_append
+from tools.runtime.search_tools import glob_tool, grep_tool
+from tools.runtime.notebook_tool import notebook_create, notebook_read, notebook_edit
+from tools.runtime.todo_tool import todo_write, todo_list, todo_clear
 
 
 def test_bash():

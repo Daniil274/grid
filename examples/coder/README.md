@@ -28,8 +28,8 @@ Copy `.env.example` to `.env` and set `OPENCODE_API_KEY` (and `OPENROUTER_API_KE
 
 ## Layout
 
-`config.yaml` — models, tools, agents, policy hooks; `tools/` — project tools (bash, files, search, web, notebooks, todos, workspace overview); `skills/` — protocols (`beads`, `codegraph`, `memory`, web research); `mcp_server.py` — an example MCP server; `action-policy.yaml` — system policy add-on.
+`config.yaml` — models, tools, agents, policy hooks; runtime tools live in the repository's `tools/runtime` and `core/integrations` (web search and fetch), while `tools/` here keeps compatibility shims for old imports; `skills/` — protocols (`beads`, `codegraph`, `memory`, web research); `mcp_server.py` — an example MCP server; `action-policy.yaml` — system policy add-on.
 
 ## Limits
 
-Python tools in `tools/` are imported into the server process: only trusted, reviewed code belongs there. Tool use still passes the action policy via declared `TOOL_EFFECTS`. CodeGraph parses Python exactly and other languages approximately. `rg` is used when present, with a Python fallback. Requires provider keys for the selected models.
+Python runtime tools are imported into the server process: only trusted, reviewed code belongs there. Tool use still passes the action policy via declared `TOOL_EFFECTS`. CodeGraph parses Python exactly and other languages approximately. `rg` is used when present, with a Python fallback. Requires provider keys for the selected models.

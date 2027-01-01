@@ -46,7 +46,7 @@ settings:
 
   project_tools:
     enabled: true
-    tools_directory: "./tools"
+    tools_directory: "../../tools/runtime"
 
   tools_common_rules: |
     - Используй специализированные инструменты вместо bash, когда они подходят задаче.

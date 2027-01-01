@@ -8,7 +8,7 @@ settings:
   mcp_enabled: false
   project_tools:
     enabled: true
-    tools_directory: ../coder/tools
+    tools_directory: ../../tools/runtime
 isolation:
   enabled: false
 

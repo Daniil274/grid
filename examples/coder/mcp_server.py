@@ -32,12 +32,12 @@ mcp = FastMCP("coder")
 # ── tool module registry ─────────────────────────────────────────────────────
 # Loaded by file path to avoid shadowing conflicts with the grid `tools` package.
 _TOOL_MODULE_FILES = [
-    _HERE / "tools" / "bash_tool.py",
-    _HERE / "tools" / "file_tools.py",
-    _HERE / "tools" / "search_tools.py",
-    _HERE / "tools" / "web_tools.py",
-    _HERE / "tools" / "notebook_tool.py",
-    _HERE / "tools" / "todo_tool.py",
+    _GRID_ROOT / "tools" / "runtime" / "bash_tool.py",
+    _GRID_ROOT / "tools" / "runtime" / "file_tools.py",
+    _GRID_ROOT / "tools" / "runtime" / "search_tools.py",
+    _GRID_ROOT / "core" / "integrations" / "web_tools.py",
+    _GRID_ROOT / "tools" / "runtime" / "notebook_tool.py",
+    _GRID_ROOT / "tools" / "runtime" / "todo_tool.py",
 ]
 
 # Set to None to expose all tools, or a frozenset of tool names to whitelist.
