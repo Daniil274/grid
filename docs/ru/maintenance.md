@@ -90,7 +90,7 @@ python -m core.crypto.backup_cli seal --in archive.tar --out backup.cms --recipi
 python -m core.crypto.backup_cli open --in backup.cms --out archive.tar --key /offline/recovery.key --openssl-bin /path/to/openssl
 ```
 
-- **Откат на версию без каталога чатов**: остановить сервер, `python -m core.conversation_store export <data>/conversations <data>/conversations.json` (с тем же `GRID_SECRETS_KEY`; существующий файл не перезаписывается), убрать каталог `<data>/conversations` в сторону, запустить прежнюю версию.
+- **Откат на версию без каталога чатов**: остановить сервер, `python -m core.conversation.conversation_store export <data>/conversations <data>/conversations.json` (с тем же `GRID_SECRETS_KEY`; существующий файл не перезаписывается), убрать каталог `<data>/conversations` в сторону, запустить прежнюю версию.
 
 ## Обновление и откат
 
@@ -103,7 +103,7 @@ python -m core.crypto.backup_cli open --in backup.cms --out archive.tar --key /o
 3. **Проверка выпуска** (подробнее в [development.md](development.md#тесты-и-проверки)):
 
 ```bash
-python tools/release_check.py --json
+python scripts/release_check.py --json
 python -m pytest -q tests/test_revision_compatibility.py tests/test_context_migration.py
 ```
 

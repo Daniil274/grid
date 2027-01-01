@@ -108,7 +108,7 @@ class MemoryUpkeep:
                 )
             provider = self.config.get_provider(settings.provider)
             if source is not None:
-                from core.model_access import ModelAccess
+                from core.models.model_access import ModelAccess
 
                 access = ModelAccess(
                     source,

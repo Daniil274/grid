@@ -39,14 +39,14 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from web_chat.chunked_uploads import (
+from web_chat.files.chunked_uploads import (
     UploadSessionStore,
     create_chunked_uploads_router,
     target_for_root,
 )
-from web_chat.explorer_api import Conflict, ExplorerError, list_folder, make_folder, split
-from web_chat.media_probe import probe_mp4_fd
-from web_chat.media_response import CACHE_REVALIDATE, file_response, sniff_media_type
+from web_chat.files.explorer_api import Conflict, ExplorerError, list_folder, make_folder, split
+from web_chat.media.media_probe import probe_mp4_fd
+from web_chat.media.media_response import CACHE_REVALIDATE, file_response, sniff_media_type
 from web_chat.project_shares import (
     CONTRIBUTOR,
     DEFAULT_MAX_FILE_MB,
@@ -65,7 +65,7 @@ from web_chat.public_project import (
     missing_page,
     project_page,
 )
-from web_chat.uploads import UploadError, image_media_type, open_in_workspace
+from web_chat.files.uploads import UploadError, image_media_type, open_in_workspace
 
 #: The guest's bearer token, kept in a cookie this page's script never reads
 #: (``HttpOnly``): a cross-site script of a guest's browser must not lift it.

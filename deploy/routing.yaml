@@ -26,7 +26,7 @@ settings:
 
       
 
-# Context compaction for every routed system (core/context_budget.py): the base
+# Context compaction for every routed system (core/conversation/context_budget.py): the base
 # each system's own `compact` section refines field by field. A system names
 # its compactable tools there; one without a section runs on this base. With a
 # 40k window and 8k answers, requests stay under 26k (40k - 4k summary reserve -

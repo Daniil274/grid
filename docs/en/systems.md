@@ -43,7 +43,7 @@ agents:
 
 Key fields, all from `schemas/schemas.py`:
 
-- `model` or `type` is required; `model` may be a list, tried in order (`core/fallback_model.py`).
+- `model` or `type` is required; `model` may be a list, tried in order (`core/models/fallback_model.py`).
 - `tools` names tools from the shared registry (see [tools.md](tools.md)), project tools, MCP servers, or `type: agent` tools.
 - `system_skills` loads `<config dir>/skills/<name>.md` (or `.txt`) and prepends it to the instructions as `## System Skill: <name>` (`core/config/config.py:skill_path`, `core/agent_factory.py`).
 - `auto_run_tools` runs operator-owned calls before the model is asked; the output is injected into the instructions. Items run in order unless `parallel: true`; `depends_on` waits for earlier steps. A failed required step stops the agent from starting (`core/factory/auto_run.py`).
@@ -210,10 +210,10 @@ python -m pytest tests/test_action_policy.py -q
 # Web UI tests (Node 22)
 node --test tests/*.test.mjs tests/*.test.cjs tests/js/*.test.mjs
 # Portable path: tracker, tool seams, codeindex with nothing installed
-python tools/portability_check.py
+python scripts/portability_check.py
 python -m pytest -o addopts="" -ra --strict-markers --timeout=300 tests/test_tracker_native.py tests/test_tool_backends.py tests/test_backend_report.py tests/test_portability.py tests/test_codeindex.py tests/test_nodeupdate.py tests/test_beads_args.py tests/test_beads_plan.py tests/test_tool_check.py
 # Release manifest gate (offline)
-python tools/release_check.py --json
+python scripts/release_check.py --json
 ```
 
 - `pytest.ini` sets `pythonpath=.`, markers `asyncio`, `integration`, `slow`, `unit`, `security`, `api`, `performance`, `timeout`, `skip`, and `-x` locally.
@@ -307,7 +307,7 @@ grid-web-chat --unsafe-single-user --routing routing.yaml --path . --host 127.0.
 grid-web-chat --accounts --data-dir /data --host 127.0.0.1 --port 8000
 
 # system creation / evolution
-python tools/release_check.py --json
+python scripts/release_check.py --json
 grid-control init --repo /srv/grid-evolution.git --from /srv/grid
 grid serve-mcp --config config.yaml --tools-dir examples/coder/tools --provider opencode
 ```

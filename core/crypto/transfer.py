@@ -44,8 +44,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from core.conversation_catalog import ContextCatalog
-from core.conversation_store import StoreError, unpack_grc2
+from core.conversation.conversation_catalog import ContextCatalog
+from core.conversation.conversation_store import StoreError, unpack_grc2
 
 from .codec import EnvelopeCodec
 from .errors import CryptoError

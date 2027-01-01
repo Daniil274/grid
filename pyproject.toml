@@ -103,6 +103,7 @@ only-include = [
     "grid_control",
     "grid_node",
     "context_inspector",
+    "catalog",
     "core",
     "schemas",
     "timeline",
@@ -117,6 +118,11 @@ only-include = [
     "examples/system-builder",
     "policies",
     "routing.yaml",
+]
+# Совместимые обёртки нужны только в checkout: в wheel их заменяют scripts/.
+exclude = [
+    "tools/release_check.py",
+    "tools/portability_check.py",
 ]
 
 [tool.black]

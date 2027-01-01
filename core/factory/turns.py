@@ -30,8 +30,8 @@ from agents.run import CallModelData, ModelInputData
 from core.action_policy import ActionRunState
 from core.agent_input import AgentInput, context_content, parse_agent_input
 from core.compact import is_prompt_too_long_error
-from core.context import strip_service_context_footer
-from core.context_budget import OVERFLOW_RETRY_NOTE, context_budget_filter, request_tokens
+from core.conversation.context import strip_service_context_footer
+from core.conversation.context_budget import OVERFLOW_RETRY_NOTE, context_budget_filter, request_tokens
 from core.deadlines import Deadline
 from core.factory.failures import (
     is_retriable,
@@ -48,8 +48,8 @@ from core.factory.run_context import (
     runner_max_turns,
     with_images,
 )
-from core.generated_images import ImageCollector, collecting, generated_so_far
-from core.image_window import limit_images
+from core.models.generated_images import ImageCollector, collecting, generated_so_far
+from core.models.image_window import limit_images
 from core.interruption import (
     CONTINUATION_TYPE,
     CONTINUE_TEXT,
@@ -60,7 +60,7 @@ from core.interruption import (
     cancel_reason,
     completed_names,
 )
-from core.instruction_snapshot import (
+from core.conversation.instruction_snapshot import (
     ProjectInstructionsSnapshot,
     coerce_snapshot,
     record_instruction_delivery,
@@ -165,7 +165,7 @@ def settle_task_bindings(run_ctx: Any, outcome: str, detail: str = "") -> None:
     if run_ctx is None:
         return
     try:
-        from core import tracker_lifecycle
+        from core.tracker import lifecycle as tracker_lifecycle
 
         written = tracker_lifecycle.settle_run(run_ctx, outcome=outcome, detail=detail)
     except Exception:  # noqa: BLE001 - a run that is already ending must not fail harder
@@ -192,7 +192,7 @@ def start_lease_keeper(run_ctx: Any) -> Optional[Any]:
     if run_ctx is None or not getattr(run_ctx, "run_id", None):
         return None
     try:
-        from core import tracker_lifecycle
+        from core.tracker import lifecycle as tracker_lifecycle
 
         return tracker_lifecycle.LeaseKeeper(run_ctx).start()
     except Exception:  # noqa: BLE001 - a heartbeat is not the run

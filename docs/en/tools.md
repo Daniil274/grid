@@ -219,4 +219,4 @@ python -m pytest tests/test_tool_packages.py tests/test_system_builder.py tests/
 python -m pytest tests/test_action_policy.py -q
 ```
 
-Tests that need Docker (`test_tool_packages.py` sandbox integration) use the `grid-agent:latest` image when installed; otherwise they skip. Tool packages carry their own `test_*.py`, run by `builder_test_tools` in a network-disabled container. Health reports (`python tools/portability_check.py`, `tool_check`) show missing external programs through `TOOL_REQUIREMENTS`.
+Tests that need Docker (`test_tool_packages.py` sandbox integration) use the `grid-agent:latest` image when installed; otherwise they skip. Tool packages carry their own `test_*.py`, run by `builder_test_tools` in a network-disabled container. Health reports (`python scripts/portability_check.py`, `tool_check`) show missing external programs through `TOOL_REQUIREMENTS`.

@@ -32,7 +32,7 @@ import httpx
 
 from core.action_routing import Routing, effect_of, route_call
 from core.deadlines import waiting_for_person
-from core.decisions import DecisionsModel
+from core.conversation.decisions import DecisionsModel
 from core.chat_policy import ChatPolicyModel
 from core.policy_resilience import PolicyRunner
 from schemas.action_policy import ActionPolicyConfig, ActionValidatorConfig

@@ -43,7 +43,7 @@ agents:
 
 Ключевые поля (`schemas/schemas.py`):
 
-- Нужен `model` или `type`; `model` может быть списком, модели пробуются по порядку (`core/fallback_model.py`).
+- Нужен `model` или `type`; `model` может быть списком, модели пробуются по порядку (`core/models/fallback_model.py`).
 - `tools` — имена из общего реестра (см. [tools.md](tools.md)), проектных инструментов, MCP-серверов или инструментов `type: agent`.
 - `system_skills` загружает `<каталог конфига>/skills/<name>.md` (или `.txt`) и добавляет в инструкции как `## System Skill: <name>` (`core/config/config.py:skill_path`, `core/agent_factory.py`).
 - `auto_run_tools` запускает вызовы оператора до первого обращения к модели; результат вклеивается в инструкции. Шаги идут по порядку, если нет `parallel: true`; `depends_on` ждёт более ранние шаги. Провал обязательного шага не даёт агенту стартовать (`core/factory/auto_run.py`).
@@ -210,10 +210,10 @@ python -m pytest tests/test_action_policy.py -q
 # Веб-UI тесты (Node 22)
 node --test tests/*.test.mjs tests/*.test.cjs tests/js/*.test.mjs
 # Портативность: трекер, швы инструментов, codeindex без установленного
-python tools/portability_check.py
+python scripts/portability_check.py
 python -m pytest -o addopts="" -ra --strict-markers --timeout=300 tests/test_tracker_native.py tests/test_tool_backends.py tests/test_backend_report.py tests/test_portability.py tests/test_codeindex.py tests/test_nodeupdate.py tests/test_beads_args.py tests/test_beads_plan.py tests/test_tool_check.py
 # Проверка релизного манифеста (офлайн)
-python tools/release_check.py --json
+python scripts/release_check.py --json
 ```
 
 - `pytest.ini` задаёт `pythonpath=.`, маркеры `asyncio`, `integration`, `slow`, `unit`, `security`, `api`, `performance`, `timeout`, `skip` и локальный `-x`.
@@ -307,7 +307,7 @@ grid-web-chat --unsafe-single-user --routing routing.yaml --path . --host 127.0.
 grid-web-chat --accounts --data-dir /data --host 127.0.0.1 --port 8000
 
 # создание систем / эволюция
-python tools/release_check.py --json
+python scripts/release_check.py --json
 grid-control init --repo /srv/grid-evolution.git --from /srv/grid
 grid serve-mcp --config config.yaml --tools-dir examples/coder/tools --provider opencode
 ```

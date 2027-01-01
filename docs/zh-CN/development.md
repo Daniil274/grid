@@ -53,7 +53,7 @@ python -m context_inspector --help
 | `releases/manifest.json`、`core/__init__.py` | 机器可读发布 manifest 与 `__version__` |
 | `CHANGELOG.md`、`AGENTS.md`、`CODEX_WORKERS.md`、`CLAUDE.md` | 变更历史和智能体指令（文档修改时不要移除） |
 
-关键入口：`web_chat/__main__.py`（服务器参数和模式）、`web_chat/accounts/cli.py`（运维命令）、`core/factory/turns.py`（外部操作前的修订 gate）、`core/revisions.py`（合约与修订 manifest）、`core/conversation_store.py`（聊天存储）、`core/crypto/`（GRC2、迁移、PQ 备份）、`utils/process_limits.py`（cgroup）、`web_chat/download_origin.py` 与 `deploy/bbr-ingress/`（可选 BBR）。
+关键入口：`web_chat/__main__.py`（服务器参数和模式）、`web_chat/accounts/cli.py`（运维命令）、`core/factory/turns.py`（外部操作前的修订 gate）、`core/revisions.py`（合约与修订 manifest）、`core/conversation/conversation_store.py`（聊天存储）、`core/crypto/`（GRC2、迁移、PQ 备份）、`utils/process_limits.py`（cgroup）、`web_chat/files/download_origin.py` 与 `deploy/bbr-ingress/`（可选 BBR）。
 
 ## 测试与检查
 
@@ -63,8 +63,8 @@ python -m context_inspector --help
 pytest -q
 node --test tests/*.test.mjs tests/*.test.cjs tests/js/*.test.mjs
 ruff check . --select E9,F63,F7,F82 --output-format github
-python tools/portability_check.py
-python tools/release_check.py --json
+python scripts/portability_check.py
+python scripts/release_check.py --json
 ```
 
 与 CI 相同的完整运行（报告所有失败、严格 marker、超时）：
@@ -88,10 +88,10 @@ python evals/search/run_eval.py --validate-only
 检查边界：
 
 - CI 的 `ruff` 只检查会在运行时报错的类别（`E9,F63,F7,F82`），不检查风格；
-- CI 的 pytest 在 Python 3.11 和 3.12 上运行；`portable` 任务在 Ubuntu/macOS/Windows 上故意隐藏外部程序（无 bd、Docker、Node、Git），通过 `tools/portability_check.py` 和定向的 tracker/backend/portability 测试验证；
+- CI 的 pytest 在 Python 3.11 和 3.12 上运行；`portable` 任务在 Ubuntu/macOS/Windows 上故意隐藏外部程序（无 bd、Docker、Node、Git），通过 `scripts/portability_check.py` 和定向的 tracker/backend/portability 测试验证；
 - JS 测试使用 Node 22，包括 `tests/js/`；
 - CI 会构建镜像；对 `grid-agent` 检查以 `agent` 身份运行、`rg` 和 `git` 在 `/workspace` 中可用且无 capabilities；
-- `tools/release_check.py` 离线且无依赖，因此 CI 在安装包之前运行它；
+- `scripts/release_check.py` 离线且无依赖，因此 CI 在安装包之前运行它；
 - `early-refusal.sh` 和 `download-origin.sh` 无需 root/线上 nginx 即可安全运行；`live-auth.sh` 需要线上安装参数，且只发送匿名只读请求；真实 Docker/Playwright/浏览器检查不在 CI 中——不要把未运行的检查说成已通过；
 - 普通改动不进行 live 运行、生产重启、生产配置或密钥修改。
 
@@ -100,7 +100,7 @@ python evals/search/run_eval.py --validate-only
 `.github/workflows/ci.yml`（pull request、推送到 `feature/**`、`fix/**`、`refactor/**`、`workflow_dispatch`，并由 CD 调用）：
 
 - `lint` —— 仅 ruff 错误；
-- `release` —— 干净 checkout（`test ! -e .env`，`test ! -e config.yaml`），安装依赖前离线运行 `python tools/release_check.py --json`，然后运行定向修订测试；
+- `release` —— 干净 checkout（`test ! -e .env`，`test ! -e config.yaml`），安装依赖前离线运行 `python scripts/release_check.py --json`，然后运行定向修订测试；
 - `test` —— Python 3.11 和 3.12 上的 pytest；
 - `portable` —— Ubuntu/macOS/Windows 无外部工具检查；
 - `js` —— Node 22 UI 测试；
@@ -111,7 +111,7 @@ python evals/search/run_eval.py --validate-only
 发布步骤：
 
 1. 更新 `core/__init__.py` 和 `releases/manifest.json` 条目（版本、日期、变更、测试、修订合约）；让 `status`/`activation` 如实描述状态（0.2.0 为 `prepared`，尚未激活）。
-2. `python tools/release_check.py --json` —— `ok: true`、`failed: []`；检查 schema、无密钥、版本唯一、`current == core.__version__`、合约 digest、`permissions_authority=action_policy`、`legacy_conversations=read-only`、`repin=never`、无 replay/exactly-once 声明、列出的测试文件存在。
+2. `python scripts/release_check.py --json` —— `ok: true`、`failed: []`；检查 schema、无密钥、版本唯一、`current == core.__version__`、合约 digest、`permissions_authority=action_policy`、`legacy_conversations=read-only`、`repin=never`、无 replay/exactly-once 声明、列出的测试文件存在。
 3. 运行完整检查，并使用不含生产 `.env` 的干净 checkout。
 4. `git tag v1.2.3 && git push <remote> v1.2.3` —— CD 发布包、镜像和 release。只有所有者要求时才 push。
 5. 服务器上的激活按 [maintenance.md](maintenance.md) 手动进行：备份 → 审阅 → 重启 → 验证。没有自动激活。

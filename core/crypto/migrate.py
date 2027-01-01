@@ -24,8 +24,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, List, Mapping, Optional, Sequence
 
-from core.conversation_catalog import ContextCatalog, catalog_path
-from core.conversation_store import (
+from core.conversation.conversation_catalog import ContextCatalog, catalog_path
+from core.conversation.conversation_store import (
     ConversationCodec,
     ConversationStore,
     MANIFEST as CONVERSATION_MANIFEST,

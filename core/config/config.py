@@ -195,7 +195,7 @@ class Config:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Не удалось применить профили моделей: %s", exc)
             self._load_action_policy_file(raw_config)
-            from core.model_registry import resolve_document
+            from core.models.model_registry import resolve_document
 
             raw_config = resolve_document(raw_config, self.config_path)
 
@@ -406,7 +406,7 @@ class Config:
             return []
 
     def _watched_sources(self) -> tuple:
-        from core.model_registry import loaded_registry_files
+        from core.models.model_registry import loaded_registry_files
 
         return (self.config_path, *loaded_registry_files(), *self._profile_source_paths())
 

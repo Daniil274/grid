@@ -30,7 +30,7 @@ from core.run_stream import (
 )
 from web_chat.payload import normalize_payload
 from web_chat.plan_board import TRACKED_TOOLS, PlanBoard, claimed_task_ids
-from web_chat.ui_state import UiSink
+from web_chat.media.ui_state import UiSink
 from web_chat.tool_summaries import tool_subtitle, tool_title
 from web_chat.trace import (
     Step,

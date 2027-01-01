@@ -31,7 +31,7 @@ from core.deadlines import Deadline, waiting_for_delegate
 from core.devices.hub import holding
 from core.factory.run_context import GridRunContext, get_runner, runner_max_turns
 from core.factory.turns import new_run_id, settle_task_bindings, start_lease_keeper
-from core.instruction_snapshot import (
+from core.conversation.instruction_snapshot import (
     append_section,
     record_instruction_delivery,
     refreshed_snapshot_of_context,

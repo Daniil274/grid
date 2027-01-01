@@ -1,5 +1,9 @@
 """
-Tools and utilities for Grid agents.
+Runtime-инструменты агентов Grid (поставляются в wheel).
+
+Служебные проверки и релизные скрипты сопровождения лежат в ``scripts/`` и в
+wheel не входят. Две тонкие обёртки ``tools/release_check.py`` и
+``tools/portability_check.py`` оставлены только ради прежних точек входа.
 
 Public API: get_tools_by_names, get_all_tools, AVAILABLE_TOOLS.
 Individual tool functions are loaded lazily — only when requested by name.

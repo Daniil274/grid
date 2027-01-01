@@ -43,7 +43,7 @@ agents:
 
 关键字段（`schemas/schemas.py`）：
 
-- 必须有 `model` 或 `type`；`model` 可以是列表，按顺序尝试（`core/fallback_model.py`）。
+- 必须有 `model` 或 `type`；`model` 可以是列表，按顺序尝试（`core/models/fallback_model.py`）。
 - `tools` 引用共享注册表中的工具（见 [tools.md](tools.md)）、项目工具、MCP 服务器或 `type: agent` 工具。
 - `system_skills` 加载 `<配置目录>/skills/<name>.md`（或 `.txt`），并以 `## System Skill: <name>` 注入指令（`core/config/config.py:skill_path`、`core/agent_factory.py`）。
 - `auto_run_tools` 在模型收到问题前运行由操作者拥有的调用，结果注入指令。步骤按顺序执行，除非 `parallel: true`；`depends_on` 等待更早的步骤。必需步骤失败时智能体不会启动（`core/factory/auto_run.py`）。
@@ -210,10 +210,10 @@ python -m pytest tests/test_action_policy.py -q
 # Web UI 测试（Node 22）
 node --test tests/*.test.mjs tests/*.test.cjs tests/js/*.test.mjs
 # 可移植性：跟踪器、工具接口、codeindex 在无安装环境下
-python tools/portability_check.py
+python scripts/portability_check.py
 python -m pytest -o addopts="" -ra --strict-markers --timeout=300 tests/test_tracker_native.py tests/test_tool_backends.py tests/test_backend_report.py tests/test_portability.py tests/test_codeindex.py tests/test_nodeupdate.py tests/test_beads_args.py tests/test_beads_plan.py tests/test_tool_check.py
 # 发布清单闸门（离线）
-python tools/release_check.py --json
+python scripts/release_check.py --json
 ```
 
 - `pytest.ini` 设置 `pythonpath=.`、标记 `asyncio`、`integration`、`slow`、`unit`、`security`、`api`、`performance`、`timeout`、`skip`，本地默认 `-x`。
@@ -307,7 +307,7 @@ grid-web-chat --unsafe-single-user --routing routing.yaml --path . --host 127.0.
 grid-web-chat --accounts --data-dir /data --host 127.0.0.1 --port 8000
 
 # 系统创建 / 演进
-python tools/release_check.py --json
+python scripts/release_check.py --json
 grid-control init --repo /srv/grid-evolution.git --from /srv/grid
 grid serve-mcp --config config.yaml --tools-dir examples/coder/tools --provider opencode
 ```

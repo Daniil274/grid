@@ -90,7 +90,7 @@ python -m core.crypto.backup_cli seal --in archive.tar --out backup.cms --recipi
 python -m core.crypto.backup_cli open --in backup.cms --out archive.tar --key /offline/recovery.key --openssl-bin /path/to/openssl
 ```
 
-- **Rollback to a version without the chat directory store**: stop the server, run `python -m core.conversation_store export <data>/conversations <data>/conversations.json` (with the same `GRID_SECRETS_KEY`; it never overwrites an existing file), move `<data>/conversations` aside, start the older version.
+- **Rollback to a version without the chat directory store**: stop the server, run `python -m core.conversation.conversation_store export <data>/conversations <data>/conversations.json` (with the same `GRID_SECRETS_KEY`; it never overwrites an existing file), move `<data>/conversations` aside, start the older version.
 
 ## Upgrade and rollback
 
@@ -103,7 +103,7 @@ Safe upgrade order:
 3. **Check the release** (details in [development.md](development.md#tests-and-checks)):
 
 ```bash
-python tools/release_check.py --json
+python scripts/release_check.py --json
 python -m pytest -q tests/test_revision_compatibility.py tests/test_context_migration.py
 ```
 

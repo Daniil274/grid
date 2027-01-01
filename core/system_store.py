@@ -275,7 +275,7 @@ def canonicalize_config(text: str, config_path: Optional[Path] = None) -> str:
     document = yaml.safe_load(text) or {}
     if not isinstance(document, dict):
         raise ValueError("A config is a YAML mapping.")
-    from core.model_registry import resolve_document
+    from core.models.model_registry import resolve_document
     from utils.exceptions import ConfigError
 
     try:
@@ -367,7 +367,7 @@ def _title(key: str) -> str:
 def _base_providers(base_config: Any) -> Dict[str, Any]:
     """The providers in force on the server, as the builder may show them (keys hidden)."""
     from core import user_config
-    from core.model_registry import resolve_document
+    from core.models.model_registry import resolve_document
     from utils.exceptions import ConfigError
 
     document = yaml.safe_load(user_config.current_text(base_config.config_path)) or {}
@@ -482,7 +482,7 @@ def privatize_document(
     store. Only *agents* are kept when given. Returns the document, moved to
     *target_dir*.
     """
-    from core.model_registry import resolve_document
+    from core.models.model_registry import resolve_document
     from utils.exceptions import ConfigError
 
     if not isinstance(document, dict):
@@ -804,7 +804,7 @@ class BuilderAccess:
         cached = getattr(self, "_catalog_documents", None)
         if cached is not None:
             return cached
-        from core.model_registry import resolve_document
+        from core.models.model_registry import resolve_document
         from utils.exceptions import ConfigError
 
         # Документ читается как «в силе» (оверлей оператора), а не сырой
@@ -863,7 +863,7 @@ class BuilderAccess:
         if anchor_path:
             try:
                 from core import user_config
-                from core.model_registry import load_registry_entries
+                from core.models.model_registry import load_registry_entries
 
                 raw = user_config.current_document(anchor_path)
                 refs = raw.get("models_file") if isinstance(raw, dict) else None
@@ -1175,7 +1175,7 @@ class BuilderAccess:
         return found
 
     def providers(self) -> Dict[str, Any]:
-        from core.model_registry import resolve_document
+        from core.models.model_registry import resolve_document
         from core import user_config
 
         # The config in force, not the checkout's default (core.user_config).
@@ -1199,7 +1199,7 @@ class BuilderAccess:
         names: set = set()
         try:
             from core import user_config
-            from core.model_registry import load_registry_entries
+            from core.models.model_registry import load_registry_entries
 
             anchor_path = self.base_config.config_path
             document = user_config.current_document(anchor_path) or {}
@@ -1258,7 +1258,7 @@ class BuilderAccess:
         independent of whatever happens to sit on the machine, and keeps the
         server's own catalog the one authority.
         """
-        from core.model_registry import _resolve_section
+        from core.models.model_registry import _resolve_section
         from utils.exceptions import ConfigError
 
         resolved = copy.deepcopy(dict(document))
@@ -1290,7 +1290,7 @@ class BuilderAccess:
         if not isinstance(document, dict):
             raise StoreError("A config is a YAML mapping.")
         if self.shared:
-            from core.model_registry import resolve_document
+            from core.models.model_registry import resolve_document
 
             try:
                 GridConfig(**resolve_document(document, self.store.config_path(key)))

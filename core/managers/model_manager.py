@@ -7,7 +7,7 @@ from typing import Optional, Tuple
 from openai import AsyncOpenAI
 
 from core.config.config import Config
-from core.model_access import ModelAccess
+from core.models.model_access import ModelAccess
 
 logger = logging.getLogger("grid.managers.model")
 

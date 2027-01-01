@@ -17,13 +17,13 @@ from agents.model_settings import Reasoning
 from openai import AsyncOpenAI
 
 from core import key_health
-from core.bounded_model import BoundedModel
+from core.models.bounded_model import BoundedModel
 from core.compact import get_auto_compact_threshold, max_context_tokens_ceiling
-from core.modalities import IMAGE, TEXT_ONLY
-from core.model_access import ModelAccess
-from core.model_catalog import catalog as model_catalog
-from core.responses_model import StreamedOutputResponsesModel
-from core.vision_model import VisionChatCompletionsModel
+from core.models.modalities import IMAGE, TEXT_ONLY
+from core.models.model_access import ModelAccess
+from core.models.model_catalog import catalog as model_catalog
+from core.models.responses_model import StreamedOutputResponsesModel
+from core.models.vision_model import VisionChatCompletionsModel
 
 logger = logging.getLogger("grid.agent_factory")
 
@@ -309,8 +309,8 @@ class ModelProvider:
         The CLI's own login is re-checked on every request, and its built-in
         tools, MCP servers and host settings are disabled from the command line.
         """
-        from core.bounded_model import BoundedModel
-        from core.claude_model import ClaudeCodeModel
+        from core.models.bounded_model import BoundedModel
+        from core.models.claude_model import ClaudeCodeModel
 
         runner = self.claude_runner(model_config, provider_config)
         model: Any = ClaudeCodeModel(runner, model_config.name)
@@ -324,7 +324,7 @@ class ModelProvider:
 
     def claude_runner(self, model_config: Any, provider_config: Any) -> Any:
         """The locked-down Claude Code runner for *model_config* (core.claude_cli)."""
-        from core.claude_cli import ClaudeCodeRunner
+        from core.models.claude_cli import ClaudeCodeRunner
 
         try:
             working_directory = self.config.get_working_directory()
@@ -355,7 +355,7 @@ class ModelProvider:
         model_config = self.config.get_model(model_key)
         provider_config = self.config.get_provider(model_config.provider)
         if getattr(provider_config, "auth", "api_key") == "claude":
-            from core.claude_model import ClaudeCodeChatClient
+            from core.models.claude_model import ClaudeCodeChatClient
 
             self.access.check_model(self.config, model_key)
             self.access.check_cli_login(self.config, model_config.provider)

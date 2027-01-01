@@ -23,7 +23,7 @@ from core.deadlines import Deadline, waiting_for_delegate
 from core.devices.execution import device_id_of
 from core.devices.hub import holding
 from core.factory.run_context import GridRunContext, get_runner, runner_max_turns
-from core.instruction_snapshot import (
+from core.conversation.instruction_snapshot import (
     append_section,
     intersect_current_audience,
     narrowed_snapshot_of_context,

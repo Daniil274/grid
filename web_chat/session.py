@@ -48,7 +48,7 @@ from core.pricing import format_usd
 from core.redaction import redacted
 from core.steering import SteerMessage
 from core.tool_check import summarize
-from web_chat.attachments import (
+from web_chat.files.attachments import (
     AttachmentError,
     agent_message,
     jpeg_urls,
@@ -57,19 +57,19 @@ from web_chat.attachments import (
     save_images,
     with_attachments,
 )
-from web_chat.audio_ingress import AudioAttachment, parse_audio_data_url, runtime_accepts_audio, transcribe_audio
+from web_chat.media.audio_ingress import AudioAttachment, parse_audio_data_url, runtime_accepts_audio, transcribe_audio
 from web_chat.accounts.service import SessionRevoked
 from web_chat.delivery import DELIVERIES, MessageQueue, decide_delivery
 from web_chat.errors import error_text
-from web_chat import model_preference as model_pref
-from web_chat.model_preference import ModelPreferences, ModelPreferenceError
+from web_chat.billing import model_preference as model_pref
+from web_chat.billing.model_preference import ModelPreferences, ModelPreferenceError
 from web_chat.observer import EVENTS_KEY, WebStreamObserver, stamp_top_author
 from web_chat.plan_board import PlanBoard
-from web_chat.spend import TurnSpend, tracking
+from web_chat.billing.spend import TurnSpend, tracking
 from web_chat.systems import Resolution
 from web_chat.trace import StepKind, StepStatus, TraceRecorder, is_tool_result, slim_step
-from web_chat import ui_state
-from web_chat.ui_document import UiDocumentError, action_of, validate_values
+from web_chat.media import ui_state
+from web_chat.media.ui_document import UiDocumentError, action_of, validate_values
 
 logger = logging.getLogger(__name__)
 
@@ -2842,7 +2842,7 @@ class ChatSession:
             raise AttachmentError(
                 "The image could not be kept: this chat has no workspace to save it in."
             )
-        from web_chat.uploads import UploadError
+        from web_chat.files.uploads import UploadError
 
         try:
             saved = await asyncio.to_thread(save_images, list(images), workspace, self.context_id)

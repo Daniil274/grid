@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tupl
 
 from agents import SQLiteSession
 
-from core.context_budget import item_tokens
+from core.conversation.context_budget import item_tokens
 from core.crypto import EnvelopeCodec, StoreType
 
 logger = logging.getLogger("grid.session_manager")

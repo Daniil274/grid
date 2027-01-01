@@ -30,7 +30,7 @@ settings:
 
       
 
-# Context compaction for every routed system (core/context_budget.py): the base
+# Context compaction for every routed system (core/conversation/context_budget.py): the base
 # each system's own `compact` section refines field by field. A system names
 # its compactable tools there; one without a section runs on this base. The
 # threshold leaves room for the model's answer (its max_tokens) on top of

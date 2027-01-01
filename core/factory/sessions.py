@@ -17,7 +17,7 @@ import logging
 from typing import Any, Dict, Optional, Tuple
 
 from core.compact import COMPACTED_TYPE, compact_conversation
-from core.context_budget import (
+from core.conversation.context_budget import (
     DIALOGUE_BUDGET_MIN,
     DIALOGUE_BUDGET_SHARE,
     TOOL_TAIL_TOKENS,

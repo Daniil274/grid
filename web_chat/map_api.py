@@ -59,7 +59,7 @@ from core.tracker import store as tracker_store
 from tools.beads_tools import run_tracker
 from web_chat.build_info import SHORT as BUILD_COMMIT_SHORT
 from web_chat.build_info import UNKNOWN, read_build_info
-from web_chat.explorer_api import list_folder
+from web_chat.files.explorer_api import list_folder
 from web_chat.plan_board import latest_plan
 from web_chat.session import (
     ACTIVITY_SUMMARY_LIMIT,
@@ -70,7 +70,7 @@ from web_chat.session import (
 from web_chat.space import SPACE_ID
 from web_chat.tasks_api import _counts, _issues, _task
 from web_chat.trace import normalize_steps
-from web_chat.views import conversation_title
+from web_chat.files.views import conversation_title
 
 logger = logging.getLogger(__name__)
 

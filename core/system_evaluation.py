@@ -168,7 +168,7 @@ def _extract_workspace(archive: bytes, workspace: Path) -> None:
 async def run_scenario(access, snapshot: Path, scenario, *, token_limit: int, call_limit: int) -> dict:
     from core.agent_factory import AgentFactory
     from core.config import Config
-    from core.context import ContextManager
+    from core.conversation.context import ContextManager
     from core.managers.project_tools_loader import get_project_loader, set_project_loader
     from core.tool_packages import _run, ensure_in_container, package_dir
 

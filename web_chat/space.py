@@ -101,15 +101,15 @@ from core.system_store import BuilderAccess, SystemStore
 from schemas import ProviderConfig
 from core.tracker import store as tracker_store
 from web_chat.deployment import Deployment, isolation_enabled
-from web_chat.entitlements import Entitlement, OwnCredentials, UserCredentials
-from web_chat.limits import TurnCounter, TurnLimits
+from web_chat.billing.entitlements import Entitlement, OwnCredentials, UserCredentials
+from web_chat.billing.limits import TurnCounter, TurnLimits
 from web_chat.personal_agents import PersonalAgentError, PersonalAgents, PersonalAgentStore
 from web_chat.projects import ProjectNotFound, ProjectStore, ProjectUnavailable
 from web_chat.search.service import SearchService
 from web_chat.search.store import SearchStore
 from web_chat import push
 from web_chat.push import PushSender
-from web_chat.spend import SpaceMeter
+from web_chat.billing.spend import SpaceMeter
 from web_chat.system_activity import SystemActivity
 from web_chat.systems import ExtraSystem, Resolution, SystemRegistry
 from web_chat.trace_store import DB_NAME as TRACE_STEPS_DB, TraceStepStore, migrate_conversation
@@ -151,7 +151,7 @@ EMPTY_CHAT_SECONDS = 24 * 3600
 # Taught to every agent in every system of a space: the chat renders a
 # markdown link to /api/workspace/files/<path> as a download of that
 # workspace file, so files an agent produces can be handed over in its
-# reply the way the user expects (see web_chat/uploads.py download_url).
+# reply the way the user expects (see web_chat/files/uploads.py download_url).
 FILE_LINKS_SECTION = PromptSection(
     key="workspace_file_links",
     scope="static",
@@ -2577,7 +2577,7 @@ class UserSpace:
         Read from that chat's catalog row: telling a phone about an answer must
         not parse every conversation of the space to name one.
         """
-        from web_chat.views import conversation_title
+        from web_chat.files.views import conversation_title
 
         row = self.context_manager().conversation_summary(context_id)
         return conversation_title(row) if row is not None else "New chat"
@@ -2666,13 +2666,13 @@ class UserSpace:
         Порченная запись бросает ``ModelPreferenceError``: ход отказывается,
         а не подменяет выбор тихим Auto.
         """
-        from web_chat.model_preference import stored_preferences
+        from web_chat.billing.model_preference import stored_preferences
 
         return stored_preferences(self.conversations.get_context_metadata(context_id))
 
     def set_model_preferences(self, context_id: str, preferences: Any) -> None:
         """Сохранить карту предпочтений чата (только этот чат, не конфиг)."""
-        from web_chat.model_preference import KEY
+        from web_chat.billing.model_preference import KEY
 
         self.conversations.update_context_metadata(context_id, {KEY: preferences.to_dict()})
 
@@ -3012,7 +3012,7 @@ class UserSpace:
         читает конфиг. Опции kind=model — каталог инструмента, kind=effort —
         усилия выбранной (или первой доступной) его модели.
         """
-        from web_chat.model_preference import EFFORTS, efforts_for
+        from web_chat.billing.model_preference import EFFORTS, efforts_for
 
         registry = self.registry_of(context_id) if context_id else self.registry
         system = system_key or registry.default_key()

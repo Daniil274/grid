@@ -219,4 +219,4 @@ python -m pytest tests/test_tool_packages.py tests/test_system_builder.py tests/
 python -m pytest tests/test_action_policy.py -q
 ```
 
-Тесты с Docker (`test_tool_packages.py`, интеграция песочницы) используют образ `grid-agent:latest`, если он установлен; иначе пропускаются. У пакетов инструментов есть свои `test_*.py`, их запускает `builder_test_tools` в контейнере без сети. Отчёты здоровья (`python tools/portability_check.py`, `tool_check`) показывают отсутствующие внешние программы через `TOOL_REQUIREMENTS`.
+Тесты с Docker (`test_tool_packages.py`, интеграция песочницы) используют образ `grid-agent:latest`, если он установлен; иначе пропускаются. У пакетов инструментов есть свои `test_*.py`, их запускает `builder_test_tools` в контейнере без сети. Отчёты здоровья (`python scripts/portability_check.py`, `tool_check`) показывают отсутствующие внешние программы через `TOOL_REQUIREMENTS`.

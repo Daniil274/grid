@@ -219,4 +219,4 @@ python -m pytest tests/test_tool_packages.py tests/test_system_builder.py tests/
 python -m pytest tests/test_action_policy.py -q
 ```
 
-需要 Docker 的测试（`test_tool_packages.py` 沙箱集成）在安装 `grid-agent:latest` 镜像时使用它，否则跳过。工具包自带 `test_*.py`，由 `builder_test_tools` 在断网容器中运行。健康报告（`python tools/portability_check.py`、`tool_check`）通过 `TOOL_REQUIREMENTS` 显示缺失的外部程序。
+需要 Docker 的测试（`test_tool_packages.py` 沙箱集成）在安装 `grid-agent:latest` 镜像时使用它，否则跳过。工具包自带 `test_*.py`，由 `builder_test_tools` 在断网容器中运行。健康报告（`python scripts/portability_check.py`、`tool_check`）通过 `TOOL_REQUIREMENTS` 显示缺失的外部程序。

@@ -7,10 +7,10 @@ from typing import Callable, Iterable, Optional
 from agents import SQLiteSession
 
 from core.config.config import Config
-from core.context import ContextManager
+from core.conversation.context import ContextManager
 from core.managers.instructions_builder import InstructionsBuilder
 from core.managers.model_manager import ModelManager
-from core.model_access import ModelAccess
+from core.models.model_access import ModelAccess
 from core.managers.session_manager import SessionManager
 
 

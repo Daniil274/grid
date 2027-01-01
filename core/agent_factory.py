@@ -25,7 +25,7 @@ from core.application.agent_runtime_support import AgentRuntimeSupport
 from core.compact import AutoCompactTrackingState
 from core.config.config import Config
 from core.credentials import CredentialError
-from core.context import ContextManager
+from core.conversation.context import ContextManager
 from core.factory.auto_run import AutoRunTools, PreparationFailed
 from core.factory.journal import RunJournal
 from core.factory.mcp import McpServers
@@ -43,17 +43,17 @@ from core.factory.sessions import SessionUpkeep
 from core.factory.tools import ToolAssembly
 from core.factory.turns import TOOL_CALL_CORRECTION, TurnRunner
 from core import key_health
-from core.instruction_snapshot import (
+from core.conversation.instruction_snapshot import (
     append_section,
     child_section_of_context,
     refreshed_snapshot_of_context,
     system_key_of_context,
     system_key_of_factory,
 )
-from core.fallback_model import FallbackModel, ModelCandidate
+from core.models.fallback_model import FallbackModel, ModelCandidate
 from core.interruption import RunControl
 from core.managers.session_manager import FileSQLiteSession
-from core.model_access import ModelAccess, ModelNotInPlan
+from core.models.model_access import ModelAccess, ModelNotInPlan
 from core.run_stream import ConsoleStreamObserver, StreamObserver
 from core.system_access import is_cross_system_tool
 from core.tracing.config import ImmediateTraceProcessor, get_tracing_config
@@ -580,7 +580,7 @@ class AgentFactory(
             cached = self._agent_cache[cache_key]
             # Пропущенные модели главного агента хода — в снимок его ответа;
             # пишется один раз, субагент снимок не переписывает.
-            from core.fallback_model import note_selected_skipped
+            from core.models.fallback_model import note_selected_skipped
 
             note_selected_skipped(getattr(cached, "_grid_skipped_models", []) or [])
             return cached
@@ -634,7 +634,7 @@ class AgentFactory(
                 raise AgentError("No model in this turn's chain could be built")
             if not candidates:
                 raise unavailable[0]
-            from core.fallback_model import note_selected_skipped
+            from core.models.fallback_model import note_selected_skipped
 
             note_selected_skipped(skipped)
             model_config = self.config.get_model(candidates[0].key)

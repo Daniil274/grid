@@ -26,9 +26,9 @@ from core.credentials import (
     safe_endpoint_url,
 )
 from web_chat.accounts.limits import AttemptLimiter
-from web_chat.entitlements import Plans
+from web_chat.billing.entitlements import Plans
 from web_chat.identity import User
-from web_chat.limits import utc_day_start, utc_month_start
+from web_chat.billing.limits import utc_day_start, utc_month_start
 from web_chat.vault import Vault, VaultUnavailable
 
 logger = logging.getLogger(__name__)

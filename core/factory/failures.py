@@ -24,8 +24,8 @@ from openai import (
     RateLimitError,
 )
 
-from core.fallback_model import AllModelsFailedError
-from core.bounded_model import ModelRequestLimit
+from core.models.fallback_model import AllModelsFailedError
+from core.models.bounded_model import ModelRequestLimit
 from core.credentials import credential_error_in
 
 logger = logging.getLogger("grid.agent_factory")

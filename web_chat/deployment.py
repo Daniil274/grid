@@ -28,7 +28,7 @@ import yaml
 from core.config import Config
 from core.pricing import Price, PriceBook
 from core.system_store import SystemStore
-from web_chat.entitlements import Plans
+from web_chat.billing.entitlements import Plans
 from schemas.schemas import (
     PersonalAgentsPolicy,
     PricingPolicy,

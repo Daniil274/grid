@@ -926,7 +926,7 @@ def build_public_project_chat_snapshot(
     if not isinstance(context_id, str) or not context_id:
         return None
     from web_chat.trace import is_tool_result
-    from web_chat.views import conversation_title, serialize_message
+    from web_chat.files.views import conversation_title, serialize_message
     from core.interruption import is_legacy_project_context_seed
 
     conversations = getattr(space, "conversations", None)

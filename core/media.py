@@ -24,7 +24,7 @@ from typing import Any, Callable, List, Optional, Union
 
 from agents.tool import ToolOutputFileContent, ToolOutputImage, ToolOutputText
 
-from core.modalities import AUDIO, IMAGE, NAMES, PDF, VIDEO, modality_of_mime
+from core.models.modalities import AUDIO, IMAGE, NAMES, PDF, VIDEO, modality_of_mime
 
 logger = logging.getLogger("grid.media")
 

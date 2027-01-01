@@ -305,7 +305,7 @@ class AutoRouter:
                 model.name,
             )
         else:
-            from core.model_access import ModelAccess
+            from core.models.model_access import ModelAccess
 
             client, model_name = ModelManager(
                 root_config, access=ModelAccess(credentials)

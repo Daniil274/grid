@@ -20,7 +20,7 @@ from schemas.schemas import ImageContent, ImageUrl, TextContent
 
 if TYPE_CHECKING:
     from core.agent_factory import AgentFactory
-    from core.instruction_snapshot import ProjectInstructionsSnapshot
+    from core.conversation.instruction_snapshot import ProjectInstructionsSnapshot
 
 
 @dataclass

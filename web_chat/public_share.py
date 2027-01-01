@@ -51,7 +51,7 @@ STYLESHEETS = (
 
 
 def _stamp(value: str) -> str:
-    from web_chat.export import readable_time
+    from web_chat.files.export import readable_time
 
     return readable_time(value)
 

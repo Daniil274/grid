@@ -53,7 +53,7 @@ python -m context_inspector --help
 | `releases/manifest.json`, `core/__init__.py` | машинный манифест выпуска и `__version__` |
 | `CHANGELOG.md`, `AGENTS.md`, `CODEX_WORKERS.md`, `CLAUDE.md` | история изменений и инструкции агентов (не удалять при правках документации) |
 
-Точки входа важных подсистем: `web_chat/__main__.py` (аргументы и режимы сервера), `web_chat/accounts/cli.py` (команды оператора), `core/factory/turns.py` (ревизионный gate перед внешними операциями), `core/revisions.py` (контракты и манифест ревизии), `core/conversation_store.py` (хранилище чатов), `core/crypto/` (GRC2, перенос, PQ-бэкап), `utils/process_limits.py` (cgroup), `web_chat/download_origin.py` и `deploy/bbr-ingress/` (opt-in BBR).
+Точки входа важных подсистем: `web_chat/__main__.py` (аргументы и режимы сервера), `web_chat/accounts/cli.py` (команды оператора), `core/factory/turns.py` (ревизионный gate перед внешними операциями), `core/revisions.py` (контракты и манифест ревизии), `core/conversation/conversation_store.py` (хранилище чатов), `core/crypto/` (GRC2, перенос, PQ-бэкап), `utils/process_limits.py` (cgroup), `web_chat/files/download_origin.py` и `deploy/bbr-ingress/` (opt-in BBR).
 
 ## Тесты и проверки
 
@@ -63,8 +63,8 @@ python -m context_inspector --help
 pytest -q
 node --test tests/*.test.mjs tests/*.test.cjs tests/js/*.test.mjs
 ruff check . --select E9,F63,F7,F82 --output-format github
-python tools/portability_check.py
-python tools/release_check.py --json
+python scripts/portability_check.py
+python scripts/release_check.py --json
 ```
 
 Полный прогон как в CI (все ошибки, маркеры, таймаут):
@@ -88,10 +88,10 @@ python evals/search/run_eval.py --validate-only
 Границы проверок:
 
 - `ruff` в CI проверяет только ошибки времени выполнения (`E9,F63,F7,F82`), стиль не гейтится;
-- pytest в CI идёт на Python 3.11 и 3.12; `portable`-задача проверяет Ubuntu/macOS/Windows с намеренно спрятанными внешними программами (без bd, Docker, Node, Git) через `tools/portability_check.py` и фокусные тесты трекера/бэкендов/портируемости;
+- pytest в CI идёт на Python 3.11 и 3.12; `portable`-задача проверяет Ubuntu/macOS/Windows с намеренно спрятанными внешними программами (без bd, Docker, Node, Git) через `scripts/portability_check.py` и фокусные тесты трекера/бэкендов/портируемости;
 - JS-тесты — Node 22, включая `tests/js/`;
 - образы собираются в CI; для `grid-agent` проверяется запуск от `agent`, `rg` и `git` в `/workspace` без capabilities;
-- `tools/release_check.py` офлайн и без зависимостей, поэтому в CI запускается до установки пакетов;
+- `scripts/release_check.py` офлайн и без зависимостей, поэтому в CI запускается до установки пакетов;
 - `early-refusal.sh` и `download-origin.sh` безопасны без root/живого nginx; `live-auth.sh` требует параметры живой инсталляции и шлёт только анонимное чтение; реальные Docker/Playwright/браузерные проверки в CI не входят — не выдавайте их за проверенные;
 - никаких live-запусков, перезапусков боевого сервера, правок боевых конфигов и секретов в рамках обычных изменений.
 
@@ -100,7 +100,7 @@ python evals/search/run_eval.py --validate-only
 `.github/workflows/ci.yml` (pull request, push в `feature/**`, `fix/**`, `refactor/**`, `workflow_dispatch`, вызов из CD):
 
 - `lint` — ruff только по ошибкам;
-- `release` — чистый checkout (`test ! -e .env`, `test ! -e config.yaml`), офлайн `python tools/release_check.py --json` до установки зависимостей, затем фокусные тесты ревизий;
+- `release` — чистый checkout (`test ! -e .env`, `test ! -e config.yaml`), офлайн `python scripts/release_check.py --json` до установки зависимостей, затем фокусные тесты ревизий;
 - `test` — pytest на 3.11 и 3.12;
 - `portable` — проверка на Ubuntu/macOS/Windows без внешних инструментов;
 - `js` — Node 22 тесты интерфейса;
@@ -111,7 +111,7 @@ python evals/search/run_eval.py --validate-only
 Выпуск версии:
 
 1. Обновите `core/__init__.py` и запись в `releases/manifest.json` (версия, дата, изменения, тесты, контракты ревизий); убедитесь, что `status`/`activation` честно описывают состояние (0.2.0 — `prepared`, не активирована).
-2. `python tools/release_check.py --json` — `ok: true`, `failed: []`; проверяются схема, отсутствие секретов, уникальность версий, `current == core.__version__`, digest'ы контрактов, `permissions_authority=action_policy`, `legacy_conversations=read-only`, `repin=never`, отсутствие replay/exactly-once, существование файлов тестов.
+2. `python scripts/release_check.py --json` — `ok: true`, `failed: []`; проверяются схема, отсутствие секретов, уникальность версий, `current == core.__version__`, digest'ы контрактов, `permissions_authority=action_policy`, `legacy_conversations=read-only`, `repin=never`, отсутствие replay/exactly-once, существование файлов тестов.
 3. Полные проверки и чистый checkout без боевого `.env`.
 4. `git tag v1.2.3 && git push <remote> v1.2.3` — CD публикует пакет, образы и релиз. Push выполняется только по просьбе владельца.
 5. Активация на сервере — вручную по [maintenance.md](maintenance.md#обновление-и-откат): резервная копия → просмотр → перезапуск → проверка. Автоматической активации нет.

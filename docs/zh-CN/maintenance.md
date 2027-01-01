@@ -90,7 +90,7 @@ python -m core.crypto.backup_cli seal --in archive.tar --out backup.cms --recipi
 python -m core.crypto.backup_cli open --in backup.cms --out archive.tar --key /offline/recovery.key --openssl-bin /path/to/openssl
 ```
 
-- **回滚到没有会话目录存储的版本**：停止服务器，运行 `python -m core.conversation_store export <data>/conversations <data>/conversations.json`（使用相同的 `GRID_SECRETS_KEY`；不会覆盖已存在文件），把 `<data>/conversations` 移到旁边，再启动旧版本。
+- **回滚到没有会话目录存储的版本**：停止服务器，运行 `python -m core.conversation.conversation_store export <data>/conversations <data>/conversations.json`（使用相同的 `GRID_SECRETS_KEY`；不会覆盖已存在文件），把 `<data>/conversations` 移到旁边，再启动旧版本。
 
 ## 升级与回滚
 
@@ -103,7 +103,7 @@ python -m core.crypto.backup_cli open --in backup.cms --out archive.tar --key /o
 3. **检查发布**（细节见 [development.md](development.md)）：
 
 ```bash
-python tools/release_check.py --json
+python scripts/release_check.py --json
 python -m pytest -q tests/test_revision_compatibility.py tests/test_context_migration.py
 ```
 

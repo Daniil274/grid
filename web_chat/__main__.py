@@ -331,7 +331,7 @@ def single_user_options(deployment, args: argparse.Namespace) -> dict:
     from web_chat.spaces import SpacePool
 
     from web_chat.system_activity import SystemActivity
-    from web_chat.usage import UsageStore
+    from web_chat.billing.usage import UsageStore
 
     action_review_token = secrets.token_urlsafe(32)
     print(f"Working directory: {deployment.config.get_working_directory()}")
@@ -432,7 +432,7 @@ def multi_user_options(deployment, args: argparse.Namespace) -> dict:
                 "--trusted-users if every user may run commands on this machine."
             )
     from web_chat.system_activity import SystemActivity
-    from web_chat.usage import UsageStore
+    from web_chat.billing.usage import UsageStore
 
     data_dir = args.data_dir.expanduser().resolve()
     from web_chat.accounts import DATABASE

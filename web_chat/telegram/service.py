@@ -385,7 +385,7 @@ class TelegramChannel:
     async def _voice_note(self, user_id: str, chat_id: int, thread_id: int, voice: dict[str, Any], *, caption: str = "") -> None:
         try:
             from core.media import MAX_AUDIO_BYTES, sniff
-            from web_chat.audio_ingress import AudioAttachment
+            from web_chat.media.audio_ingress import AudioAttachment
             if int(voice.get("file_size") or 0) > MAX_AUDIO_BYTES:
                 raise ValueError("Audio message exceeds 20 MiB")
             data = await self.bot.download(str(voice["file_id"]))

@@ -42,7 +42,7 @@ from starlette.requests import HTTPConnection
 from web_chat.build_info import read_build_info
 from web_chat.delivery import MessageQueue
 from web_chat.deployment import Deployment
-from web_chat import download_origin
+from web_chat.files import download_origin
 from web_chat.identity import DEFAULT_USER, Identify, User, admins_only, single_user
 from web_chat.schemas import (
     ActionReviewRequest,
@@ -71,8 +71,8 @@ from web_chat.trace import is_tool_result
 from core.checkpoints import CheckpointError
 from web_chat.session import CHECKPOINTS_KEY
 from web_chat.observer import public_message_events
-from web_chat import ui_state
-from web_chat.views import (
+from web_chat.media import ui_state
+from web_chat.files.views import (
     UNTITLED,
     agent_options,
     conversation_title,
@@ -585,10 +585,10 @@ class WebChatServer:
         # Which code this process runs, read once: a restart that seems to change
         # nothing can then be checked against the commit the server actually loaded.
         self.build_info = read_build_info()
-        from web_chat.usage import UsageStore
+        from web_chat.billing.usage import UsageStore
 
         self.usage = usage if usage is not None else UsageStore()
-        from web_chat.usage_snapshot import UsageSnapshot
+        from web_chat.billing.usage_snapshot import UsageSnapshot
 
         # One picture of subscriptions and keys, shared by the Usage page and lazy agents.
         self.usage_snapshot = snapshot if snapshot is not None else UsageSnapshot(
@@ -675,7 +675,7 @@ class WebChatServer:
             if shares_dir is not None
             else None
         )
-        from web_chat.export import missing_export_dependencies
+        from web_chat.files.export import missing_export_dependencies
 
         missing_export = missing_export_dependencies()
         if missing_export:
@@ -747,17 +747,17 @@ class WebChatServer:
 
         # The memory panel's API: records of the user's own workspace memory.
         register_memory_routes(api, self.current_space)
-        from web_chat.uploads import register_upload_routes
+        from web_chat.files.uploads import register_upload_routes
 
         register_upload_routes(api, self.current_space, lambda: self.deployment.uploads_policy)
-        from web_chat.chunked_uploads import register_chunked_upload_routes
+        from web_chat.files.chunked_uploads import register_chunked_upload_routes
 
         # A file of any size, in resumable chunks: the same guarantees for the
         # owner's own workspace as the plain upload it shares its space with.
         self.chunked_uploads = register_chunked_upload_routes(
             api, self.current_space, lambda: self.deployment.uploads_policy
         )
-        from web_chat.explorer_api import register_explorer_routes
+        from web_chat.files.explorer_api import register_explorer_routes
 
         # The files page: browse, edit and arrange the workspace.
         register_explorer_routes(api, self.current_space)
@@ -779,7 +779,7 @@ class WebChatServer:
         # The visual GRID: one project as a map - its place, tasks, chats and results.
         # The commit it shows is the one this process read at startup, not a new read.
         register_map_routes(api, self.current_space, build=lambda: self.build_info, current_user=self.current_user)
-        from web_chat.export_api import register_export_routes, register_public_share_routes
+        from web_chat.files.export_api import register_export_routes, register_public_share_routes
 
         # A chat as a file, and a chat as a link anyone may read.
         register_export_routes(api, self.current_user, self.current_space, self.shares)
@@ -883,7 +883,7 @@ class WebChatServer:
             from web_chat.telegram import TelegramManager
 
             def telegram_voice() -> Any:
-                from web_chat.voice import VoiceService
+                from web_chat.media.voice import VoiceService
 
                 return VoiceService(self.deployment)
 
@@ -920,8 +920,8 @@ class WebChatServer:
         (``voice.enabled``). A disabled service answers 403, not 404, so the
         page can tell "off here" from "not built in".
         """
-        from web_chat.voice import register_voice_routes
-        from web_chat.voice_turns import register_turn_routes
+        from web_chat.media.voice import register_voice_routes
+        from web_chat.media.voice_turns import register_turn_routes
 
         register_turn_routes(api, self.current_space)
         self.voice = register_voice_routes(self.app, self.deployment, dependencies=identified)
@@ -1525,7 +1525,7 @@ class WebChatServer:
             # Subscriptions, keys and the plan's own limits: opening the page reads the
             # free sources that are older than their TTL, so it never shows stale numbers
             # for a whole visit. Paid reads stay behind the explicit button.
-            from web_chat.usage_snapshot import visible_snapshot
+            from web_chat.billing.usage_snapshot import visible_snapshot
 
             state = await self.usage_snapshot.snapshot_live(user)
             return JSONResponse(visible_snapshot(state, user), headers={"Cache-Control": "no-store"})
@@ -1542,7 +1542,7 @@ class WebChatServer:
 
         @api.post("/api/usage/refresh")
         async def refresh_usage(body: dict, user: User = Depends(current_user)) -> JSONResponse:
-            from web_chat.usage_snapshot import SnapshotError, visible_snapshot
+            from web_chat.billing.usage_snapshot import SnapshotError, visible_snapshot
 
             try:
                 state = await self.usage_snapshot.refresh(
@@ -1923,7 +1923,7 @@ class WebChatServer:
             С ``agent_key`` каталог — цепочка этого агента активной системы;
             без него — системный каталог (область orchestrate).
             """
-            from web_chat import model_preference as model_pref
+            from web_chat.billing import model_preference as model_pref
 
             prefs = space.model_preferences(context_id)
             scope_system = _preferences_scope_system(space, context_id, system_key)
@@ -2044,7 +2044,7 @@ class WebChatServer:
             разрешит маршрутизация хода. Ошибки: 404 нет чата, 409 ревизия,
             400 форма/неизвестная пара/ключ вне каталога её системы/effort.
             """
-            from web_chat import model_preference as model_pref
+            from web_chat.billing import model_preference as model_pref
 
             known_conversation(space, context_id)
             # Область запроса валидна до записи: ответ PUT не должен падать после сохранения.

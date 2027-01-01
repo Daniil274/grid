@@ -40,7 +40,7 @@ settings:
     Never claim that a video was rendered unless a render tool returned an output path.
     For non-trivial edits, create or read an annotation file before rendering.
 
-# Context compaction (core/context_budget.py). The window is 40k tokens and an
+# Context compaction (core/conversation/context_budget.py). The window is 40k tokens and an
 # answer takes up to 8k, so a request is kept under 26k: 40k - 4k reserved for
 # the summary - 10k buffer for instructions, tool schemas and estimate error.
 # Past it, the oldest outputs of the tools below are cleared before each model

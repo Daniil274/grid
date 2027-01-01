@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from web_chat.credentials_api import NO_VAULT
 from web_chat.chatgpt import CALLBACK_PATH, ChatGPTError, ChatGPTLogin, loopback_redirect
-from web_chat.entitlements import CHATGPT, Plans
+from web_chat.billing.entitlements import CHATGPT, Plans
 from web_chat.identity import User
 from web_chat.vault import Vault, VaultUnavailable
 

@@ -53,7 +53,7 @@ Do not point test or debug runs at live data or the production `.env`; live chec
 | `releases/manifest.json`, `core/__init__.py` | machine release manifest and `__version__` |
 | `CHANGELOG.md`, `AGENTS.md`, `CODEX_WORKERS.md`, `CLAUDE.md` | change history and agent instructions (not removed by doc edits) |
 
-Key entry points: `web_chat/__main__.py` (server arguments and modes), `web_chat/accounts/cli.py` (operator commands), `core/factory/turns.py` (revision gate before external operations), `core/revisions.py` (contracts and revision manifest), `core/conversation_store.py` (chat store), `core/crypto/` (GRC2, transfer, PQ backup), `utils/process_limits.py` (cgroup), `web_chat/download_origin.py` and `deploy/bbr-ingress/` (opt-in BBR).
+Key entry points: `web_chat/__main__.py` (server arguments and modes), `web_chat/accounts/cli.py` (operator commands), `core/factory/turns.py` (revision gate before external operations), `core/revisions.py` (contracts and revision manifest), `core/conversation/conversation_store.py` (chat store), `core/crypto/` (GRC2, transfer, PQ backup), `utils/process_limits.py` (cgroup), `web_chat/files/download_origin.py` and `deploy/bbr-ingress/` (opt-in BBR).
 
 ## Tests and checks
 
@@ -63,8 +63,8 @@ Locally:
 pytest -q
 node --test tests/*.test.mjs tests/*.test.cjs tests/js/*.test.mjs
 ruff check . --select E9,F63,F7,F82 --output-format github
-python tools/portability_check.py
-python tools/release_check.py --json
+python scripts/portability_check.py
+python scripts/release_check.py --json
 ```
 
 Full run as in CI (report all failures, strict markers, timeout):
@@ -88,10 +88,10 @@ python evals/search/run_eval.py --validate-only
 Check boundaries:
 
 - CI `ruff` checks runtime-breaking errors only (`E9,F63,F7,F82`); style is not gated;
-- pytest in CI runs on Python 3.11 and 3.12; the `portable` job checks Ubuntu/macOS/Windows with external programs deliberately hidden (no bd, Docker, Node, Git) via `tools/portability_check.py` and focused tracker/backend/portability tests;
+- pytest in CI runs on Python 3.11 and 3.12; the `portable` job checks Ubuntu/macOS/Windows with external programs deliberately hidden (no bd, Docker, Node, Git) via `scripts/portability_check.py` and focused tracker/backend/portability tests;
 - JS tests run on Node 22, including `tests/js/`;
 - images are built in CI; for `grid-agent` the job checks running as `agent`, `rg` and `git` in `/workspace` without capabilities;
-- `tools/release_check.py` is offline and dependency-free, so CI runs it before installing packages;
+- `scripts/release_check.py` is offline and dependency-free, so CI runs it before installing packages;
 - `early-refusal.sh` and `download-origin.sh` are safe without root/live nginx; `live-auth.sh` requires live installation settings and sends anonymous read-only requests only; real Docker/Playwright/browser checks are not part of CI — do not claim they passed;
 - no live runs, production restarts, production config or secret edits in ordinary changes.
 
@@ -100,7 +100,7 @@ Check boundaries:
 `.github/workflows/ci.yml` (pull requests, pushes to `feature/**`, `fix/**`, `refactor/**`, `workflow_dispatch`, called by CD):
 
 - `lint` — ruff errors only;
-- `release` — clean checkout (`test ! -e .env`, `test ! -e config.yaml`), offline `python tools/release_check.py --json` before installing dependencies, then focused revision tests;
+- `release` — clean checkout (`test ! -e .env`, `test ! -e config.yaml`), offline `python scripts/release_check.py --json` before installing dependencies, then focused revision tests;
 - `test` — pytest on 3.11 and 3.12;
 - `portable` — Ubuntu/macOS/Windows check with no external tools;
 - `js` — Node 22 UI tests;
@@ -111,7 +111,7 @@ Check boundaries:
 Releasing a version:
 
 1. Update `core/__init__.py` and the `releases/manifest.json` entry (version, date, changes, tests, revision contracts); make `status`/`activation` honestly describe the state (0.2.0 is `prepared`, not activated).
-2. `python tools/release_check.py --json` — `ok: true`, `failed: []`; it checks schema, no secrets, unique versions, `current == core.__version__`, contract digests, `permissions_authority=action_policy`, `legacy_conversations=read-only`, `repin=never`, no replay/exactly-once claims, and existence of listed test files.
+2. `python scripts/release_check.py --json` — `ok: true`, `failed: []`; it checks schema, no secrets, unique versions, `current == core.__version__`, contract digests, `permissions_authority=action_policy`, `legacy_conversations=read-only`, `repin=never`, no replay/exactly-once claims, and existence of listed test files.
 3. Run full checks and a clean checkout without the production `.env`.
 4. `git tag v1.2.3 && git push <remote> v1.2.3` — CD publishes the package, images and release. Push only when the owner asks.
 5. Activation on the server is manual per [maintenance.md](maintenance.md#upgrade-and-rollback): backup → review → restart → verify. There is no automatic activation.
