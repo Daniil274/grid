@@ -29,6 +29,28 @@ TERMINAL_STATUSES = {
     AgentStatus.INTERRUPTED,
 }
 
+# Пределы хранения состояния фоновых агентов. Активные запуски ограничены
+# max_concurrency (исполнение) + max_queued (ожидание слота), терминальные —
+# max_terminal_runs и terminal_ttl_seconds, текст задачи — max_task_chars.
+DEFAULT_MAX_QUEUED = 32
+DEFAULT_MAX_TERMINAL_RUNS = 128
+DEFAULT_TERMINAL_TTL_SECONDS = 3600.0
+DEFAULT_MAX_TASK_CHARS = 100_000
+
+
+class BackgroundAgentOverloadedError(ValueError):
+    """Приём запусков отклонён: все слоты исполнения и очереди заняты."""
+
+    def __init__(self, *, active: int, limit: int, max_queued: int) -> None:
+        super().__init__(
+            f"Background agent queue is full: {active} active runs "
+            f"(limit {limit}, max_queued={max_queued}); "
+            "wait for completion or interrupt an agent before starting another."
+        )
+        self.active = active
+        self.limit = limit
+        self.max_queued = max_queued
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -65,6 +87,10 @@ class BackgroundAgentSupervisor:
         default_timeout_seconds: int = 300,
         max_timeout_seconds: int = 900,
         result_max_chars: int = 20_000,
+        max_queued: int = DEFAULT_MAX_QUEUED,
+        max_terminal_runs: int = DEFAULT_MAX_TERMINAL_RUNS,
+        terminal_ttl_seconds: Optional[float] = DEFAULT_TERMINAL_TTL_SECONDS,
+        max_task_chars: int = DEFAULT_MAX_TASK_CHARS,
         worker_instructions: Optional[str] = None,
         user_id: Optional[str] = None,
     ) -> None:
@@ -72,12 +98,27 @@ class BackgroundAgentSupervisor:
             raise ValueError("max_concurrency must be at least 1")
         if default_timeout_seconds < 1 or max_timeout_seconds < default_timeout_seconds:
             raise ValueError("Invalid timeout limits")
+        if max_queued < 0:
+            raise ValueError("max_queued must be at least 0")
+        if max_terminal_runs < 0:
+            raise ValueError("max_terminal_runs must be at least 0")
+        if terminal_ttl_seconds is not None and terminal_ttl_seconds < 0:
+            raise ValueError("terminal_ttl_seconds must be at least 0")
+        if max_task_chars < 1:
+            raise ValueError("max_task_chars must be at least 1")
         self.factory = factory
         self.catalog = catalog
         self.max_concurrency = max_concurrency
         self.default_timeout_seconds = default_timeout_seconds
         self.max_timeout_seconds = max_timeout_seconds
         self.result_max_chars = result_max_chars
+        self.max_queued = max_queued
+        # Сколько завершённых запусков хранится для последующих запросов.
+        self.max_terminal_runs = max_terminal_runs
+        # Возраст завершённого запуска от finished_at, после которого он
+        # вытесняется, даже если лимит по количеству ещё не превышен.
+        self.terminal_ttl_seconds = terminal_ttl_seconds
+        self.max_task_chars = max_task_chars
         # The user these workers act for. A launched worker inherits it so its
         # tools (the tracker, a workspace) see the same owner; None leaves the
         # run without a user, as a CLI launcher has none.
@@ -91,6 +132,9 @@ class BackgroundAgentSupervisor:
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._runs: Dict[str, BackgroundAgentRun] = {}
         self._lock = asyncio.Lock()
+        # Закреплённые запуски: их ещё читает активный потребитель
+        # (wait_agents / interrupt_agent), поэтому вытеснять их нельзя.
+        self._pins: Dict[str, int] = {}
 
     @property
     def constraints(self) -> Dict[str, Any]:
@@ -99,6 +143,11 @@ class BackgroundAgentSupervisor:
             "default_timeout_seconds": self.default_timeout_seconds,
             "max_timeout_seconds": self.max_timeout_seconds,
             "result_max_chars": self.result_max_chars,
+            "max_queued": self.max_queued,
+            "max_active_runs": self.max_concurrency + self.max_queued,
+            "max_terminal_runs": self.max_terminal_runs,
+            "terminal_ttl_seconds": self.terminal_ttl_seconds,
+            "max_task_chars": self.max_task_chars,
             "terminal_statuses": sorted(status.value for status in TERMINAL_STATUSES),
         }
 
@@ -117,6 +166,11 @@ class BackgroundAgentSupervisor:
         task = str(task).strip()
         if not task:
             raise ValueError("task must be a non-empty string")
+        if len(task) > self.max_task_chars:
+            raise ValueError(
+                f"task must be at most {self.max_task_chars} characters "
+                f"(got {len(task)})"
+            )
         self.catalog.require_model(model)
         selected_tools = self.catalog.require_tools(tools)
 
@@ -140,11 +194,30 @@ class BackgroundAgentSupervisor:
             deadline_at=created_at + timedelta(seconds=effective_timeout),
         )
         async with self._lock:
-            self._runs[run.agent_id] = run
-            run.handle = asyncio.create_task(
-                self._execute(run),
-                name=f"grid-background-{run.agent_id}",
+            self._prune_runs_locked()
+            active = sum(
+                1
+                for existing in self._runs.values()
+                if existing.status not in TERMINAL_STATUSES
             )
+            active_limit = self.max_concurrency + self.max_queued
+            if active >= active_limit:
+                # Перегрузка — явный отказ до создания задачи: иначе
+                # обречённые на ожидание запуски копят память и дедлайны.
+                raise BackgroundAgentOverloadedError(
+                    active=active,
+                    limit=active_limit,
+                    max_queued=self.max_queued,
+                )
+            self._runs[run.agent_id] = run
+            try:
+                run.handle = asyncio.create_task(
+                    self._execute(run),
+                    name=f"grid-background-{run.agent_id}",
+                )
+            except Exception:
+                self._runs.pop(run.agent_id, None)
+                raise
         return self._serialize(run, include_result=False)
 
     async def _execute(self, run: BackgroundAgentRun) -> None:
@@ -165,7 +238,12 @@ class BackgroundAgentSupervisor:
             run.error = str(exc)
         finally:
             run.finished_at = _utc_now()
+            # Ссылка на задачу больше не нужна и не должна удерживать её объект.
+            run.handle = None
             run.finished.set()
+            # Терминальный запуск сразу становится кандидатом на вытеснение,
+            # но закреплённые активными потребителями не удаляются.
+            await self._prune_runs()
 
     async def _run_agent(self, run: BackgroundAgentRun) -> None:
         async with self._semaphore:
@@ -228,7 +306,26 @@ class BackgroundAgentSupervisor:
         if return_when not in {"first", "all"}:
             raise ValueError("return_when must be 'first' or 'all'")
 
-        runs = await self._select_runs(agent_ids, require_ids=True)
+        runs = await self._select_runs(agent_ids, require_ids=True, pin=True)
+        try:
+            result = await self._wait_selected(
+                runs, timeout_seconds=timeout_seconds, return_when=return_when
+            )
+        finally:
+            # Пока потребитель ждал, его запуски нельзя было вытеснять; после
+            # сериализации ответа закрепление снимается и включается очистка.
+            for run in runs:
+                self._unpin_run(run)
+        await self._prune_runs()
+        return result
+
+    async def _wait_selected(
+        self,
+        runs: List[BackgroundAgentRun],
+        *,
+        timeout_seconds: float,
+        return_when: Literal["first", "all"],
+    ) -> Dict[str, Any]:
         if not self._wait_condition_met(runs, return_when):
             waiters = [asyncio.create_task(run.finished.wait()) for run in runs]
             try:
@@ -263,17 +360,26 @@ class BackgroundAgentSupervisor:
     async def interrupt_agent(
         self, agent_id: str, *, reason: str = ""
     ) -> Dict[str, Any]:
-        run = await self._get_run(agent_id)
-        if run.status in TERMINAL_STATUSES:
-            return self._serialize(run, include_result=True)
-        run.interrupt_reason = reason.strip() or "Interrupted by Codex."
-        if run.handle is not None:
-            run.handle.cancel()
-            await asyncio.gather(run.handle, return_exceptions=True)
-        # A task cancelled before its coroutine gets its first scheduling turn
-        # never executes _execute's finally block, so finalize it here as well.
-        self._finalize_cancelled_run(run)
-        return self._serialize(run, include_result=True)
+        run = await self._get_run(agent_id, pin=True)
+        try:
+            if run.status in TERMINAL_STATUSES:
+                result = self._serialize(run, include_result=True)
+            else:
+                run.interrupt_reason = reason.strip() or "Interrupted by Codex."
+                handle = run.handle
+                if handle is not None:
+                    handle.cancel()
+                    await asyncio.gather(handle, return_exceptions=True)
+                # A task cancelled before its coroutine gets its first scheduling turn
+                # never executes _execute's finally block, so finalize it here as well.
+                self._finalize_cancelled_run(run)
+                result = self._serialize(run, include_result=True)
+        finally:
+            # Закрепление снимается после сериализации: потребитель уже получил
+            # терминальный статус, и запуск снова доступен для вытеснения.
+            self._unpin_run(run)
+        await self._prune_runs()
+        return result
 
     async def shutdown(self) -> None:
         async with self._lock:
@@ -282,15 +388,16 @@ class BackgroundAgentSupervisor:
                 for run in self._runs.values()
                 if run.status not in TERMINAL_STATUSES and run.handle is not None
             ]
+        handles = [run.handle for run in active if run.handle is not None]
         for run in active:
             run.interrupt_reason = "Grid MCP server is shutting down."
-            run.handle.cancel()
-        if active:
-            await asyncio.gather(
-                *(run.handle for run in active if run.handle), return_exceptions=True
-            )
+            if run.handle is not None:
+                run.handle.cancel()
+        if handles:
+            await asyncio.gather(*handles, return_exceptions=True)
             for run in active:
                 self._finalize_cancelled_run(run)
+        await self._prune_runs()
         cleanup = getattr(self.factory, "cleanup", None)
         if cleanup is not None:
             result = cleanup()
@@ -302,6 +409,7 @@ class BackgroundAgentSupervisor:
         agent_ids: Optional[Iterable[str]],
         *,
         require_ids: bool = False,
+        pin: bool = False,
     ) -> List[BackgroundAgentRun]:
         ids = list(
             dict.fromkeys(
@@ -314,14 +422,68 @@ class BackgroundAgentSupervisor:
             raise ValueError("agent_ids must contain at least one agent ID")
         async with self._lock:
             if not ids:
-                return sorted(self._runs.values(), key=lambda run: run.created_at)
-            missing = [agent_id for agent_id in ids if agent_id not in self._runs]
-            if missing:
-                raise ValueError("Unknown agent IDs: " + ", ".join(missing))
-            return [self._runs[agent_id] for agent_id in ids]
+                self._prune_runs_locked()
+                runs = sorted(self._runs.values(), key=lambda run: run.created_at)
+            else:
+                missing = [agent_id for agent_id in ids if agent_id not in self._runs]
+                if missing:
+                    raise ValueError("Unknown agent IDs: " + ", ".join(missing))
+                runs = [self._runs[agent_id] for agent_id in ids]
+            if pin:
+                for run in runs:
+                    self._pin_run(run)
+            return runs
 
-    async def _get_run(self, agent_id: str) -> BackgroundAgentRun:
-        runs = await self._select_runs([agent_id], require_ids=True)
+    async def _prune_runs(self) -> None:
+        async with self._lock:
+            self._prune_runs_locked()
+
+    def _prune_runs_locked(self) -> None:
+        """Вытеснить старые терминальные запуски, не трогая активные и закреплённые."""
+        now = _utc_now()
+        terminal = [
+            run for run in self._runs.values() if run.status in TERMINAL_STATUSES
+        ]
+        if self.terminal_ttl_seconds is not None:
+            ttl = timedelta(seconds=self.terminal_ttl_seconds)
+            for run in sorted(terminal, key=self._finished_key):
+                if self._pins.get(run.agent_id, 0) > 0:
+                    continue
+                finished_at = run.finished_at or run.created_at
+                if now - finished_at >= ttl:
+                    self._runs.pop(run.agent_id, None)
+        terminal = [
+            run for run in self._runs.values() if run.status in TERMINAL_STATUSES
+        ]
+        excess = len(terminal) - self.max_terminal_runs
+        if excess <= 0:
+            return
+        for run in sorted(terminal, key=self._finished_key):
+            if excess <= 0:
+                break
+            if self._pins.get(run.agent_id, 0) > 0:
+                continue
+            self._runs.pop(run.agent_id, None)
+            excess -= 1
+
+    @staticmethod
+    def _finished_key(run: BackgroundAgentRun) -> datetime:
+        return run.finished_at or run.created_at
+
+    def _pin_run(self, run: BackgroundAgentRun) -> None:
+        self._pins[run.agent_id] = self._pins.get(run.agent_id, 0) + 1
+
+    def _unpin_run(self, run: BackgroundAgentRun) -> None:
+        remaining = self._pins.get(run.agent_id, 0) - 1
+        if remaining > 0:
+            self._pins[run.agent_id] = remaining
+        else:
+            self._pins.pop(run.agent_id, None)
+
+    async def _get_run(
+        self, agent_id: str, *, pin: bool = False
+    ) -> BackgroundAgentRun:
+        runs = await self._select_runs([agent_id], require_ids=True, pin=pin)
         return runs[0]
 
     @staticmethod
@@ -336,6 +498,7 @@ class BackgroundAgentSupervisor:
         run.status = AgentStatus.INTERRUPTED
         run.error = run.interrupt_reason or "Agent was interrupted."
         run.finished_at = _utc_now()
+        run.handle = None
         run.finished.set()
 
     @staticmethod
