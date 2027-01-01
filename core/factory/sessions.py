@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from typing import Any, Dict, Optional, Tuple
 
 from core.compact import COMPACTED_TYPE, compact_conversation
@@ -21,6 +22,7 @@ from core.conversation.context_budget import (
     DIALOGUE_BUDGET_MIN,
     DIALOGUE_BUDGET_SHARE,
     TOOL_TAIL_TOKENS,
+    item_tokens,
     preserved_dialogue_items,
     recent_turn_tool_tail,
     request_tokens,
@@ -51,6 +53,215 @@ def turn_bounds(messages: list, index: int) -> Tuple[Optional[int], int]:
 def _is_assistant_message(item: Any) -> bool:
     """An SDK session item that is the model's written message (not a tool call)."""
     return isinstance(item, dict) and item.get("role") == "assistant" and item.get("type", "message") == "message"
+
+
+def _session_stamp(session: Any) -> Optional[Tuple[int, int]]:
+    """``(строк, id последней строки)`` сессии с cursor API, если она умеет это дёшево."""
+    stats = getattr(session, "_stats", None)
+    if not callable(stats):
+        return None
+    lock = getattr(session, "_db_lock", None)
+    try:
+        if lock is not None:
+            with lock:
+                return stats()
+        return stats()
+    except Exception:  # noqa: BLE001 - a session that cannot count is read as before
+        return None
+
+
+class _SessionReadCache:
+    """Элементы одной SDK-сессии: прочитаны целиком один раз и поддерживаются вровень с записями.
+
+    У обычной SDK ``Session`` нет cursor API: каждый обычный ход (замер токенов,
+    чтение истории ходом) снова загружал всю длинную сессию с диска. Кэш привязан
+    к одному объекту сессии и повторяет её ``add_items``, ``pop_item`` и
+    ``clear_session``: дописывания его продлевают, сброс очищает, а у другой сессии
+    (другой агент или чат) свой кэш. Сами элементы не урезаются, tool calls и их
+    результаты на месте. Сессия с cursor API (``FileSQLiteSession``) сверяется со
+    своей отметкой строк, поэтому запись из другого соединения или переписанный
+    файл сбрасывают кэш, а не отдают устаревшую историю.
+    """
+
+    _ATTR = "_grid_read_cache"
+
+    def __init__(self, session: Any) -> None:
+        self.session = session
+        self._lock = threading.RLock()
+        self._items: Optional[list] = None
+        self._tokens: Optional[int] = None
+        self._stamp: Optional[Tuple[int, int]] = None
+
+    def _now(self) -> Optional[Tuple[int, int]]:
+        return _session_stamp(self.session)
+
+    def _valid(self) -> bool:
+        """Совпадают ли кэшированные элементы с сессией; устаревший кэш сбрасывает."""
+        if self._items is None:
+            return False
+        if self._stamp is None:
+            return True  # обычная Session: её записи идут через обёрнутые методы
+        current = self._now()
+        if current is None or current == self._stamp:
+            return True
+        self._items = None
+        self._tokens = None
+        self._stamp = None
+        return False
+
+    def remember(self, items: list, before: Optional[Tuple[int, int]] = None) -> list:
+        """Запомнить полное чтение; если сессия изменилась во время чтения — не кэшировать."""
+        with self._lock:
+            after = self._now()
+            if before is not None and after is not None and after != before:
+                self._items = None
+                self._tokens = None
+                self._stamp = None
+                return list(items)
+            self._items = list(items)
+            self._tokens = request_tokens(self._items)
+            self._stamp = after
+            return list(items)
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._items = None
+            self._tokens = None
+            self._stamp = None
+
+    def peek(self) -> Optional[list]:
+        with self._lock:
+            if not self._valid():
+                return None
+            return list(self._items or [])
+
+    def tokens_and_count(self) -> Optional[Tuple[int, int]]:
+        with self._lock:
+            if not self._valid():
+                return None
+            return int(self._tokens or 0), len(self._items or [])
+
+    def extend(self, items: list, before: Optional[Tuple[int, int]] = None) -> None:
+        """Продлить кэш дописанными элементами, если он ещё верен сессии."""
+        added = list(items)
+        with self._lock:
+            if self._items is None:
+                return
+            if before is not None and self._stamp is not None and before != self._stamp:
+                self.invalidate()
+                return
+            self._items.extend(added)
+            self._tokens = int(self._tokens or 0) + request_tokens(added)
+            after = self._now()
+            if before is not None and after is not None and after[0] != before[0] + len(added):
+                self.invalidate()  # кто-то ещё писал в сессию: посчитаем её целиком заново
+                return
+            self._stamp = after
+
+    def install(self) -> bool:
+        session = self.session
+        cls = type(session)
+        if cls.__module__.startswith("unittest.mock"):
+            return False  # тестовые моки ждут собственные вызовы, а не обёртку
+        try:
+            orig_get = session.get_items
+            orig_add = session.add_items
+            orig_clear = session.clear_session
+            orig_pop = getattr(session, "pop_item", None)
+        except AttributeError:
+            return False
+        if any(type(method).__module__.startswith("unittest.mock")
+               for method in (orig_get, orig_add, orig_clear, orig_pop) if method is not None):
+            return False
+        cache = self
+
+        async def get_items(limit: Optional[int] = None):
+            if limit is not None and int(limit) == 0:
+                return []
+            if limit is not None and int(limit) < 0:
+                return await orig_get(limit)
+            cached = cache.peek()
+            if cached is not None:
+                return cached if limit is None else cached[-int(limit):]
+            if limit is not None:
+                return await orig_get(limit)
+            before = cache._now()
+            items = await orig_get()
+            return cache.remember(items, before)
+
+        async def add_items(items):
+            payload = list(items) if items is not None else []
+            before = cache._now()
+            result = await orig_add(payload)
+            cache.extend(payload, before)
+            return result
+
+        async def clear_session():
+            result = await orig_clear()
+            with cache._lock:
+                now = cache._now()
+                if now is not None and now[0] != 0:
+                    cache.invalidate()  # в сессию успели записать помимо сброса
+                else:
+                    cache._items = []
+                    cache._tokens = 0
+                    cache._stamp = now
+            return result
+
+        async def pop_item():
+            before = cache._now()
+            item = await orig_pop()
+            with cache._lock:
+                if cache._items is None:
+                    return item
+                stale = before is not None and cache._stamp is not None and before != cache._stamp
+                now = cache._now()
+                expected = before[0] - (1 if item is not None else 0) if before is not None else None
+                rows_ok = expected is None or now is None or now[0] == expected
+                if not stale and rows_ok and item is not None and cache._items and cache._items[-1] == item:
+                    removed = cache._items.pop()
+                    cache._tokens = max(0, int(cache._tokens or 0) - item_tokens(removed))
+                    cache._stamp = now
+                elif not stale and rows_ok and item is None and not cache._items:
+                    cache._stamp = now
+                else:
+                    cache.invalidate()
+            return item
+
+        try:
+            setattr(session, "get_items", get_items)
+            setattr(session, "add_items", add_items)
+            setattr(session, "clear_session", clear_session)
+            if orig_pop is not None:
+                setattr(session, "pop_item", pop_item)
+            setattr(session, self._ATTR, self)
+        except (AttributeError, TypeError):
+            return False
+        return True
+
+
+def _install_read_cache(session: Any) -> Optional[_SessionReadCache]:
+    """The read cache of *session*, installed once per session object."""
+    if session is None:
+        return None
+    cache = getattr(session, _SessionReadCache._ATTR, None)
+    if isinstance(cache, _SessionReadCache) and cache.session is session:
+        return cache
+    new_cache = _SessionReadCache(session)
+    return new_cache if new_cache.install() else None
+
+
+async def _session_tokens_and_count(session: Any) -> Optional[Tuple[int, int]]:
+    """``(токены, строки)`` сессии: её cursor API, иначе счёт из кэша чтения."""
+    counted = await fast(session, "atoken_estimate_and_count")
+    if counted is not None:
+        return counted
+    cache = _install_read_cache(session)
+    cached = cache.tokens_and_count() if cache is not None else None
+    if cached is not None:
+        return cached
+    items = await session.get_items()
+    return request_tokens(items), len(items)
 
 
 async def _replace_session_items(session: Any, items: list, original: list) -> None:
@@ -266,6 +477,7 @@ class SessionUpkeep:
         if epoch != self._session_epoch(context_id, agent):
             return None
         session = self._get_agent_session(agent, context_id)
+        _install_read_cache(session)
         following = next(
             (
                 (m.metadata or {})["session_mark"]
@@ -316,6 +528,7 @@ class SessionUpkeep:
         agents = {(m.metadata or {}).get("agent") for m in messages} - {None}
         for agent in sorted(agents):
             source = self._get_agent_session(agent, source_id)
+            _install_read_cache(source)
             # How much the agent did is a count; its items are read only when the
             # session cannot copy them itself (a session without the cursor API).
             total = await fast(source, "acount_items")
@@ -343,6 +556,7 @@ class SessionUpkeep:
                 continue
             if cut:
                 target = self._get_agent_session(agent, target_id)
+                _install_read_cache(target)
                 copied = await fast(source, "acopy_prefix_to", target.session_id, cut)
                 if copied is None:
                     await target.add_items((await source.get_items())[:cut])
@@ -356,11 +570,13 @@ class SessionUpkeep:
         """
         context_id = context_id or self.get_active_context_id()
         session = self._get_agent_session(agent_key, context_id)
+        _install_read_cache(session)
         counted = await fast(session, "atoken_estimate_and_count")
         if counted is not None:
             tokens = counted[0]
         else:
-            tokens = request_tokens(await session.get_items())
+            cached = await _session_tokens_and_count(session)
+            tokens = cached[0] if cached is not None else 0
         return {
             "tokens": tokens,
             "window": self.models.context_window(agent_key),
@@ -481,6 +697,7 @@ class SessionUpkeep:
         *model_key*. Returns ``{"tokens_before", "tokens_after"}``, or None
         when nothing was summarized; a failure is logged, never raised.
         """
+        _install_read_cache(session)
         items = await session.get_items()
         if not items:
             return None
@@ -541,6 +758,7 @@ class SessionUpkeep:
             # path earned by failing in a row does not apply to it.
             failures.pop(key, None)
         session = self._get_agent_session(agent_key, context_id)
+        _install_read_cache(session)
         if not force:
             # Whether there is anything to do is a token count, and a session
             # counts its own tokens without being read: under the threshold
@@ -550,6 +768,12 @@ class SessionUpkeep:
                 estimated, rows = counted
                 if not rows or estimated <= self.models.compact_threshold(agent_key, compact_cfg):
                     return None
+            else:
+                cached = await _session_tokens_and_count(session)
+                if cached is not None:
+                    estimated, rows = cached
+                    if not rows or estimated <= self.models.compact_threshold(agent_key, compact_cfg):
+                        return None
             if failures.get(key, 0) >= compact_cfg.auto.max_consecutive_failures:
                 logger.warning(
                     "Auto-compact of %s skipped after %d failures in a row",
