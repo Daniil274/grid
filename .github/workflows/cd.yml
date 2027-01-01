@@ -46,7 +46,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           python scripts/release_check.py
-          python -c "import json, os, core; manifest = json.load(open('releases/manifest.json', encoding='utf-8')); tag = os.environ['GITHUB_REF_NAME'].lstrip('v'); assert tag == manifest['current'] == core.__version__, (tag, manifest['current'], core.__version__); print(f'tag {tag} matches the release manifest and the code')"
+          PYTHONPATH=src/grid python -c "import json, os, core; manifest = json.load(open('releases/manifest.json', encoding='utf-8')); tag = os.environ['GITHUB_REF_NAME'].lstrip('v'); assert tag == manifest['current'] == core.__version__, (tag, manifest['current'], core.__version__); print(f'tag {tag} matches the release manifest and the code')"
 
       - name: Build distributables
         run: |

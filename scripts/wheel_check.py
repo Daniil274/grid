@@ -16,31 +16,57 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List
 
-#: Файлы, без которых установленный из wheel рантайм не найдёт каталог.
+#: Файлы, без которых установленный из wheel рантайм не найдёт каталог и
+#: библиотечные пакеты (пути внутри wheel, после отображения src/grid -> root).
 REQUIRED = (
     "catalog/providers.yaml",
     "catalog/models.yaml",
     "catalog/model_profiles.yaml",
     "core/__init__.py",
+    "tools/__init__.py",
+    "utils/__init__.py",
+    "schemas/__init__.py",
 )
 
-#: То, что не должно попадать в поставку: служебные проверки и обёртки под tools/.
+#: Точки входа приложений: web_chat, CLI и node после переноса в apps/.
+APP_REQUIRED = (
+    "web_chat/__init__.py",
+    "web_chat/__main__.py",
+    "web_chat/index.html",
+    "grid_node/__init__.py",
+    "agent_chat.py",
+    "grid.py",
+    "grid_mcp.py",
+    "grid_control/__main__.py",
+    "timeline/__main__.py",
+    "context_inspector/__main__.py",
+)
+
+#: То, что не должно попадать в поставку: служебные проверки, тесты и
+#: исходная раскладка checkout (src/, apps/).
 FORBIDDEN = (
     "scripts/",
     "tools/release_check.py",
     "tools/portability_check.py",
+    "src/",
+    "apps/",
+    "tests/",
+    ".github/",
+    "docs/",
 )
 
 
-def inspect_wheel(path: Path) -> Dict[str, Any]:
+def inspect_wheel(path: Path, full: bool = False) -> Dict[str, Any]:
+    """Проверить один wheel; *full* дополнительно требует приложения и HTML."""
     names = set()
     empty: List[str] = []
+    required = REQUIRED + (APP_REQUIRED if full else ())
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
             names.add(info.filename)
-            if info.filename in REQUIRED and info.file_size == 0:
+            if info.filename in required and info.file_size == 0:
                 empty.append(info.filename)
-    missing = [name for name in REQUIRED if name not in names]
+    missing = [name for name in required if name not in names]
     forbidden = sorted(
         name for name in names
         if any(name == item or name.startswith(item) for item in FORBIDDEN)
@@ -51,7 +77,7 @@ def inspect_wheel(path: Path) -> Dict[str, Any]:
     if empty:
         problems.append("пустые обязательные файлы: " + ", ".join(empty))
     if forbidden:
-        problems.append("в wheel попали служебные скрипты: " + ", ".join(forbidden))
+        problems.append("в wheel попали служебные файлы: " + ", ".join(forbidden))
     return {
         "wheel": str(path),
         "ok": not problems,
@@ -74,7 +100,7 @@ def main(argv: List[str] | None = None) -> int:
                             "problems": ["файл не найден"], "catalog": []})
             continue
         try:
-            results.append(inspect_wheel(path))
+            results.append(inspect_wheel(path, full=True))
         except (OSError, zipfile.BadZipFile) as exc:
             results.append({"wheel": str(path), "ok": False,
                             "problems": [str(exc)], "catalog": []})
