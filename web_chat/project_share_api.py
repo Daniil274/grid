@@ -25,6 +25,7 @@ first byte of a large file goes out.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -189,16 +190,186 @@ def _guest_tokens(request: Request, share_token: str) -> list[str]:
     return [token for token in offered if token]
 
 
-def _guest_of(
-    request: Request, shares: Optional[ProjectShareStore], share: ProjectShare
+async def _off_loop(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Выполнить *func* в потоке и дождаться завершения потока при отмене.
+
+    ``run_in_threadpool`` при отмене задачи возвращает отмену раньше, чем
+    рабочий поток завершился. Отдельная задача под ``shield`` не отменяется:
+    цикл ждёт её конца (и закрытия любых fd), и только потом пробрасывает
+    отмену дальше.
+    """
+    task = asyncio.create_task(run_in_threadpool(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        raise
+
+
+async def _run_cleanup(func: Callable[..., Any], *args: Any) -> None:
+    """Уборка в потоке, которая доводится до конца даже при отмене задачи."""
+    task = asyncio.create_task(run_in_threadpool(func, *args))
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+            continue
+        except BaseException:
+            break
+    if task.done() and not task.cancelled():
+        try:
+            task.result()
+        except BaseException:
+            pass
+    if interrupted:
+        raise asyncio.CancelledError()
+
+
+def _close_fd_quiet(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _close_response(response: Any) -> None:
+    close = getattr(response, "close", None)
+    if close is not None:
+        try:
+            close()
+        except OSError:
+            pass
+
+
+def _guest_by(
+    shares: Optional[ProjectShareStore], share: ProjectShare, tokens: list[str]
 ) -> Optional[GuestMember]:
+    """The guest one of *tokens* names; a store read, so it runs in a thread.
+
+    The request's headers are read on the loop (:func:`_guest_tokens`); only
+    the check against the share store is done here.
+    """
     if shares is None:
         return None
-    for token in _guest_tokens(request, share.token):
+    for token in tokens:
         member = shares.authenticate_guest(share.token, token)
         if member is not None:
             return member
     return None
+
+
+def _create_guest_topic(
+    space: Any, share: ProjectShare, guest: GuestMember, title: str, content: str
+) -> str:
+    """Start a discussion of the project with its first message (disk I/O)."""
+    manager = space.context_manager()
+    context_id = manager.start_new_context()
+    manager.update_context_metadata(
+        context_id,
+        {
+            "project_id": share.project_id,
+            "title": title,
+            "created_by_web": True,
+            "created_by_guest": guest.display_name,
+        },
+    )
+    manager.append_message_to(
+        context_id,
+        "user",
+        content,
+        {"type": "guest_message", "guest_name": guest.display_name, "author": guest.display_name},
+    )
+    return context_id
+
+
+def _append_guest_message(
+    space: Any, share: ProjectShare, chat_id: str, guest: GuestMember, content: str
+) -> bool:
+    """Add one guest message to a chat of the project; False when it is not one."""
+    if chat_id not in project_conversation_ids(space, share.project_id, share.include_subprojects):
+        return False
+    manager = space.context_manager()
+    return bool(
+        manager.append_message_to(
+            chat_id,
+            "user",
+            content,
+            {"type": "guest_message", "guest_name": guest.display_name, "author": guest.display_name},
+        )
+    )
+
+
+def _public_chat(space: Any, share: ProjectShare, chat_id: str) -> Optional[dict[str, Any]]:
+    """One chat's public snapshot; None when the chat is not of this project."""
+    if chat_id not in project_conversation_ids(space, share.project_id, share.include_subprojects):
+        return None
+    return build_public_project_chat_snapshot(space, chat_id, share.token)
+
+
+def _project_listing(space: Any, share: ProjectShare, path: str) -> dict[str, Any]:
+    """The project's folder listing (resolves the root and reads it off the loop)."""
+    return list_folder(_project_root(space, share), path)
+
+
+def _project_mkdir(space: Any, share: ProjectShare, relative: str) -> dict[str, Any]:
+    """Make a folder of the project (resolves the root and walks it off the loop)."""
+    return _make_folders(_project_root(space, share), relative)
+
+
+def _open_project_file(space: Any, share: ProjectShare, path: str) -> tuple[int, str, int]:
+    """Open a project's file inside its own root; the descriptor stays open."""
+    return open_in_workspace(_project_root(space, share), path)
+
+
+def _public_file_response(
+    space: Any,
+    share: ProjectShare,
+    path: str,
+    request: Request,
+    box: dict[str, Any],
+) -> Response:
+    """Open a project's file and answer it: pread, fstat and headers off the loop.
+
+    Готовый ответ кладётся в *box* до возврата из потока: если запрос отменят,
+    обработчик закроет дескриптор ответа после завершения потока.
+    """
+    fd, name, size = _open_project_file(space, share, path)
+    try:
+        media_type = _public_media(fd, name)
+        response = file_response(
+            fd,
+            name,
+            size=size,
+            request=request,
+            inline=True,
+            media_type=media_type,
+            extra_headers={"X-Robots-Tag": "noindex, nofollow"},
+            cache_control=CACHE_REVALIDATE,
+        )
+    except BaseException:
+        _close_fd_quiet(fd)  # file_response мог уже закрыть его сам
+        raise
+    box["response"] = response
+    return response
+
+
+def _probe_project_media(
+    space: Any, share: ProjectShare, path: str
+) -> tuple[Optional[dict[str, Any]], str]:
+    """Открыть, прочитать заголовки MP4 и закрыть fd в одном потоке."""
+    fd, name, size = _open_project_file(space, share, path)
+    try:
+        return probe_mp4_fd(fd, size), name
+    finally:
+        _close_fd_quiet(fd)
 
 
 def _chat_summaries(space: Any, share: ProjectShare) -> list[dict[str, Any]]:
@@ -277,7 +448,8 @@ def _register_owner_routes(api: APIRouter, current_space: Callable[..., Any], sh
     async def share_state(project_id: str, space: Any = Depends(current_space)) -> JSONResponse:
         """The project's link as it is now: its address, mode, limits and guests."""
         store_ = store()
-        return _no_store(store_.state_for_project(space.user_id, project_id))
+        state = await _off_loop(store_.state_for_project, space.user_id, project_id)
+        return _no_store(state)
 
     @api.post("/api/projects/{project_id}/share")
     async def publish_share(
@@ -292,41 +464,48 @@ def _register_owner_routes(api: APIRouter, current_space: Callable[..., Any], sh
         the project a new address and stops the old one at once.
         """
         store_ = store()
-        if not space.project_exists(project_id):
-            raise HTTPException(status_code=404, detail="Project not found")
         payload = body or {}
-        existing = store_.find(space.user_id, project_id)
 
-        def setting(name: str, default: Any) -> Any:
-            if name in payload and payload[name] is not None:
-                return payload[name]
-            return getattr(existing, name, default) if existing is not None else default
+        # Вся работа с хранилищем (чтение JSON, запись ссылки) — в потоке:
+        # обработчик остаётся async и не держит event loop.
+        def publish() -> ProjectShare:
+            if not space.project_exists(project_id):
+                raise HTTPException(status_code=404, detail="Project not found")
+            existing = store_.find(space.user_id, project_id)
 
-        mode = str(setting("mode", VIEWER))
-        if mode not in (VIEWER, CONTRIBUTOR):
-            raise HTTPException(status_code=400, detail="mode must be 'viewer' or 'contributor'")
-        max_file_mb = _bounded(setting("max_file_mb", DEFAULT_MAX_FILE_MB), MAX_SHARE_FILE_MB)
-        quota_mb = _bounded(setting("quota_mb", DEFAULT_QUOTA_MB), MAX_SHARE_QUOTA_MB)
-        invite = payload["invite_code"] if "invite_code" in payload else None
-        try:
-            share = store_.publish_or_update(
-                space.user_id,
-                project_id,
-                title=str(setting("title", project_title(space, project_id))),
-                description=str(setting("description", "")),
-                mode=mode,
-                allow_uploads=bool(setting("allow_uploads", False)),
-                allow_guest_chat=bool(setting("allow_guest_chat", False)),
-                include_subprojects=bool(setting("include_subprojects", False)),
-                max_file_mb=max_file_mb,
-                quota_mb=quota_mb,
-                invite_code=invite,
-                expires_at=payload.get("expires_at") if isinstance(payload.get("expires_at"), str) else None,
-            )
-            if payload.get("rotate"):
-                share = store_.rotate_token(space.user_id, project_id)
-        except ProjectShareError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
+            def setting(name: str, default: Any) -> Any:
+                if name in payload and payload[name] is not None:
+                    return payload[name]
+                return getattr(existing, name, default) if existing is not None else default
+
+            mode = str(setting("mode", VIEWER))
+            if mode not in (VIEWER, CONTRIBUTOR):
+                raise HTTPException(status_code=400, detail="mode must be 'viewer' or 'contributor'")
+            max_file_mb = _bounded(setting("max_file_mb", DEFAULT_MAX_FILE_MB), MAX_SHARE_FILE_MB)
+            quota_mb = _bounded(setting("quota_mb", DEFAULT_QUOTA_MB), MAX_SHARE_QUOTA_MB)
+            invite = payload["invite_code"] if "invite_code" in payload else None
+            try:
+                share = store_.publish_or_update(
+                    space.user_id,
+                    project_id,
+                    title=str(setting("title", project_title(space, project_id))),
+                    description=str(setting("description", "")),
+                    mode=mode,
+                    allow_uploads=bool(setting("allow_uploads", False)),
+                    allow_guest_chat=bool(setting("allow_guest_chat", False)),
+                    include_subprojects=bool(setting("include_subprojects", False)),
+                    max_file_mb=max_file_mb,
+                    quota_mb=quota_mb,
+                    invite_code=invite,
+                    expires_at=payload.get("expires_at") if isinstance(payload.get("expires_at"), str) else None,
+                )
+                if payload.get("rotate"):
+                    share = store_.rotate_token(space.user_id, project_id)
+            except ProjectShareError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            return share
+
+        share = await _off_loop(publish)
         return _no_store(share.public())
 
     @api.delete("/api/projects/{project_id}/share")
@@ -334,7 +513,7 @@ def _register_owner_routes(api: APIRouter, current_space: Callable[..., Any], sh
         """Stop sharing the project; the link answers ``404`` from this moment."""
         store_ = store()
         try:
-            removed = store_.revoke_project(space.user_id, project_id)
+            removed = await _off_loop(store_.revoke_project, space.user_id, project_id)
         except ProjectShareError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
         return _no_store({"shared": False, "removed": removed})
@@ -381,7 +560,7 @@ def _register_public_routes(
     @app.get("/p/{token}", response_class=HTMLResponse)
     async def project_portal(token: str) -> HTMLResponse:
         """The portal page; a stopped or unknown link gets the missing page."""
-        found = shares.get(token) if shares is not None else None
+        found = await _off_loop(shares.get, token) if shares is not None else None
         if found is None:
             return HTMLResponse(missing_page(), status_code=404, headers=dict(TABLE_HEADERS))
         return HTMLResponse(project_page(found), headers=dict(TABLE_HEADERS))
@@ -390,10 +569,10 @@ def _register_public_routes(
     @app.get("/api/public/projects/{token}")
     async def project_metadata(token: str, request: Request) -> JSONResponse:
         """The project, its chats, and what this visitor may do with it."""
-        share = share_of(token)
-        guest = _guest_of(request, shares, share)
+        share = await _off_loop(share_of, token)
+        guest = await _off_loop(_guest_by, shares, share, _guest_tokens(request, share.token))
         async with open_space(share) as space:
-            chats = _chat_summaries(space, share)
+            chats = await _off_loop(_chat_summaries, space, share)
         payload = {
             "shared": True,
             "token": share.token,
@@ -419,10 +598,12 @@ def _register_public_routes(
     @app.post("/api/public/projects/{token}/join")
     async def join_project(token: str, body: JoinRequest, request: Request) -> JSONResponse:
         """A guest joins by name (and code); the answer carries the token."""
-        share = share_of(token)
+        share = await _off_loop(share_of, token)
         if shares is None:
             raise HTTPException(status_code=503, detail="Projects are not available on this server.")
-        minted = shares.verify_invite_and_mint_guest(token, body.invite_code, body.display_name)
+        minted = await _off_loop(
+            shares.verify_invite_and_mint_guest, token, body.invite_code, body.display_name
+        )
         if minted is None:
             raise HTTPException(
                 status_code=403,
@@ -451,8 +632,9 @@ def _register_public_routes(
         return response
 
     # -- chats --------------------------------------------------------------
-    def require_guest(request: Request, share: ProjectShare) -> GuestMember:
-        guest = _guest_of(request, shares, share)
+    async def require_guest(request: Request, share: ProjectShare) -> GuestMember:
+        tokens = _guest_tokens(request, share.token)
+        guest = await _off_loop(_guest_by, shares, share, tokens)
         if guest is None:
             raise HTTPException(status_code=403, detail="Join the project first.")
         return guest
@@ -464,21 +646,17 @@ def _register_public_routes(
     @app.get("/api/public/projects/{token}/chats")
     async def project_chats(token: str) -> JSONResponse:
         """Every current chat of the project, newest first as the rail lists them."""
-        share = share_of(token)
+        share = await _off_loop(share_of, token)
         async with open_space(share) as space:
-            chats = _chat_summaries(space, share)
+            chats = await _off_loop(_chat_summaries, space, share)
         return _no_store({"chats": chats, "count": len(chats)})
 
     @app.get("/api/public/projects/{token}/chats/{chat_id}")
     async def project_chat(token: str, chat_id: str) -> JSONResponse:
         """One chat of the project, sanitized: no tool output, no personal links."""
-        share = share_of(token)
+        share = await _off_loop(share_of, token)
         async with open_space(share) as space:
-            if chat_id not in project_conversation_ids(
-                space, share.project_id, share.include_subprojects
-            ):
-                raise HTTPException(status_code=404, detail="Conversation not found")
-            snapshot = build_public_project_chat_snapshot(space, chat_id, share.token)
+            snapshot = await _off_loop(_public_chat, space, share, chat_id)
         if snapshot is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
         return _no_store(snapshot)
@@ -488,27 +666,13 @@ def _register_public_routes(
         token: str, body: TopicRequest, request: Request
     ) -> JSONResponse:
         """A guest opens a discussion in the project."""
-        share = share_of(token)
-        guest = require_guest(request, share)
+        share = await _off_loop(share_of, token)
+        guest = await require_guest(request, share)
         require_chat(share, guest)
+        title = " ".join((body.title or "").split())[:200] or f"Discussion by {guest.display_name}"
         async with open_space(share) as space:
-            manager = space.context_manager()
-            context_id = manager.start_new_context()
-            title = " ".join((body.title or "").split())[:200] or f"Discussion by {guest.display_name}"
-            manager.update_context_metadata(
-                context_id,
-                {
-                    "project_id": share.project_id,
-                    "title": title,
-                    "created_by_web": True,
-                    "created_by_guest": guest.display_name,
-                },
-            )
-            manager.append_message_to(
-                context_id,
-                "user",
-                body.content,
-                {"type": "guest_message", "guest_name": guest.display_name, "author": guest.display_name},
+            context_id = await _off_loop(
+                _create_guest_topic, space, share, guest, title, body.content
             )
         return _no_store({"ok": True, "id": context_id, "title": title}, status_code=201)
 
@@ -517,20 +681,12 @@ def _register_public_routes(
         token: str, chat_id: str, body: MessageRequest, request: Request
     ) -> JSONResponse:
         """A guest writes into a chat of the project, attributed by name."""
-        share = share_of(token)
-        guest = require_guest(request, share)
+        share = await _off_loop(share_of, token)
+        guest = await require_guest(request, share)
         require_chat(share, guest)
         async with open_space(share) as space:
-            if chat_id not in project_conversation_ids(
-                space, share.project_id, share.include_subprojects
-            ):
-                raise HTTPException(status_code=404, detail="Conversation not found")
-            manager = space.context_manager()
-            appended = manager.append_message_to(
-                chat_id,
-                "user",
-                body.content,
-                {"type": "guest_message", "guest_name": guest.display_name, "author": guest.display_name},
+            appended = await _off_loop(
+                _append_guest_message, space, share, chat_id, guest, body.content
             )
         if not appended:
             raise HTTPException(status_code=404, detail="Conversation not found")
@@ -553,11 +709,10 @@ def _register_public_routes(
     @app.get("/api/public/projects/{token}/files")
     async def project_files(token: str, path: str = "") -> JSONResponse:
         """The project's folder *path*: its files and folders, service dirs hidden."""
-        share = share_of(token)
+        share = await _off_loop(share_of, token)
         async with open_space(share) as space:
-            root = _project_root(space, share)
             try:
-                listing = await run_in_threadpool(list_folder, root, path)
+                listing = await _off_loop(_project_listing, space, share, path)
             except ExplorerError as exc:
                 raise HTTPException(status_code=exc.status, detail=str(exc)) from None
         entries = []
@@ -573,13 +728,12 @@ def _register_public_routes(
     @app.post("/api/public/projects/{token}/files/mkdir")
     async def make_project_folder(token: str, body: FolderRequest, request: Request) -> JSONResponse:
         """A guest makes a folder (``docs/notes``) in the project."""
-        share = share_of(token)
-        guest = require_guest(request, share)
+        share = await _off_loop(share_of, token)
+        guest = await require_guest(request, share)
         require_upload(share, guest)
         async with open_space(share) as space:
-            root = _project_root(space, share)
             try:
-                made = await run_in_threadpool(_make_folders, root, body.path)
+                made = await _off_loop(_project_mkdir, space, share, body.path)
             except ExplorerError as exc:
                 raise HTTPException(status_code=exc.status, detail=str(exc)) from None
         return _no_store(made, status_code=201)
@@ -594,43 +748,34 @@ def _register_public_routes(
         request and the lease is released before the body starts: a player
         streaming a large file holds no space of the server for minutes.
         """
-        share = share_of(token)
+        share = await _off_loop(share_of, token)
+        box: dict[str, Any] = {}
         async with open_space(share) as space:
-            root = _project_root(space, share)
             try:
-                fd, name, size = await run_in_threadpool(open_in_workspace, root, path)
+                # Открытие, sniff (pread) и заголовки ответа — в одном потоке:
+                # дескриптор живёт уже без аренды пространства.
+                return await _off_loop(
+                    _public_file_response, space, share, path, request, box
+                )
             except UploadError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
-        try:
-            media_type = _public_media(fd, name)
-        except BaseException:
-            os.close(fd)
-            raise
-        return file_response(
-            fd,
-            name,
-            size=size,
-            request=request,
-            inline=True,
-            media_type=media_type,
-            extra_headers={"X-Robots-Tag": "noindex, nofollow"},
-            cache_control=CACHE_REVALIDATE,
-        )
+            except BaseException:
+                response = box.get("response")
+                if response is not None:
+                    await _run_cleanup(_close_response, response)
+                raise
 
     @app.get("/api/public/projects/{token}/media-probe/{path:path}")
     async def project_media_probe(token: str, path: str) -> JSONResponse:
         """What an MP4/MOV of the project is: codecs, size, exact frame rate, keyframes."""
-        share = share_of(token)
+        share = await _off_loop(share_of, token)
         async with open_space(share) as space:
-            root = _project_root(space, share)
             try:
-                fd, name, size = await run_in_threadpool(open_in_workspace, root, path)
+                probed, name = await _off_loop(
+                    _probe_project_media, space, share, path
+                )
             except UploadError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
-        try:
-            probed = await run_in_threadpool(probe_mp4_fd, fd, size)
-        finally:
-            os.close(fd)
         if probed is None:
             raise HTTPException(status_code=415, detail=f"{name} is not an MP4 or MOV file.")
         return _no_store(probed)
@@ -666,16 +811,17 @@ def _register_public_routes(
 
     async def upload_space(request: Request) -> AsyncIterator[_PublicSeat]:
         """The owner's space, only for a joined guest of a writable link."""
-        share = share_of(request.path_params.get("token", ""))
+        share = await _off_loop(share_of, request.path_params.get("token", ""))
         if not share.writable:
             raise HTTPException(status_code=403, detail="This link does not accept uploads.")
-        guest = _guest_of(request, shares, share)
+        tokens = _guest_tokens(request, share.token)
+        guest = await _off_loop(_guest_by, shares, share, tokens)
         if guest is None:
             raise HTTPException(status_code=403, detail="Join the project before uploading.")
         if spaces is None:
             raise HTTPException(status_code=503, detail="Projects are not available on this server.")
         async with spaces.use(share.user_id) as space:
-            root = _project_root(space, share)
+            root = await _off_loop(_project_root, space, share)
             yield _PublicSeat(space=space, share=share, root=root, guest=guest)
 
     if shares is not None:
