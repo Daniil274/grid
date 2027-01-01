@@ -1,5 +1,9 @@
 """Воспроизводимый benchmark поиска памяти SQLite: до (eddd1f7) против после.
 
+Текущая версия для legacy-plaintext использует точный n-граммный индекс
+кандидатов (триграммы + короткие токены); seed пишет строки напрямую, поэтому
+время открытия включает однократное построение индекса для «старой» БД.
+
 Запуск из корня grid/:
     /user/grid/venv/bin/python -m scripts.bench_memory_search
     /user/grid/venv/bin/python -m scripts.bench_memory_search --sizes 1000,10000
@@ -12,7 +16,10 @@
 
 Ограничения (честно фиксируются в JSON):
 * только legacy-plaintext SQLite-бэкенд (enable_fts=True); защищённый
-  blind-index путь покрыт тестами эквивалентности, но здесь не измеряется;
+  blind-index путь (без plaintext-индекса, полный проход) покрыт тестами
+  эквивалентности, но здесь не измеряется;
+* n-граммный индекс увеличивает размер БД и строится при первом открытии
+  старой БД; пустой запрос и неиндексируемые края идут прежним полным путём;
 * время — локальная диагностика одной машины, а не межмашинное обещание;
 * 1M строк включается только явным --allow-1m: это сотни МБ на диске и
   единицы ГБ RSS, а один поиск занимает десятки секунд;
@@ -163,8 +170,13 @@ def legacy_search(backend: SQLiteMemoryBackend, query: MemoryQuery) -> list[Memo
 
 # --- синтетические данные и запросы -------------------------------------------
 
+def _rare_token(i: int) -> str:
+    """Детерминированный 16-символьный токен без общего префикса у записей."""
+    return hashlib.blake2s(f"rare:{i}".encode(), digest_size=8).hexdigest()
+
+
 QUERIES: list[tuple[str, MemoryQuery]] = [
-    ("rare", MemoryQuery(text="token-37 subsystem-37", limit=10)),
+    ("rare", MemoryQuery(text=_rare_token(37), limit=10)),
     ("common", MemoryQuery(text="memory project decision", limit=10)),
     ("scoped_common", MemoryQuery(text="memory project decision", limit=10,
                                   scopes=(MemoryScope.PROJECT,))),
@@ -189,7 +201,7 @@ def _synthetic_record(i: int, rng: random.Random) -> MemoryRecord:
                                    "проверка", "данные", "стратегия"], k=4))
     return MemoryRecord(
         id=f"rec-{i:08d}",
-        content=f"memory {i}: {phrase} subsystem-{i % 500} token-{i} {filler}",
+        content=f"memory {i}: {phrase} {_rare_token(i)} subsystem-{i % 500} token-{i} {filler}",
         title="" if i % 5 else f"title {phrase}",
         key=f"key-{i}",
         tags=() if i % 4 else (phrase.split()[0], "tag"),
@@ -219,6 +231,12 @@ def _seed_database(db_path: Path, namespace: str, count: int, seed: int) -> floa
                     (namespace, record.id, record.scope, record.category, record.key,
                      digest, record.content, payload, None, 1),
                 )
+            # Прямая заливка имитирует старую БД без n-граммного индекса:
+            # сбрасываем метку версии, чтобы открытие построило индекс заново.
+            conn.execute(
+                "DELETE FROM memory_meta WHERE namespace=? AND key='ngram_index_version'",
+                (namespace,),
+            )
     finally:
         conn.close()
     return (time.perf_counter() - start) * 1000
@@ -248,9 +266,31 @@ def bench_size(count: int, *, seed: int, repeats: int, query_names: list[str] | 
         backend.close()
         seed_ms = _seed_database(root / ".grid/memory.sqlite", namespace, count, seed)
         open_start = time.perf_counter()
-        backend = SQLiteMemoryBackend(root)  # здесь он перестраивает FTS по таблицам
+        backend = SQLiteMemoryBackend(root)  # здесь он перестраивает FTS и n-граммы по таблицам
         open_ms = (time.perf_counter() - open_start) * 1000
         db_bytes = (root / ".grid/memory.sqlite").stat().st_size
+        conn = sqlite3.connect(str(root / ".grid/memory.sqlite"))
+        try:
+            ngram_terms = int(conn.execute(
+                "SELECT COUNT(*) FROM memory_terms n"
+                " JOIN memory_ns ns ON ns.ns_id = n.ns_id WHERE ns.namespace=?",
+                (namespace,),
+            ).fetchone()[0])
+        finally:
+            conn.close()
+
+        # Счётчики декодирования payload — доказательство отсутствия полного
+        # декодирования в применимых случаях (без влияния на алгоритм).
+        decode_counts = {"legacy": 0, "optimized": 0, "active": ""}
+        original_decode = backend._decode_payload
+
+        def counted_decode(payload: str, record_id: str):
+            active = decode_counts["active"]
+            if active:
+                decode_counts[active] += 1
+            return original_decode(payload, record_id)
+
+        backend._decode_payload = counted_decode
 
         # Общий прогрев страничного кеша для обеих реализаций.
         warmup_query = queries[0][1]
@@ -263,19 +303,33 @@ def bench_size(count: int, *, seed: int, repeats: int, query_names: list[str] | 
             optimized_times: list[float] = []
             legacy_hits: list[MemorySearchHit] = []
             optimized_hits: list[MemorySearchHit] = []
+            legacy_decodes = optimized_decodes = 0
             for run in range(repeats):
                 # Чередуем порядок, чтобы не отдавать прогретый кеш одной стороне.
                 if run % 2 == 0:
+                    decode_counts["legacy"] = 0; decode_counts["active"] = "legacy"
                     start = time.perf_counter(); legacy_hits = legacy_search(backend, query)
                     legacy_times.append((time.perf_counter() - start) * 1000)
+                    decode_counts["active"] = ""; legacy_decodes = decode_counts["legacy"]
+                    decode_counts["optimized"] = 0; decode_counts["active"] = "optimized"
                     start = time.perf_counter(); optimized_hits = backend.search(query)
                     optimized_times.append((time.perf_counter() - start) * 1000)
+                    decode_counts["active"] = ""; optimized_decodes = decode_counts["optimized"]
                 else:
+                    decode_counts["optimized"] = 0; decode_counts["active"] = "optimized"
                     start = time.perf_counter(); optimized_hits = backend.search(query)
                     optimized_times.append((time.perf_counter() - start) * 1000)
+                    decode_counts["active"] = ""; optimized_decodes = decode_counts["optimized"]
+                    decode_counts["legacy"] = 0; decode_counts["active"] = "legacy"
                     start = time.perf_counter(); legacy_hits = legacy_search(backend, query)
                     legacy_times.append((time.perf_counter() - start) * 1000)
+                    decode_counts["active"] = ""; legacy_decodes = decode_counts["legacy"]
             equivalent = _hits_signature(legacy_hits) == _hits_signature(optimized_hits)
+            if optimized_decodes > legacy_decodes:
+                raise RuntimeError(
+                    f"декодировано больше эталона: size={count} query={name} "
+                    f"{optimized_decodes}>{legacy_decodes}"
+                )
             legacy_p50 = statistics.median(legacy_times)
             optimized_p50 = statistics.median(optimized_times)
             results.append({
@@ -285,6 +339,8 @@ def bench_size(count: int, *, seed: int, repeats: int, query_names: list[str] | 
                 "hits": len(optimized_hits),
                 "top_ids": [hit.record.id for hit in optimized_hits[:5]],
                 "equivalent": equivalent,
+                "legacy_decodes": legacy_decodes,
+                "optimized_decodes": optimized_decodes,
                 "legacy_ms": _summary(legacy_times),
                 "optimized_ms": _summary(optimized_times),
                 "speedup": round(legacy_p50 / optimized_p50, 3) if optimized_p50 else None,
@@ -296,6 +352,7 @@ def bench_size(count: int, *, seed: int, repeats: int, query_names: list[str] | 
             "records": count,
             "seed_ms": round(seed_ms, 3),
             "index_open_ms": round(open_ms, 3),
+            "ngram_terms": ngram_terms,
             "db_bytes": db_bytes,
             "peak_rss_kb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             "all_equivalent": all(item["equivalent"] for item in results),
@@ -355,6 +412,9 @@ def main(argv: list[str] | None = None) -> int:
             "1M строк не запускается без --allow-1m: сотни МБ диска и ГБ RSS, десятки секунд на поиск.",
             "Синтетика не содержит file-backed записей (проверка staleness через файл измеряется тестами).",
             "До и после работают в одном процессе на одной БД; общий прогрев кеша, порядок чередуется.",
+            "index_open_ms включает однократную перестройку FTS и n-граммного индекса для старой БД.",
+            "optimized_decodes — число вызовов декодирования payload; для применимых запросов индекс декодирует только кандидатов.",
+            "Широкие запросы (ngram-статистика выше порога) безопасно откатываются на полный проход: optimized_decodes == legacy_decodes, результат эквивалентен.",
         ],
         "results": results,
     }

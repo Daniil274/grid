@@ -10,7 +10,7 @@ import re
 import sqlite3
 import stat
 import unicodedata
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -65,6 +65,27 @@ def _trigrams_normalized(normalized: str) -> set[str]:
     return set(map("".join, zip(text, text[1:], text[2:])))
 
 
+def _search_text(content: str, title: str, key: str, tags: Iterable[str]) -> str:
+    """Текст, по которому считается лексический score (одинаково в индексе и поиске)."""
+    return " ".join((content, title, key, *tags))
+
+
+def _search_text_from_data(data: Mapping[str, object]) -> str:
+    return _search_text(data["content"], data["title"], data["key"], data["tags"])  # type: ignore[arg-type]
+
+
+def _index_terms(text: str) -> tuple[set[str], set[str]]:
+    """N-граммы (триграммы) и короткие токены текста в нормализованном виде.
+
+    Триграммы покрывают пересечение токенов длиной >=3 и саму триграммную
+    компоненту score; для токенов длиной 1-2 отдельно храним точные токены.
+    """
+    normalized = _normalize_text(text)
+    trigrams = _trigrams_normalized(normalized)
+    short_tokens = {token for token in _tokens_normalized(normalized) if len(token) < 3}
+    return trigrams, short_tokens
+
+
 def _tokens(text: str) -> set[str]:
     return _tokens_normalized(_normalize_text(text))
 
@@ -80,6 +101,13 @@ def _content_hash(content: str) -> str:
 
 #: Префикс маркера GRC2-текста: отличает шифртекст от legacy-plaintext.
 _GRC2_PREFIX = "g2:"
+
+#: Версия схемы производного n-граммного индекса (legacy-plaintext).
+_NGRAM_INDEX_VERSION = "1"
+
+#: Доля документов namespace, выше которой индексный отбор кандидатов
+#: невыгоден (широкий запрос): безопасно откатываемся к полному проходу.
+_NGRAM_SELECTIVITY_LIMIT = 0.2
 
 
 def _blind_token(key: bytes, token: str) -> str:
@@ -125,6 +153,8 @@ class SQLiteMemoryBackend:
         self._closed = False
         self._fts = False
         self._blind = False
+        self._ngram = False
+        self._ns_id: Optional[int] = None
         with self._connection() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             for table in self._tables.values():
@@ -140,18 +170,38 @@ class SQLiteMemoryBackend:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
                 conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_dedup ON {table} "
                              "(namespace,scope,category,memory_key,content_hash) WHERE superseded_by IS NULL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_meta ("
+                "namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,"
+                " PRIMARY KEY(namespace, key))"
+            )
+            # Компактный производный n-граммный индекс: namespace/запись
+            # интернированы в целые id, чтобы не дублировать 64-байтный
+            # namespace и UUID на каждой триграмме.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_ns ("
+                "namespace TEXT PRIMARY KEY, ns_id INTEGER NOT NULL UNIQUE)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_docs ("
+                "doc_id INTEGER PRIMARY KEY, ns_id INTEGER NOT NULL,"
+                " layer TEXT NOT NULL, record_id TEXT NOT NULL,"
+                " UNIQUE(ns_id, layer, record_id))"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_terms ("
+                "ns_id INTEGER NOT NULL, kind INTEGER NOT NULL, term TEXT NOT NULL,"
+                " doc_id INTEGER NOT NULL,"
+                " PRIMARY KEY(ns_id, kind, term, doc_id)) WITHOUT ROWID"
+            )
             if self._protected:
                 # Plaintext FTS в защищённом режиме не наполняем; старые
                 # производные plaintext-строки этого namespace чистим.
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS memory_meta ("
-                    "namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,"
-                    " PRIMARY KEY(namespace, key))"
-                )
                 if conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_fts'"
                 ).fetchone():
                     conn.execute("DELETE FROM memory_fts WHERE namespace=?", (self.namespace,))
+                self._clear_ngram_index(conn)
                 if enable_fts:
                     conn.execute(
                         "CREATE TABLE IF NOT EXISTS memory_blind ("
@@ -174,6 +224,8 @@ class SQLiteMemoryBackend:
                 except sqlite3.OperationalError as exc:
                     if "no such module" not in str(exc).lower():
                         raise
+            if not self._protected:
+                self._ensure_ngram_index(conn)
         if self._protected:
             self._sync_derived_key()
 
@@ -190,6 +242,224 @@ class SQLiteMemoryBackend:
             " ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
             (self.namespace, key, value),
         )
+
+    def _clear_ngram_index(self, conn: sqlite3.Connection) -> None:
+        """Удалить plaintext-производный n-граммный индекс этого namespace."""
+        row = conn.execute(
+            "SELECT ns_id FROM memory_ns WHERE namespace=?", (self.namespace,)
+        ).fetchone()
+        if row:
+            ns_id = int(row[0])
+            conn.execute("DELETE FROM memory_terms WHERE ns_id=?", (ns_id,))
+            conn.execute("DELETE FROM memory_docs WHERE ns_id=?", (ns_id,))
+        conn.execute(
+            "DELETE FROM memory_meta WHERE namespace=? AND key=?",
+            (self.namespace, "ngram_index_version"),
+        )
+
+    def _ensure_ngram_index(self, conn: sqlite3.Connection) -> None:
+        """Создать/донаполнить n-граммный индекс, в том числе для старой БД."""
+        row = conn.execute(
+            "SELECT ns_id FROM memory_ns WHERE namespace=?", (self.namespace,)
+        ).fetchone()
+        if row:
+            ns_id = int(row[0])
+        else:
+            max_id = int(conn.execute(
+                "SELECT COALESCE(MAX(ns_id), 0) FROM memory_ns"
+            ).fetchone()[0])
+            ns_id = max_id + 1
+            conn.execute(
+                "INSERT INTO memory_ns(namespace, ns_id) VALUES (?, ?)",
+                (self.namespace, ns_id),
+            )
+        self._ns_id = ns_id
+        if self._meta_value(conn, "ngram_index_version") != _NGRAM_INDEX_VERSION:
+            self._rebuild_ngram_index(conn, ns_id)
+            self._set_meta_value(conn, "ngram_index_version", _NGRAM_INDEX_VERSION)
+        self._ngram = True
+
+    def _rebuild_ngram_index(self, conn: sqlite3.Connection, ns_id: int) -> None:
+        """Полная перестройка индекса namespace (старая БД или смена версии)."""
+        conn.execute("DELETE FROM memory_terms WHERE ns_id=?", (ns_id,))
+        conn.execute("DELETE FROM memory_docs WHERE ns_id=?", (ns_id,))
+        batch: list[tuple[int, int, str, int]] = []
+        for layer, table in self._tables.items():
+            rows = conn.execute(
+                f"SELECT id, payload FROM {table} WHERE namespace=?", (self.namespace,)
+            )
+            for rid, raw_payload in rows:
+                data = self._decode_payload(raw_payload, rid)
+                trigrams, short_tokens = _index_terms(_search_text_from_data(data))
+                cursor = conn.execute(
+                    "INSERT INTO memory_docs(ns_id, layer, record_id) VALUES (?, ?, ?)",
+                    (ns_id, layer.value, rid),
+                )
+                doc_id = int(cursor.lastrowid)
+                batch.extend((ns_id, 0, term, doc_id) for term in trigrams)
+                batch.extend((ns_id, 1, term, doc_id) for term in short_tokens)
+                if len(batch) >= 50_000:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO memory_terms(ns_id, kind, term, doc_id)"
+                        " VALUES (?, ?, ?, ?)",
+                        batch,
+                    )
+                    batch.clear()
+        if batch:
+            conn.executemany(
+                "INSERT OR IGNORE INTO memory_terms(ns_id, kind, term, doc_id)"
+                " VALUES (?, ?, ?, ?)",
+                batch,
+            )
+
+    def _delete_ngram_terms(
+        self, conn: sqlite3.Connection, doc_id: int, record: Optional[MemoryRecord],
+    ) -> None:
+        """Удалить термины документа: точно по старым терминам или скан-fallback."""
+        assert self._ns_id is not None
+        if record is not None:
+            trigrams, short_tokens = _index_terms(
+                _search_text(record.content, record.title, record.key, record.tags)
+            )
+            deletes = [(self._ns_id, 0, term, doc_id) for term in trigrams]
+            deletes.extend((self._ns_id, 1, term, doc_id) for term in short_tokens)
+            conn.executemany(
+                "DELETE FROM memory_terms WHERE ns_id=? AND kind=? AND term=? AND doc_id=?",
+                deletes,
+            )
+        else:
+            # Редкий путь (не удалось восстановить старый текст, например import):
+            # без индекса по doc_id допустим один проход по namespace.
+            conn.execute(
+                "DELETE FROM memory_terms WHERE ns_id=? AND doc_id=?",
+                (self._ns_id, doc_id),
+            )
+
+    def _replace_ngram_record(
+        self, conn: sqlite3.Connection, record: MemoryRecord,
+        old_record: Optional[MemoryRecord] = None,
+    ) -> None:
+        """Обновить индекс записи после remember/upsert."""
+        if not self._ngram or self._ns_id is None:
+            return
+        layer_value = record.layer.value
+        row = conn.execute(
+            "SELECT doc_id FROM memory_docs WHERE ns_id=? AND layer=? AND record_id=?",
+            (self._ns_id, layer_value, record.id),
+        ).fetchone()
+        if row is not None:
+            doc_id = int(row[0])
+            old_for_layer = old_record if (
+                old_record is not None and old_record.layer == record.layer
+            ) else None
+            self._delete_ngram_terms(conn, doc_id, old_for_layer)
+        else:
+            cursor = conn.execute(
+                "INSERT INTO memory_docs(ns_id, layer, record_id) VALUES (?, ?, ?)",
+                (self._ns_id, layer_value, record.id),
+            )
+            doc_id = int(cursor.lastrowid)
+        trigrams, short_tokens = _index_terms(
+            _search_text(record.content, record.title, record.key, record.tags)
+        )
+        if trigrams or short_tokens:
+            conn.executemany(
+                "INSERT OR IGNORE INTO memory_terms(ns_id, kind, term, doc_id)"
+                " VALUES (?, ?, ?, ?)",
+                [(self._ns_id, 0, term, doc_id) for term in trigrams]
+                + [(self._ns_id, 1, term, doc_id) for term in short_tokens],
+            )
+
+    def _purge_ngram_record(
+        self, conn: sqlite3.Connection, layer_value: str, record_id: str,
+        record: Optional[MemoryRecord] = None,
+    ) -> None:
+        """Убрать запись из plaintext-индекса (forget или переход в protected)."""
+        row = conn.execute(
+            "SELECT d.ns_id, d.doc_id FROM memory_ns n"
+            " JOIN memory_docs d ON d.ns_id = n.ns_id"
+            " WHERE n.namespace=? AND d.layer=? AND d.record_id=?",
+            (self.namespace, layer_value, record_id),
+        ).fetchone()
+        if row is None:
+            return
+        ns_id, doc_id = int(row[0]), int(row[1])
+        previous = self._ns_id
+        self._ns_id = ns_id
+        try:
+            self._delete_ngram_terms(conn, doc_id, record)
+        finally:
+            self._ns_id = previous
+        conn.execute("DELETE FROM memory_docs WHERE doc_id=?", (doc_id,))
+
+    def _indexed_candidate_ids(
+        self, conn: sqlite3.Connection, layers: tuple[MemoryLayer, ...],
+        query_tri: set[str], short_tokens: set[str],
+    ) -> Optional[set[str]]:
+        """Точный надмножественный отбор id, у которых score может быть > 0.
+
+        Возвращает None, если n-граммные статистики показывают широкий запрос:
+        тогда вызывающий использует прежний полный проход (результат тот же,
+        без потери полноты и без вычитывания миллионов posting-строк).
+        """
+        assert self._ns_id is not None
+        candidates: set[str] = set()
+        layer_values = [layer.value for layer in layers]
+        if not layer_values or (not query_tri and not short_tokens):
+            return candidates
+        groups = [(0, sorted(query_tri)), (1, sorted(short_tokens))]
+        total_docs = int(conn.execute(
+            "SELECT COUNT(*) FROM memory_docs WHERE ns_id=?", (self._ns_id,)
+        ).fetchone()[0] or 0)
+        if total_docs == 0:
+            return candidates
+        # Предварительная статистика: сумма posting-строк по терминам запроса —
+        # верхняя оценка числа кандидатов. Считаем без материализации id.
+        postings = 0
+        for kind, terms in groups:
+            for start in range(0, len(terms), 300):
+                chunk = terms[start:start + 300]
+                marks = ",".join("?" for _ in chunk)
+                postings += int(conn.execute(
+                    "SELECT COUNT(*) FROM memory_terms"
+                    f" WHERE ns_id=? AND kind=? AND term IN ({marks})",
+                    (self._ns_id, kind, *chunk),
+                ).fetchone()[0] or 0)
+        limit = max(64, int(total_docs * _NGRAM_SELECTIVITY_LIMIT))
+        if postings > limit:
+            return None
+        doc_ids: set[int] = set()
+        for kind, terms in groups:
+            if not terms:
+                continue
+            for start in range(0, len(terms), 300):
+                chunk = terms[start:start + 300]
+                marks = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    "SELECT doc_id FROM memory_terms"
+                    f" WHERE ns_id=? AND kind=? AND term IN ({marks})"
+                    " LIMIT ?",
+                    (self._ns_id, kind, *chunk, limit + 1),
+                )
+                found = [row[0] for row in rows]
+                if len(found) > limit:
+                    return None
+                doc_ids.update(found)
+        if not doc_ids:
+            return candidates
+        layer_set = set(layer_values)
+        ordered_docs = sorted(doc_ids)
+        for start in range(0, len(ordered_docs), 500):
+            chunk = ordered_docs[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT layer, record_id FROM memory_docs WHERE doc_id IN ({marks})",
+                chunk,
+            )
+            for layer, record_id in rows:
+                if layer in layer_set:
+                    candidates.add(record_id)
+        return candidates
 
     def _derived_fingerprint(self) -> str:
         assert self.codec is not None
@@ -309,16 +579,22 @@ class SQLiteMemoryBackend:
         # Явный путь чтения legacy: строка записана до включения codec.
         return json.loads(payload)
 
-    def _update_indexes(self, conn: sqlite3.Connection, record: MemoryRecord) -> None:
-        """Обновить производный индекс записи (blind либо legacy FTS)."""
+    def _update_indexes(
+        self, conn: sqlite3.Connection, record: MemoryRecord,
+        old_record: Optional[MemoryRecord] = None,
+    ) -> None:
+        """Обновить производный индекс записи (n-граммы/FTS либо blind)."""
         if self._protected:
+            # Защищённый режим не хранит plaintext-производные; на случай
+            # старой строки убираем её из n-граммного индекса.
+            self._purge_ngram_record(conn, record.layer.value, record.id, old_record)
             if self._blind:
                 conn.execute(
                     "DELETE FROM memory_blind WHERE namespace=? AND id=? AND layer=?",
                     (self.namespace, record.id, record.layer.value),
                 )
                 key = self._blind_key()
-                text = " ".join((record.content, record.title, record.key, *record.tags))
+                text = _search_text(record.content, record.title, record.key, record.tags)
                 for token in sorted(_tokens(text)):
                     conn.execute(
                         "INSERT OR IGNORE INTO memory_blind(namespace,id,layer,token) "
@@ -327,6 +603,7 @@ class SQLiteMemoryBackend:
                          _blind_token(key, token)),
                     )
             return
+        self._replace_ngram_record(conn, record, old_record)
         if self._fts:
             conn.execute(
                 "DELETE FROM memory_fts WHERE namespace=? AND id=? AND layer=?",
@@ -355,7 +632,20 @@ class SQLiteMemoryBackend:
         """Delete only within this host-bound namespace, including the index."""
         removed = False
         with self._connection() as conn:
-            for table in self._tables.values():
+            for layer, table in self._tables.items():
+                row = conn.execute(
+                    f"SELECT payload FROM {table} WHERE namespace=? AND id=?",
+                    (self.namespace, record_id),
+                ).fetchone()
+                old_record = None
+                if self._ngram and row is not None:
+                    try:
+                        old_record = record_from_dict(
+                            self._decode_payload(row["payload"], record_id)
+                        )
+                    except Exception:
+                        old_record = None
+                self._purge_ngram_record(conn, layer.value, record_id, old_record)
                 cursor = conn.execute(f"DELETE FROM {table} WHERE namespace=? AND id=?",
                                       (self.namespace, record_id))
                 removed = removed or cursor.rowcount > 0
@@ -373,6 +663,13 @@ class SQLiteMemoryBackend:
         with self._connection() as conn:
             for table in self._tables.values():
                 removed += conn.execute(f"DELETE FROM {table} WHERE namespace=?", (self.namespace,)).rowcount
+            ns_row = conn.execute(
+                "SELECT ns_id FROM memory_ns WHERE namespace=?", (self.namespace,)
+            ).fetchone()
+            if ns_row:
+                ns_id = int(ns_row[0])
+                conn.execute("DELETE FROM memory_terms WHERE ns_id=?", (ns_id,))
+                conn.execute("DELETE FROM memory_docs WHERE ns_id=?", (ns_id,))
             if self._fts:
                 conn.execute("DELETE FROM memory_fts WHERE namespace=?", (self.namespace,))
             if self._blind:
@@ -489,15 +786,24 @@ class SQLiteMemoryBackend:
                     if old_record.key == record.key and old_record.content == record.content:
                         existing = candidate
                         break
+            old_for_index: Optional[MemoryRecord] = None
             if existing:
                 old = record_from_dict(self._decode_payload(existing["payload"], existing["id"]))
+                old_for_index = old
                 record = replace(record, id=old.id, created_at=old.created_at)
             # Монотонный rev строки (нужен для одноразового MK в GRC2).
             current = conn.execute(
-                f"SELECT rev FROM {table} WHERE namespace=? AND id=?",
+                f"SELECT rev, payload FROM {table} WHERE namespace=? AND id=?",
                 (self.namespace, record.id),
             ).fetchone()
             rev = (int(current["rev"]) if current else 0) + 1
+            if current and old_for_index is None:
+                try:
+                    old_for_index = record_from_dict(
+                        self._decode_payload(current["payload"], record.id)
+                    )
+                except Exception:
+                    old_for_index = None
             if supersedes and supersedes != record.id:
                 old_row = conn.execute(
                     f"SELECT id, payload, rev FROM {table} WHERE namespace=? AND id=?",
@@ -525,7 +831,7 @@ class SQLiteMemoryBackend:
                 payload=excluded.payload, superseded_by=excluded.superseded_by, rev=excluded.rev""",
                          (self.namespace, record.id, record.scope, record.category, stored_key, digest,
                           content, payload, record.superseded_by, rev))
-            self._update_indexes(conn, record)
+            self._update_indexes(conn, record, old_for_index)
         return record
 
     def get(self, record_id: str) -> MemoryRecord | None:
@@ -555,11 +861,30 @@ class SQLiteMemoryBackend:
         scope_set = set(query.scopes)
         scope_marks = ",".join("?" for _ in scope_values)
         with self._connection() as conn:
-            for layer in query.layers:
-                table = self._tables[layer]
-                sql = (f"SELECT id, payload FROM {table} WHERE namespace=? AND scope IN ({scope_marks})"
-                       + ("" if query.include_superseded else " AND superseded_by IS NULL"))
-                rows = conn.execute(sql, (self.namespace, *scope_values))
+            normalized_query = _normalize_text(query.text)
+            query_tokens = _tokens_normalized(normalized_query)
+            query_tri = _trigrams_normalized(normalized_query)
+            tokens = sorted(query_tokens)
+            short_tokens = {token for token in query_tokens if len(token) < 3}
+            bm25_ids: list[str] = []
+            if tokens and self._protected and self._blind:
+                # Exact blind-index: только точное совпадение HMAC-токена слова.
+                key = self._blind_key()
+                blind_tokens = sorted({_blind_token(key, token) for token in tokens})
+                marks = ",".join("?" for _ in blind_tokens)
+                rows = conn.execute(
+                    "SELECT id, COUNT(*) AS hits FROM memory_blind"
+                    " WHERE namespace=? AND token IN (" + marks + ")"
+                    " GROUP BY id ORDER BY hits DESC, id",
+                    (self.namespace, *blind_tokens),
+                )
+                bm25_ids = list(dict.fromkeys(row["id"] for row in rows))
+            elif tokens and self._fts:
+                expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+                rows = conn.execute("SELECT id FROM memory_fts WHERE memory_fts MATCH ? AND namespace=? ORDER BY bm25(memory_fts),id", (expression, self.namespace))
+                bm25_ids = list(dict.fromkeys(row[0] for row in rows))
+
+            def collect(rows: Iterable[sqlite3.Row | tuple[str, str]]) -> None:
                 for rid, raw_payload in rows:
                     data = self._decode_payload(raw_payload, rid)
                     # record_from_dict отбрасывает неизвестные ключи; для
@@ -574,26 +899,43 @@ class SQLiteMemoryBackend:
                         data["stale_status"] = StaleStatus.UNVERIFIED
                     if query.include_stale or data["stale_status"] != StaleStatus.STALE:
                         rows_by_id[data["id"]] = data
-            normalized_query = _normalize_text(query.text)
-            query_tokens = _tokens_normalized(normalized_query)
-            query_tri = _trigrams_normalized(normalized_query)
-            tokens = sorted(query_tokens)
-            if tokens and self._protected and self._blind:
-                # Exact blind-index: только точное совпадение HMAC-токена слова.
-                key = self._blind_key()
-                blind_tokens = sorted({_blind_token(key, token) for token in tokens})
-                marks = ",".join("?" for _ in blind_tokens)
-                rows = conn.execute(
-                    "SELECT id, COUNT(*) AS hits FROM memory_blind"
-                    " WHERE namespace=? AND token IN (" + marks + ")"
-                    " GROUP BY id ORDER BY hits DESC, id",
-                    (self.namespace, *blind_tokens),
+
+            # Индекс применим только для legacy-plaintext и непустого запроса,
+            # где есть триграммы или короткие токены. Защищённый режим и
+            # запросы без текста идут прежним полным путём без индекса.
+            indexed = (bool(query.text.strip()) and not self._protected and self._ngram
+                       and bool(query_tri or short_tokens))
+            if indexed:
+                candidate_ids = self._indexed_candidate_ids(
+                    conn, query.layers, query_tri, short_tokens
                 )
-                bm25 = list(dict.fromkeys(row["id"] for row in rows if row["id"] in rows_by_id))
-            elif tokens and self._fts:
-                expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
-                rows = conn.execute("SELECT id FROM memory_fts WHERE memory_fts MATCH ? AND namespace=? ORDER BY bm25(memory_fts),id", (expression, self.namespace))
-                bm25 = list(dict.fromkeys(row[0] for row in rows if row[0] in rows_by_id))
+                if candidate_ids is None:
+                    # Широкий запрос: безопасный fallback на полный проход.
+                    indexed = False
+            if indexed:
+                assert candidate_ids is not None
+                # FTS/blind-ранжирование не обязано совпадать с лексическим,
+                # поэтому все его id добавляются к кандидатам до scoring.
+                candidate_ids.update(bm25_ids)
+                ids = sorted(candidate_ids)
+                for layer in query.layers:
+                    table = self._tables[layer]
+                    for start in range(0, len(ids), 300):
+                        chunk = ids[start:start + 300]
+                        marks = ",".join("?" for _ in chunk)
+                        sql = (f"SELECT id, payload FROM {table} WHERE namespace=?"
+                               f" AND id IN ({marks}) AND scope IN ({scope_marks})"
+                               + ("" if query.include_superseded else " AND superseded_by IS NULL"))
+                        collect(conn.execute(
+                            sql, (self.namespace, *chunk, *scope_values)
+                        ))
+            if not indexed:
+                for layer in query.layers:
+                    table = self._tables[layer]
+                    sql = (f"SELECT id, payload FROM {table} WHERE namespace=? AND scope IN ({scope_marks})"
+                           + ("" if query.include_superseded else " AND superseded_by IS NULL"))
+                    collect(conn.execute(sql, (self.namespace, *scope_values)))
+            bm25 = [rid for rid in bm25_ids if rid in rows_by_id]
         if not query.text.strip():
             ordered = sorted(rows_by_id.values(), key=lambda d: (d["updated_at"], d["id"]), reverse=True)
             return [MemorySearchHit(record, record.confidence) for record in (
@@ -602,7 +944,7 @@ class SQLiteMemoryBackend:
         if query_tokens or query_tri:
             query_tri_count = len(query_tri)
             for rid, data in rows_by_id.items():
-                text = " ".join((data["content"], data["title"], data["key"], *data["tags"]))
+                text = _search_text_from_data(data)
                 normalized = _normalize_text(text)
                 score = 0.0
                 if query_tokens:
