@@ -26,6 +26,7 @@ page of this origin. Only video and audio a browser may play are served
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from dataclasses import dataclass
@@ -217,10 +218,23 @@ class MediaFileResponse(Response):
         fd, self._fd = self._fd, None
         if fd is None:
             return
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        _close(fd)
+
+    async def aclose(self) -> None:
+        """Закрыть дескриптор вне event loop; дождаться закрытия при отмене."""
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        task = asyncio.create_task(run_in_threadpool(_close, fd))
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if task.done() and not task.cancelled():
+            task.result()
 
     async def blocks(self) -> AsyncIterator[bytes]:
         """The body: *length* bytes from *start*, read where they lie."""
@@ -249,9 +263,11 @@ class MediaFileResponse(Response):
                 await send({"type": "http.response.body", "body": block, "more_body": True})
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
-            self.close()
-            if self.background is not None:
-                await self.background()
+            try:
+                await self.aclose()
+            finally:
+                if self.background is not None:
+                    await self.background()
 
 
 def _close(fd: int) -> None:

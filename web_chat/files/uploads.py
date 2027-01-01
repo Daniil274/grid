@@ -51,6 +51,7 @@ import re
 import secrets
 import stat
 import struct
+import threading
 import unicodedata
 import uuid
 from collections.abc import Callable
@@ -871,10 +872,14 @@ class Uploads:
     def __enter__(self) -> "Uploads":
         return self
 
+    def close(self) -> None:
+        """Закрыть дескриптор каталога, если он есть; повторный вызов безопасен."""
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            os.close(fd)
+
     def __exit__(self, *_: Any) -> None:
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+        self.close()
 
     @property
     def _here(self) -> int | Path:
@@ -920,6 +925,140 @@ def _free_name(existing: set[str], name: str) -> str:
     return candidate
 
 
+def _close_fd_quiet(fd: int) -> None:
+    """Закрыть дескриптор, не давая ошибке закрытия заслонить исходную."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    """Записать весь блок в *fd* (вызывается в рабочем потоке)."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
+async def _off_loop(func: Callable[..., Any], *args: Any) -> Any:
+    """Выполнить *func* в потоке и дождаться его завершения даже при отмене.
+
+    ``run_in_threadpool``/anyio при отмене внешней задачи возвращает
+    ``CancelledError`` раньше, чем рабочий поток закончил: закрывать fd или
+    удалять файл в этот момент нельзя — поток ещё пишет/создаёт ресурс.
+    Отдельная задача под ``shield`` не отменяется вместе с обработчиком, а
+    цикл дожидается её конца и только потом пробрасывает отмену.
+    """
+    task = asyncio.create_task(run_in_threadpool(func, *args))
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        raise
+
+
+async def _run_cleanup(func: Callable[..., Any], *args: Any) -> None:
+    """Уборка в потоке: дождаться её окончания, даже если задачу отменяют."""
+    task = asyncio.create_task(run_in_threadpool(func, *args))
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+            continue
+        except BaseException:
+            break
+    if task.done() and not task.cancelled():
+        try:
+            task.result()
+        except BaseException:
+            pass
+    if interrupted:
+        raise asyncio.CancelledError()
+
+
+def _close_response(response: Any) -> None:
+    close = getattr(response, "close", None)
+    if close is not None:
+        close()
+
+
+def _resolve_upload_target(
+    space: Any, context: Optional[str], directory: Optional[str]
+) -> tuple[Path, Optional[str], str]:
+    """Каталог загрузки, папка в нём и префикс имени пространства."""
+    if directory is None:
+        workspace, folder = workspace_of(space, context), None
+    else:
+        workspace, folder = locate(space, context, directory)
+    workspace = workspace.resolve()
+    prefix = space_prefix(space, context, workspace)
+    return workspace, folder, prefix
+
+
+def _rollback_uploads(
+    uploads: Uploads, saved: list[dict[str, Any]], cold_store: Optional["ColdBlobStore"]
+) -> None:
+    """Убрать файлы уже принятой партии, если партия не удалась целиком."""
+    for item in saved:
+        try:
+            uploads.unlink(item["name"])
+        except OSError:
+            pass
+        if cold_store is not None and item.get("cold_blob"):
+            cold_store.delete(item["cold_blob"])
+
+
+def _open_download(
+    space: Any,
+    context: Optional[str],
+    path: str,
+    inline: bool,
+    request: Any,
+    box: dict[str, Any],
+) -> Response:
+    """Открыть файл, определить inline-тип и построить ответ в рабочем потоке."""
+    fd, name, size = open_in_workspace(*locate(space, context, path))
+    try:
+        media_type, extra_headers = inline_media(fd, name) if inline else (None, {})
+    except BaseException:
+        _close_fd_quiet(fd)
+        raise
+    response = file_response(
+        fd,
+        name,
+        size=size,
+        request=request,
+        inline=inline,
+        media_type=media_type,
+        extra_headers=extra_headers,
+    )
+    box["response"] = response
+    return response
+
+
+def _probe_workspace_media(
+    space: Any, context: Optional[str], path: str
+) -> tuple[Optional[dict[str, Any]], str]:
+    """Открыть файл, прочитать его MP4-заголовки и закрыть дескриптор в том же потоке."""
+    fd, name, size = open_in_workspace(*locate(space, context, path))
+    try:
+        probed = probe_mp4_fd(fd, size)
+    finally:
+        _close_fd_quiet(fd)
+    return probed, name
+
+
 async def save_upload(
     workspace: Path,
     upload: UploadFile,
@@ -935,29 +1074,67 @@ async def save_upload(
     one per file would redo the Windows plain-directory safety check (and its
     TOCTOU window) once per file instead of once for the whole batch.
     """
-    room = quota_bytes - uploads.used_bytes()
-    name = _free_name(uploads.names(), safe_name(upload.filename or "file"))
-    fd = uploads.create(name)
+    state: dict[str, Any] = {}
+    state_lock = threading.Lock()
+
+    def prepare() -> tuple[str, int, int]:
+        room = quota_bytes - uploads.used_bytes()
+        name = _free_name(uploads.names(), safe_name(upload.filename or "file"))
+        fd = uploads.create(name)
+        state["name"] = name
+        state["fd"] = fd
+        return name, fd, room
+
+    def finish_fd() -> None:
+        with state_lock:
+            fd = state.pop("fd", None)
+            if fd is None:
+                return
+            try:
+                keep_ownership(workspace, fd)
+            finally:
+                _close_fd_quiet(fd)
+
+    def cleanup() -> None:
+        with state_lock:
+            fd = state.pop("fd", None)
+            if fd is not None:
+                _close_fd_quiet(fd)
+        name = state.get("name")
+        if name is not None:
+            try:
+                uploads.unlink(name)
+            except OSError:
+                pass
+        blob = state.get("cold_blob")
+        if cold_store is not None and blob:
+            try:
+                cold_store.delete(blob)
+            except Exception:
+                pass
+
+    try:
+        name, fd, room = await _off_loop(prepare)
+    except BaseException:
+        # Отмена могла прийти уже после создания файла — убрать его в потоке.
+        await _run_cleanup(cleanup)
+        raise
     written = 0
     try:
-        with os.fdopen(fd, "wb") as handle:
-            while chunk := await upload.read(CHUNK):
-                written += len(chunk)
-                if written > max_bytes:
-                    raise UploadError(
-                        f"{name} is larger than {max_bytes // (1024 * 1024)} MB."
-                    )
-                if written > room:
-                    raise UploadError(
-                        f"Your uploads are full: delete some files of {uploads.prefix or 'the folder'}/ first."
-                    )
-                handle.write(chunk)
-            keep_ownership(workspace, handle.fileno())
+        while chunk := await upload.read(CHUNK):
+            written += len(chunk)
+            if written > max_bytes:
+                raise UploadError(
+                    f"{name} is larger than {max_bytes // (1024 * 1024)} MB."
+                )
+            if written > room:
+                raise UploadError(
+                    f"Your uploads are full: delete some files of {uploads.prefix or 'the folder'}/ first."
+                )
+            await _off_loop(_write_all_fd, fd, chunk)
+        await _off_loop(finish_fd)
     except BaseException:
-        try:
-            uploads.unlink(name)
-        except OSError:
-            pass
+        await _run_cleanup(cleanup)
         raise
     path = f"{uploads.prefix}/{name}" if uploads.prefix else name
     result: dict[str, Any] = {
@@ -970,13 +1147,11 @@ async def save_upload(
     if cold_store is not None:
         # Opt-in архивная копия вне живого workspace: только шифртекст.
         blob_id = f"workspace-upload/{path}"
+        state["cold_blob"] = blob_id
         try:
-            cold_store.put_file(blob_id, workspace / path)
+            await _off_loop(cold_store.put_file, blob_id, workspace / path)
         except BaseException:
-            try:
-                uploads.unlink(name)
-            except OSError:
-                pass
+            await _run_cleanup(cleanup)
             raise
         result["cold_blob"] = blob_id
     return result
@@ -1154,14 +1329,25 @@ def register_upload_routes(
                 raise HTTPException(
                     status_code=400, detail="Use the files field for every upload."
                 )
-            if dir is None:
-                workspace, folder = workspace_of(space, context), None
-            else:
-                workspace, folder = locate(space, context, dir)
-            workspace = workspace.resolve()
-            prefix = space_prefix(space, context, workspace)
+            workspace, folder, prefix = await _off_loop(
+                _resolve_upload_target, space, context, dir
+            )
+            box: dict[str, Any] = {}
+
+            def open_batch() -> Uploads:
+                batch = Uploads(workspace, folder)
+                box["uploads"] = batch
+                return batch
+
             async with locks.setdefault(workspace, asyncio.Lock()):
-                with Uploads(workspace, folder) as uploads:
+                try:
+                    uploads = await _off_loop(open_batch)
+                except BaseException:
+                    batch = box.get("uploads")
+                    if batch is not None:
+                        await _run_cleanup(batch.close)
+                    raise
+                try:
                     try:
                         for item in files:
                             saved.append(
@@ -1177,14 +1363,12 @@ def register_upload_routes(
                     except BaseException:
                         # A batch is all-or-nothing: refused batches leave no files
                         # that the client never learned how to refer to.
-                        for item in saved:
-                            try:
-                                uploads.unlink(item["name"])
-                            except FileNotFoundError:
-                                pass
-                            if cold_store is not None and item.get("cold_blob"):
-                                cold_store.delete(item["cold_blob"])
+                        await _run_cleanup(
+                            _rollback_uploads, uploads, saved, cold_store
+                        )
                         raise
+                finally:
+                    await _run_cleanup(uploads.close)
         except UploadError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         finally:
@@ -1211,24 +1395,19 @@ def register_upload_routes(
         here on: ranges, ``ETag``/``If-Range``, ``HEAD`` and ``416`` answer the
         same for a multi-gigabyte file and for a text file.
         """
+        box: dict[str, Any] = {}
         try:
-            fd, name, size = open_in_workspace(*locate(space, context, path))
+            response = await _off_loop(
+                _open_download, space, context, path, inline, request, box
+            )
         except UploadError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
-        try:
-            media_type, extra_headers = inline_media(fd, name) if inline else (None, {})
         except BaseException:
-            os.close(fd)
+            response = box.get("response")
+            if response is not None:
+                await _run_cleanup(_close_response, response)
             raise
-        return file_response(
-            fd,
-            name,
-            size=size,
-            request=request,
-            inline=inline,
-            media_type=media_type,
-            extra_headers=extra_headers,
-        )
+        return response
 
     @api.get("/api/workspace/media-probe/{path:path}")
     async def media_probe(
@@ -1242,13 +1421,11 @@ def register_upload_routes(
         container is a ``415``.
         """
         try:
-            fd, name, size = open_in_workspace(*locate(space, context, path))
+            probed, name = await _off_loop(
+                _probe_workspace_media, space, context, path
+            )
         except UploadError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
-        try:
-            probed = await run_in_threadpool(probe_mp4_fd, fd, size)
-        finally:
-            os.close(fd)
         if probed is None:
             raise HTTPException(
                 status_code=415, detail=f"{name} is not an MP4 or MOV file."

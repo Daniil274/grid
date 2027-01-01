@@ -1153,6 +1153,28 @@ def _no_space() -> Any:
     return None
 
 
+async def _off_loop(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Выполнить *func* в потоке и дождаться конца потока даже при отмене.
+
+    При отмене обработчика ``asyncio.to_thread``/anyio возвращает управление
+    раньше завершения рабочего потока. Здесь поток не отменяется: отдельная
+    задача под ``shield`` доводит операцию до конца (включая закрытие fd и
+    освобождение аренды пространства), и только затем пробрасывается отмена.
+    """
+    task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        raise
+
+
 def create_chunked_uploads_router(
     store: UploadSessionStore,
     policy: Callable[[], Any],
@@ -1178,6 +1200,23 @@ def create_chunked_uploads_router(
         chosen = directory if directory is not None else body_dir
         return resolver(space, context, chosen)
 
+    def call(
+        operation: Callable[..., Any],
+        space: Any,
+        context: Optional[str],
+        directory: Optional[str],
+        body_dir: Optional[str],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Резолв цели и операция хранилища — в одном рабочем потоке.
+
+        Так ``resolve`` (``Path.resolve``/создание папок) не идёт по event loop, а
+        contextvar публичной ссылки, выставленный резолвером, виден операции.
+        """
+        where = target(space, context, directory, body_dir)
+        return operation(where, *args, **kwargs)
+
     @api.post(prefix)
     async def open_session(
         body: OpenSessionRequest,
@@ -1185,11 +1224,14 @@ def create_chunked_uploads_router(
         dir: Optional[str] = None,
         space: Any = Depends(space_dependency),
     ) -> JSONResponse:
-        where = target(space, context, dir, body.dir)
         try:
-            session, created = await asyncio.to_thread(
+            session, created = await _off_loop(
+                call,
                 store.open_session,
-                where,
+                space,
+                context,
+                dir,
+                body.dir,
                 filename=body.filename,
                 size=body.size,
                 fingerprint=body.fingerprint,
@@ -1209,9 +1251,10 @@ def create_chunked_uploads_router(
     ) -> Response:
         """A cheap answer while a client works out whether the network is back:
         the counters travel as headers, so nothing is parsed to read them."""
-        where = target(space, context, dir)
         try:
-            session = await asyncio.to_thread(store.status, where, session_id)
+            session = await _off_loop(
+                call, store.status, space, context, dir, None, session_id
+            )
         except ChunkedUploadError as exc:
             raise _http(exc) from None
         return Response(
@@ -1234,9 +1277,10 @@ def create_chunked_uploads_router(
         dir: Optional[str] = None,
         space: Any = Depends(space_dependency),
     ) -> JSONResponse:
-        where = target(space, context, dir)
         try:
-            session = await asyncio.to_thread(store.status, where, session_id)
+            session = await _off_loop(
+                call, store.status, space, context, dir, None, session_id
+            )
         except ChunkedUploadError as exc:
             raise _http(exc) from None
         return JSONResponse(session, headers={"Cache-Control": "no-store"})
@@ -1250,12 +1294,15 @@ def create_chunked_uploads_router(
         dir: Optional[str] = None,
         space: Any = Depends(space_dependency),
     ) -> JSONResponse:
-        where = target(space, context, dir)
         data = await _read_body(request, MAX_CHUNK_MB * MB)
         try:
-            session = await asyncio.to_thread(
+            session = await _off_loop(
+                call,
                 store.write_chunk,
-                where,
+                space,
+                context,
+                dir,
+                None,
                 session_id,
                 index,
                 data,
@@ -1272,9 +1319,10 @@ def create_chunked_uploads_router(
         dir: Optional[str] = None,
         space: Any = Depends(space_dependency),
     ) -> JSONResponse:
-        where = target(space, context, dir)
         try:
-            saved = await asyncio.to_thread(store.complete, where, session_id)
+            saved = await _off_loop(
+                call, store.complete, space, context, dir, None, session_id
+            )
         except ChunkedUploadError as exc:
             raise _http(exc) from None
         return JSONResponse(saved)
@@ -1286,9 +1334,10 @@ def create_chunked_uploads_router(
         dir: Optional[str] = None,
         space: Any = Depends(space_dependency),
     ) -> Response:
-        where = target(space, context, dir)
         try:
-            await asyncio.to_thread(store.delete, where, session_id)
+            await _off_loop(
+                call, store.delete, space, context, dir, None, session_id
+            )
         except ChunkedUploadError as exc:
             raise _http(exc) from None
         return Response(status_code=status.HTTP_204_NO_CONTENT)
