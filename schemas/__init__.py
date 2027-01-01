@@ -1,67 +1,11 @@
-"""Configuration and runtime data schemas."""
+"""Шим совместимости: пакет ``schemas`` физически лежит в ``src/grid/schemas``."""
+from __future__ import annotations
 
-from .config import MemoryConfig, VoiceConfig, VoiceSttConfig, VoiceTtsConfig, SearchConfig, SearchEmbeddingConfig, SearchRerankConfig
+from pathlib import Path
 
-from .schemas import (
-    AgentConfig,
-    AgentExecution,
-    AgentLoggingConfig,
-    CompactAutoConfig,
-    CompactConfig,
-    CompactMicroConfig,
-    ContextMessage,
-    FileImageContent,
-    GridConfig,
-    ImageContent,
-    ImageUrl,
-    ModelConfig,
-    ProjectToolsConfig,
-    ProviderConfig,
-    ProviderKeyConfig,
-    ProviderUsageConfig,
-    ProviderUsageLimits,
-    RoutedSystemConfig,
-    RoutingConfig,
-    Settings,
-    TextContent,
-    ToolConfig,
-    ToolUserSetting,
-    ToolType,
-    VoiceConfig,
-    VoiceSttConfig,
-    VoiceTtsConfig,
-)
-
-__all__ = [
-    "MemoryConfig",
-    "SearchConfig",
-    "SearchEmbeddingConfig",
-    "SearchRerankConfig",
-    "AgentConfig",
-    "AgentExecution",
-    "AgentLoggingConfig",
-    "CompactAutoConfig",
-    "CompactConfig",
-    "CompactMicroConfig",
-    "ContextMessage",
-    "FileImageContent",
-    "GridConfig",
-    "ImageContent",
-    "ImageUrl",
-    "ModelConfig",
-    "ProjectToolsConfig",
-    "ProviderConfig",
-    "ProviderKeyConfig",
-    "ProviderUsageConfig",
-    "ProviderUsageLimits",
-    "RoutedSystemConfig",
-    "RoutingConfig",
-    "Settings",
-    "TextContent",
-    "ToolConfig",
-    "ToolUserSetting",
-    "ToolType",
-    "VoiceConfig",
-    "VoiceSttConfig",
-    "VoiceTtsConfig",
-]
+_REAL = Path(__file__).resolve().parent.parent / "src" / "grid" / "schemas"
+if _REAL.is_dir():
+    __path__ = [str(_REAL)]
+    _INIT = _REAL / "__init__.py"
+    __file__ = str(_INIT)
+    exec(compile(_INIT.read_text(encoding="utf-8"), str(_INIT), "exec"), globals())

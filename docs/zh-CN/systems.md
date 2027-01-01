@@ -2,7 +2,7 @@
 
 [English](../en/systems.md) · [Русский](../ru/systems.md) · [简体中文](../zh-CN/systems.md)
 
-一个 Grid 系统就是一个目录：包含 `config.yaml`（模型、工具、智能体），可选的 `skills/*.md`、`tools/*.py` 或 `tools/<package>/`，以及可选的 `README.md`。Web 对话会按 `routing.yaml` 在系统间路由消息，或用 `--config` 启动单个系统。系统可位于 `examples/`、共享目录 `systems/`，或用户的私有存储 `users/<id>/built_systems/`（见 [core/system_store.py](../../core/system_store.py)）。
+一个 Grid 系统就是一个目录：包含 `config.yaml`（模型、工具、智能体），可选的 `skills/*.md`、`tools/*.py` 或 `tools/<package>/`，以及可选的 `README.md`。Web 对话会按 `routing.yaml` 在系统间路由消息，或用 `--config` 启动单个系统。系统可位于 `examples/`、共享目录 `systems/`，或用户的私有存储 `users/<id>/built_systems/`（见 [core/system_store.py](../../src/grid/core/system_store.py)）。
 
 目录：[智能体](#agents) · [委派](#delegation) · [技能](#skills) · [项目指令](#project-instructions) · [记忆](#memory) · [任务跟踪器](#tracker) · [CodeGraph](#codegraph) · [权限与隔离](#permissions) · [测试与评估](#testing) · [自动化与自我改进](#automation) · [示例目录](#catalog) · [命令](#commands)
 

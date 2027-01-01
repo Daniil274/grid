@@ -14,8 +14,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { installFakeDom } from "./fake_dom.mjs";
-import { createStore } from "../web_chat/js/lib/store.js";
-import { createComposer } from "../web_chat/js/ui/composer.js";
+import { createStore } from "../apps/web_chat/js/lib/store.js";
+import { createComposer } from "../apps/web_chat/js/ui/composer.js";
 
 installFakeDom();
 Node.TEXT_NODE = 3;
@@ -186,6 +186,6 @@ test("desktop Enter still sends when matchMedia is unavailable", () => {
 });
 
 test("the textarea requests a return key rather than a send key", () => {
-  const html = readFileSync(new URL("../web_chat/index.html", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../apps/web_chat/index.html", import.meta.url), "utf8");
   assert.match(html, /<textarea\b[^>]*id="composer-input"[^>]*enterkeyhint="enter"/);
 });

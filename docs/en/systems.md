@@ -2,7 +2,7 @@
 
 [English](../en/systems.md) · [Русский](../ru/systems.md) · [简体中文](../zh-CN/systems.md)
 
-A Grid system is one directory with a `config.yaml` (models, tools, agents), optional `skills/*.md`, optional `tools/*.py` or `tools/<package>/`, and optional `README.md`. The web chat routes messages across systems listed in `routing.yaml` or starts one system with `--config`. Systems live in `examples/`, in the shared catalog `systems/`, or in a user's private store `users/<id>/built_systems/` (see [core/system_store.py](../../core/system_store.py)).
+A Grid system is one directory with a `config.yaml` (models, tools, agents), optional `skills/*.md`, optional `tools/*.py` or `tools/<package>/`, and optional `README.md`. The web chat routes messages across systems listed in `routing.yaml` or starts one system with `--config`. Systems live in `examples/`, in the shared catalog `systems/`, or in a user's private store `users/<id>/built_systems/` (see [core/system_store.py](../../src/grid/core/system_store.py)).
 
 Contents: [Agents](#agents) · [Delegation](#delegation) · [Skills](#skills) · [Project instructions](#project-instructions) · [Memory](#memory) · [Tracker](#tracker) · [CodeGraph](#codegraph) · [Permissions](#permissions) · [Testing and evals](#testing) · [Automation and self-improvement](#automation) · [Example catalog](#catalog) · [Commands](#commands)
 

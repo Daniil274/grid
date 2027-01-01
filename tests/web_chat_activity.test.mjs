@@ -16,10 +16,10 @@ installFakeDom();
 document.addEventListener ??= () => {};
 document.removeEventListener ??= () => {};
 
-const { createActivityView, eventFromStep, isPublicCommunication, publicCommunications } = await import("../web_chat/js/ui/activity.js");
-const { createMessage } = await import("../web_chat/js/ui/message.js");
-const { createTranscript } = await import("../web_chat/js/ui/transcript.js");
-const { createReasoningPanel } = await import("../web_chat/js/ui/reasoning.js");
+const { createActivityView, eventFromStep, isPublicCommunication, publicCommunications } = await import("../apps/web_chat/js/ui/activity.js");
+const { createMessage } = await import("../apps/web_chat/js/ui/message.js");
+const { createTranscript } = await import("../apps/web_chat/js/ui/transcript.js");
+const { createReasoningPanel } = await import("../apps/web_chat/js/ui/reasoning.js");
 
 let clock = 0;
 
@@ -869,7 +869,7 @@ test("child-messages control lives in the assistant actions and switches every h
 });
 
 test("the child-messages choice is remembered in localStorage by both entry points", () => {
-  for (const file of ["../web_chat/js/main.js", "../web_chat/js/share.js"]) {
+  for (const file of ["../apps/web_chat/js/main.js", "../apps/web_chat/js/share.js"]) {
     const source = readFileSync(new URL(file, import.meta.url), "utf8");
     assert.match(source, /grid\.chat\.child-messages-outside/, `${file} names the preference key`);
     assert.match(source, /getItem\(CHILD_MESSAGES_OUTSIDE_KEY\) !== "0"/, `${file} reads it at startup, default on`);

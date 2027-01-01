@@ -106,11 +106,11 @@ globalThis.requestAnimationFrame = (fn) => {
 };
 globalThis.cancelAnimationFrame = (handle) => clearTimeout(handle);
 
-const { ChatController } = await import("../web_chat/js/chat.js");
-const { ChatConnection } = await import("../web_chat/js/net/chat-socket.js");
-const { createTranscript } = await import("../web_chat/js/ui/transcript.js");
-const { createStore } = await import("../web_chat/js/lib/store.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { ChatController } = await import("../apps/web_chat/js/chat.js");
+const { ChatConnection } = await import("../apps/web_chat/js/net/chat-socket.js");
+const { createTranscript } = await import("../apps/web_chat/js/ui/transcript.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 
 // -- helpers -----------------------------------------------------------------
 const sockets = () => FakeSocket.instances;

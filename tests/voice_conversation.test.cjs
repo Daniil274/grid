@@ -2,7 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
-const {speechText,splitIntoChunks}=require('../web_chat/voice.js');
+const {speechText,splitIntoChunks}=require('../apps/web_chat/voice.js');
 const flush=async()=>{for(let i=0;i<25;i++)await Promise.resolve();};
 function harness(decide, tts=false){
  const nodes=new Map(), intervals=[], submitted=[], decisions=[], audios=[], commands=[];
@@ -26,7 +26,7 @@ function harness(decide, tts=false){
    if(url.endsWith('/decide')){const payload=JSON.parse(opts.body);decisions.push(payload);return {ok:true,json:async()=>await decide(payload)};}
    throw Error(url);
   }};
- vm.runInNewContext(fs.readFileSync('web_chat/voice.js','utf8'),sandbox);
+ vm.runInNewContext(fs.readFileSync('apps/web_chat/voice.js','utf8'),sandbox);
  const ui=sandbox.VoiceUI;
  ui.setup({getContextId:()=> 'ctx',getDraft:()=> 'typed draft',isStreaming:()=>busy,getAssistantText:()=> 'prior answer',sendVoiceMessage:async text=>{submitted.push(text);busy=true;},interruptAgent:()=>{cancelled++;},ensureConversation:async()=>{},command:async(action,argument)=>{commands.push([action,argument??null]);return 'done';}});
  function frame(level){processor.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(1600).fill(level)}});}

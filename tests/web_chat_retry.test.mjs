@@ -14,7 +14,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { installFakeDom } from "./fake_dom.mjs";
-import { createMessage } from "../web_chat/js/ui/message.js";
+import { createMessage } from "../apps/web_chat/js/ui/message.js";
 
 installFakeDom();
 
@@ -82,10 +82,10 @@ class FakeSocket {
 
 globalThis.WebSocket = FakeSocket;
 
-const { ChatController } = await import("../web_chat/js/chat.js");
-const { createTranscript } = await import("../web_chat/js/ui/transcript.js");
-const { createStore } = await import("../web_chat/js/lib/store.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { ChatController } = await import("../apps/web_chat/js/chat.js");
+const { createTranscript } = await import("../apps/web_chat/js/ui/transcript.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 
 const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
 const lastSocket = () => FakeSocket.instances.at(-1);

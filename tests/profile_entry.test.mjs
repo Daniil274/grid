@@ -35,7 +35,7 @@ document.createElement = (tag) => {
   return node;
 };
 
-const { ensureProfilesMenuEntry, initProfiles } = await import("../web_chat/js/profiles/index.js");
+const { ensureProfilesMenuEntry, initProfiles } = await import("../apps/web_chat/js/profiles/index.js");
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const div = () => document.createElement("div");

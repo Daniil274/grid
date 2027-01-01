@@ -1,9 +1,11 @@
-"""Standalone Context Inspector for Grid session buckets."""
+"""Шим совместимости: пакет ``context_inspector`` физически лежит в ``apps/cli/context_inspector``."""
+from __future__ import annotations
 
-__all__ = ["create_app"]
+from pathlib import Path
 
-
-def create_app(*args, **kwargs):
-    from context_inspector.server import create_app as _create_app
-
-    return _create_app(*args, **kwargs)
+_REAL = Path(__file__).resolve().parent.parent / "apps" / "cli" / "context_inspector"
+if _REAL.is_dir():
+    __path__ = [str(_REAL)]
+    _INIT = _REAL / "__init__.py"
+    __file__ = str(_INIT)
+    exec(compile(_INIT.read_text(encoding="utf-8"), str(_INIT), "exec"), globals())

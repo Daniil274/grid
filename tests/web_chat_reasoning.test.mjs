@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { installFakeDom } from "./fake_dom.mjs";
-import { createReasoningPanel } from "../web_chat/js/ui/reasoning.js";
-import { ICONS } from "../web_chat/js/ui/icons.js";
+import { createReasoningPanel } from "../apps/web_chat/js/ui/reasoning.js";
+import { ICONS } from "../apps/web_chat/js/ui/icons.js";
 
 installFakeDom();
 

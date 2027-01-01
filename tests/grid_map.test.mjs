@@ -18,7 +18,7 @@ import { installFakeDom } from "./fake_dom.mjs";
 
 installFakeDom();
 
-const { layoutMap, orderTasks, CANVAS } = await import("../web_chat/js/grid/layout.js");
+const { layoutMap, orderTasks, CANVAS } = await import("../apps/web_chat/js/grid/layout.js");
 const {
   renderMap,
   renderOverview,
@@ -29,15 +29,15 @@ const {
   chatHref,
   fileHref,
   stateOf,
-} = await import("../web_chat/js/grid/render.js");
-const { createPoller } = await import("../web_chat/js/grid/live.js");
-const { GridPage, projectFromSearch } = await import("../web_chat/js/grid/page.js");
+} = await import("../apps/web_chat/js/grid/render.js");
+const { createPoller } = await import("../apps/web_chat/js/grid/live.js");
+const { GridPage, projectFromSearch } = await import("../apps/web_chat/js/grid/page.js");
 
 const el = (tag) => document.createElement(tag);
 
-const GRID_HTML = fileURLToPath(new URL("../web_chat/grid.html", import.meta.url));
-const INDEX_HTML = fileURLToPath(new URL("../web_chat/index.html", import.meta.url));
-const GRID_CSS = fileURLToPath(new URL("../web_chat/styles/grid.css", import.meta.url));
+const GRID_HTML = fileURLToPath(new URL("../apps/web_chat/grid.html", import.meta.url));
+const INDEX_HTML = fileURLToPath(new URL("../apps/web_chat/index.html", import.meta.url));
+const GRID_CSS = fileURLToPath(new URL("../apps/web_chat/styles/grid.css", import.meta.url));
 
 /** A project as GET /api/projects/{id}/map answers for it. */
 function sampleMap(overrides = {}) {
@@ -1351,7 +1351,7 @@ test("grid.html asks for nothing from outside the server", () => {
 test("the chat's rail has a Map link, and it follows the active project", () => {
   const html = readFileSync(INDEX_HTML, "utf8");
   assert.match(html, /id="open-grid" href="\/map"/);
-  const main = readFileSync(fileURLToPath(new URL("../web_chat/js/main.js", import.meta.url)), "utf8");
+  const main = readFileSync(fileURLToPath(new URL("../apps/web_chat/js/main.js", import.meta.url)), "utf8");
   assert.match(main, /gridLink\.href = activeProject \? `\/map\?project=/);
   assert.match(main, /store\.watch\(\["activeProject"\], syncGridLink\)/);
 });

@@ -239,8 +239,8 @@ def test_same_user_loses_personal_agents_when_not_admin_anymore(deployment):
 
 
 def test_pilot_ui_files_cover_five_svg_slides_and_dynamic_css():
-    js = Path(__file__).resolve().parent.parent / "web_chat" / "js" / "ui" / "pilot.js"
-    css = Path(__file__).resolve().parent.parent / "web_chat" / "styles" / "pilot.css"
+    js = Path(__file__).resolve().parent.parent / "apps" / "web_chat" / "js" / "ui" / "pilot.js"
+    css = Path(__file__).resolve().parent.parent / "apps" / "web_chat" / "styles" / "pilot.css"
     text = js.read_text(encoding="utf-8")
     assert text.count("<svg viewBox") >= 5
     for topic in ("Проекты и инструкции", "Системы и субагенты", "/workspace", "Ноды", "Модели и размышления"):
@@ -249,12 +249,12 @@ def test_pilot_ui_files_cover_five_svg_slides_and_dynamic_css():
     assert "/static/styles/pilot.css" in text
     assert "pilot.css" in css.name
     # index.html не правится: стили подключаются из JS, новый индикатор не нужен.
-    index = (Path(__file__).resolve().parent.parent / "web_chat" / "index.html").read_text(encoding="utf-8")
+    index = (Path(__file__).resolve().parent.parent / "apps" / "web_chat" / "index.html").read_text(encoding="utf-8")
     assert "pilot.css" not in index
 
 
 def test_usage_filters_to_connected_personal_providers_for_non_admin():
-    root = Path(__file__).resolve().parent.parent / "web_chat" / "js" / "usage"
+    root = Path(__file__).resolve().parent.parent / "apps" / "web_chat" / "js" / "usage"
     quotas = (root / "quotas.js").read_text(encoding="utf-8")
     page = (root / "page.js").read_text(encoding="utf-8")
     assert "personalOnly" in quotas and 'source.kind !== "server"' in quotas

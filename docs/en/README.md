@@ -26,6 +26,6 @@ Short READMEs beside the code, outside this guide:
 |---|---|
 | Example systems | [coder](../../examples/coder/README.md), [context-review](../../examples/context-review/README.md), [system-admin](../../examples/system-admin/README.md), [system-builder](../../examples/system-builder/README.md), [video-editor](../../examples/video-editor/README.md), [voice-assistant](../../examples/voice-assistant/README.md) and its [eval](../../examples/voice-assistant/eval/README.md), [windows-computer-use](../../examples/windows-computer-use/README.md) |
 | System store | [systems/README.md](../../systems/README.md) |
-| Memory | [core/memory/README.md](../../core/memory/README.md) |
+| Memory | [core/memory/README.md](../../src/grid/core/memory/README.md) |
 | BBR ingress | [deploy/bbr-ingress/README.md](../../deploy/bbr-ingress/README.md), [PILOT.md](../../deploy/bbr-ingress/PILOT.md) |
 | Self-improvement evals | [evals/self_improvement/README.md](../../evals/self_improvement/README.md) |

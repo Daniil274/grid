@@ -14,7 +14,7 @@ import { installFakeDom } from "./fake_dom.mjs";
 installFakeDom();
 
 const { openProjectShareDialog, MAX_FILE_MB, MAX_QUOTA_MB, DEFAULT_FILE_MB, DEFAULT_QUOTA_MB } = await import(
-  "../web_chat/js/ui/project-share-dialog.js"
+  "../apps/web_chat/js/ui/project-share-dialog.js"
 );
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));

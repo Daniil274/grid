@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 import pytest
 
 pw = pytest.importorskip("playwright.sync_api")
-WEB = Path(__file__).resolve().parents[1] / "web_chat"
+WEB = Path(__file__).resolve().parents[1] / "apps" / "web_chat"
 
 
 @pytest.mark.parametrize("width,height", [(1440, 1000), (390, 844)])

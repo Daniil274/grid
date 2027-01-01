@@ -12,7 +12,7 @@ import { installFakeDom } from "./fake_dom.mjs";
 
 installFakeDom();
 
-const { renderQuotas } = await import("../web_chat/js/usage/quotas.js");
+const { renderQuotas } = await import("../apps/web_chat/js/usage/quotas.js");
 
 const el = (tag) => document.createElement(tag);
 const NOW = 1_800_000_000;

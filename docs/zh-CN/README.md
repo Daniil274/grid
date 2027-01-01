@@ -26,6 +26,6 @@ Grid 用来运行由 AI 智能体组成的系统：一个 YAML 配置描述智�
 |---|---|
 | 示例系统 | [coder](../../examples/coder/README.md)、[context-review](../../examples/context-review/README.md)、[system-admin](../../examples/system-admin/README.md)、[system-builder](../../examples/system-builder/README.md)、[video-editor](../../examples/video-editor/README.md)、[voice-assistant](../../examples/voice-assistant/README.md) 及其 [eval](../../examples/voice-assistant/eval/README.md)、[windows-computer-use](../../examples/windows-computer-use/README.md) |
 | 系统存储 | [systems/README.md](../../systems/README.md) |
-| 记忆 | [core/memory/README.md](../../core/memory/README.md) |
+| 记忆 | [core/memory/README.md](../../src/grid/core/memory/README.md) |
 | BBR ingress | [deploy/bbr-ingress/README.md](../../deploy/bbr-ingress/README.md)、[PILOT.md](../../deploy/bbr-ingress/PILOT.md) |
 | 自我改进评估 | [evals/self_improvement/README.md](../../evals/self_improvement/README.md) |

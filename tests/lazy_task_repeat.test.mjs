@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installFakeDom } from "./fake_dom.mjs";
-import { describeSchedule, repeatPayload, timeProblem, zoneProblem } from "../web_chat/js/lazy/repeat.js";
-import { openTaskDialog } from "../web_chat/js/lazy/dialogs.js";
-import { api } from "../web_chat/js/net/api.js";
+import { describeSchedule, repeatPayload, timeProblem, zoneProblem } from "../apps/web_chat/js/lazy/repeat.js";
+import { openTaskDialog } from "../apps/web_chat/js/lazy/dialogs.js";
+import { api } from "../apps/web_chat/js/net/api.js";
 
 // -- the payload behind each choice -----------------------------------------------------------
 test("once sends no repeat at all", () => {

@@ -13,8 +13,8 @@ import { installFakeDom } from "./fake_dom.mjs";
 
 installFakeDom();
 
-const { TasksPage, sortTasks, matchesFilters, BOARD_ORDER, withinPeriod, readUrlState, chatChip, chatLabel, taskChats, sourceChatTitle } = await import("../web_chat/js/tasks/page.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { TasksPage, sortTasks, matchesFilters, BOARD_ORDER, withinPeriod, readUrlState, chatChip, chatLabel, taskChats, sourceChatTitle } = await import("../apps/web_chat/js/tasks/page.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 
 const el = (tag) => document.createElement(tag);
 

@@ -33,13 +33,13 @@ const {
   hostnameOf,
   normalizeDownloadOrigin,
   sameHost,
-} = await import("../web_chat/js/files/download-origin.js");
+} = await import("../apps/web_chat/js/files/download-origin.js");
 const {
   ORIGIN_FALLBACK_STATUSES,
   contentRangeMatches,
   downloadFileResumable,
   strongEtag,
-} = await import("../web_chat/js/files/transfer.js");
+} = await import("../apps/web_chat/js/files/transfer.js");
 
 const SPEED = "https://grid.test:18443";
 const PAGE = "https://grid.test";

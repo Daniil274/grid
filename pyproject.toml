@@ -93,23 +93,17 @@ grid-control = "grid_control.__main__:main"
 grid-workshop = "core.workshop:main"
 
 [tool.hatch.version]
-path = "core/__init__.py"
+path = "src/grid/core/__init__.py"
 
 [tool.hatch.build.targets.wheel]
+# Явная раскладка wheel: checkout хранит библиотеку в src/grid, приложения в
+# apps, а wheel ставит их под прежними именами модулей (core, web_chat, ...).
 only-include = [
-    "agent_chat.py",
-    "grid.py",
-    "grid_mcp.py",
-    "grid_control",
-    "grid_node",
-    "context_inspector",
+    "src/grid",
+    "apps/cli",
+    "apps/web_chat",
+    "apps/node/grid_node",
     "catalog",
-    "core",
-    "schemas",
-    "timeline",
-    "tools",
-    "utils",
-    "web_chat",
     "examples/coordinator-pipeline",
     "examples/coder",
     "examples/video-editor",
@@ -119,11 +113,12 @@ only-include = [
     "policies",
     "routing.yaml",
 ]
-# Совместимые обёртки нужны только в checkout: в wheel их заменяют scripts/.
-exclude = [
-    "tools/release_check.py",
-    "tools/portability_check.py",
-]
+
+[tool.hatch.build.targets.wheel.sources]
+"src/grid" = ""
+"apps/cli" = ""
+"apps/web_chat" = "web_chat"
+"apps/node/grid_node" = "grid_node"
 
 [tool.black]
 line-length = 88

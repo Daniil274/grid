@@ -26,6 +26,6 @@ Grid запускает системы из AI-агентов: один YAML-к�
 |---|---|
 | Примеры систем | [coder](../../examples/coder/README.md), [context-review](../../examples/context-review/README.md), [system-admin](../../examples/system-admin/README.md), [system-builder](../../examples/system-builder/README.md), [video-editor](../../examples/video-editor/README.md), [voice-assistant](../../examples/voice-assistant/README.md) и его [eval](../../examples/voice-assistant/eval/README.md), [windows-computer-use](../../examples/windows-computer-use/README.md) |
 | Хранилище систем | [systems/README.md](../../systems/README.md) |
-| Память | [core/memory/README.md](../../core/memory/README.md) |
+| Память | [core/memory/README.md](../../src/grid/core/memory/README.md) |
 | BBR ingress | [deploy/bbr-ingress/README.md](../../deploy/bbr-ingress/README.md), [PILOT.md](../../deploy/bbr-ingress/PILOT.md) |
 | Оценки самоулучшения | [evals/self_improvement/README.md](../../evals/self_improvement/README.md) |

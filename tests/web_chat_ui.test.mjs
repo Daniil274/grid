@@ -4,14 +4,14 @@ import { readFileSync } from "node:fs";
 
 import { installFakeDom } from "./fake_dom.mjs";
 
-import { renderMarkdown, escapeHtml } from "../web_chat/js/lib/markdown.js";
-import { duration, dayBucket, plural } from "../web_chat/js/lib/format.js";
-import { createStore } from "../web_chat/js/lib/store.js";
-import { SpeechPlayer, takeSentences, MAX_SENTENCE_LENGTH } from "../web_chat/js/ui/speech.js";
-import { humanizePath, humanizeToken, speakableText } from "../web_chat/js/lib/speakable.js";
-import { createScrollFollower } from "../web_chat/js/ui/transcript.js";
-import { fitWithin, rejectReason, sniffImageType, MAX_IMAGES } from "../web_chat/js/lib/images.js";
-import { createMessage } from "../web_chat/js/ui/message.js";
+import { renderMarkdown, escapeHtml } from "../apps/web_chat/js/lib/markdown.js";
+import { duration, dayBucket, plural } from "../apps/web_chat/js/lib/format.js";
+import { createStore } from "../apps/web_chat/js/lib/store.js";
+import { SpeechPlayer, takeSentences, MAX_SENTENCE_LENGTH } from "../apps/web_chat/js/ui/speech.js";
+import { humanizePath, humanizeToken, speakableText } from "../apps/web_chat/js/lib/speakable.js";
+import { createScrollFollower } from "../apps/web_chat/js/ui/transcript.js";
+import { fitWithin, rejectReason, sniffImageType, MAX_IMAGES } from "../apps/web_chat/js/lib/images.js";
+import { createMessage } from "../apps/web_chat/js/ui/message.js";
 
 test("live trace follows growth until the reader scrolls away", () => {
   let top = 0;
@@ -248,7 +248,7 @@ test("screen-only blocks are dropped rather than read", () => {
 
 test("paths are read by name, not by separator", () => {
   assert.equal(humanizePath("core/agent_factory.py"), "agent factory");
-  assert.equal(humanizePath("web_chat/*"), "web chat");
+  assert.equal(humanizePath("apps/web_chat/*"), "web chat");
   assert.equal(speakableText("see `core/action_policy.py` now"), "see action policy now");
   assert.equal(speakableText("changed web_chat/server.py today"), "changed server today");
 });
@@ -476,7 +476,7 @@ test("image type is sniffed from the file's first bytes, not its label", async (
   assert.equal(await sniffImageType(unknown), null);
 });
 
-import { SchemaKit, child, humanize, rootSlot } from "../web_chat/js/settings/schema-form.js";
+import { SchemaKit, child, humanize, rootSlot } from "../apps/web_chat/js/settings/schema-form.js";
 
 test("config forms create a nested section only when a field in it is set", () => {
   const config = { settings: { max_turns: 5 } };
@@ -508,13 +508,13 @@ test("config forms follow refs and unwrap optional fields", () => {
 });
 
 import { createRequire } from "node:module";
-import { highlight } from "../web_chat/js/lib/highlight.js";
+import { highlight } from "../apps/web_chat/js/lib/highlight.js";
 
 // The vendored highlight.js is plain UMD in the browser; require() it here
 // and publish it as the global the adapter reads at call time.
 const require_ = createRequire(import.meta.url);
-globalThis.hljs ??= require_("../web_chat/js/lib/highlight.lib.js");
-require_("../web_chat/js/lib/highlight.extra.js");
+globalThis.hljs ??= require_("../apps/web_chat/js/lib/highlight.lib.js");
+require_("../apps/web_chat/js/lib/highlight.extra.js");
 
 test("diff fences classify added, removed, hunk and header lines", () => {
   const html = renderMarkdown(
@@ -644,14 +644,14 @@ test("the read-aloud button is under every message, whatever the voice flag says
 });
 
 test("the voice flag no longer hides read-aloud buttons in the stylesheet", () => {
-  const css = readFileSync("web_chat/styles/voice.css", "utf8");
+  const css = readFileSync("apps/web_chat/styles/voice.css", "utf8");
   assert.doesNotMatch(css, /body:not\(\[data-voice="on"\]\)\s*\.msgAction--speak/,
     "voice off must not remove the speak button from every message");
   assert.doesNotMatch(css, /\.msgAction--speak\s*\{[^}]*display:\s*none/);
 });
 
 test("voice settings apply without a page reload", () => {
-  const source = readFileSync("web_chat/js/main.js", "utf8");
+  const source = readFileSync("apps/web_chat/js/main.js", "utf8");
   assert.match(source, /store\.watch\(\["voice"\],\s*syncVoice\)/,
     "turning voice on in the settings reaches the page at once");
   assert.match(source, /document\.body\.dataset\.voice = voice \? "on" : "off"/);

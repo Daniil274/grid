@@ -12,10 +12,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installFakeDom } from "./fake_dom.mjs";
-import { createStore } from "../web_chat/js/lib/store.js";
-import { createComposer } from "../web_chat/js/ui/composer.js";
-import { splitFiles } from "../web_chat/js/lib/files.js";
-import { api } from "../web_chat/js/net/api.js";
+import { createStore } from "../apps/web_chat/js/lib/store.js";
+import { createComposer } from "../apps/web_chat/js/ui/composer.js";
+import { splitFiles } from "../apps/web_chat/js/lib/files.js";
+import { api } from "../apps/web_chat/js/net/api.js";
 
 // imageToDataUrl в Node: битмап помечен маркером файла, канвас возвращает
 // data URL с тем же маркером — так тесты различают картинки и src.

@@ -33,11 +33,11 @@ const {
   focusKeys,
   normalizeSelection,
   selectionKey,
-} = await import("../web_chat/js/grid/inspector.js");
-const { layoutMap } = await import("../web_chat/js/grid/layout.js");
-const { createExplorer, safePath, treeUrl, textUrl } = await import("../web_chat/js/grid/explorer.js");
-const { renderMap } = await import("../web_chat/js/grid/render.js");
-const { GridPage } = await import("../web_chat/js/grid/page.js");
+} = await import("../apps/web_chat/js/grid/inspector.js");
+const { layoutMap } = await import("../apps/web_chat/js/grid/layout.js");
+const { createExplorer, safePath, treeUrl, textUrl } = await import("../apps/web_chat/js/grid/explorer.js");
+const { renderMap } = await import("../apps/web_chat/js/grid/render.js");
+const { GridPage } = await import("../apps/web_chat/js/grid/page.js");
 
 const el = (tag) => document.createElement(tag);
 
@@ -1042,18 +1042,18 @@ test("the page does not navigate on a card click, and keeps the link", async () 
 
 test("the inspector builds with text nodes only", () => {
   for (const name of ["inspector.js", "explorer.js", "view.js"]) {
-    const source = readFileSync(fileURLToPath(new URL(`../web_chat/js/grid/${name}`, import.meta.url)), "utf8");
+    const source = readFileSync(fileURLToPath(new URL(`../apps/web_chat/js/grid/${name}`, import.meta.url)), "utf8");
     assert.doesNotMatch(source, /innerHTML|insertAdjacentHTML|document\.write|eval\(/, `${name} puts no data in markup`);
   }
-  const render = readFileSync(fileURLToPath(new URL("../web_chat/js/grid/render.js", import.meta.url)), "utf8");
+  const render = readFileSync(fileURLToPath(new URL("../apps/web_chat/js/grid/render.js", import.meta.url)), "utf8");
   assert.doesNotMatch(render, /innerHTML|insertAdjacentHTML|document\.write/);
 });
 
 test("the inspector has no legacy context or activity hierarchy left", () => {
-  const source = readFileSync(fileURLToPath(new URL("../web_chat/js/grid/inspector.js", import.meta.url)), "utf8");
+  const source = readFileSync(fileURLToPath(new URL("../apps/web_chat/js/grid/inspector.js", import.meta.url)), "utf8");
   for (const gone of ["activityItems", "activityContexts", "contextId", "gridActivity", "contexts"]) {
     assert.equal(source.includes(gone), false, `no legacy ${gone} in the canonical panel`);
   }
-  const api = readFileSync(fileURLToPath(new URL("../web_chat/js/grid/api.js", import.meta.url)), "utf8");
+  const api = readFileSync(fileURLToPath(new URL("../apps/web_chat/js/grid/api.js", import.meta.url)), "utf8");
   assert.match(api, /map\/chats\//, "the detail contract is the one endpoint the page reads");
 });

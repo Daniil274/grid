@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ChatController } from "../web_chat/js/chat.js";
-import { createStore } from "../web_chat/js/lib/store.js";
-import { api } from "../web_chat/js/net/api.js";
+import { ChatController } from "../apps/web_chat/js/chat.js";
+import { createStore } from "../apps/web_chat/js/lib/store.js";
+import { api } from "../apps/web_chat/js/net/api.js";
 
 /** A transcript that records what was drawn and whether it said "loading". */
 function fakeTranscript() {

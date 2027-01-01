@@ -29,9 +29,9 @@ document.dispatchEvent = (event) => {
 globalThis.location = { hash: "", pathname: "/", search: "", assign() {} };
 globalThis.history = { replaceState() {} };
 
-const { initProfiles } = await import("../web_chat/js/profiles/index.js");
-const { PlanDrawer } = await import("../web_chat/js/accounts/plan.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { initProfiles } = await import("../apps/web_chat/js/profiles/index.js");
+const { PlanDrawer } = await import("../apps/web_chat/js/accounts/plan.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const div = () => document.createElement("div");
@@ -248,7 +248,7 @@ test("a user sees ready profiles, personal Custom and live connection state; no 
   assert.equal(win.events[0].detail.active, "custom");
   assert.ok(win.events[0].detail.profiles["opencode-go"]);
 
-  const css = readFileSync(new URL("../web_chat/profiles.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../apps/web_chat/profiles.css", import.meta.url), "utf8");
   assert.match(css, /\.profilesCard/);
   assert.match(css, /@media \(max-width: 720px\)/);
 });

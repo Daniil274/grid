@@ -13,8 +13,8 @@ import { installFakeDom } from "./fake_dom.mjs";
 
 installFakeDom();
 
-const { TasksPage, dependencyRing, ringReason, notesWithAddition } = await import("../web_chat/js/tasks/page.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { TasksPage, dependencyRing, ringReason, notesWithAddition } = await import("../apps/web_chat/js/tasks/page.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 
 const el = (tag) => document.createElement(tag);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -234,7 +234,7 @@ test("an unavailable tracker is distinct from an empty one, and from a failure",
 
 // -- one key per action: lost answers, unknown receipts, reload ---------------------
 
-const { TrackerMutations, PENDING_PREFIX, actionScope } = await import("../web_chat/js/tasks/mutations.js");
+const { TrackerMutations, PENDING_PREFIX, actionScope } = await import("../apps/web_chat/js/tasks/mutations.js");
 
 /** The browser's sessionStorage, for the duration of one test. */
 function memoryStorage() {
@@ -500,7 +500,7 @@ test("close and dependency writes reach the shared client with their optional ke
 test("the real REST client puts request_id in the close and dependency bodies", async () => {
   // The `api` this file stubs above is replaced by stubs; a fresh module instance
   // is the real client.
-  const { api: realApi } = await import("../web_chat/js/net/api.js?wire");
+  const { api: realApi } = await import("../apps/web_chat/js/net/api.js?wire");
   const seen = [];
   const previous = globalThis.fetch;
   globalThis.fetch = async (url, options) => {

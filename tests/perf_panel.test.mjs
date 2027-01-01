@@ -27,7 +27,7 @@ import {
   shortCommit,
   signedMib,
   windowSeconds,
-} from "../web_chat/js/accounts/perf.js";
+} from "../apps/web_chat/js/accounts/perf.js";
 
 const NOW = 1_700_000_000;
 
@@ -308,9 +308,9 @@ const byText = (root, className, text) =>
 test("the panel draws the verdict, the four numbers and the three charts", async () => {
   const { installFakeDom } = await import("./fake_dom.mjs");
   installFakeDom();
-  const { api } = await import("../web_chat/js/net/api.js");
-  const { h } = await import("../web_chat/js/lib/dom.js");
-  const { PerfPanel } = await import("../web_chat/js/accounts/perf.js");
+  const { api } = await import("../apps/web_chat/js/net/api.js");
+  const { h } = await import("../apps/web_chat/js/lib/dom.js");
+  const { PerfPanel } = await import("../apps/web_chat/js/accounts/perf.js");
 
   api.adminPerf = async (window) => perfData(window);
   const root = h("section.card.adminPerf");
@@ -340,9 +340,9 @@ test("the panel draws the verdict, the four numbers and the three charts", async
 test("the Builds switch replaces the charts with the comparison table", async () => {
   const { installFakeDom } = await import("./fake_dom.mjs");
   installFakeDom();
-  const { api } = await import("../web_chat/js/net/api.js");
-  const { h } = await import("../web_chat/js/lib/dom.js");
-  const { PerfPanel } = await import("../web_chat/js/accounts/perf.js");
+  const { api } = await import("../apps/web_chat/js/net/api.js");
+  const { h } = await import("../apps/web_chat/js/lib/dom.js");
+  const { PerfPanel } = await import("../apps/web_chat/js/accounts/perf.js");
 
   api.adminPerf = async (window) => perfData(window);
   const root = h("section.card.adminPerf");
@@ -370,9 +370,9 @@ test("the Builds switch replaces the charts with the comparison table", async ()
 test("another window is another read of the same view", async () => {
   const { installFakeDom } = await import("./fake_dom.mjs");
   installFakeDom();
-  const { api } = await import("../web_chat/js/net/api.js");
-  const { h } = await import("../web_chat/js/lib/dom.js");
-  const { PerfPanel } = await import("../web_chat/js/accounts/perf.js");
+  const { api } = await import("../apps/web_chat/js/net/api.js");
+  const { h } = await import("../apps/web_chat/js/lib/dom.js");
+  const { PerfPanel } = await import("../apps/web_chat/js/accounts/perf.js");
 
   const asked = [];
   api.adminPerf = async (window) => {
@@ -395,9 +395,9 @@ test("another window is another read of the same view", async () => {
 test("trim asks the server, says what it freed and reads again", async () => {
   const { installFakeDom } = await import("./fake_dom.mjs");
   installFakeDom();
-  const { api } = await import("../web_chat/js/net/api.js");
-  const { h } = await import("../web_chat/js/lib/dom.js");
-  const { PerfPanel } = await import("../web_chat/js/accounts/perf.js");
+  const { api } = await import("../apps/web_chat/js/net/api.js");
+  const { h } = await import("../apps/web_chat/js/lib/dom.js");
+  const { PerfPanel } = await import("../apps/web_chat/js/accounts/perf.js");
 
   let trimmed = 0;
   let reads = 0;
@@ -425,9 +425,9 @@ test("trim asks the server, says what it freed and reads again", async () => {
 test("the drawer's timer starts on open, stops on close, and a closed panel takes no answer", async () => {
   const { installFakeDom } = await import("./fake_dom.mjs");
   installFakeDom();
-  const { api } = await import("../web_chat/js/net/api.js");
-  const { h } = await import("../web_chat/js/lib/dom.js");
-  const { PerfPanel } = await import("../web_chat/js/accounts/perf.js");
+  const { api } = await import("../apps/web_chat/js/net/api.js");
+  const { h } = await import("../apps/web_chat/js/lib/dom.js");
+  const { PerfPanel } = await import("../apps/web_chat/js/accounts/perf.js");
 
   api.adminPerf = async (window) => perfData(window);
   const root = h("section.card.adminPerf");
@@ -452,9 +452,9 @@ test("the drawer's timer starts on open, stops on close, and a closed panel take
 test("a failed read says so instead of leaving an empty card", async () => {
   const { installFakeDom } = await import("./fake_dom.mjs");
   installFakeDom();
-  const { api } = await import("../web_chat/js/net/api.js");
-  const { h } = await import("../web_chat/js/lib/dom.js");
-  const { PerfPanel } = await import("../web_chat/js/accounts/perf.js");
+  const { api } = await import("../apps/web_chat/js/net/api.js");
+  const { h } = await import("../apps/web_chat/js/lib/dom.js");
+  const { PerfPanel } = await import("../apps/web_chat/js/accounts/perf.js");
 
   api.adminPerf = async () => {
     throw new Error("GET /api/admin/perf failed (500)");

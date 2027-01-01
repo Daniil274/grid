@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { installFakeDom } from "./fake_dom.mjs";
 installFakeDom();
-const { TasksPage } = await import("../web_chat/js/tasks/page.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { TasksPage } = await import("../apps/web_chat/js/tasks/page.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 const nodes = () => Object.fromEntries(["status", "metrics", "board", "listWrap", "listRows", "search", "type", "priority", "statusFilter", "project", "viewBoard", "viewList", "newTask", "refresh"].map(key => [key, document.createElement("div")]));
 const task = { id: "long", title: "Long document", status: "closed", state: "closed", priority: 1, type: "task", description: "# Heading\n\n" + "Long paragraph. ".repeat(1200), acceptance: "- **Complete**", notes: "Notes with `code`", close_reason: "Verified result", depends_on: ["parent", "unknown"], created_at: "2026-10-01", updated_at: "2026-10-09" };
 const parent = { id: "parent", title: "Prerequisite", status: "open", state: "ready", depends_on: [] };
@@ -100,7 +100,7 @@ test("Save returns to reading; read/trace submits cannot mutate; escaped Markdow
 // on the stylesheet itself: one wide, single-scrolling document and no leftover
 // counter/state-badge chrome.
 test("stylesheet keeps a wide single-scroll document and drops counter shells", () => {
-  const css = readFileSync(fileURLToPath(new URL("../web_chat/styles/tasks.css", import.meta.url)), "utf8");
+  const css = readFileSync(fileURLToPath(new URL("../apps/web_chat/styles/tasks.css", import.meta.url)), "utf8");
   const rule = (selector) => {
     const match = css.match(new RegExp(`(^|\\})\\s*${selector.replace(/[.]/g, "\\.")}\\s*\\{([^}]*)\\}`, "m"));
     return match ? match[2] : "";

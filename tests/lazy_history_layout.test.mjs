@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { GUTTER, PAD, areaPath } from "../web_chat/js/lazy/timeline.js";
-import { historyLayout, visibleSteps } from "../web_chat/js/lazy/history.js";
+import { GUTTER, PAD, areaPath } from "../apps/web_chat/js/lazy/timeline.js";
+import { historyLayout, visibleSteps } from "../apps/web_chat/js/lazy/history.js";
 
 const NOW = 1_700_000_000;
 const WEEK = 7 * 86400;
@@ -69,7 +69,7 @@ test("no readings draw no path at all", () => {
 test("a three-window subscription draws three rows and its steps", async () => {
   const { installFakeDom } = await import("./fake_dom.mjs");
   installFakeDom();
-  const { drawHistory } = await import("../web_chat/js/lazy/history.js");
+  const { drawHistory } = await import("../apps/web_chat/js/lazy/history.js");
   const now = NOW;
   const state = {
     now,
@@ -110,7 +110,7 @@ test("a three-window subscription draws three rows and its steps", async () => {
 test("an empty week says so instead of drawing nothing", async () => {
   const { installFakeDom } = await import("./fake_dom.mjs");
   installFakeDom();
-  const { drawHistory } = await import("../web_chat/js/lazy/history.js");
+  const { drawHistory } = await import("../apps/web_chat/js/lazy/history.js");
   const svg = drawHistory({ now: NOW, tasks: [], history: { now: NOW, since: NOW - WEEK, steps: [], windows: {} } }, 960);
   const texts = [];
   const walk = (node) => {

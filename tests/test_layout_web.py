@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-WEB_CHAT = REPO_ROOT / "web_chat"
+WEB_CHAT = REPO_ROOT / "apps" / "web_chat"
 
 # Старый плоский модуль -> новый подпакет.
 MOVED = {

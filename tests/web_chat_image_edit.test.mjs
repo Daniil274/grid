@@ -12,9 +12,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { installFakeDom } from "./fake_dom.mjs";
-import { h } from "../web_chat/js/lib/dom.js";
-import { renderMarkdownBlocks } from "../web_chat/js/lib/markdown.js";
-import { createMessage, decorateInlineImages } from "../web_chat/js/ui/message.js";
+import { h } from "../apps/web_chat/js/lib/dom.js";
+import { renderMarkdownBlocks } from "../apps/web_chat/js/lib/markdown.js";
+import { createMessage, decorateInlineImages } from "../apps/web_chat/js/ui/message.js";
 
 installFakeDom();
 globalThis.requestAnimationFrame ??= (fn) => { fn(); return 1; };
@@ -178,7 +178,7 @@ test("markdown-картинка: клик разворачивает обёрт�
 });
 
 test("CSS: карандаш слева зеркалкой крестика composer, а скроллбар подавлен только у пустой textarea", () => {
-  const css = readFileSync(new URL("../web_chat/styles/chat.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../apps/web_chat/styles/chat.css", import.meta.url), "utf8");
 
   const editRule = css.match(/\.attachment__edit\s*\{([^}]*)\}/);
   assert.ok(editRule, ".attachment__edit rule");

@@ -1,13 +1,11 @@
-"""
-Utility modules for Grid system.
-"""
+"""Шим совместимости: пакет ``utils`` физически лежит в ``src/grid/utils``."""
+from __future__ import annotations
 
-from .logger import Logger
-from .exceptions import GridError, ConfigError, AgentError
+from pathlib import Path
 
-__all__ = [
-    "Logger",
-    "GridError",
-    "ConfigError", 
-    "AgentError",
-]
+_REAL = Path(__file__).resolve().parent.parent / "src" / "grid" / "utils"
+if _REAL.is_dir():
+    __path__ = [str(_REAL)]
+    _INIT = _REAL / "__init__.py"
+    __file__ = str(_INIT)
+    exec(compile(_INIT.read_text(encoding="utf-8"), str(_INIT), "exec"), globals())

@@ -21,7 +21,7 @@ const {
   pickInstructionsLocale,
   projectInstructionsStrings,
   MAX_RULE_CHARS,
-} = await import("../../web_chat/js/ui/project-instructions.js");
+} = await import("../../apps/web_chat/js/ui/project-instructions.js");
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -830,15 +830,15 @@ test("proposal author with an opaque id is shown generically, never as a technic
 });
 
 test("wiring: menu opens the workspace; full-screen adaptive CSS; registry URL in api", () => {
-  const sidebar = readFileSync(new URL("../../web_chat/js/ui/sidebar.js", import.meta.url), "utf8");
+  const sidebar = readFileSync(new URL("../../apps/web_chat/js/ui/sidebar.js", import.meta.url), "utf8");
   assert.match(sidebar, /openProjectInstructionsDialog/);
   assert.match(sidebar, /Project instructions/);
-  const apiJs = readFileSync(new URL("../../web_chat/js/net/api.js", import.meta.url), "utf8");
+  const apiJs = readFileSync(new URL("../../apps/web_chat/js/net/api.js", import.meta.url), "utf8");
   assert.match(apiJs, /instruction-registry/);
   assert.match(apiJs, /instructionRegistry/);
   assert.doesNotMatch(apiJs, /\/instructions`/);
   // Стили — штатный styles/projects.css: диалог на весь экран, адаптив на 640px.
-  const css = readFileSync(new URL("../../web_chat/styles/projects.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../../apps/web_chat/styles/projects.css", import.meta.url), "utf8");
   assert.match(css, /\.instructionRegistry \{[^}]*100dvh/s);
   assert.match(css, /instructionRegistry__compare/);
   assert.match(css, /instructionRegistry__row \{/);
@@ -857,10 +857,10 @@ test("wiring: menu opens the workspace; full-screen adaptive CSS; registry URL i
   assert.match(mobile, /instructionRegistry__origin/);
   assert.doesNotMatch(mobile, /addGroupBtn/);
   assert.doesNotMatch(mobile, /display: none[^}]*addGroupBtn/s);
-  const js = readFileSync(new URL("../../web_chat/js/ui/project-instructions.js", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../apps/web_chat/js/ui/project-instructions.js", import.meta.url), "utf8");
   assert.doesNotMatch(js, /instructionRegistry__rowPreview/);
   assert.match(js, /created_by/);
-  const index = readFileSync(new URL("../../web_chat/index.html", import.meta.url), "utf8");
+  const index = readFileSync(new URL("../../apps/web_chat/index.html", import.meta.url), "utf8");
   assert.match(index, /styles\/projects\.css/);
   assert.doesNotMatch(index, /instructionRegistry/);
 });

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCoalescedRefresh } from "../../web_chat/js/lib/coalesce.js";
+import { createCoalescedRefresh } from "../../apps/web_chat/js/lib/coalesce.js";
 
 /** A `fetch` whose answers are released one at a time, in the test's order. */
 function controlledFetch() {

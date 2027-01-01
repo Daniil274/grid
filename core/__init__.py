@@ -1,3 +1,11 @@
-"""Core modules of the Grid agent system."""
+"""Шим совместимости: пакет ``core`` физически лежит в ``src/grid/core``."""
+from __future__ import annotations
 
-__version__ = "0.2.0"
+from pathlib import Path
+
+_REAL = Path(__file__).resolve().parent.parent / "src" / "grid" / "core"
+if _REAL.is_dir():
+    __path__ = [str(_REAL)]
+    _INIT = _REAL / "__init__.py"
+    __file__ = str(_INIT)
+    exec(compile(_INIT.read_text(encoding="utf-8"), str(_INIT), "exec"), globals())

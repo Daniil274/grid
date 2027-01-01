@@ -24,7 +24,7 @@ const {
   transferProgress,
   uploadChunkedFile,
   withDir,
-} = await import("../web_chat/js/files/transfer.js");
+} = await import("../apps/web_chat/js/files/transfer.js");
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 

@@ -2,10 +2,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createScene } from "../web_chat/js/grid/scene.js";
-import { createOfficeModel, officeObjectLabel, officeState, officeToolKind, officeRelations, MAX_OFFICE_LABELS } from "../web_chat/js/grid/office_model.js";
-import { createOfficeView } from "../web_chat/js/grid/office.js";
-import { pickNode } from "../web_chat/js/grid/space_math.js";
+import { createScene } from "../apps/web_chat/js/grid/scene.js";
+import { createOfficeModel, officeObjectLabel, officeState, officeToolKind, officeRelations, MAX_OFFICE_LABELS } from "../apps/web_chat/js/grid/office_model.js";
+import { createOfficeView } from "../apps/web_chat/js/grid/office.js";
+import { pickNode } from "../apps/web_chat/js/grid/space_math.js";
 
 function snapshot() {
   return {
@@ -178,8 +178,8 @@ test("tool categories never infer an effect, and invalid containers fail readabl
 });
 
 test("Office sources use no network, assets, innerHTML, continuous frame loop or dependency", () => {
-  const model = readFileSync(new URL("../web_chat/js/grid/office_model.js", import.meta.url), "utf8");
-  const renderer = readFileSync(new URL("../web_chat/js/grid/office.js", import.meta.url), "utf8");
+  const model = readFileSync(new URL("../apps/web_chat/js/grid/office_model.js", import.meta.url), "utf8");
+  const renderer = readFileSync(new URL("../apps/web_chat/js/grid/office.js", import.meta.url), "utf8");
   assert.doesNotMatch(model + renderer, /innerHTML|fetch\(|XMLHttpRequest|https?:\/\//);
   assert.match(renderer, /createRenderScheduler/);
   assert.match(renderer, /if \(transition.active\) scheduler.schedule\(\)/);

@@ -19,14 +19,14 @@ document.body.replaceChildren = function replaceChildren(...nodes) {
   this.append(...nodes);
 };
 
-const { api } = await import("../web_chat/js/net/api.js");
-const { ChatController } = await import("../web_chat/js/chat.js");
-const { createStore } = await import("../web_chat/js/lib/store.js");
-const { createConversationList } = await import("../web_chat/js/ui/sidebar.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
+const { ChatController } = await import("../apps/web_chat/js/chat.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
+const { createConversationList } = await import("../apps/web_chat/js/ui/sidebar.js");
 const { migrationFacts, openMigrationDialog, REFERENCE_SOURCE_PATH, sourceConversationId } = await import(
-  "../web_chat/js/ui/migration-dialog.js"
+  "../apps/web_chat/js/ui/migration-dialog.js"
 );
-const { renderReferenceBanner, sourceTitleOf } = await import("../web_chat/js/ui/reference-banner.js");
+const { renderReferenceBanner, sourceTitleOf } = await import("../apps/web_chat/js/ui/reference-banner.js");
 
 const el = (tag) => document.createElement(tag);
 

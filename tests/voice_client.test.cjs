@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {encodeWav, resample, speechText, splitIntoChunks, Generation} = require('../web_chat/voice.js');
+const {encodeWav, resample, speechText, splitIntoChunks, Generation} = require('../apps/web_chat/voice.js');
 test('production encoder preserves PCM amplitude, mono header and clipping', () => {
  const data=encodeWav(new Float32Array([-1,-0.5,0,0.5,1,2]));
  const view=new DataView(data);
@@ -38,7 +38,7 @@ test('speech removes code, links and internal context marker',()=>{
 test('generation invalidates late completion when a new capture or cleanup occurs',()=>{
  const token=new Generation();const old=token.next();assert.ok(token.is(old));token.next();assert.ok(!token.is(old));
 });
-const {TurnDetector} = require('../web_chat/voice.js');
+const {TurnDetector} = require('../apps/web_chat/voice.js');
 test('acoustic detector ignores silence and clicks, preserves pauses within speech', () => {
  const d = new TurnDetector(16000);
  const silence = new Float32Array(1600), voice = new Float32Array(1600).fill(.1);

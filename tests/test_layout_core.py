@@ -13,7 +13,7 @@ import importlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = ROOT / "core"
+CORE = ROOT / "src" / "grid" / "core"
 
 # старый модуль -> новый модуль
 MOVED = {
@@ -73,7 +73,8 @@ REPRESENTATIVES = {
 
 
 def _module_path(name: str) -> Path:
-    return ROOT.joinpath(*name.split(".")).with_suffix(".py")
+    parts = name.split(".")[1:]
+    return CORE.joinpath(*parts).with_suffix(".py")
 
 
 def test_moved_modules_live_in_new_packages() -> None:
@@ -85,8 +86,8 @@ def test_moved_modules_live_in_new_packages() -> None:
 
 
 def test_subpackages_are_not_empty() -> None:
-    for package in ("core/tracker", "core/conversation", "core/models"):
-        directory = ROOT / package
+    for package in ("tracker", "conversation", "models"):
+        directory = CORE / package
         assert directory.is_dir()
         assert (directory / "__init__.py").is_file()
         assert any(p.suffix == ".py" for p in directory.iterdir() if p.is_file())

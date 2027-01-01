@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { buildLabel, buildTitle } from "../web_chat/js/accounts/build-info.js";
+import { buildLabel, buildTitle } from "../apps/web_chat/js/accounts/build-info.js";
 
 test("a build becomes one quiet line under the version it belongs to", () => {
   assert.equal(

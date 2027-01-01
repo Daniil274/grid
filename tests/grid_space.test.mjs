@@ -52,9 +52,9 @@ import {
   v3normalize,
   v3sub,
   zoomCamera,
-} from "../web_chat/js/grid/space_math.js";
-import { EDGE_KINDS, NODE_KINDS, createScene, expandActivity, sceneStats } from "../web_chat/js/grid/scene.js";
-import { edgeBaseColor, nodeBaseColor } from "../web_chat/js/grid/space.js";
+} from "../apps/web_chat/js/grid/space_math.js";
+import { EDGE_KINDS, NODE_KINDS, createScene, expandActivity, sceneStats } from "../apps/web_chat/js/grid/scene.js";
+import { edgeBaseColor, nodeBaseColor } from "../apps/web_chat/js/grid/space.js";
 
 const near = (actual, expected, tolerance = 1e-5, message = "") =>
   assert.ok(
@@ -568,7 +568,7 @@ function stubElement(ownerDocument, tag = "div") {
 }
 
 test("createSpaceView throws a readable error when the browser has no WebGL2", async () => {
-  const { createSpaceView } = await import("../web_chat/js/grid/space.js");
+  const { createSpaceView } = await import("../apps/web_chat/js/grid/space.js");
   const view = {
     performance: { now: () => 0 },
     requestAnimationFrame: () => 1,

@@ -80,8 +80,8 @@ globalThis.mermaid = {
   },
 };
 
-const { renderMarkdown } = await import("../web_chat/js/lib/markdown.js");
-const { decorateDiagrams, sanitizeSvg } = await import("../web_chat/js/lib/diagrams.js");
+const { renderMarkdown } = await import("../apps/web_chat/js/lib/markdown.js");
+const { decorateDiagrams, sanitizeSvg } = await import("../apps/web_chat/js/lib/diagrams.js");
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 

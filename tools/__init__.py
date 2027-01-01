@@ -1,38 +1,16 @@
+"""Шим совместимости: пакет ``tools`` физически лежит в ``src/grid/tools``.
+
+Второй элемент ``__path__`` оставляет в checkout обёртки
+``tools/release_check.py`` и ``tools/portability_check.py``; в wheel их нет.
 """
-Runtime-инструменты агентов Grid (поставляются в wheel).
+from __future__ import annotations
 
-Служебные проверки и релизные скрипты сопровождения лежат в ``scripts/`` и в
-wheel не входят. Две тонкие обёртки ``tools/release_check.py`` и
-``tools/portability_check.py`` оставлены только ради прежних точек входа.
+from pathlib import Path
 
-Public API: get_tools_by_names, get_all_tools, AVAILABLE_TOOLS.
-Individual tool functions are loaded lazily — only when requested by name.
-"""
-
-# Before any tool module binds function_tool: plain-function tools then run in
-# a worker thread, not on the server's event loop (core.tool_threads).
-from core import tool_threads
-
-tool_threads.install()
-
-from .function_tools import (  # noqa: E402 - after install()
-    AVAILABLE_TOOLS,
-    get_all_tools,
-    get_tools_by_names,
-    group_of_tool,
-    resolve_tool,
-    tool_effect,
-    tool_group,
-    tool_isolation,
-)
-
-__all__ = [
-    "get_tools_by_names",
-    "resolve_tool",
-    "tool_effect",
-    "tool_group",
-    "tool_isolation",
-    "group_of_tool",
-    "get_all_tools",
-    "AVAILABLE_TOOLS",
-]
+_SHIM = Path(__file__).resolve().parent
+_REAL = _SHIM.parent / "src" / "grid" / "tools"
+if _REAL.is_dir():
+    __path__ = [str(_REAL), str(_SHIM)]
+    _INIT = _REAL / "__init__.py"
+    __file__ = str(_INIT)
+    exec(compile(_INIT.read_text(encoding="utf-8"), str(_INIT), "exec"), globals())

@@ -11,9 +11,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installFakeDom } from "./fake_dom.mjs";
-import { pointsOf, windowsOf } from "../web_chat/js/lazy/format.js";
-import { openSettingsDialog, openTaskDialog } from "../web_chat/js/lazy/dialogs.js";
-import { api } from "../web_chat/js/net/api.js";
+import { pointsOf, windowsOf } from "../apps/web_chat/js/lazy/format.js";
+import { openSettingsDialog, openTaskDialog } from "../apps/web_chat/js/lazy/dialogs.js";
+import { api } from "../apps/web_chat/js/net/api.js";
 
 const THREE = [
   { name: "rolling", label: "Rolling window" },

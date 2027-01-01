@@ -29,12 +29,12 @@ const {
   sceneIdOfSelection,
   selectionOfSceneId,
   writeViewPreference,
-} = await import("../web_chat/js/grid/view.js");
-const { GridPage } = await import("../web_chat/js/grid/page.js");
+} = await import("../apps/web_chat/js/grid/view.js");
+const { GridPage } = await import("../apps/web_chat/js/grid/page.js");
 
 const el = (tag) => document.createElement(tag);
-const GRID_HTML = fileURLToPath(new URL("../web_chat/grid.html", import.meta.url));
-const GRID_CSS = fileURLToPath(new URL("../web_chat/styles/grid.css", import.meta.url));
+const GRID_HTML = fileURLToPath(new URL("../apps/web_chat/grid.html", import.meta.url));
+const GRID_CSS = fileURLToPath(new URL("../apps/web_chat/styles/grid.css", import.meta.url));
 
 /** A project as GET /api/projects/{id}/map answers for it. */
 function sampleMap(overrides = {}) {
@@ -701,8 +701,8 @@ test("grid.html carries four view containers, the switch and no outside resource
 });
 
 test("the 3D module is only ever a dynamic import", () => {
-  const pageSource = readFileSync(fileURLToPath(new URL("../web_chat/js/grid/page.js", import.meta.url)), "utf8");
-  const mainSource = readFileSync(fileURLToPath(new URL("../web_chat/js/grid/main.js", import.meta.url)), "utf8");
+  const pageSource = readFileSync(fileURLToPath(new URL("../apps/web_chat/js/grid/page.js", import.meta.url)), "utf8");
+  const mainSource = readFileSync(fileURLToPath(new URL("../apps/web_chat/js/grid/main.js", import.meta.url)), "utf8");
   for (const [name, source] of [["page.js", pageSource], ["main.js", mainSource]]) {
     assert.doesNotMatch(source, /from\s+["']\.\/space(\.js)?["']/, `${name} imports no Space module statically`);
     assert.doesNotMatch(source, /from\s+["'][^"']*space_math(\.js)?["']/, `${name} imports no math module statically`);

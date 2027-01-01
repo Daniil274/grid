@@ -313,7 +313,7 @@ def test_agent_type_schema_supports_type_only_agents(tmp_path):
     properties = schema["$defs"]["AgentConfig"]["properties"]
     assert "type" in properties
     assert "model" in properties
-    drawer = (Path(__file__).resolve().parent.parent / "web_chat/js/settings/drawer.js").read_text(
+    drawer = (Path(__file__).resolve().parent.parent / "apps/web_chat/js/settings/drawer.js").read_text(
         encoding="utf-8"
     )
     assert '"agents.*.type"' in drawer

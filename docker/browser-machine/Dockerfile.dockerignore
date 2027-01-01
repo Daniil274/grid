@@ -1,4 +1,8 @@
 # Only the node goes into a browser machine.
 *
-!grid_node
-grid_node/**/__pycache__
+!apps/
+apps/*
+!apps/node/
+apps/node/*
+!apps/node/grid_node/
+apps/node/grid_node/**/__pycache__

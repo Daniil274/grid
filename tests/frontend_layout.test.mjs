@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
-const WEB_CHAT = path.join(ROOT, "web_chat");
+const WEB_CHAT = path.join(ROOT, "apps", "web_chat");
 const JS = path.join(WEB_CHAT, "js");
 const STYLES = path.join(WEB_CHAT, "styles");
 

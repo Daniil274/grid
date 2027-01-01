@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { installFakeDom } from "./fake_dom.mjs";
 
 installFakeDom();
-const { SchemaKit, rootSlot } = await import("../web_chat/js/settings/schema-form.js");
+const { SchemaKit, rootSlot } = await import("../apps/web_chat/js/settings/schema-form.js");
 
 // The shape schemas.ProviderConfig publishes: a key is a record with a name and
 // a variable (or the key itself).

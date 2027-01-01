@@ -11,10 +11,10 @@ import { installFakeDom } from "./fake_dom.mjs";
 
 installFakeDom();
 
-const { createStore } = await import("../web_chat/js/lib/store.js");
-const { createConversationList, PROJECT_PREVIEW } = await import("../web_chat/js/ui/sidebar.js");
-const { ChatController } = await import("../web_chat/js/chat.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
+const { createConversationList, PROJECT_PREVIEW } = await import("../apps/web_chat/js/ui/sidebar.js");
+const { ChatController } = await import("../apps/web_chat/js/chat.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 
 const el = (tag) => document.createElement(tag);
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));

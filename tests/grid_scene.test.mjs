@@ -28,7 +28,7 @@ import {
   relatedIds,
   sceneStats,
   sliceScene,
-} from "../web_chat/js/grid/scene.js";
+} from "../apps/web_chat/js/grid/scene.js";
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 

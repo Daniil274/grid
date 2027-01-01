@@ -20,8 +20,8 @@ installFakeDom();
 const {
   TasksPage, matchesFilters, periodRange, periodPresetKey, localDateString,
   uniqueTaskChats, groupTasksByChat, resolveTaskChat, NO_CONTEXT_LABEL, PERIOD_PRESETS,
-} = await import("../web_chat/js/tasks/page.js");
-const { api } = await import("../web_chat/js/net/api.js");
+} = await import("../apps/web_chat/js/tasks/page.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 
 const el = (tag) => document.createElement(tag);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -161,9 +161,9 @@ test("uniqueTaskChats and groupTasksByChat resolve names, short-id fallback incl
 });
 
 test("the shell carries the collapsed context-tags block under the search by the period tags, wired by id", async () => {
-  const source = await readFile(new URL("../web_chat/js/tasks/page.js", import.meta.url), "utf8");
-  const html = await readFile(new URL("../web_chat/tasks.html", import.meta.url), "utf8");
-  const css = await readFile(new URL("../web_chat/styles/tasks.css", import.meta.url), "utf8");
+  const source = await readFile(new URL("../apps/web_chat/js/tasks/page.js", import.meta.url), "utf8");
+  const html = await readFile(new URL("../apps/web_chat/tasks.html", import.meta.url), "utf8");
+  const css = await readFile(new URL("../apps/web_chat/styles/tasks.css", import.meta.url), "utf8");
   assert.ok(html.includes('id="context-tags"'), "the context tags container is in the filter form");
   assert.ok(html.includes('id="period-tags"'), "the period tags container is in the filter form");
   assert.ok(html.includes('id="context-tags-wrap"'), "the collapsible wrap is in the filter form");

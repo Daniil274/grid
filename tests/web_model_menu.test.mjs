@@ -6,7 +6,7 @@ import { installFakeDom } from "./fake_dom.mjs";
 installFakeDom();
 const dom = { document: globalThis.document };
 
-const { createModelMenu } = await import("../web_chat/js/ui/model-menu.js");
+const { createModelMenu } = await import("../apps/web_chat/js/ui/model-menu.js");
 const {
   normalizePreferences,
   entryFor,
@@ -22,9 +22,9 @@ const {
   sanitizeEntry,
   actualModel,
   finalModelText,
-} = await import("../web_chat/js/ui/model-choice.js");
-const { createMessage } = await import("../web_chat/js/ui/message.js");
-const { createStore } = await import("../web_chat/js/lib/store.js");
+} = await import("../apps/web_chat/js/ui/model-choice.js");
+const { createMessage } = await import("../apps/web_chat/js/ui/message.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
 
 const SYSTEMS = [
   {
@@ -1034,7 +1034,7 @@ test("listbox: смена агента/рендер закрывают откр�
 });
 
 test("источник: без нативных select и без русских UI-строк; YAML — английские имена", () => {
-  const source = readFileSync(new URL("../web_chat/js/ui/model-menu.js", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../apps/web_chat/js/ui/model-menu.js", import.meta.url), "utf8");
   // Комментарии кода могут быть русскими — проверяем только код без комментариев.
   const codeOnly = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   assert.equal(/[\u0400-\u04FF]/.test(codeOnly), false);
@@ -1045,7 +1045,7 @@ test("источник: без нативных select и без русских 
   assert.match(codeOnly, /role: "listbox"/);
   assert.match(codeOnly, /"listbox"/);
 
-  const html = readFileSync(new URL("../web_chat/index.html", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../apps/web_chat/index.html", import.meta.url), "utf8");
   const buttonLine = html.slice(html.indexOf('id="model-menu-button"'));
   const buttonChunk = buttonLine.slice(0, buttonLine.indexOf("\n"));
   assert.match(buttonChunk, /title="Model and reasoning for this chat"/);
@@ -1297,7 +1297,7 @@ test("exact_catalog отсутствует (старый API): прежние с
 });
 
 test("кнопка модели — не в панели «+», а рядом с ней в баре; wiring в main", () => {
-  const html = readFileSync(new URL("../web_chat/index.html", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../apps/web_chat/index.html", import.meta.url), "utf8");
   const lt = String.fromCharCode(60);
   const tools = html.indexOf('id="composer-tools"');
   const toolsClose = html.indexOf(lt + "/details" + String.fromCharCode(62), tools);
@@ -1315,7 +1315,7 @@ test("кнопка модели — не в панели «+», а рядом с
   // Подпись текущего режима — внутри той же кнопки, отдельной кнопкой в баре.
   const buttonLine = html.slice(menuButton, html.indexOf("\n", menuButton));
   assert.equal(buttonLine.includes('id="model-menu-current"'), true);
-  const css = readFileSync(new URL("../web_chat/styles/chat.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../apps/web_chat/styles/chat.css", import.meta.url), "utf8");
   assert.match(css, /\.modelSelector__button \{/);
   assert.match(css, /\.modelMenu \{[^}]*position: absolute/);
   assert.match(css, /\.modelMenu__tool \{/);
@@ -1325,7 +1325,7 @@ test("кнопка модели — не в панели «+», а рядом с
   assert.match(css, /\.modelMenu__option \{/);
   assert.match(css, /\.modelMenu__dropdownButton \{/);
   assert.match(css, /\.modelMenu__segment\.is-active \{[^}]*color: #fff/);
-  const main = readFileSync(new URL("../web_chat/js/main.js", import.meta.url), "utf8");
+  const main = readFileSync(new URL("../apps/web_chat/js/main.js", import.meta.url), "utf8");
   assert.match(main, /createModelMenu\(/);
   assert.match(main, /openModelChains/);
   assert.match(main, /onOpen/);

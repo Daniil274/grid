@@ -13,7 +13,7 @@ import { installFakeDom } from "./fake_dom.mjs";
 
 installFakeDom();
 
-const { createPlanCard } = await import("../web_chat/js/ui/plan-card.js");
+const { createPlanCard } = await import("../apps/web_chat/js/ui/plan-card.js");
 
 const planStep = (tasks) => ({
   kind: "plan",

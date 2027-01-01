@@ -17,7 +17,7 @@ def registered_names():
     # Inspect the actual shared registry dictionaries without executing tools,
     # loading integrations, reading credentials or depending on live servers.
     names = set(TOOL_TITLES)
-    for path in (Path(__file__).parents[1] / "tools").glob("*_tools.py"):
+    for path in (Path(__file__).parents[1] / "src" / "grid" / "tools").glob("*_tools.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in tree.body:
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict) and any(

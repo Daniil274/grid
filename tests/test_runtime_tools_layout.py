@@ -20,8 +20,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = ROOT / "tools" / "runtime"
-INTEGRATIONS = ROOT / "core" / "integrations"
+RUNTIME = ROOT / "src" / "grid" / "tools" / "runtime"
+INTEGRATIONS = ROOT / "src" / "grid" / "core" / "integrations"
 OLD_TOOLS = ROOT / "examples" / "coder" / "tools"
 
 RUNTIME_MODULES = {
@@ -72,7 +72,7 @@ def test_runtime_implementations_live_outside_examples():
     for module in RUNTIME_MODULES:
         assert (RUNTIME / f"{module}.py").is_file(), f"нет {module}.py в tools/runtime"
     assert (INTEGRATIONS / "web_tools.py").is_file(), "веб-инструменты не лежат в core/integrations"
-    assert (ROOT / "tools" / "runtime" / "web_tools.py").is_file(), "нет фасада для загрузчика проектных инструментов"
+    assert (RUNTIME / "web_tools.py").is_file(), "нет фасада для загрузчика проектных инструментов"
 
 
 def test_examples_tools_are_thin_compatibility_shims():
@@ -86,6 +86,8 @@ def test_examples_tools_are_thin_compatibility_shims():
 
 
 def test_example_configs_point_to_runtime_tools():
+    from core.paths import resolve_tools_directory
+
     configs = [
         ROOT / "examples" / "coder" / "config.yaml",
         ROOT / "examples" / "coordinator-pipeline" / "config.yaml",
@@ -95,7 +97,7 @@ def test_example_configs_point_to_runtime_tools():
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
         directory = document["settings"]["project_tools"]["tools_directory"]
         assert "examples/coder/tools" not in directory
-        resolved = (path.parent / directory).resolve()
+        resolved = resolve_tools_directory(path.parent, directory)
         assert resolved == RUNTIME.resolve(), f"{path.relative_to(ROOT)}: {directory} -> {resolved}"
 
 
@@ -146,6 +148,6 @@ def test_web_tools_are_available_from_integrations_and_loader_facade():
 
 
 def test_platform_tool_packages_do_not_depend_on_examples():
-    package = ROOT / "core" / "tool_packages"
+    package = ROOT / "src" / "grid" / "core" / "tool_packages"
     for path in sorted(package.rglob("*.py")):
         assert "examples/coder/tools" not in path.read_text(encoding="utf-8")

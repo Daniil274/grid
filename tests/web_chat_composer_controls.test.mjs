@@ -2,11 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { installFakeDom } from "./fake_dom.mjs";
-import { createComposer } from "../web_chat/js/ui/composer.js";
-import { createStore } from "../web_chat/js/lib/store.js";
-import { createAudioRecorder } from "../web_chat/js/ui/audio-recorder.js";
-import { api } from "../web_chat/js/net/api.js";
-import { createMessage } from "../web_chat/js/ui/message.js";
+import { createComposer } from "../apps/web_chat/js/ui/composer.js";
+import { createStore } from "../apps/web_chat/js/lib/store.js";
+import { createAudioRecorder } from "../apps/web_chat/js/ui/audio-recorder.js";
+import { api } from "../apps/web_chat/js/net/api.js";
+import { createMessage } from "../apps/web_chat/js/ui/message.js";
 
 function setup({ menu = false } = {}) {
   installFakeDom();
@@ -307,7 +307,7 @@ test("recognition blocks the microphone and Send until the words land in the dra
 });
 
 test("a recording is transcribed into the composer, never sent as audio", () => {
-  const source = readFileSync(new URL("../web_chat/js/main.js", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../apps/web_chat/js/main.js", import.meta.url), "utf8");
   assert.match(source, /api\.transcribeAudio\(/, "the recording goes to /api/voice/transcribe");
   assert.doesNotMatch(source, /chat\.send\(\s*""\s*,\s*\{\s*audio/, "a recording never reaches the chat as audio");
   assert.match(source, /"Stop and transcribe voice message"/, "the button promises transcription, not sending");
@@ -340,7 +340,7 @@ test("words written while the field was hidden size it once it is back", () => {
 });
 
 test("the composer is back on screen before a transcription is written into it", () => {
-  const source = readFileSync(new URL("../web_chat/js/main.js", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../apps/web_chat/js/main.js", import.meta.url), "utf8");
   const body = source.slice(source.indexOf("const transcribeRecording"));
   const reveal = body.indexOf("endTranscription()");
   const fill = body.indexOf("composer.setValue(");

@@ -22,9 +22,9 @@ document.body.replaceChildren = function replaceChildren(...nodes) {
 globalThis.location = { href: "http://chat.test/", origin: "http://chat.test", pathname: "/" };
 globalThis.fetch ??= () => Promise.reject(new Error("fetch is not expected in this test"));
 
-const { api } = await import("../web_chat/js/net/api.js");
-const { createStore } = await import("../web_chat/js/lib/store.js");
-const { createConversationList, SEARCH_DEBOUNCE_MS, SEARCH_MIN_CHARS } = await import("../web_chat/js/ui/sidebar.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
+const { createConversationList, SEARCH_DEBOUNCE_MS, SEARCH_MIN_CHARS } = await import("../apps/web_chat/js/ui/sidebar.js");
 
 const el = (tag) => document.createElement(tag);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

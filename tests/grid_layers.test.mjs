@@ -31,11 +31,11 @@ const {
   SHOW_MORE_STEP,
   TABS,
   KIND_SPEC,
-} = await import("../web_chat/js/grid/layers.js");
-const { createScene } = await import("../web_chat/js/grid/scene.js");
+} = await import("../apps/web_chat/js/grid/layers.js");
+const { createScene } = await import("../apps/web_chat/js/grid/scene.js");
 
-const layerSource = readFileSync(fileURLToPath(new URL("../web_chat/js/grid/layers.js", import.meta.url)), "utf8");
-const css = readFileSync(fileURLToPath(new URL("../web_chat/styles/grid.css", import.meta.url)), "utf8");
+const layerSource = readFileSync(fileURLToPath(new URL("../apps/web_chat/js/grid/layers.js", import.meta.url)), "utf8");
+const css = readFileSync(fileURLToPath(new URL("../apps/web_chat/styles/grid.css", import.meta.url)), "utf8");
 
 function sampleMap() {
   return {

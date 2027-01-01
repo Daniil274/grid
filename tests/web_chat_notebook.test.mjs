@@ -10,10 +10,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { installFakeDom } from "./fake_dom.mjs";
-import { createStore } from "../web_chat/js/lib/store.js";
-import { createComposer } from "../web_chat/js/ui/composer.js";
-import { createNotebookPanel, imageCrossOriginFor } from "../web_chat/js/ui/notebook.js";
-import { ICONS } from "../web_chat/js/ui/icons.js";
+import { createStore } from "../apps/web_chat/js/lib/store.js";
+import { createComposer } from "../apps/web_chat/js/ui/composer.js";
+import { createNotebookPanel, imageCrossOriginFor } from "../apps/web_chat/js/ui/notebook.js";
+import { ICONS } from "../apps/web_chat/js/ui/icons.js";
 
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -432,19 +432,19 @@ test("a late draft load does not overwrite edits made while it was loading", asy
 });
 
 test("wiring: main.js builds the panel and forwards acceptance; markup and CSS keep Stop reachable", () => {
-  const main = readFileSync(new URL("../web_chat/js/main.js", import.meta.url), "utf8");
+  const main = readFileSync(new URL("../apps/web_chat/js/main.js", import.meta.url), "utf8");
   assert.ok(main.includes("createNotebookPanel({"), "panel is created in main.js");
   assert.ok(main.includes('container: $("#notebook")'));
   assert.ok(main.includes('openButton: $("#notebook-open")'));
   assert.ok(main.includes("onAccepted: ack?.onAccepted"));
   assert.ok(main.includes("onRefused: ack?.onRefused"));
 
-  const html = readFileSync(new URL("../web_chat/index.html", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../apps/web_chat/index.html", import.meta.url), "utf8");
   assert.ok(html.includes("/static/styles/notebook.css"));
   assert.ok(html.includes('id="notebook"'));
   assert.ok(html.includes('id="notebook-open"'));
 
-  const css = readFileSync(new URL("../web_chat/styles/notebook.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../apps/web_chat/styles/notebook.css", import.meta.url), "utf8");
   assert.ok(css.includes("position: fixed"), "mobile panel is near-fullscreen");
   assert.ok(css.includes("--composer-height"), "mobile panel ends above the composer so Stop/Send stay visible");
 });
@@ -458,7 +458,7 @@ test("tools: pen, two erasers and hand sit before undo/redo, are mutually exclus
   assert.deepEqual(labels, ["pen", "eraser", "strokeEraser", "hand", "Undo", "Redo"]);
   assert.ok(!labels.includes("finger"), "no finger button on the panel");
   // Кнопки «пальца» нет и в исходнике панели: касание не переключается, оно включено движком.
-  const source = readFileSync(new URL("../web_chat/js/ui/notebook.js", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../apps/web_chat/js/ui/notebook.js", import.meta.url), "utf8");
   assert.ok(!source.includes("setDrawWithTouch"), "panel never calls setDrawWithTouch");
   assert.ok(!source.toLowerCase().includes("finger"), "panel source has no finger remnants");
   // Значки ластиков разные, а «пальца» в иконках больше нет.
@@ -566,7 +566,7 @@ test("width slider: pen and eraser widths are independent, both erasers share on
 });
 
 test("width slider styling: compact on desktop, a 44px touch target that wraps on mobile", () => {
-  const css = readFileSync(new URL("../web_chat/styles/notebook.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../apps/web_chat/styles/notebook.css", import.meta.url), "utf8");
   assert.ok(css.includes(".notebook__widthControl[hidden]"), "hidden width control stays hidden despite inline-flex");
   assert.ok(css.includes(".notebook__width { min-height: 44px; }"), "mobile slider keeps a 44px touch target");
   const mobile = css.slice(css.indexOf("@media (max-width: 720px)"));
@@ -710,7 +710,7 @@ test("fullscreen: system exit and chat switch leave fullscreen; the draft is not
 });
 
 test("fullscreen styling: whole panel, sheet takes the rest, safe-area padding, rules after the mobile ones", () => {
-  const css = readFileSync(new URL("../web_chat/styles/notebook.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../apps/web_chat/styles/notebook.css", import.meta.url), "utf8");
   assert.ok(css.includes(".notebook__panel:fullscreen"), "real Fullscreen API has its own rules");
   assert.ok(css.includes(".notebook__panel--fullscreen"), "CSS fallback mode is styled");
   // Полноэкранные правила идут после мобильных, иначе bottom выше композера
@@ -1099,14 +1099,14 @@ test("a broken source image creates no sheet, shows an error and keeps existing 
 });
 
 test("multi-sheet styling: only the editor view remains; sheet thumbs use the shared tray styles", () => {
-  const css = readFileSync(new URL("../web_chat/styles/notebook.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../apps/web_chat/styles/notebook.css", import.meta.url), "utf8");
   assert.ok(css.includes(".notebook__editorView[hidden]"), "only one view is visible at a time");
   assert.ok(!css.includes(".notebook__overviewView"), "the overview view is gone");
   assert.ok(!css.includes(".notebook__sendSummary"), "no send counters/summary styling remains");
   assert.ok(!css.includes(".notebook__docThumb"), "per-sheet thumbnails no longer live in the panel stylesheet");
   assert.ok(!css.includes(".notebook__thumbRemove"), "sheet removal is the tray cross, not a panel button");
   assert.ok(!css.includes(".notebook__title"), "no persistent NOTEBOOK title bar remains");
-  const trayCss = readFileSync(new URL("../web_chat/styles/chat.css", import.meta.url), "utf8");
+  const trayCss = readFileSync(new URL("../apps/web_chat/styles/chat.css", import.meta.url), "utf8");
   assert.ok(trayCss.includes(".attachment__edit"), "tray pencil (left) is styled once, shared by sheets and images");
   assert.ok(trayCss.includes(".attachment__remove"), "tray cross (right) is styled once, shared by sheets and images");
   assert.ok(css.includes(".notebook__color[aria-pressed=\"true\"]"), "active pen colour is marked");

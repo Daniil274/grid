@@ -10,8 +10,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installFakeDom } from "./fake_dom.mjs";
-import { isKeptImage, withFiles, withoutPreviews } from "../web_chat/js/lib/files.js";
-import { createMessage } from "../web_chat/js/ui/message.js";
+import { isKeptImage, withFiles, withoutPreviews } from "../apps/web_chat/js/lib/files.js";
+import { createMessage } from "../apps/web_chat/js/ui/message.js";
 
 installFakeDom();
 

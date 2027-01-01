@@ -9,11 +9,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { ChatController } from "../web_chat/js/chat.js";
-import { createStore } from "../web_chat/js/lib/store.js";
-import { api } from "../web_chat/js/net/api.js";
+import { ChatController } from "../apps/web_chat/js/chat.js";
+import { createStore } from "../apps/web_chat/js/lib/store.js";
+import { api } from "../apps/web_chat/js/net/api.js";
 import { installFakeDom } from "./fake_dom.mjs";
-import { createMessage } from "../web_chat/js/ui/message.js";
+import { createMessage } from "../apps/web_chat/js/ui/message.js";
 
 installFakeDom();
 
@@ -90,7 +90,7 @@ globalThis.requestAnimationFrame = (fn) => {
 };
 globalThis.cancelAnimationFrame = (handle) => clearTimeout(handle);
 
-const { createTranscript } = await import("../web_chat/js/ui/transcript.js");
+const { createTranscript } = await import("../apps/web_chat/js/ui/transcript.js");
 
 // -- helpers -----------------------------------------------------------------
 const lastSocket = () => FakeSocket.instances.at(-1);

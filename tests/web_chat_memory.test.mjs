@@ -8,8 +8,8 @@ installFakeDom();
 document.addEventListener = () => {};
 globalThis.location = { hash: "", pathname: "/", search: "", assign() {} };
 
-const { api } = await import("../web_chat/js/net/api.js");
-const { MemoryDrawer, LAYER_TABS, parseTags, payloadOf } = await import("../web_chat/js/ui/memory-dialog.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
+const { MemoryDrawer, LAYER_TABS, parseTags, payloadOf } = await import("../apps/web_chat/js/ui/memory-dialog.js");
 
 const el = (tag = "div") => document.createElement(tag);
 
@@ -312,8 +312,8 @@ test("parseTags and payloadOf normalise a draft", () => {
 });
 
 test("index.html carries the memory button, the drawer and every node main.js binds", () => {
-  const html = readFileSync(new URL("../web_chat/index.html", import.meta.url), "utf8");
-  const main = readFileSync(new URL("../web_chat/js/main.js", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../apps/web_chat/index.html", import.meta.url), "utf8");
+  const main = readFileSync(new URL("../apps/web_chat/js/main.js", import.meta.url), "utf8");
   assert.match(html, /id="open-memory"/);
   assert.match(html, /id="memory"[^>]*role="dialog"/);
   assert.match(html, /styles\/memory\.css/);

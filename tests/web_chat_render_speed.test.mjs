@@ -12,14 +12,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
-import { renderMarkdownBlocks } from "../web_chat/js/lib/markdown.js";
+import { renderMarkdownBlocks } from "../apps/web_chat/js/lib/markdown.js";
 import { installFakeDom } from "./fake_dom.mjs";
 
 // The vendored highlight.js is plain UMD in the browser; require() it here and
 // publish it as the global the adapter reads at call time.
 const require_ = createRequire(import.meta.url);
-globalThis.hljs ??= require_("../web_chat/js/lib/highlight.lib.js");
-require_("../web_chat/js/lib/highlight.extra.js");
+globalThis.hljs ??= require_("../apps/web_chat/js/lib/highlight.lib.js");
+require_("../apps/web_chat/js/lib/highlight.extra.js");
 
 // Every call the adapter makes into the library, with what it was handed.
 const calls = [];
@@ -93,7 +93,7 @@ test("a closed fence is highlighted once and never again", () => {
 
 test("a lazy step's record is fetched only when its card opens", async () => {
   installFakeDom();
-  const { createReasoningPanel } = await import("../web_chat/js/ui/reasoning.js");
+  const { createReasoningPanel } = await import("../apps/web_chat/js/ui/reasoning.js");
   const asked = [];
   const full = {
     id: "call-1",
@@ -124,7 +124,7 @@ test("a lazy step's record is fetched only when its card opens", async () => {
 
 test("a card opened before its source exists loads once the source arrives", async () => {
   installFakeDom();
-  const { createReasoningPanel } = await import("../web_chat/js/ui/reasoning.js");
+  const { createReasoningPanel } = await import("../apps/web_chat/js/ui/reasoning.js");
   const asked = [];
   const panel = createReasoningPanel();
   panel.upsert({ id: "call-2", kind: "tool", title: "Run the tests", status: "running", refs: [], lazy: true });

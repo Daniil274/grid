@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { installFakeDom } from "./fake_dom.mjs";
 installFakeDom();
-const { TasksPage, matchesFilters } = await import("../web_chat/js/tasks/page.js");
-const { createTrackerTheme, TRACKER_THEMES } = await import("../web_chat/js/tasks/theme.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { TasksPage, matchesFilters } = await import("../apps/web_chat/js/tasks/page.js");
+const { createTrackerTheme, TRACKER_THEMES } = await import("../apps/web_chat/js/tasks/theme.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 const el = (tag = "div") => document.createElement(tag);
 /** The page keys every write; a test reads the payload and checks the key is real. */
 const unkeyed = (patch) => {
@@ -50,8 +50,8 @@ test("invalid and inaccessible storage degrade to a usable light theme", () => {
 });
 
 test("actual page shell wires the status select and explicit theme choices", async () => {
-  const source = await readFile(new URL("../web_chat/js/tasks/page.js", import.meta.url), "utf8");
-  const html = await readFile(new URL("../web_chat/tasks.html", import.meta.url), "utf8");
+  const source = await readFile(new URL("../apps/web_chat/js/tasks/page.js", import.meta.url), "utf8");
+  const html = await readFile(new URL("../apps/web_chat/tasks.html", import.meta.url), "utf8");
   assert.match(source, /statusFilter: \$\("status-filter"\)/);
   for (const theme of TRACKER_THEMES) assert.ok(html.includes(`value="${theme}"`));
 });

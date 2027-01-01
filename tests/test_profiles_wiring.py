@@ -132,16 +132,16 @@ def test_profiles_css_is_public_and_linked_in_page(deployment):
     css = client.get("/static/profiles.css")
     assert css.status_code == 200
     assert ".profiles" in css.text
-    page = (ROOT / "web_chat" / "index.html").read_text(encoding="utf-8")
+    page = (ROOT / "apps" / "web_chat" / "index.html").read_text(encoding="utf-8")
     assert "/static/profiles.css" in page
 
 
 def test_main_js_wires_profiles_and_pilot_has_no_timer_fallback():
-    main = (ROOT / "web_chat" / "js" / "main.js").read_text(encoding="utf-8")
+    main = (ROOT / "apps" / "web_chat" / "js" / "main.js").read_text(encoding="utf-8")
     assert 'from "./profiles/index.js"' in main
     assert "initProfiles();" in main
 
-    pilot = (ROOT / "web_chat" / "js" / "ui" / "pilot.js").read_text(encoding="utf-8")
+    pilot = (ROOT / "apps" / "web_chat" / "js" / "ui" / "pilot.js").read_text(encoding="utf-8")
     assert "grid:profile-ready" in pilot
     assert "setTimeout" not in pilot
     assert "fallback" not in pilot

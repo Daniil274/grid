@@ -33,7 +33,7 @@ const {
   stepTime,
   streamSnapshot,
   writePosition,
-} = await import("../web_chat/js/media/player.js");
+} = await import("../apps/web_chat/js/media/player.js");
 
 const tick = (times = 4) => new Promise((resolve) => {
   let left = times;

@@ -12,8 +12,8 @@
  * Nothing here decides whether the answer is good; the Python side asserts.
  */
 import { readFileSync } from "node:fs";
-import { createScene } from "../../web_chat/js/grid/scene.js";
-import { createOfficeModel } from "../../web_chat/js/grid/office_model.js";
+import { createScene } from "../../apps/web_chat/js/grid/scene.js";
+import { createOfficeModel } from "../../apps/web_chat/js/grid/office_model.js";
 
 const map = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const scene = createScene(map);

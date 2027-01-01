@@ -2,7 +2,7 @@
 
 [English](../en/systems.md) · [Русский](../ru/systems.md) · [简体中文](../zh-CN/systems.md)
 
-Система Grid — это один каталог с `config.yaml` (модели, инструменты, агенты), необязательными `skills/*.md`, необязательными `tools/*.py` или `tools/<package>/` и необязательным `README.md`. Веб-чат маршрутизирует сообщения между системами из `routing.yaml` либо запускает одну систему через `--config`. Системы живут в `examples/`, в общем каталоге `systems/` или в личном хранилище пользователя `users/<id>/built_systems/` ([core/system_store.py](../../core/system_store.py)).
+Система Grid — это один каталог с `config.yaml` (модели, инструменты, агенты), необязательными `skills/*.md`, необязательными `tools/*.py` или `tools/<package>/` и необязательным `README.md`. Веб-чат маршрутизирует сообщения между системами из `routing.yaml` либо запускает одну систему через `--config`. Системы живут в `examples/`, в общем каталоге `systems/` или в личном хранилище пользователя `users/<id>/built_systems/` ([core/system_store.py](../../src/grid/core/system_store.py)).
 
 Оглавление: [Агенты](#agents) · [Делегирование](#delegation) · [Навыки](#skills) · [Инструкции проекта](#project-instructions) · [Память](#memory) · [Трекер](#tracker) · [CodeGraph](#codegraph) · [Права и изоляция](#permissions) · [Тестирование и evals](#testing) · [Автоматизация и самоулучшение](#automation) · [Каталог примеров](#catalog) · [Команды](#commands)
 

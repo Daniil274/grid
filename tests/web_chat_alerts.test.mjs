@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createStore } from "../web_chat/js/lib/store.js";
-import { answerPreview, applicationServerKey, createAlerts, notificationProblem, subscribeToPush } from "../web_chat/js/ui/alerts.js";
+import { createStore } from "../apps/web_chat/js/lib/store.js";
+import { answerPreview, applicationServerKey, createAlerts, notificationProblem, subscribeToPush } from "../apps/web_chat/js/ui/alerts.js";
 
 function setup({ permission = "default", contextId = "chat-a", visible = true, focused = true, clock = { at: 0 }, Notifier: Supplied, worker = null, push = null } = {}) {
   const store = createStore({ contextId, conversations: [] });

@@ -2,10 +2,9 @@
 # server by a node (grid_node). The server starts one per user who needs it
 # (core.devices.machines) and connects to it on its own network.
 #
-# Its context is the node alone:
+# Its context is the repository root, but only the node goes into the image:
 #
-#   tar --exclude=__pycache__ -c grid_node docker/browser-machine/Dockerfile \
-#     | docker build -f docker/browser-machine/Dockerfile -t grid-browser-machine:local -
+#   docker build -f docker/browser-machine/Dockerfile -t grid-browser-machine:local .
 #
 # (with BuildKit, Dockerfile.dockerignore does the same from the repository root).
 FROM python:3.11-slim
@@ -24,7 +23,7 @@ RUN apt-get update \
 
 # The profile directory exists, owned by the node, so a new volume mounted on it is too.
 RUN useradd --create-home --uid 1000 node && install -d -o node -g node /home/node/profile
-COPY grid_node /opt/grid_node/grid_node
+COPY apps/node/grid_node /opt/grid_node/grid_node
 ENV PYTHONPATH=/opt/grid_node
 
 USER node

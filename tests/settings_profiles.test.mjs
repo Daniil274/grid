@@ -25,7 +25,7 @@ document.dispatchEvent = (event) => {
   return true;
 };
 
-const { SettingsDrawer } = await import("../web_chat/js/settings/drawer.js");
+const { SettingsDrawer } = await import("../apps/web_chat/js/settings/drawer.js");
 
 const div = () => document.createElement("div");
 const fireChange = (el, value) => {

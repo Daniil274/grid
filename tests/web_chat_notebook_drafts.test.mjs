@@ -13,7 +13,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { createNotebookDraftStore } from "../web_chat/js/lib/notebook-drafts.js";
+import { createNotebookDraftStore } from "../apps/web_chat/js/lib/notebook-drafts.js";
 
 function storageError(name = "QuotaExceededError") {
   const error = new Error(`fake ${name}`);

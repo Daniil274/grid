@@ -16,11 +16,11 @@ installFakeDom();
 document.addEventListener ??= () => {};
 document.removeEventListener ??= () => {};
 
-const { createMessage } = await import("../web_chat/js/ui/message.js");
-const { createTranscript } = await import("../web_chat/js/ui/transcript.js");
-const { ChatController } = await import("../web_chat/js/chat.js");
-const { createStore } = await import("../web_chat/js/lib/store.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { createMessage } = await import("../apps/web_chat/js/ui/message.js");
+const { createTranscript } = await import("../apps/web_chat/js/ui/transcript.js");
+const { ChatController } = await import("../apps/web_chat/js/chat.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 
 const el = (tag) => document.createElement(tag);
 

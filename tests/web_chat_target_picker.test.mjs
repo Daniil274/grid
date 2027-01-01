@@ -23,9 +23,9 @@ document.addEventListener = () => {};
 globalThis.window = { addEventListener: () => {} };
 globalThis.location = { protocol: "https:", host: "grid.example" };
 
-const { createStore } = await import("../web_chat/js/lib/store.js");
-const { createTargetPicker } = await import("../web_chat/js/ui/target-picker.js");
-const { ICONS } = await import("../web_chat/js/ui/icons.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
+const { createTargetPicker } = await import("../apps/web_chat/js/ui/target-picker.js");
+const { ICONS } = await import("../apps/web_chat/js/ui/icons.js");
 const {
   EXECUTION_MEMORY_KEY,
   CLOUD,
@@ -36,7 +36,7 @@ const {
   targetOf,
   withWorkdir,
   writeExecutionMemory,
-} = await import("../web_chat/js/lib/execution.js");
+} = await import("../apps/web_chat/js/lib/execution.js");
 
 const LONG_NAME = "my-workstation-with-a-very-long-name";
 const DEVICE = {

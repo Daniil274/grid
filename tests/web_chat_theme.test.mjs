@@ -46,7 +46,7 @@ async function setup({ stored = null, system = "dark", storageThrows = false } =
   globalThis.matchMedia = () => query;
 
   const { applyStoredTheme, createThemeToggle } = await import(
-    `../web_chat/js/ui/theme.js?case=${++counter}`
+    `../apps/web_chat/js/ui/theme.js?case=${++counter}`
   );
 
   return {

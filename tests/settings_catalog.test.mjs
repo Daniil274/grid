@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { installFakeDom } from './fake_dom.mjs';
-import { invalidUse, modelOptionKeys, modelSources, selectedModelKeys, setModelSelected, wildcardKind } from '../web_chat/js/settings/model-selection.js';
-const drawer = await readFile(new URL('../web_chat/js/settings/drawer.js', import.meta.url), 'utf8');
-const schemaForm = await readFile(new URL('../web_chat/js/settings/schema-form.js', import.meta.url), 'utf8');
-const settingsCss = await readFile(new URL('../web_chat/styles/settings.css', import.meta.url), 'utf8');
+import { invalidUse, modelOptionKeys, modelSources, selectedModelKeys, setModelSelected, wildcardKind } from '../apps/web_chat/js/settings/model-selection.js';
+const drawer = await readFile(new URL('../apps/web_chat/js/settings/drawer.js', import.meta.url), 'utf8');
+const schemaForm = await readFile(new URL('../apps/web_chat/js/settings/schema-form.js', import.meta.url), 'utf8');
+const settingsCss = await readFile(new URL('../apps/web_chat/styles/settings.css', import.meta.url), 'utf8');
 const modelPaneStart = drawer.indexOf('\n  _modelSelectionPane()');
 const modelPane = drawer.slice(modelPaneStart, drawer.indexOf('\n  _sectionsPane(', modelPaneStart));
 
@@ -112,7 +112,7 @@ const {
   defaultTtsVoice,
   parsePronunciations,
   formatPronunciations,
-} = await import('../web_chat/js/settings/voice.js');
+} = await import('../apps/web_chat/js/settings/voice.js');
 
 const PAYLOAD = {
   provider_catalog: {

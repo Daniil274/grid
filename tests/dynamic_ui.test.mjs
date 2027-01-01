@@ -15,8 +15,8 @@ installFakeDom();
 
 const {
   parseSort, sortRows, nextSortValue, setValue, blockState, fallbackText, requestId,
-} = await import("../web_chat/js/ui/ui-model.js");
-const { renderUiBlock } = await import("../web_chat/js/ui/ui-block.js");
+} = await import("../apps/web_chat/js/ui/ui-model.js");
+const { renderUiBlock } = await import("../apps/web_chat/js/ui/ui-block.js");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

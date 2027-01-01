@@ -6,7 +6,7 @@ import {
   inkWidthForPressure,
   normalizeStrokes,
   PEN_DEFAULT_WIDTH,
-} from "../web_chat/js/ui/ink-notebook.js";
+} from "../apps/web_chat/js/ui/ink-notebook.js";
 
 /** Контекст, который записывает сегменты, дуги, заливки и вызовы transform. */
 class FakeContext {

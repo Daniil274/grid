@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ChatConnection } from "../web_chat/js/net/chat-socket.js";
+import { ChatConnection } from "../apps/web_chat/js/net/chat-socket.js";
 
 function connection() {
   const socket = {

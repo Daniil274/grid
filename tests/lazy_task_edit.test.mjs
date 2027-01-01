@@ -11,9 +11,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installFakeDom } from "./fake_dom.mjs";
-import { taskChanges } from "../web_chat/js/lazy/edit.js";
-import { openTaskDialog } from "../web_chat/js/lazy/dialogs.js";
-import { api } from "../web_chat/js/net/api.js";
+import { taskChanges } from "../apps/web_chat/js/lazy/edit.js";
+import { openTaskDialog } from "../apps/web_chat/js/lazy/dialogs.js";
+import { api } from "../apps/web_chat/js/net/api.js";
 
 const TASK = {
   id: "lazy-1", title: "Weekly report", brief: "Look at the API errors", acceptance: "The report covers A and B",

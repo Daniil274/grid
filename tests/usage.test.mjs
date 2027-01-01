@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dateRange, csv, chartBars } from "../web_chat/js/usage/data.js";
+import { dateRange, csv, chartBars } from "../apps/web_chat/js/usage/data.js";
 
 test("presets use inclusive UTC dates across month and year boundaries", () => {
   assert.deepEqual(dateRange("7", new Date("2026-01-02T00:30:00Z")), { start: "2025-12-27", end: "2026-01-02" });

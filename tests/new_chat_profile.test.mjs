@@ -17,8 +17,8 @@ const fireProfileReady = (detail = {}) => {
   }
 };
 
-const { createModelMenu } = await import("../web_chat/js/ui/model-menu.js");
-const { createStore } = await import("../web_chat/js/lib/store.js");
+const { createModelMenu } = await import("../apps/web_chat/js/ui/model-menu.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const tick = async (rounds = 18) => {

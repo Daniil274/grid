@@ -1,9 +1,11 @@
-"""grid_node: a device's side of Grid - a browser machine, a PC, a phone.
+"""Шим совместимости: пакет ``grid_node`` физически лежит в ``apps/node/grid_node``."""
+from __future__ import annotations
 
-It runs on the device, serves the device's tools to the Grid server as an MCP
-server over one WebSocket (grid_node.tunnel), and streams the screen to the
-person watching it. It depends on nothing of Grid itself, so it installs on
-a user's PC on its own.
-"""
+from pathlib import Path
 
-__version__ = "0.1.0"
+_REAL = Path(__file__).resolve().parent.parent / "apps" / "node" / "grid_node"
+if _REAL.is_dir():
+    __path__ = [str(_REAL)]
+    _INIT = _REAL / "__init__.py"
+    __file__ = str(_INIT)
+    exec(compile(_INIT.read_text(encoding="utf-8"), str(_INIT), "exec"), globals())

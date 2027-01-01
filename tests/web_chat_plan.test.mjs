@@ -11,8 +11,8 @@ globalThis.history = { replaceState() {} };
 
 const buttonLabelled = (root, label) => root.querySelectorAll("button").find((button) => button.textContent === label);
 
-const { PlanDrawer } = await import("../web_chat/js/accounts/plan.js");
-const { api } = await import("../web_chat/js/net/api.js");
+const { PlanDrawer } = await import("../apps/web_chat/js/accounts/plan.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
 
 const PLAN = {
   tier: "byok",

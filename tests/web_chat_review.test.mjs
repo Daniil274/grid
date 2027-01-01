@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { installFakeDom } from "./fake_dom.mjs";
-import { createMessage } from "../web_chat/js/ui/message.js";
+import { createMessage } from "../apps/web_chat/js/ui/message.js";
 
 installFakeDom();
 

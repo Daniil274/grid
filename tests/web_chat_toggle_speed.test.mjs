@@ -18,8 +18,8 @@ installFakeDom();
 document.addEventListener ??= () => {};
 document.removeEventListener ??= () => {};
 
-const { createActivityView } = await import("../web_chat/js/ui/activity.js");
-const { createTranscript } = await import("../web_chat/js/ui/transcript.js");
+const { createActivityView } = await import("../apps/web_chat/js/ui/activity.js");
+const { createTranscript } = await import("../apps/web_chat/js/ui/transcript.js");
 
 const views = [];
 afterEach(() => {

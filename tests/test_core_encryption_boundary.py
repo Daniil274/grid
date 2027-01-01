@@ -54,7 +54,7 @@ def test_core_crypto_settings_imports_without_web_chat(tmp_path):
 
 def test_core_has_no_web_chat_imports_including_lazy_ones():
     """Ядро не импортирует web_chat даже внутри функций (tracing, agent_factory)."""
-    core_root = Path(__file__).resolve().parents[1] / "core"
+    core_root = Path(__file__).resolve().parents[1] / "src" / "grid" / "core"
     offenders = []
     for path in sorted(core_root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

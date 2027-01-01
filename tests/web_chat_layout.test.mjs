@@ -11,7 +11,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-const read = (name) => readFile(new URL(`../web_chat/styles/${name}`, import.meta.url), "utf8");
+const read = (name) => readFile(new URL(`../apps/web_chat/styles/${name}`, import.meta.url), "utf8");
 
 /** The body of the first rule whose selector matches, or "" when absent. */
 function rule(css, selector) {
@@ -187,7 +187,7 @@ test("the chips in the topbar keep their glyphs inside the pill", async () => {
 
   // The folder glyph spans y 5..19 and x 3..21: centred on (12, 12), so it
   // lines up with the chevron beside it, with a tab tall enough to read.
-  const icons = await readFile(new URL("../web_chat/js/ui/icons.js", import.meta.url), "utf8");
+  const icons = await readFile(new URL("../apps/web_chat/js/ui/icons.js", import.meta.url), "utf8");
   const glyph = (name) => icons.match(new RegExp(`\\b${name}:\\s*"([^"]+)"`))?.[1];
   assert.equal(glyph("folder"), "M3 7a2 2 0 0 1 2-2h4.2l2 2.6H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z");
   assert.equal(glyph("chevronDown"), "M6 9l6 6 6-6");
@@ -293,7 +293,7 @@ test("the folder popover opens under the bar on a phone, never off the screen", 
 });
 
 test("the folder popover keeps every id the chat's code drives", async () => {
-  const html = await readFile(new URL("../web_chat/index.html", import.meta.url), "utf8");
+  const html = await readFile(new URL("../apps/web_chat/index.html", import.meta.url), "utf8");
   const popover = html.slice(html.indexOf('id="workdir-popover"'), html.indexOf('id="workdir-status"'));
   // The path, the actions and the forms are there under the ids js/main.js
   // hands to the picker - the redesign is markup, not a new contract.

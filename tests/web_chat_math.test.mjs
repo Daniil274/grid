@@ -4,8 +4,8 @@ import { installFakeDom } from "./fake_dom.mjs";
 
 installFakeDom();
 
-const { renderMarkdown } = await import("../web_chat/js/lib/markdown.js");
-const { decorateMath } = await import("../web_chat/js/lib/math.js");
+const { renderMarkdown } = await import("../apps/web_chat/js/lib/markdown.js");
+const { decorateMath } = await import("../apps/web_chat/js/lib/math.js");
 
 const formulas = (html) => [...html.matchAll(/<(span|div) class="math( math--display)?">([\s\S]*?)<\/\1>/g)]
   .map(([, tag, display, tex]) => ({ tag, display: Boolean(display), tex }));

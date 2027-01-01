@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { monitorServer } from "../web_chat/js/net/server-monitor.js";
-import { monitorPageLifecycle } from "../web_chat/js/net/server-monitor.js";
+import { monitorServer } from "../apps/web_chat/js/net/server-monitor.js";
+import { monitorPageLifecycle } from "../apps/web_chat/js/net/server-monitor.js";
 
 test("reconnects once to a new server instance across downtime without reloading the page", async () => {
   const results = [

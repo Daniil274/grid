@@ -46,7 +46,9 @@ def test_service_scripts_live_in_scripts_and_are_thin_legacy_wrappers():
         assert f"scripts.{name[:-3]}" in wrapper
         assert len(wrapper.splitlines()) < 40
 
-    init_text = (ROOT / "tools" / "__init__.py").read_text(encoding="utf-8")
+    root_shim = (ROOT / "tools" / "__init__.py").read_text(encoding="utf-8")
+    assert "src" in root_shim and "grid" in root_shim
+    init_text = (ROOT / "src" / "grid" / "tools" / "__init__.py").read_text(encoding="utf-8")
     assert "scripts/" in init_text
     assert "runtime" in init_text.lower()
 
@@ -75,13 +77,20 @@ def test_catalog_is_included_in_wheel_and_runtime_files_exist():
         project = tomllib.load(handle)
     wheel = project["tool"]["hatch"]["build"]["targets"]["wheel"]
     assert "catalog" in wheel["only-include"]
-    # Обёртки прежних точек входа не должны уезжать в поставку.
-    assert "tools/release_check.py" in wheel.get("exclude", [])
-    assert "tools/portability_check.py" in wheel.get("exclude", [])
+    assert "src/grid" in wheel["only-include"]
+    assert "apps/web_chat" in wheel["only-include"]
     assert "scripts" not in wheel["only-include"]
+    # Явное отображение новых путей на прежние имена модулей в wheel.
+    sources = wheel["sources"]
+    assert sources["src/grid"] == ""
+    assert sources["apps/web_chat"] == "web_chat"
+    assert sources["apps/node/grid_node"] == "grid_node"
 
     for name in wheel_check.REQUIRED:
-        path = ROOT / name
+        if name.startswith("catalog/"):
+            path = ROOT / name
+        else:
+            path = ROOT / "src" / "grid" / name
         assert path.is_file() and path.stat().st_size > 0
         if name.startswith("catalog/"):
             assert isinstance(yaml.safe_load(path.read_text(encoding="utf-8")), dict)

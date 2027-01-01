@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installFakeDom } from "./fake_dom.mjs";
-import { createStore } from "../web_chat/js/lib/store.js";
-import { createComposer } from "../web_chat/js/ui/composer.js";
-import { fileSize, splitFiles, withFiles } from "../web_chat/js/lib/files.js";
-import { createMessage } from "../web_chat/js/ui/message.js";
-import { renderMarkdown } from "../web_chat/js/lib/markdown.js";
+import { createStore } from "../apps/web_chat/js/lib/store.js";
+import { createComposer } from "../apps/web_chat/js/ui/composer.js";
+import { fileSize, splitFiles, withFiles } from "../apps/web_chat/js/lib/files.js";
+import { createMessage } from "../apps/web_chat/js/ui/message.js";
+import { renderMarkdown } from "../apps/web_chat/js/lib/markdown.js";
 
 installFakeDom();
 Node.TEXT_NODE = 3;

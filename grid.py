@@ -1,43 +1,18 @@
-"""Top-level Grid CLI entrypoint."""
-
+"""Шим совместимости: реализация CLI лежит в ``apps/cli/grid.py``."""
 from __future__ import annotations
 
-import argparse
+import importlib.util
+import sys
+from pathlib import Path
 
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Grid CLI")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    mcp_parser = subparsers.add_parser(
-        "serve-mcp",
-        help="Serve the minimal Codex-to-Grid worker interface over STDIO",
-    )
-    mcp_parser.add_argument("--config", default="config.yaml")
-    mcp_parser.add_argument("--workdir", default=None)
-    mcp_parser.add_argument("--tools-dir", default="examples/coder/tools")
-    mcp_parser.add_argument("--provider", default="opencode")
-    mcp_parser.add_argument("--max-concurrency", type=int, default=4)
-    mcp_parser.add_argument("--default-timeout", type=int, default=300)
-    mcp_parser.add_argument("--max-timeout", type=int, default=900)
-
-    args = parser.parse_args()
-    if args.command == "serve-mcp":
-        from grid_mcp import serve
-
-        serve(
-            config_path=args.config,
-            workdir=args.workdir,
-            tools_directory=args.tools_dir,
-            provider=args.provider,
-            max_concurrency=args.max_concurrency,
-            default_timeout_seconds=args.default_timeout,
-            max_timeout_seconds=args.max_timeout,
-        )
-        return 0
-    parser.error(f"Unknown command: {args.command}")
-    return 2
-
+_TARGET = Path(__file__).resolve().parent / "apps" / "cli" / "grid.py"
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import runpy
+
+    runpy.run_path(str(_TARGET), run_name="__main__")
+else:
+    _spec = importlib.util.spec_from_file_location(__name__, _TARGET)
+    _module = importlib.util.module_from_spec(_spec)
+    sys.modules[__name__] = _module
+    _spec.loader.exec_module(_module)

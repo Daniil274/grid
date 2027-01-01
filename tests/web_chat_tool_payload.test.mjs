@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installFakeDom } from "./fake_dom.mjs";
-import { renderPayload } from "../web_chat/js/ui/tool-payload.js";
-import { languageFor } from "../web_chat/js/lib/languages.js";
-import { createReasoningPanel } from "../web_chat/js/ui/reasoning.js";
+import { renderPayload } from "../apps/web_chat/js/ui/tool-payload.js";
+import { languageFor } from "../apps/web_chat/js/lib/languages.js";
+import { createReasoningPanel } from "../apps/web_chat/js/ui/reasoning.js";
 
 installFakeDom();
 const payload = (...parts) => ({ version: 1, parts, raw_text: "source" });

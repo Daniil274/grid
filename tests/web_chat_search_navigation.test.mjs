@@ -24,10 +24,10 @@ globalThis.requestAnimationFrame = (fn) => {
 };
 globalThis.cancelAnimationFrame = (handle) => clearTimeout(handle);
 
-const { api } = await import("../web_chat/js/net/api.js");
-const { createStore } = await import("../web_chat/js/lib/store.js");
-const { ChatController } = await import("../web_chat/js/chat.js");
-const { createTranscript } = await import("../web_chat/js/ui/transcript.js");
+const { api } = await import("../apps/web_chat/js/net/api.js");
+const { createStore } = await import("../apps/web_chat/js/lib/store.js");
+const { ChatController } = await import("../apps/web_chat/js/chat.js");
+const { createTranscript } = await import("../apps/web_chat/js/ui/transcript.js");
 
 const el = (tag) => document.createElement(tag);
 const tick = () => new Promise((resolve) => setImmediate(resolve));

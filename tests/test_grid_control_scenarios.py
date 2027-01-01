@@ -388,7 +388,7 @@ def test_trial_with_egress_hosts_routes_the_candidate_through_the_proxy():
 def test_example_policy_is_valid():
     from pathlib import Path
 
-    path = Path(__file__).resolve().parents[1] / "grid_control" / "policy.example.json"
+    path = Path(__file__).resolve().parents[1] / "apps" / "cli" / "grid_control" / "policy.example.json"
     policy = Policy.from_dict(json.loads(path.read_text(encoding="utf-8")))
     assert policy.scenarios and policy.dev_scenarios and policy.egress_hosts
     assert not {s.name for s in policy.scenarios} & {s.name for s in policy.dev_scenarios}
