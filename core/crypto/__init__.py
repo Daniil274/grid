@@ -90,6 +90,20 @@ from .keyring import (
     Keyring,
     wrap_aad,
 )
+from .settings import (
+    ALLOW_TIMELINE_ENV,
+    KEYRING_ENV,
+    LEGACY,
+    LEGACY_READ_ENV,
+    MODE_ENV,
+    PLAINTEXT_BY_DESIGN,
+    PROTECTED,
+    REQUIRED_ENV,
+    EncryptionSettings,
+    EncryptionUnavailable,
+    legacy_plaintext_artifacts,
+    timeline_plaintext_allowed,
+)
 from .tlv import canon_tlv, parse_tlv
 
 __all__ = [
@@ -156,4 +170,17 @@ __all__ = [
     "canon_tlv",
     "parse_tlv",
     "EnvelopeCodec",
+    # настройки защищённого режима и guard-функции
+    "MODE_ENV",
+    "REQUIRED_ENV",
+    "LEGACY_READ_ENV",
+    "KEYRING_ENV",
+    "ALLOW_TIMELINE_ENV",
+    "PROTECTED",
+    "LEGACY",
+    "EncryptionSettings",
+    "EncryptionUnavailable",
+    "PLAINTEXT_BY_DESIGN",
+    "timeline_plaintext_allowed",
+    "legacy_plaintext_artifacts",
 ]

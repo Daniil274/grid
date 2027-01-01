@@ -481,7 +481,7 @@ class AgentFactory(
                     # Fail-closed guard: глобальный timeline пишет payload
                     # спанов (вход/выход агента) plaintext. В protected+required
                     # режиме он не подключается без явного opt-in.
-                    from web_chat.encryption import (
+                    from core.crypto.settings import (
                         EncryptionSettings,
                         timeline_plaintext_allowed,
                     )

@@ -456,7 +456,7 @@ def configure_tracing_from_env() -> None:
         try:
             # Required protected-режим не должен обходить guard через второй,
             # глобальный путь инициализации tracing.
-            from web_chat.encryption import (
+            from core.crypto.settings import (
                 EncryptionSettings,
                 timeline_plaintext_allowed,
             )
