@@ -260,12 +260,17 @@ def stats_via_search(backend: MemoryBackend) -> dict[str, Any]:
     return {"counts": counts, "stale_count": stale, "total": sum(counts.values())}
 
 
+_RECORD_FIELD_NAMES: tuple[str, ...] = tuple(f.name for f in fields(MemoryRecord))
+
+
 def record_to_dict(record: MemoryRecord) -> dict[str, Any]:
-    return {f.name: getattr(record, f.name) for f in fields(record)}
+    return {name: getattr(record, name) for name in _RECORD_FIELD_NAMES}
 
 
 def record_from_dict(data: Mapping[str, Any]) -> MemoryRecord:
-    values = {f.name: data[f.name] for f in fields(MemoryRecord) if f.name in data}
+    # Имена полей вычисляются один раз при импорте: поиск разбирает каждую
+    # строку, и repeated fields() давал заметную долю времени.
+    values = {name: data[name] for name in _RECORD_FIELD_NAMES if name in data}
     for name, enum in (("layer", MemoryLayer), ("scope", MemoryScope),
                        ("category", MemoryCategory), ("stale_status", StaleStatus)):
         if name in values:

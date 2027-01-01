@@ -29,6 +29,7 @@ from .models import (
     MemoryLayer,
     MemoryQuery,
     MemoryRecord,
+    MemoryScope,
     MemorySearchHit,
     StaleStatus,
     build_context_pack,
@@ -42,13 +43,34 @@ from .models import (
 logger = logging.getLogger("grid.memory.sqlite")
 
 
+_WORD_RE = re.compile(r"\w+")
+
+
+def _normalize_text(text: str) -> str:
+    """NFKC + casefold; для ASCII это ровно lower() (быстрый путь без копий NFKC)."""
+    if text.isascii():
+        return text.lower()
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _tokens_normalized(normalized: str) -> set[str]:
+    return set(_WORD_RE.findall(normalized))
+
+
+def _trigrams_normalized(normalized: str) -> set[str]:
+    text = " ".join(normalized.split())
+    if len(text) < 3:
+        return set()
+    # zip в C-цикле + join заметно дешевле индексации-срезов на каждую запись.
+    return set(map("".join, zip(text, text[1:], text[2:])))
+
+
 def _tokens(text: str) -> set[str]:
-    return set(re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold()))
+    return _tokens_normalized(_normalize_text(text))
 
 
 def _trigrams(text: str) -> set[str]:
-    text = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
-    return {text[i:i + 3] for i in range(max(0, len(text) - 2))}
+    return _trigrams_normalized(_normalize_text(text))
 
 
 def _content_hash(content: str) -> str:
@@ -418,6 +440,10 @@ class SQLiteMemoryBackend:
 
     def check_staleness(self, record: MemoryRecord) -> MemoryRecord:
         if not record.file_path:
+            # Запись без файла всегда UNVERIFIED; в сохранённом payload это уже
+            # так, поэтому replace (дорогая копия frozen-dataclass) не нужен.
+            if record.stale_status == StaleStatus.UNVERIFIED:
+                return record
             return replace(record, stale_status=StaleStatus.UNVERIFIED)
         try:
             path = self._safe_path(record.file_path)
@@ -518,20 +544,40 @@ class SQLiteMemoryBackend:
     def search(self, query: MemoryQuery) -> list[MemorySearchHit]:
         if not query.layers or not query.scopes:
             return []
-        records: dict[str, MemoryRecord] = {}
+        # Лёгкий проход по декодированным payload: полный MemoryRecord строится
+        # только для hits, а не для каждой строки слоя.
+        rows_by_id: dict[str, dict] = {}
         bm25: list[str] = []
+        # Scope — колонка строки (пишется из record.scope в remember), поэтому
+        # фильтр вынесен в SQL: меньше декодирований payload при том же наборе.
+        # Проверка по record.scope ниже остаётся как страховка эквивалентности.
+        scope_values = [str(scope) for scope in query.scopes]
+        scope_set = set(query.scopes)
+        scope_marks = ",".join("?" for _ in scope_values)
         with self._connection() as conn:
             for layer in query.layers:
                 table = self._tables[layer]
-                rows = conn.execute(f"SELECT id, payload FROM {table} WHERE namespace=?" +
-                                    ("" if query.include_superseded else " AND superseded_by IS NULL"), (self.namespace,))
-                for row in rows:
-                    record = self.check_staleness(
-                        record_from_dict(self._decode_payload(row["payload"], row["id"]))
-                    )
-                    if record.scope in query.scopes and (query.include_stale or record.stale_status != StaleStatus.STALE):
-                        records[record.id] = record
-            tokens = sorted(_tokens(query.text))
+                sql = (f"SELECT id, payload FROM {table} WHERE namespace=? AND scope IN ({scope_marks})"
+                       + ("" if query.include_superseded else " AND superseded_by IS NULL"))
+                rows = conn.execute(sql, (self.namespace, *scope_values))
+                for rid, raw_payload in rows:
+                    data = self._decode_payload(raw_payload, rid)
+                    # record_from_dict отбрасывает неизвестные ключи; для
+                    # страховки повторяем проверку scope по payload.
+                    if data.get("scope", MemoryScope.PROJECT) not in scope_set:
+                        continue
+                    if data.get("file_path"):
+                        record = self.check_staleness(record_from_dict(data))
+                        data["stale_status"] = record.stale_status
+                    else:
+                        # check_staleness без file_path всегда даёт UNVERIFIED.
+                        data["stale_status"] = StaleStatus.UNVERIFIED
+                    if query.include_stale or data["stale_status"] != StaleStatus.STALE:
+                        rows_by_id[data["id"]] = data
+            normalized_query = _normalize_text(query.text)
+            query_tokens = _tokens_normalized(normalized_query)
+            query_tri = _trigrams_normalized(normalized_query)
+            tokens = sorted(query_tokens)
             if tokens and self._protected and self._blind:
                 # Exact blind-index: только точное совпадение HMAC-токена слова.
                 key = self._blind_key()
@@ -543,28 +589,38 @@ class SQLiteMemoryBackend:
                     " GROUP BY id ORDER BY hits DESC, id",
                     (self.namespace, *blind_tokens),
                 )
-                bm25 = list(dict.fromkeys(row["id"] for row in rows if row["id"] in records))
+                bm25 = list(dict.fromkeys(row["id"] for row in rows if row["id"] in rows_by_id))
             elif tokens and self._fts:
                 expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
                 rows = conn.execute("SELECT id FROM memory_fts WHERE memory_fts MATCH ? AND namespace=? ORDER BY bm25(memory_fts),id", (expression, self.namespace))
-                bm25 = list(dict.fromkeys(row[0] for row in rows if row[0] in records))
+                bm25 = list(dict.fromkeys(row[0] for row in rows if row[0] in rows_by_id))
         if not query.text.strip():
-            ordered = sorted(records.values(), key=lambda r: (r.updated_at, r.id), reverse=True)
-            return [MemorySearchHit(r, r.confidence) for r in ordered[:query.limit]]
-        query_tokens, query_tri = _tokens(query.text), _trigrams(query.text)
+            ordered = sorted(rows_by_id.values(), key=lambda d: (d["updated_at"], d["id"]), reverse=True)
+            return [MemorySearchHit(record, record.confidence) for record in (
+                record_from_dict(d) for d in ordered[:query.limit])]
         lexical_scores: dict[str, float] = {}
-        for record in records.values():
-            text = " ".join((record.content, record.title, record.key, *record.tags))
-            tokens, tri = _tokens(text), _trigrams(text)
-            score = len(tokens & query_tokens) / max(1, len(query_tokens))
-            score += len(tri & query_tri) / max(1, len(tri | query_tri))
-            if score > 0:
-                lexical_scores[record.id] = score
+        if query_tokens or query_tri:
+            query_tri_count = len(query_tri)
+            for rid, data in rows_by_id.items():
+                text = " ".join((data["content"], data["title"], data["key"], *data["tags"]))
+                normalized = _normalize_text(text)
+                score = 0.0
+                if query_tokens:
+                    tokens = _tokens_normalized(normalized)
+                    score += len(tokens & query_tokens) / max(1, len(query_tokens))
+                if query_tri:
+                    tri = _trigrams_normalized(normalized)
+                    common = len(tri & query_tri)
+                    # |A∪B| = |A|+|B|−|A∩B|: не строим лишнее объединение.
+                    score += common / max(1, len(tri) + query_tri_count - common)
+                if score > 0:
+                    lexical_scores[rid] = score
         lexical = sorted(lexical_scores, key=lambda rid: (-lexical_scores[rid], rid))
         fused = reciprocal_rank_fusion([bm25, lexical])
         bm_ranks = {rid: i for i, rid in enumerate(bm25, 1)}
         lex_ranks = {rid: i for i, rid in enumerate(lexical, 1)}
-        return [MemorySearchHit(records[rid], score, bm_ranks.get(rid), lex_ranks.get(rid), score)
+        return [MemorySearchHit(record_from_dict(rows_by_id[rid]), score,
+                                bm_ranks.get(rid), lex_ranks.get(rid), score)
                 for rid, score in list(fused.items())[:query.limit]]
 
     def build_context(self, query: MemoryQuery) -> MemoryContextPack:
