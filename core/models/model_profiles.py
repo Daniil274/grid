@@ -21,13 +21,13 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import os
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from core import user_config
+from core.atomic_write import atomic_write_text
 from schemas import ModelConfig, ProviderConfig
 
 logger = logging.getLogger("grid.model_profiles")
@@ -119,13 +119,10 @@ def _provider_token_match(token: str, provider_id: str, provider: Any) -> bool:
 
 
 def _atomic_write(path: Path, document: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(path.name + f".tmp.{os.getpid()}")
-    part.write_text(
+    atomic_write_text(
+        path,
         json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True),
-        encoding="utf-8",
     )
-    os.replace(part, path)
 
 
 def _read_json(path: Optional[Path]) -> Optional[Dict[str, Any]]:

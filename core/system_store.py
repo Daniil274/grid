@@ -37,6 +37,8 @@ from typing import Any, Callable, Dict, List, Literal, Mapping, Optional
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from core.atomic_write import atomic_write_text
+
 logger = logging.getLogger("grid.system_store")
 
 #: A system key: what the router, the picker and the directory are named by.
@@ -303,9 +305,7 @@ def canonicalize_config(text: str, config_path: Optional[Path] = None) -> str:
 
 def _write(path: Path, text: str) -> None:
     """Replace *path* atomically: a reader sees the old file or the new one."""
-    partial = path.with_name(path.name + ".tmp")
-    partial.write_text(text, encoding="utf-8")
-    os.replace(partial, path)
+    atomic_write_text(path, text)
 
 
 # -- configs moved to another directory -------------------------------------------------
