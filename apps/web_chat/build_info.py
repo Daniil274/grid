@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Union
 
 from core.paths import project_root
 
@@ -61,9 +61,9 @@ def _git_commit(root: Path) -> Optional[str]:
     return commit
 
 
-def _file_commit(path: Path) -> Optional[str]:
+def _file_commit(path: Union[str, Path]) -> Optional[str]:
     try:
-        return path.read_text(encoding="utf-8").strip() or None
+        return Path(path).read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
 
