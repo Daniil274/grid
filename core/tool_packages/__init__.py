@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import copy
 import gzip
 import hashlib
 import io
@@ -55,8 +56,11 @@ import re
 import shutil
 import sys
 import tarfile
+import threading
 import time
 import uuid
+from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -115,17 +119,156 @@ def files_of(package: Path) -> List[Path]:
     return found
 
 
-def digest(package: Path) -> str:
-    """The hash of the package and the runtime: a deployment's name."""
+@dataclass(frozen=True)
+class _FileBytes:
+    """One package file as read once: a symlink has no data."""
+
+    relative: Path
+    data: Optional[bytes]
+
+
+@dataclass(frozen=True)
+class _PackageSnapshot:
+    path: Path
+    files: Tuple[_FileBytes, ...]
+    digest_hash: str
+
+
+def _package_snapshot(package: Path) -> _PackageSnapshot:
+    """Read the package's files once and name their exact content.
+
+    The name hashes the bytes (never times or sizes alone), so a change of
+    contents is seen even when it keeps the old mtime and size.
+    """
     sha = hashlib.sha256(RUNTIME.read_bytes())
+    entries = []
     for relative in files_of(package):
         path = package / relative
         if path.is_symlink():
+            entries.append(_FileBytes(relative, None))
             continue
+        data = path.read_bytes()
         sha.update(relative.as_posix().encode())
         sha.update(b"\0")
-        sha.update(path.read_bytes())
-    return sha.hexdigest()[:20]
+        sha.update(data)
+        entries.append(_FileBytes(relative, data))
+    return _PackageSnapshot(Path(package), tuple(entries), sha.hexdigest())
+
+
+def digest(package: Path) -> str:
+    """The hash of the package and the runtime: a deployment's name."""
+    return _package_snapshot(package).digest_hash[:20]
+
+
+def _archive_snapshot(package: Path) -> Tuple[str, Tuple[Tuple[str, bytes, bool], ...]]:
+    """The files a device archive holds, read once, and a key naming their bytes.
+
+    Unlike :func:`files_of`, the archive carries every regular file beside the
+    package (caches included), exactly as it always did; the executable bit is
+    part of the archive bytes, so it is part of the key too.
+    """
+    sha = hashlib.sha256()
+    entries = []
+    for path in sorted(package.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        arcname = path.relative_to(package.parent).as_posix()
+        data = path.read_bytes()
+        executable = bool(path.stat().st_mode & 0o111)
+        sha.update(arcname.encode("utf-8"))
+        sha.update(b"\0")
+        sha.update(b"x" if executable else b"-")
+        sha.update(data)
+        entries.append((arcname, data, executable))
+    return sha.hexdigest(), tuple(entries)
+
+
+def _build_archive(entries: Sequence[Tuple[str, bytes, bool]]) -> bytes:
+    buffer = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0, compresslevel=9) as packed:
+        with tarfile.open(fileobj=packed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            for arcname, data, executable in entries:
+                info = tarfile.TarInfo(arcname)
+                info.size = len(data)
+                info.mtime, info.uid, info.gid = 0, 0, 0
+                info.uname = info.gname = ""
+                info.mode = 0o755 if executable else 0o644
+                archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+#: The caches are bounded and hold only content that was read successfully; a
+#: failed parse or deployment is never remembered.  The lock protects the
+#: dictionaries themselves and the bookkeeping for eviction.
+_cache_lock = threading.RLock()
+_ANALYZE_CACHE_LIMIT = 64
+_ARCHIVE_DIGEST_LIMIT = 64
+_ARCHIVE_BLOB_LIMIT = 8
+_ARCHIVE_BLOB_BYTES = 16 * 1024 * 1024
+_analyze_cache: "OrderedDict[Tuple[str, str], PackageInfo]" = OrderedDict()
+_archive_digests: "OrderedDict[str, str]" = OrderedDict()
+_archive_blobs: "OrderedDict[str, Tuple[bytes, str]]" = OrderedDict()
+_archive_blob_bytes = 0
+
+#: Locks for single-flight work, keyed like the result; unused entries are dropped.
+_key_locks_guard = threading.Lock()
+_analyze_locks: Dict[Any, List[Any]] = {}
+_archive_lock_map: Dict[str, List[Any]] = {}
+_digest_lock_map: Dict[str, List[Any]] = {}
+
+
+@contextmanager
+def _key_lock(store: Dict[Any, List[Any]], key: Any):
+    """A lock per key that exists only while at least one caller uses it."""
+    with _key_locks_guard:
+        entry = store.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            store[key] = entry
+        entry[1] += 1
+    lock = entry[0]
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _key_locks_guard:
+            entry[1] -= 1
+            if entry[1] == 0 and store.get(key) is entry:
+                store.pop(key, None)
+
+
+def _archive_blob_get(key: str) -> Optional[Tuple[bytes, str]]:
+    with _cache_lock:
+        found = _archive_blobs.get(key)
+        if found is not None:
+            _archive_blobs.move_to_end(key)
+            _archive_digests[key] = found[1]
+            _archive_digests.move_to_end(key)
+            _trim_archive_digests()
+        return found
+
+
+def _trim_archive_digests() -> None:
+    while len(_archive_digests) > _ARCHIVE_DIGEST_LIMIT:
+        _archive_digests.popitem(last=False)
+
+
+def _archive_blob_put(key: str, data: bytes, digest_value: str) -> None:
+    global _archive_blob_bytes
+    with _cache_lock:
+        previous = _archive_blobs.pop(key, None)
+        if previous is not None:
+            _archive_blob_bytes -= len(previous[0])
+        _archive_digests[key] = digest_value
+        _archive_digests.move_to_end(key)
+        _trim_archive_digests()
+        if len(data) <= _ARCHIVE_BLOB_BYTES:
+            _archive_blobs[key] = (data, digest_value)
+            _archive_blob_bytes += len(data)
+            while len(_archive_blobs) > _ARCHIVE_BLOB_LIMIT or _archive_blob_bytes > _ARCHIVE_BLOB_BYTES:
+                _, evicted = _archive_blobs.popitem(last=False)
+                _archive_blob_bytes -= len(evicted[0])
 
 
 def package_archive(package: Path) -> Tuple[bytes, str]:
@@ -136,40 +279,40 @@ def package_archive(package: Path) -> Tuple[bytes, str]:
     device is about to run (``GET /node/tools/{pkg}/{hash}.tar.gz``,
     web_chat.devices_api, which serves exactly these bytes).
     """
-    buffer = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0, compresslevel=9) as packed:
-        with tarfile.open(fileobj=packed, mode="w", format=tarfile.PAX_FORMAT) as archive:
-            for path in sorted(package.rglob("*")):
-                if not path.is_file() or path.is_symlink():
-                    continue
-                info = archive.gettarinfo(str(path), arcname=str(path.relative_to(package.parent)))
-                info.mtime, info.uid, info.gid = 0, 0, 0
-                info.uname = info.gname = ""
-                info.mode = 0o755 if info.mode & 0o111 else 0o644
-                with path.open("rb") as handle:
-                    archive.addfile(info, handle)
-    data = buffer.getvalue()
-    return data, hashlib.sha256(data).hexdigest()
-
-
-#: The archive hashes already computed, by package directory and its content stamp.
-_archive_digests: Dict[Tuple[str, tuple], str] = {}
+    key, entries = _archive_snapshot(package)
+    found = _archive_blob_get(key)
+    if found is not None:
+        return found
+    with _key_lock(_archive_lock_map, key):
+        found = _archive_blob_get(key)
+        if found is not None:
+            return found
+        data = _build_archive(entries)
+        digest_value = hashlib.sha256(data).hexdigest()
+        _archive_blob_put(key, data, digest_value)
+        return data, digest_value
 
 
 def archive_digest(package: Path) -> str:
     """The hash a device fetches *package* by; computed once per content."""
-    stamp = tuple(
-        (relative.as_posix(), (package / relative).stat().st_mtime_ns, (package / relative).stat().st_size)
-        for relative in files_of(package)
-        if not (package / relative).is_symlink()
-    )
-    key = (str(package), stamp)
-    found = _archive_digests.get(key)
-    if found is None:
-        if len(_archive_digests) > 64:  # a long-lived server, few packages
-            _archive_digests.clear()
-        found = _archive_digests[key] = package_archive(package)[1]
-    return found
+    key, _ = _archive_snapshot(package)
+    with _cache_lock:
+        found = _archive_digests.get(key)
+        if found is not None:
+            _archive_digests.move_to_end(key)
+            return found
+    with _key_lock(_digest_lock_map, key):
+        with _cache_lock:
+            found = _archive_digests.get(key)
+            if found is not None:
+                _archive_digests.move_to_end(key)
+                return found
+        _, digest_value = package_archive(package)
+        with _cache_lock:
+            _archive_digests[key] = digest_value
+            _archive_digests.move_to_end(key)
+            _trim_archive_digests()
+        return digest_value
 
 
 # -- reading a package without running it ------------------------------------------------
@@ -333,35 +476,36 @@ def _input_schema(node: ast.AST, param_docs: Dict[str, str]) -> Dict[str, Any]:
     return {"type": "object", "properties": properties, "required": required}
 
 
-def analyze(package: Path) -> PackageInfo:
-    """What a package holds and what is wrong with it, read with :mod:`ast` only."""
-    info = PackageInfo(path=Path(package))
-    if not info.path.is_dir():
-        info.issues.append(f"the package directory {info.path} does not exist")
-        return info
-    files = files_of(info.path)
+def _analyze_snapshot(path: Path, snapshot: _PackageSnapshot) -> PackageInfo:
+    info = PackageInfo(path=path)
     total = 0
-    for relative in files:
-        path = info.path / relative
-        size = path.stat().st_size if not path.is_symlink() else 0
+    for entry in snapshot.files:
+        relative = entry.relative
+        size = len(entry.data) if entry.data is not None else 0
         total += size
         info.files.append({"path": relative.as_posix(), "bytes": size})
-        if path.is_symlink():
+        if entry.data is None:
             info.issues.append(f"{relative}: links are not copied; put the file itself in the package")
         elif size > MAX_FILE_BYTES:
             info.issues.append(f"{relative}: {size} bytes, over the {MAX_FILE_BYTES} a file may have")
-    if len(files) > MAX_FILES:
-        info.issues.append(f"{len(files)} files, over the {MAX_FILES} a package may have")
+    if len(snapshot.files) > MAX_FILES:
+        info.issues.append(f"{len(snapshot.files)} files, over the {MAX_FILES} a package may have")
     if total > MAX_PACKAGE_BYTES:
         info.issues.append(f"{total} bytes in all, over the {MAX_PACKAGE_BYTES} a package may have")
 
     names: Dict[str, str] = {}
     unreadable = False
-    for relative in files:
+    for entry in snapshot.files:
+        relative = entry.relative
         if relative.suffix != ".py" or len(relative.parts) != 1 or relative.name.startswith("_"):
             continue
         try:
-            tree = ast.parse((info.path / relative).read_text(encoding="utf-8"), filename=str(relative))
+            text = (
+                entry.data.decode("utf-8")
+                if entry.data is not None
+                else (path / relative).read_text(encoding="utf-8")
+            )
+            tree = ast.parse(text, filename=str(relative))
         except (SyntaxError, UnicodeDecodeError, ValueError) as exc:
             info.issues.append(f"{relative}: {exc}")
             unreadable = True
@@ -427,23 +571,82 @@ def analyze(package: Path) -> PackageInfo:
     if not info.tools and not unreadable:
         info.issues.append("no @tool functions: decorate the functions the agent may call with @tool")
 
-    requirements = info.path / "requirements.txt"
-    if requirements.is_file():
-        for number, line in enumerate(requirements.read_text(encoding="utf-8").splitlines(), 1):
-            line = line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            if REQUIREMENT.fullmatch(line):
-                info.requirements.append(line)
-            else:
-                info.issues.append(
-                    f"requirements.txt:{number}: '{line}' - pin one version from the package index, like name==1.2.3"
-                )
+    requirement_entry = next(
+        (entry for entry in snapshot.files if entry.relative == Path("requirements.txt")), None
+    )
+    if requirement_entry is not None and requirement_entry.data is not None:
+        requirement_lines = requirement_entry.data.decode("utf-8").splitlines()
+    else:
+        requirements_path = path / "requirements.txt"
+        requirement_lines = (
+            requirements_path.read_text(encoding="utf-8").splitlines() if requirements_path.is_file() else []
+        )
+    for number, line in enumerate(requirement_lines, 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if REQUIREMENT.fullmatch(line):
+            info.requirements.append(line)
+        else:
+            info.issues.append(
+                f"requirements.txt:{number}: '{line}' - pin one version from the package index, like name==1.2.3"
+            )
     return info
 
 
-def _archive(package: Path, name: str) -> bytes:
-    """A tar of the runtime and the package under *name*/, owned by root, read-only to others."""
+def _analyze_get(key: Tuple[str, str]) -> Optional[PackageInfo]:
+    with _cache_lock:
+        found = _analyze_cache.get(key)
+        if found is None:
+            return None
+        _analyze_cache.move_to_end(key)
+        return copy.deepcopy(found)
+
+
+def _analyze_put(key: Tuple[str, str], info: PackageInfo) -> None:
+    with _cache_lock:
+        _analyze_cache[key] = copy.deepcopy(info)
+        _analyze_cache.move_to_end(key)
+        while len(_analyze_cache) > _ANALYZE_CACHE_LIMIT:
+            _analyze_cache.popitem(last=False)
+
+
+def _analyze_cached(path: Path, snapshot: _PackageSnapshot) -> PackageInfo:
+    key = (os.path.abspath(path), snapshot.digest_hash)
+    found = _analyze_get(key)
+    if found is not None:
+        found.path = path
+        return found
+    with _key_lock(_analyze_locks, key):
+        found = _analyze_get(key)
+        if found is not None:
+            found.path = path
+            return found
+        info = _analyze_snapshot(path, snapshot)
+        # Never cache a package with issues: fixing it must be seen at once.
+        if not info.issues:
+            _analyze_put(key, info)
+        return info
+
+
+def _prepare_snapshot(package: Path) -> Tuple[PackageInfo, Optional[_PackageSnapshot]]:
+    path = Path(package)
+    if not path.is_dir():
+        info = PackageInfo(path=path)
+        info.issues.append(f"the package directory {path} does not exist")
+        return info, None
+    snapshot = _package_snapshot(path)
+    return _analyze_cached(path, snapshot), snapshot
+
+
+def analyze(package: Path) -> PackageInfo:
+    """What a package holds and what is wrong with it, read with :mod:`ast` only."""
+    info, _ = _prepare_snapshot(package)
+    return info
+
+
+def _archive_files(files: Sequence[_FileBytes], name: str) -> bytes:
+    """A tar of the runtime and the already-read package files under *name*."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
 
@@ -461,16 +664,21 @@ def _archive(package: Path, name: str) -> bytes:
         add_dir(f"{name}/pkg")
         add_file(f"{name}/grid_tool.py", RUNTIME.read_bytes())
         made = set()
-        for relative in files_of(package):
-            path = package / relative
-            if path.is_symlink():
+        for entry in files:
+            if entry.data is None:
                 continue
+            relative = entry.relative
             for parent in reversed(relative.parents[:-1]):
                 if parent not in made:
                     made.add(parent)
                     add_dir(f"{name}/pkg/{parent.as_posix()}")
-            add_file(f"{name}/pkg/{relative.as_posix()}", path.read_bytes())
+            add_file(f"{name}/pkg/{relative.as_posix()}", entry.data)
     return buffer.getvalue()
+
+
+def _archive(package: Path, name: str) -> bytes:
+    """A tar of the runtime and the package under *name*/, owned by root, read-only to others."""
+    return _archive_files(_package_snapshot(package).files, name)
 
 
 # -- deployed ------------------------------------------------------------------------------
@@ -531,27 +739,74 @@ async def _run(
     return process.returncode, (out if raw else out.decode("utf-8", "replace")), err.decode("utf-8", "replace")
 
 
-_deploying: Dict[tuple, asyncio.Lock] = {}
+class _Flight:
+    """One preparation in progress, shared by the callers that overlap it."""
+
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = asyncio.Event()
+        self.result: Any = None
+        self.error: Optional[BaseException] = None
+
+
+_container_flights: Dict[tuple, _Flight] = {}
+_host_flights: Dict[tuple, _Flight] = {}
+
+
+async def _single_flight(flights: Dict[tuple, _Flight], key: tuple, prepare: Any) -> Any:
+    """Run *prepare* once for concurrent callers of *key*; failures are not remembered."""
+    while True:
+        flight = flights.get(key)
+        if flight is None:
+            flight = _Flight()
+            flights[key] = flight
+            try:
+                result = await prepare()
+            except BaseException as exc:
+                flight.error = exc
+                flight.event.set()
+                if flights.get(key) is flight:
+                    flights.pop(key, None)
+                raise
+            flight.result = result
+            flight.event.set()
+            if flights.get(key) is flight:
+                flights.pop(key, None)
+            return result
+        await flight.event.wait()
+        if flight.error is not None:
+            if isinstance(flight.error, asyncio.CancelledError):
+                continue
+            raise flight.error
+        return flight.result
+
+
+def _package_to_deploy(package: Path) -> Tuple[PackageInfo, _PackageSnapshot, str]:
+    """Analyze *package* and name its content from one read of the files."""
+    info, snapshot = _prepare_snapshot(package)
+    if info.issues:
+        raise PackageError("; ".join(info.issues[:3]))
+    assert snapshot is not None
+    return info, snapshot, snapshot.digest_hash[:20]
 
 
 async def ensure_in_container(container: str, package: Path, *, timeout: float = INSTALL_TIMEOUT) -> Deployment:
     """Copy *package* into the container and install its requirements, once per content."""
-    info = analyze(package)
-    if info.issues:
-        raise PackageError("; ".join(info.issues[:3]))
-    name = digest(package)
+    info, snapshot, name = _package_to_deploy(package)
     deployment = Deployment(root=f"{CONTAINER_ROOT}/{name}", python="python3")
-    lock = _deploying.setdefault((container, name), asyncio.Lock())
-    async with lock:
+
+    async def prepare() -> Deployment:
         code, _, _ = await _run(["docker", "exec", container, "test", "-f", f"{deployment.root}/.ready"])
         if code == 0:
             return deployment
         started = time.monotonic()
+        archive = _archive_files(snapshot.files, name)
         code, _, err = await _run(["docker", "exec", "-u", "0", container, "mkdir", "-p", CONTAINER_ROOT])
         if code != 0:
             raise PackageError(f"cannot prepare {CONTAINER_ROOT} in the container: {err.strip()}")
         code, _, err = await _run(
-            ["docker", "cp", "-", f"{container}:{CONTAINER_ROOT}"], stdin=_archive(package, name), timeout=120
+            ["docker", "cp", "-", f"{container}:{CONTAINER_ROOT}"], stdin=archive, timeout=120
         )
         if code != 0:
             raise PackageError(f"cannot copy the package into the container: {err.strip()}")
@@ -578,24 +833,24 @@ async def ensure_in_container(container: str, package: Path, *, timeout: float =
                 raise PackageError(f"installing {', '.join(info.requirements)} failed: {(err or out).strip()[-1500:]}")
         await _run(["docker", "exec", "-u", "0", container, "touch", f"{deployment.root}/.ready"])
         logger.info("Tool package %s deployed in %s in %.1fs", name, container, time.monotonic() - started)
-    return deployment
+        return deployment
+
+    return await _single_flight(_container_flights, (container, name), prepare)
 
 
 async def ensure_on_host(package: Path, *, timeout: float = INSTALL_TIMEOUT) -> Deployment:
     """A one-user server without isolation: the package in a cache on the host."""
-    info = analyze(package)
-    if info.issues:
-        raise PackageError("; ".join(info.issues[:3]))
-    name = digest(package)
+    info, snapshot, name = _package_to_deploy(package)
     root = HOST_CACHE / name
     deployment = Deployment(root=root.as_posix(), python=sys.executable, in_container=False)
-    lock = _deploying.setdefault(("host", name), asyncio.Lock())
-    async with lock:
+
+    async def prepare() -> Deployment:
         if (root / ".ready").is_file():
             return deployment
+        archive = _archive_files(snapshot.files, name)
         shutil.rmtree(root, ignore_errors=True)
         root.mkdir(parents=True)
-        with tarfile.open(fileobj=io.BytesIO(_archive(package, name))) as tar:
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
             tar.extractall(HOST_CACHE, filter="data")
         if info.requirements:
             code, out, err = await _run(
@@ -606,7 +861,9 @@ async def ensure_on_host(package: Path, *, timeout: float = INSTALL_TIMEOUT) -> 
             if code != 0:
                 raise PackageError(f"installing {', '.join(info.requirements)} failed: {(err or out).strip()[-1500:]}")
         (root / ".ready").touch()
-    return deployment
+        return deployment
+
+    return await _single_flight(_host_flights, ("host", name), prepare)
 
 
 # -- one @function_tool as an agent's tool ---------------------------------------------------
