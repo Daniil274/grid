@@ -42,7 +42,6 @@ models:
     - glm-latest
     - gpt-6.1-sol
     - deepseek-v4-pro
-    - gemini-4-argon
   refine:
     kimi-k3.1-pro:
       reasoning:
@@ -79,7 +78,7 @@ agents:
   builder:
     name: System builder
     model:
-      - gemini-4-argon
+      - gpt-6.1-sol
       - deepseek-v4-pro
     description: >-
       Creates new Grid systems for this server from a description of what they

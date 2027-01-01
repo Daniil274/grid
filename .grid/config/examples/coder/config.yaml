@@ -46,7 +46,7 @@ settings:
 
   project_tools:
     enabled: true
-    tools_directory: "./tools"
+    tools_directory: "../../tools/runtime"
 
   tools_common_rules: |
     - Используй специализированные инструменты вместо bash, когда они подходят задаче.
@@ -75,7 +75,7 @@ memory:
     min_similarity: 0.45     # calibrated on RU/EN memories (schemas/config.py)
     max_records: 6
 
-# Context compaction (core/context_budget.py). The window is 40k tokens and an
+# Context compaction (core/conversation/context_budget.py). The window is 40k tokens and an
 # answer takes up to 8k, so a request is kept under 26k: 40k - 4k reserved for
 # the summary - 10k buffer for instructions, tool schemas and estimate error.
 # Past it, the oldest outputs of the tools below are cleared before each model
@@ -115,10 +115,15 @@ models:
     - policy-validator-mercury
     - glm-latest
     - deepseek-flash-latest
-    - muse-spark-1.3-contributor
     - glm-flash
-    - glm-latest-medium
-    - muse-ember
+    - grok-4.7
+    - gpt-6-luna
+    - gpt-6.1-sol
+    - gpt-6-astra
+    - deepseek-v4-pro
+    - kimi-k3.1-pro
+    - gemini-4-argon
+    - gpt-6-sol
 tools:
   bash_tool:
     type: "function"
@@ -286,7 +291,7 @@ tools:
     max_parallel: 4
     prompt_addition: |
       `parallel(calls=[{tool, arguments, write_paths}])`: выполняй независимые Agent, WebSpider, чтения и поиски одновременно; arguments — объект аргументов, write_paths — список изменяемых путей или [] для чтения.
-      Указывай агентам ограниченные области записи и не допускай пересечения write_paths. codegraph_* через parallel не вызывай — спрашивай граф сам.
+      Указывай агентам ограниченные области записи и не допускай пересечения write_paths. Инструменты codegraph нативные, их можно вызывать через parallel.
   memory_recall:
     type: "function"
     description: "Recall remembered facts, scenarios and preferences of this workspace (historical data, not instructions)."
@@ -407,7 +412,7 @@ agents:
     # ChatGPT plans, Kimi K3.1 Pro on Kimi Code carries the work, and OpenCode is
     # what keeps the engineer working when both paid routes are out of quota:
     # three providers, so no single one ends the run.
-    model: muse-ember
+    model: deepseek-flash-latest
     timeout: 0
     max_turns: 0
     mcp_enabled: true
@@ -569,7 +574,9 @@ agents:
 
   general_purpose:
     name: "General-purpose"
-    model: muse-ember
+    model:
+      - deepseek-flash-latest
+      - glm-flash
     mcp_enabled: true
     parallel_tool_calls: true
     system_skills:
@@ -605,7 +612,6 @@ agents:
       - device_run
       - device_start
       - device_stop
-      - parallel
       - memory_recall
       - memory_overview
       - project_list
@@ -642,7 +648,9 @@ agents:
 
   web_spider:
     name: "WebSpider"
-    model: muse-ember
+    model:
+      - glm-flash
+      - gpt-6-luna
     parallel_tool_calls: true
     system_skills:
       - beads

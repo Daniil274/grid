@@ -26,7 +26,7 @@ settings:
 
       
 
-# Context compaction for every routed system (core/context_budget.py): the base
+# Context compaction for every routed system (core/conversation/context_budget.py): the base
 # each system's own `compact` section refines field by field. A system names
 # its compactable tools there; one without a section runs on this base. With a
 # 40k window and 8k answers, requests stay under 26k (40k - 4k summary reserve -
@@ -110,14 +110,5 @@ personal_agents:
 # model from `models` above.
 voice:
   # Voice (speech in, answers read aloud, spoken commands) is off; true turns it on.
-  enabled: true
-  decision_model: policy
-  stt:
-    provider: openrouter
-    model: microsoft/mai-transcribe-2
-    backend: provider
-  tts:
-    provider: openrouter
-    backend: openrouter
-    model: x-ai/grok-voice-tts-1.0
-    voice: eve
+  enabled: false
+  decision_model: router

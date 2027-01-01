@@ -37,7 +37,7 @@ settings:
 
   project_tools:
     enabled: true
-    tools_directory: "../../examples/coder/tools"
+    tools_directory: "../../tools/runtime"
 
 # Persistent agent memory (core/memory): the workspace's SQLite store, the same one
 # the web chat's Memory panel shows. Every finished turn is distilled into it
@@ -58,7 +58,7 @@ memory:
     min_similarity: 0.45     # calibrated on RU/EN memories (schemas/config.py)
     max_records: 6
 
-# Context compaction (core/context_budget.py). The window is 40k tokens and an
+# Context compaction (core/conversation/context_budget.py). The window is 40k tokens and an
 # answer takes up to 8k, so a request is kept under 26k: 40k - 4k reserved for
 # the summary - 10k buffer for instructions, tool schemas and estimate error.
 # Past it, the oldest outputs of the tools below are cleared before each model
@@ -96,15 +96,19 @@ models:
   # last event. A model that keeps generating never trips the provider's
   # timeout (a pause between chunks), so this is what ends a runaway answer.
   use:
+    - glm-latest
+    - glm-latest-medium
     - kimi-k2.6
+    - deepseek-flash-latest
+    - glm-flash
     - grok-4.7
     - gpt-6-sol
+    - kimi-k3.1-pro
     - muse-spark-1.3-contributor
+    - gpt-6-luna
+    - gpt-6.1-sol
     - gpt-6-astra
     - gemini-4-argon
-    - muse-ember
-    - kimi-k3.1-pro
-    - kimi-k3.2-flash
   refine:
     glm-latest:
       context_window: 512000
@@ -171,6 +175,7 @@ tools:
   # ── Core orchestration ──────────────────────────────────────────
   orchestrate:
     type: "function"
+    # Человеческое имя для UI (capabilities label), не имя функции.
     name: "Dynamic subagents"
     description: "Поручает подзадачу новому агенту и возвращает его отчёт."
     # Модели исполнителя по порядку: первая доступная, при сбое запроса — следующая.
@@ -178,13 +183,15 @@ tools:
     # умолчанию. glm-latest (effort: high) — запасной вариант, deepseek — резерв
     # другого провайдера.
     models:
-      - muse-ember
+      - glm-latest-medium
+      - glm-latest
+      - deepseek-flash-latest
     model_choice: true
     tiers:
       fast:
-        - muse-ember
+        - deepseek-flash-latest
       strong:
-        - muse-ember
+        - glm-latest
     min_timeout_seconds: 600
     max_timeout_seconds: 3600
     # Продолженный по context_id исполнитель с историей длиннее этого продолжает со сжатой.
@@ -192,13 +199,17 @@ tools:
     # Пользовательские настройки чата для этого инструмента: попап показывает
     # их только агентам с orchestrate; опции model сервер строит из
     # models/tiers выше, effort — из каталога выбранной модели.
+    # scope: tier — отдельное значение model/effort на каждый tier выше
+    # (без scope при наличии tiers сервер выбрал бы tier автоматически).
     user_settings:
       model_key:
         kind: "model"
+        scope: "tier"
         label: "Model"
         strict: true
       effort:
         kind: "effort"
+        scope: "tier"
         label: "Reasoning"
         strict: true
     prompt_addition: |
@@ -218,7 +229,7 @@ tools:
       `arguments` — JSON-объект аргументов строкой, как для прямого вызова; `write_paths` — файлы и папки, которые вызов может менять, `[]` если не меняет файлов.
       Одновременно выполняется до 4 вызовов, остальные ждут свободного места. Результаты приходят в порядке вызовов; `wall_seconds` — сколько заняла пачка, `sum_seconds` — сколько заняли бы вызовы подряд.
       Вызовы, которые читают, идут одновременно. Вызовы, которые что-то меняют (файлы, трекер, shell-команды), выполняются по очереди. Агент из вызова может менять файлы только внутри `write_paths` этого вызова, и у вызовов одной пачки пути не должны пересекаться.
-      MCP-инструменты (`codegraph`) через `parallel` не вызываются.
+      Инструменты `codegraph_*` — обычные функции, их можно вызывать через `parallel`.
 
   # ── Devices: browser machines on the server, the user's computers ──
   devices:
@@ -390,7 +401,7 @@ tools:
   system_delegate:
     type: "function"
     description: "Delegate one autonomous task to the key agent of another of this user's systems."
-  # ── CodeGraph ────────────────────────────────────────────────────
+  # ── CodeGraph (in process) ──────────────────────────────────────
   init_codegraph:
     type: "function"
     description: "Builds the CodeGraph index of the workspace, or updates it. Idempotent."
@@ -427,9 +438,13 @@ agents:
     timeout: 0  # No agent timeout: the coordinator must not be cut off mid-orchestration.
     max_turns: 0  # No turn limit for the same reason.
     model:
-      - gpt-6.1-sol
-      - gpt-6-astra
-      - kimi-k3.1-pro
+      # Kimi K2.6 on OpenRouter (262k window), with glm-latest behind it through
+      # the FallbackModel mechanism. deepseek-flash-latest (OpenCode plan, a
+      # different provider) is the last link: a paid OpenRouter route is never
+      # the only way out.
+      - kimi-k2.6
+      - glm-latest
+      - deepseek-flash-latest
     description: "Coordinator for large multi-stage projects: decomposes the goal into tracked tasks, runs researcher, executor and verifier agents and delivers a verified result. Use for big features or subsystems, not for quick fixes."
     tools:
       - beads_init
@@ -501,7 +516,7 @@ agents:
       Ты обязан передавать доступные тебе инструменты (в том числе для работы с трекером) и скиллы агентам вместе с указанием идентефикатора задачи и их предварительные вызовы инструментов, включая чтение самой задачи и одновления статуса задачи.
 
       ## Инструменты агентов
-      - В `executor_tools` передавай только ключи из своего списка инструментов. MCP-сервер передаётся ключом сервера (`codegraph`), а не именем его отдельного инструмента.
+      - В `executor_tools` передавай только ключи из своего списка инструментов. `codegraph` — ключ группы из девяти нативных инструментов `codegraph_*`; можно передать и один инструмент по имени (`codegraph_search`).
       - В результате `orchestrate` поле `executor_tools` — инструменты, которые агент действительно получил; `missing_tools` — те, которых у него не было. Не поручай агентам пользоваться инструментами из `missing_tools`.
       - `beads_sync` агентам не передавай: синхронизация трекера с удалённым репозиторием выполняется только по прямой просьбе пользователя.
       - Если `beads_plan` или `beads_create` вернул ошибку, этих задач нет: исправь план по тексту ошибки и создай заново, не передавай агентам несуществующие id.

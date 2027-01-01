@@ -37,12 +37,12 @@ models:
     request_timeout: 6
 
   glm-latest:
-    name: z-ai/glm-5.4
+    name: ~z-ai/glm-latest
     provider: openrouter
     temperature: 0.2
     max_tokens: 131072
     context_window: 1000000
-    description: Latest GLM via OpenRouter (currently GLM-5.4)
+    description: Latest GLM via OpenRouter (currently GLM-5.3)
     preserve_reasoning_content: true
     reasoning:
       effort: high
@@ -52,12 +52,12 @@ models:
   # reasoning, so a medium effort there cuts the cost without touching the
   # coordinator, which keeps glm-latest (effort: high).
   glm-latest-medium:
-    name: z-ai/glm-5.4
+    name: ~z-ai/glm-latest
     provider: openrouter
     temperature: 0.2
     max_tokens: 131072
-    context_window: 256000
-    description: Latest GLM via OpenRouter (currently GLM-5.4), medium reasoning effort — orchestrate's default executor
+    context_window: 1000000
+    description: Latest GLM via OpenRouter (currently GLM-5.3), medium reasoning effort — orchestrate's default executor
     preserve_reasoning_content: true
     reasoning:
       effort: medium
@@ -84,19 +84,26 @@ models:
     reasoning:
       effort: low
 
-  kimi-k3.1-pro:
-    name: kimi-k3.1-pro
+  glm-5.3-flash:
+    name: deepseek-v4.1-flash
     provider: opencode
+    temperature: 0.2
+    max_tokens: 384000
+    context_window: 1000000
+    description: DeepSeek V4 Flash Vision via OpenCode Go
+    use_responses_api: false
+
+  kimi-k3.1-pro:
+    name: k3.1-pro
+    provider: kimi-code
     preserve_reasoning_content: true
     max_tokens: 64000
     context_window: 262144
-    description: Kimi K3.1 Pro via OpenCode Go
+    description: Kimi K3.1 Pro through Kimi Code (Kimi Plus membership)
 
   # Kimi K2.6 via OpenRouter. models.dev has no OpenRouter entry for Kimi, so the
   # price is stated here (dollars per million tokens, as core/pricing.py reads it)
   # instead of being looked up - otherwise the cost would be estimated.
-    reasoning:
-      effort: medium
   kimi-k2.6:
     name: moonshotai/kimi-k2.6
     provider: openrouter
@@ -143,11 +150,11 @@ models:
     request_timeout: 300
 
   gemini-4-argon:
-    name: gemini-4-argon
-    provider: opencode
+    name: google/gemini-4-argon
+    provider: openrouter
     temperature: 0.2
     max_tokens: 64000
-    context_window: 512000
+    context_window: 180000
 
   muse-spark-1.3-contributor:
     name: muse-spark-1.3-contributor
@@ -168,18 +175,18 @@ models:
     request_timeout: 300
 
   gpt-6.1-sol:
-    name: gpt-6.2-sol
+    name: gpt-6.1-sol
     provider: chatgpt
     max_tokens: 128000
-    context_window: 512000
+    context_window: 1050000
     use_responses_api: true
     request_timeout: 300
 
   gpt-6-astra:
-    name: gpt-6.3-astra
+    name: gpt-6-astra
     provider: chatgpt
     max_tokens: 128000
-    context_window: 512000
+    context_window: 1050000
     use_responses_api: true
     request_timeout: 300
 
@@ -208,18 +215,3 @@ models:
     context_window: 1000000
     description: Fast worker model for bounded video subtasks
     preserve_reasoning_content: true
-  muse-ember:
-    name: muse-ember-1.1
-    provider: opencode
-    max_tokens: 131072
-    temperature: 0.5
-    context_window: 512000
-    request_timeout: 300
-    use_responses_api: true
-  kimi-k3.2-flash:
-    name: kimi-k3.2-flash
-    provider: opencode
-    max_tokens: 64000
-    context_window: 262144
-    preserve_reasoning_content: true
-    description: "Kimi K3.2 Flash via OpenCode"
